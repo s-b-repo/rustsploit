@@ -35,6 +35,7 @@ pub mod php_version_eol;
 pub mod ping_sweep;
 pub mod port_scanner;
 pub mod proxy_scanner;
+pub mod race_condition;
 pub mod rate_limit_detector;
 pub mod redfish_unauth_enum;
 pub mod redis_scanner;

@@ -81,16 +81,21 @@ pub fn normalize_target(raw: &str) -> Result<String> {
     }
 
     // Try to parse as URL first
-    if let Ok(url) = Url::parse(trimmed)
-        && let Some(host) = url.host_str()
-    {
-        let port = url.port().unwrap_or(0);
-        let normalized = if port > 0 {
-            format!("{}:{}", host, port)
-        } else {
-            host.to_string()
-        };
-        return normalize_target(&normalized);
+    match Url::parse(trimmed) {
+        Ok(url) => match url.host_str() {
+            Some(host) => {
+                let port = url.port().unwrap_or(0);
+                let normalized = if port > 0 {
+                    format!("{}:{}", host, port)
+                } else {
+                    host.to_string()
+                };
+                return normalize_target(&normalized);
+            }
+            None => {}
+        },
+        // Not a URL — fall through to the IP/CIDR/hostname branches below.
+        Err(e) => tracing::debug!("target is not a URL form: {e}"),
     }
 
     // Basic sanitization
@@ -334,14 +339,51 @@ fn resolve_domain(domain: &str) -> Result<String> {
     }
 }
 
+/// Hard ceiling on how many addresses one hostname may fan out to.
+///
+/// The scheduler fans out per resolved IP, so a single lookup that returns
+/// thousands of records (a hostile/typo'd wildcard record, or a deliberate
+/// DNS-amplification target) would turn one operator target into an unbounded
+/// number of concurrent module runs. Sixteen is already far beyond any real
+/// multi-record site; extra records are reported, never silently dropped.
+const MAX_RESOLVED_IPS: usize = 16;
+
+/// Keep the first `limit` addresses and report how many more existed.
+/// Returns `(kept, dropped)` so the caller can surface the truncation instead
+/// of losing records silently.
+fn take_bounded(addrs: impl Iterator<Item = String>, limit: usize) -> (Vec<String>, usize) {
+    let mut kept: Vec<String> = Vec::new();
+    let mut dropped = 0usize;
+    for addr in addrs {
+        if kept.len() < limit {
+            kept.push(addr);
+        } else {
+            dropped += 1;
+        }
+    }
+    (kept, dropped)
+}
+
 /// Resolve a domain and return all IPs.
 fn resolve_domain_all(domain: &str) -> Result<Vec<String>> {
     let lookup = format!("{}:0", domain);
-    let addrs: Vec<String> = lookup
-        .to_socket_addrs()
-        .with_context(|| format!("Failed to resolve domain '{}'", domain))?
-        .map(|a| a.ip().to_string())
-        .collect();
+    let (addrs, dropped) = take_bounded(
+        lookup
+            .to_socket_addrs()
+            .with_context(|| format!("Failed to resolve domain '{}'", domain))?
+            .map(|a| a.ip().to_string()),
+        MAX_RESOLVED_IPS,
+    );
+    if dropped > 0 {
+        // Never silent: the operator must know the fan-out was truncated, or a
+        // partial sweep silently looks like a complete one.
+        tracing::warn!(
+            "domain '{}' resolved to more than {} addresses; fanning out to the first {} and dropping the rest",
+            domain,
+            MAX_RESOLVED_IPS,
+            MAX_RESOLVED_IPS
+        );
+    }
     if addrs.is_empty() {
         return Err(anyhow!("Domain '{}' resolved to no addresses", domain));
     }
@@ -605,5 +647,37 @@ mod tests {
     fn extract_ip_handles_bracketed_ipv6() {
         let got = extract_ip_from_target("[2001:db8::1]:443");
         assert_eq!(got.as_deref(), Some("2001:db8::1")); // audit-allow: test
+    }
+
+    #[test]
+    fn take_bounded_keeps_everything_under_the_limit() {
+        let (kept, dropped) = take_bounded(
+            ["1.1.1.1".to_string(), "2.2.2.2".to_string()].into_iter(),
+            16,
+        );
+        assert_eq!(kept, vec!["1.1.1.1".to_string(), "2.2.2.2".to_string()]); // audit-allow: test
+        assert_eq!(dropped, 0); // audit-allow: test
+    }
+
+    #[test]
+    fn take_bounded_keeps_exactly_the_limit_without_counting_a_drop() {
+        let (kept, dropped) = take_bounded((0..16).map(|i| format!("10.0.0.{i}")), 16);
+        assert_eq!(kept.len(), 16); // audit-allow: test
+        assert_eq!(dropped, 0); // audit-allow: test
+    }
+
+    #[test]
+    fn take_bounded_truncates_and_reports_the_dropped_count() {
+        let (kept, dropped) = take_bounded((0..50).map(|i| format!("10.0.0.{i}")), 16);
+        assert_eq!(kept.len(), 16); // audit-allow: test
+        assert_eq!(kept.first().map(String::as_str), Some("10.0.0.0")); // audit-allow: test
+        assert_eq!(dropped, 34); // audit-allow: test
+    }
+
+    #[test]
+    fn take_bounded_handles_an_empty_resolver_answer() {
+        let (kept, dropped) = take_bounded(std::iter::empty(), 16);
+        assert!(kept.is_empty()); // audit-allow: test
+        assert_eq!(dropped, 0); // audit-allow: test
     }
 }

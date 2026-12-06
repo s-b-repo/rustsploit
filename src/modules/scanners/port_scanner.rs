@@ -50,13 +50,25 @@ pub enum PortRange {
 }
 
 impl PortRange {
-    fn get_ports(&self) -> Vec<u16> {
-        match self {
-            PortRange::All => (1..=65535).collect(),
-            PortRange::Custom { start, end } => (*start..=*end).collect(),
-            PortRange::Common => COMMON_PORTS.to_vec(),
-            PortRange::Top1000 => (1..=1000).collect(),
-        }
+    /// Lazy port sequence — yields exactly the values the previous eager
+    /// `collect()` version produced (`1..=65535` inclusive for `All`,
+    /// `start..=end` inclusive for `Custom`, the `COMMON_PORTS` slice,
+    /// `1..=1000` for `Top1000`) without allocating a 65,535-element
+    /// `Vec<u16>` (128 KiB) before the first probe even leaves the host.
+    ///
+    /// Callers that only need the total should use `port_count()` instead.
+    fn ports(&self) -> impl Iterator<Item = u16> + '_ {
+        // Two shapes cover all four variants: an inclusive range for the
+        // numeric ones, and the static COMMON_PORTS slice. Routing both
+        // through `Option::into_iter().flatten()` keeps this a single
+        // iterator type — no boxing, no per-call allocation.
+        let (range, slice): (Option<std::ops::RangeInclusive<u16>>, &[u16]) = match self {
+            PortRange::All => (Some(1..=65535), &[]),
+            PortRange::Custom { start, end } => (Some(*start..=*end), &[]),
+            PortRange::Common => (None, COMMON_PORTS),
+            PortRange::Top1000 => (Some(1..=1000), &[]),
+        };
+        range.into_iter().flatten().chain(slice.iter().copied())
     }
 
     /// Cheap count without materializing the port list — use this for
@@ -258,8 +270,10 @@ pub async fn run_with_settings(
         Arc::new(Mutex::new(BufWriter::new(f)))
     };
 
-    let ports = port_range.get_ports();
-    let total_ports = ports.len()
+    // The port values are streamed lazily (see `PortRange::ports`) — a
+    // full-range scan must not materialize 65,535 ports up front.
+    // `port_count()` gives the progress total without touching them.
+    let total_ports = port_range.port_count()
         * (if scan_method == ScanMethod::Both {
             2
         } else {
@@ -312,7 +326,7 @@ pub async fn run_with_settings(
         let consecutive_filtered = Arc::new(std::sync::atomic::AtomicU32::new(0));
         const FILTERED_BAILOUT: u32 = 50;
 
-        for port in &ports {
+        for port in port_range.ports() {
             if ctx.is_cancelled() {
                 break;
             }
@@ -332,11 +346,9 @@ pub async fn run_with_settings(
             let findings_buf = findings_buf.clone();
             let ip = resolved_ip;
             let ip_str = resolved_ip_str.clone();
-            let port = *port;
             let filtered_counter = consecutive_filtered.clone();
 
             let handle = tokio::spawn(async move {
-                let _permit = permit;
                 if crate::context::is_cancelled() {
                     return;
                 }
@@ -424,6 +436,10 @@ pub async fn run_with_settings(
                 if progress_guard.should_print() {
                     progress_guard.print_progress();
                 }
+                // Release the concurrency slot only once this task's probe is
+                // actually finished — dropping it here (rather than at the end
+                // of the loop body) is what bounds in-flight scans.
+                drop(permit);
             });
             tcp_tasks.push(handle);
         }
@@ -433,7 +449,7 @@ pub async fn run_with_settings(
     let mut udp_tasks = vec![];
     if scan_method == ScanMethod::Udp || scan_method == ScanMethod::Both {
         crate::mprintln!("{}", "\n[*] Starting UDP scan...".yellow());
-        for port in &ports {
+        for port in port_range.ports() {
             if ctx.is_cancelled() {
                 break;
             }
@@ -445,10 +461,8 @@ pub async fn run_with_settings(
             let findings_buf = findings_buf.clone();
             let ip = resolved_ip;
             let ip_str = resolved_ip_str.clone();
-            let port = *port;
 
             let handle = tokio::spawn(async move {
-                let _permit = permit;
                 if crate::context::is_cancelled() {
                     return;
                 }
@@ -508,6 +522,8 @@ pub async fn run_with_settings(
                 if progress_guard.should_print() {
                     progress_guard.print_progress();
                 }
+                // Hold the concurrency slot until the probe completes.
+                drop(permit);
             });
             udp_tasks.push(handle);
         }
@@ -615,8 +631,11 @@ pub async fn run_with_settings(
     }
 
     let mut outcome = ModuleOutcome::ok();
-    if let Ok(mut guard) = findings_buf.lock() {
-        outcome.findings.append(&mut *guard);
+    match findings_buf.lock() {
+        Ok(mut guard) => outcome.findings.append(&mut *guard),
+        Err(e) => {
+            crate::meprintln!("[!] Mutex lock failed: {}", e);
+        }
     }
     Ok(outcome)
 }
@@ -746,26 +765,36 @@ async fn scan_tcp(
                 .await
                 .is_ok()
             {
-                // Check for socket error
-                if let Ok(None) = stream.take_error() {
-                    // Send garbage data if configured
-                    if let Some(len) = data_length
-                        && len > 0
-                    {
-                        let payload: Vec<u8> = {
-                            let mut rng = rng();
-                            (0..len).map(|_| rng.random()).collect()
-                        };
-                        if let Err(e) = stream.write_all(&payload).await {
-                            tracing::trace!("Probe write failed: {e}");
+                // Check for socket error. A failed `take_error()` is not proof
+                // that the port is open, so it must not be treated as `None`.
+                match stream.take_error() {
+                    Ok(None) => {
+                        // Send garbage data if configured
+                        if let Some(len) = data_length
+                            && len > 0
+                        {
+                            let payload: Vec<u8> = {
+                                let mut rng = rng();
+                                (0..len).map(|_| rng.random()).collect()
+                            };
+                            if let Err(e) = stream.write_all(&payload).await {
+                                tracing::trace!("Probe write failed: {e}");
+                            }
                         }
-                    }
 
-                    // Try service-specific probes
-                    let (banner, service) = grab_banner(&mut stream, port).await;
-                    Some(("OPEN".into(), banner, service))
-                } else {
-                    Some(("CLOSED".into(), "".into(), "".into()))
+                        // Try service-specific probes
+                        let (banner, service) = grab_banner(&mut stream, port).await;
+                        Some(("OPEN".into(), banner, service))
+                    }
+                    // `take_error()` succeeded but the socket reports an error,
+                    // so the port is not usable.
+                    Ok(Some(_)) => Some(("CLOSED".into(), "".into(), "".into())),
+                    // A failed `take_error()` is not evidence either way; the
+                    // safest reading is "not open".
+                    Err(e) => {
+                        tracing::debug!("take_error failed: {e:#}");
+                        Some(("CLOSED".into(), "".into(), "".into()))
+                    }
                 }
             } else {
                 Some(("TIMEOUT".into(), "".into(), "".into()))
@@ -795,18 +824,26 @@ async fn grab_banner(stream: &mut TcpStream, port: u16) -> (String, String) {
     // Service-specific probes
     match port {
         80 | 8080 => {
-            // HTTP probe
-            if let Ok(_) = stream
+            // HTTP probe. A failed write or read is logged at debug level — an
+            // unanswered probe is a real signal for the caller's time budget,
+            // so it must not be silently skipped.
+            match stream
                 .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .await
-                && let Ok(Ok(n)) = timeout(Duration::from_secs(2), stream.read(&mut buf)).await
-                && n > 0
             {
-                let response = String::from_utf8_lossy(&buf[..n]);
-                if let Some(server) = extract_http_server(&response) {
-                    return (response.trim().to_string(), format!("HTTP ({})", server));
-                }
-                return (response.trim().to_string(), "HTTP".into());
+                Ok(()) => match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                    Err(e) => tracing::debug!("http banner read timed out: {e:#}"),
+                    Ok(Err(e)) => tracing::debug!("http banner read failed: {e:#}"),
+                    Ok(Ok(n)) if n > 0 => {
+                        let response = String::from_utf8_lossy(&buf[..n]);
+                        if let Some(server) = extract_http_server(&response) {
+                            return (response.trim().to_string(), format!("HTTP ({})", server));
+                        }
+                        return (response.trim().to_string(), "HTTP".into());
+                    }
+                    Ok(Ok(_)) => {}
+                },
+                Err(e) => tracing::debug!("http probe write failed: {e:#}"),
             }
         }
         443 => {
@@ -815,21 +852,27 @@ async fn grab_banner(stream: &mut TcpStream, port: u16) -> (String, String) {
         }
         22 => {
             // SSH - read SSH banner
-            if let Ok(Ok(n)) = timeout(Duration::from_secs(2), stream.read(&mut buf)).await
-                && n > 0
-            {
-                let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                return (banner, "SSH".into());
+            match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+                Err(e) => tracing::debug!("ssh banner read timed out: {e:#}"),
+                Ok(Err(e)) => tracing::debug!("ssh banner read failed: {e:#}"),
+                Ok(Ok(n)) if n > 0 => {
+                    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                    return (banner, "SSH".into());
+                }
+                Ok(Ok(_)) => {}
             }
         }
         _ => {
             // Try reading again for other services
-            if let Ok(Ok(n)) = timeout(Duration::from_secs(1), stream.read(&mut buf)).await
-                && n > 0
-            {
-                let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                let service = detect_service_from_banner(&banner, port);
-                return (banner, service);
+            match timeout(Duration::from_secs(1), stream.read(&mut buf)).await {
+                Err(e) => tracing::debug!("banner read timed out: {e:#}"),
+                Ok(Err(e)) => tracing::debug!("banner read failed: {e:#}"),
+                Ok(Ok(n)) if n > 0 => {
+                    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                    let service = detect_service_from_banner(&banner, port);
+                    return (banner, service);
+                }
+                Ok(Ok(_)) => {}
             }
         }
     }

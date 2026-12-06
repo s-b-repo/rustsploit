@@ -21,6 +21,9 @@ Consolidated plan of record — merges the former *Future-Features* and *Module-
 | Session + SOCKS foundations | `src/sessions.rs` (`SessionStore`), `src/socks.rs` (`SocksProxy`), `sessions`/`socks` shell commands |
 | Per-run output auto-save | `~/.rustsploit/loot/<module> <ts> results.txt`, append mode |
 | Full-internet sweep hardening | Sweep advisory + confirmation, ZMap cyclic permutation, exclusion set, sequential order with checkpoint/resume |
+| 2026 attack-surface batch (10 modules) | `geoserver/wfs_xml_injection_cve_2026_120705`, `drupal_installer_takeover_cve_2026_132165` (covers +136716), `wordpress/wp_core_upgrade_race_cve_2026_119977`, `wordpress/wp_rocket_rce_cve_2026_125812`, `ai_ml/monai_label_traversal_cve_2026_133968`, `ai_ml/gpustack_auth_bypass_cve_2026_102895`, `network_infra/rejetto_hfs_session_forgery_cve_2026_61500`, `voip/mitel_micollab_cve_2026_133323`, `webapps/cache_poisoning`, `scanners/race_condition` — every CVE mechanic verified against the vendor advisory |
+| wpair operator-UX fixes | `exploitall`/`testall` auto-scan when nothing is discovered; hidden/non-discoverable devices targetable via `select <MAC>` / new `add <MAC> [model_id]` |
+| Mass-scan performance | `port_scanner` streams its port range lazily (no 65,535-port pre-allocation); `resolve_domain_all` bounded at 16 addresses per hostname with a warning instead of an unbounded fan-out |
 
 ---
 
@@ -37,13 +40,13 @@ Consolidated plan of record — merges the former *Future-Features* and *Module-
 
 21 of the 24 post-engagement wishlist modules shipped between v0.5.1 and now (CRLF→SSRF, HTTP smuggling detect + exploit, DNS zone transfer, CDN origin discovery, reverse-proxy mapping, TLS cipher enum, service versioning, Host-header SSRF, WebSocket tunneling, HTTP/2 downgrade, JWT analyzer, GraphQL introspection, OAuth misconfig, CORS exploit, tech-stack fingerprint, API schema extraction, backup file finder, XXE injector, deserialization probes, exposure scanner, port scanner hardening). The WAF-bypass wishlist item shipped as the framework-level `utils/waf_bypass` engine (see [WAF-Bypass-Engine-Design.md](WAF-Bypass-Engine-Design.md)).
 
-Still open:
+The wishlist itself is now **empty** — the last three open items shipped:
 
-| Module | Category | Purpose |
+| Module | Category | Where it lives |
 |---|---|---|
-| `subdomain_wordlist` | Scanners | Dictionary-based subdomain brute-force (current `subdomain_scanner` is resolution-only; `wordlist::resolve("subdomains-top5k")` is the natural feed) |
-| `cache_poisoning` | Exploits | Web cache poisoning via unkeyed headers (`X-Forwarded-Host`, `X-Forwarded-Scheme`) |
-| `race_condition` | Exploits | Concurrent-request race tester (TOCTOU, limit-overrun) |
+| `subdomain_wordlist` | Scanners | `scanners/subdomain_wordlist` |
+| `cache_poisoning` | Exploits | `webapps/cache_poisoning` (unkeyed-header reflection + shared-cache detection) |
+| `race_condition` | Exploits | `scanners/race_condition` (concurrent-request TOCTOU / limit-overrun tester) |
 
 Known-issue tracking (module bugs found during engagements) lives in the dated audit snapshots under `reports/` and the per-release sections of [Changelog.md](Changelog.md).
 

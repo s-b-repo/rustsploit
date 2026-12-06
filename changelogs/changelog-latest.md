@@ -1,3 +1,11 @@
+## v0.6.0 (2026-12-06) — 2026 attack surface, mass-scan performance, operator bug fixes
+
+> Full release notes: [`changelogs/releases/CHANGELOG-0.6.0.md` § v0.6.0 (2026-12-06)](releases/CHANGELOG-0.6.0.md) and [`docs/Changelog.md` § v0.6.0](../docs/Changelog.md).
+> Headlines: **ten new 2026-vintage modules** (GeoServer WFS GetFeatureById XML injection CVE-2026-120705; MONAI Label datastore traversal CVE-2026-133968 — the Cairn-AI zero-day; Drupal installer takeover CVE-2026-132165/136716; WordPress upgrade-window TOCTOU CVE-2026-119977; WP Rocket beacon traversal CVE-2026-125812; Rejetto HFS session forgery CVE-2026-61500; GPUStack unauth API CVE-2026-102895; Mitel MiCollab AWV exposure MISA-2026-0012; plus `webapps/cache_poisoning` and `scanners/race_condition`, which close the module wishlist), **operator bug fixes** (`exploitall`/`testall` auto-scan; hidden devices targetable via `select <MAC>` / new `add <MAC>` command), **mass-scan performance** (lazy port enumeration, bounded DNS fan-out), and **silent-failure→surfaced** fixes (poisoned findings lock, failed probe read as "port open", non-URL target dropped by the normaliser).
+> 493 self-registering native modules at release time (483 + 10 new). Build: `cargo build --bin rustsploit` → clean (0 errors, 0 warnings). Unit suite 333 passed; `tests/` integration binaries 57 passed (12 + 8 + 7 + 8 + 8 + 14). Strict BAD_PATTERNS (A/B/C/L/M/N/O): 0 hits on every touched file. `audit-deadcode.sh`: no findings.
+
+---
+
 ## v0.5.1 (2026-09-07) — Bluetooth expansion + framework module audit
 
 > Full release notes: [`changelogs/releases/CHANGELOG-0.5.1.md` § v0.5.1 (2026-09-07)](releases/CHANGELOG-0.5.1.md) and [`docs/Changelog.md` § v0.5.1](../docs/Changelog.md).

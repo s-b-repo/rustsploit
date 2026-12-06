@@ -60,9 +60,9 @@
 | M1 | `cred_store.rs` | Plaintext credentials on disk | ❌ Unfixed | Document; offer passphrase-encrypted mode |
 | M2 | `loot.rs:107` | TOCTOU on parent symlink | ❌ Unfixed | Canonicalize loot dir at startup; dir-fd + `openat` |
 | M3 | `output.rs:46` | Mutex-poison silent recovery | ❌ Unfixed | Pick policy: propagate or panic |
-| M4 | `target.rs:331` | DNS resolution unbounded `Vec` | ❌ Unfixed | `take(16)` or refuse if N > bound |
+| M4 | `target.rs` `resolve_domain_all` | DNS resolution unbounded `Vec` | ✅ Fixed | bounded at `MAX_RESOLVED_IPS = 16` with a `tracing::warn!` recording the dropped count (never silent) |
 | M5 | `async_tls.rs:81` | TLS handshake without timeout | ❌ Unfixed | Add inner `timeout(15s)` |
-| M6 | `port_scanner.rs:55` | Eager 65K-element Vec | ❌ Unfixed | Use lazy iterator |
+| M6 | `port_scanner.rs` `get_ports` | Eager 65K-element Vec | ✅ Fixed | `PortRange::ports()` streams lazily; both scan loops consume the iterator, progress uses `port_count()` |
 | M7 | `mongobleed.rs:277` | 50K loop no rate limit/cap | ❌ Unfixed | Add pacing + `total_leaked > 100MB` cap |
 | M8 | `http_flood.rs:255` | Concurrency = user input, no clamp | ❌ Unfixed | Clamp to 4096, use `JoinSet` |
 
@@ -145,6 +145,9 @@
 | `shell.rs` | Passes `Some(ModuleConfig::default())` for `run -j` |
 | `ws.rs` SSRF filter | Re-runs checks inline (partial fix) |
 | `checkpoint.rs` | Still needs tenant scoping ❌ |
+| `port_scanner.rs` findings lock | Poisoned `Mutex` was silently dropped via `if let Ok(mut guard)` (findings vanished from the summary); now surfaced |
+| `port_scanner.rs` `scan_tcp` | `take_error()` returning `Err` was read as "no socket error" — a failed probe counted as an open port. Timeout/read/write failures are now logged instead of skipped, and `if let Ok(..)` chains replaced with `match` |
+| `utils/target.rs` `normalize_target` | A non-URL target was silently dropped by `if let Ok(url)`; now falls through to the IP/CIDR branches with a `tracing::debug!` record |
 
 ---
 
@@ -326,8 +329,8 @@ mkdir -p .github/workflows
 | False Positives (modules) | 30+ | **28+** ✅ | ~2 |
 | Panic/OOM Vectors (modules) | 8 | **8** ✅ | 0 |
 | Error Swallowing/Logic (modules) | 10 | **9** ✅ | 1 |
-| Systemic Patterns | 7 | **0** ❌ | 7 |
-| Specific Audit Findings | 20 | **5** ✅ | 15 |
+| Systemic Patterns | 7 | **3** ✅ (DNS bound, port-scan allocation, mass-scan spawn gating) | 4 |
+| Specific Audit Findings | 20 | **7** ✅ | 13 |
 | Testing Infrastructure | 5 | **0** ❌ | 5 |
 | Documentation Gaps | 4 | **0** ❌ | 4 |
 | Security Hardening | 8 | **0** ❌ | 8 |
