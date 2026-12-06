@@ -20,13 +20,27 @@ cargo build --profile fast-release       # release-ish, thin LTO, fast to compil
 cargo run -- --gen-module-catalog        # regenerate docs/Module-Catalog.md from the live registry
 ```
 
-- Linker is `clang` + `lld` (see `.cargo/config.toml`); install `lld` or edit that file. System build deps: `build-essential pkg-config libssl-dev libdbus-1-dev cmake`.
+- Linker: `.cargo/config.toml` leaves it unset so any machine can build (default `cc`). For a faster link set `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=mold` (or `lld`/`clang`) in your environment. System build deps: `build-essential pkg-config libssl-dev libdbus-1-dev cmake`.
 - This is a **binary crate, not a lib** — tests live in `#[cfg(test)]` modules and run via the bin target:
   ```bash
-  cargo test --bin rustsploit            # all tests
+  cargo test --bin rustsploit            # unit tests
   cargo test --bin rustsploit cyclic     # single module/test by name filter
+  cargo test                             # unit + every tests/ integration binary
   cargo fmt && cargo check               # pre-commit hygiene
   ```
+- There are two test layers, covering different ground (see `tests/README.md`):
+  - **unit** (`#[cfg(test)] mod tests` beside the code) — reaches crate
+    internals and pins exact wire-format bytes;
+  - **end-to-end** (`tests/`, driving the built binary) — survives internal
+    refactors; observes exit codes, messages, and files on disk.
+
+  A bin crate exposes no library surface, so a `tests/` file cannot
+  `use rustsploit::…`; it drives the binary instead.
+  `tests/common/mod.rs` is the shared harness (throwaway `HOME` per run).
+
+  **Never invoke `--import-template` from a test** — it writes a module into
+  `src/modules/<category>/translated/` and edits that category's `mod.rs`,
+  breaking the build until reverted. Use `--run-template`.
 
 ## Quality gate — banned patterns
 

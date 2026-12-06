@@ -8,9 +8,28 @@ use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 /// MCP client that communicates with an external MCP server over stdio JSON-RPC.
 pub struct McpClient {
     child: Child,
-    stdin: ChildStdin,
+    stdin: Option<ChildStdin>,
     stdout: BufReader<ChildStdout>,
     next_id: u64,
+}
+
+impl Drop for McpClient {
+    /// Reap the spawned subprocess even when a caller abandons the client.
+    ///
+    /// `close()` consumes `self`, so every call site that returns an `Err`
+    /// after `connect()` (a failed `initialize`, `list_tools`,
+    /// `call_tool`, …) left the struct to be dropped without `kill()`, and
+    /// tokio's `Child` drop only detaches — the MCP server kept running with
+    /// its stdio pipes still held.
+    fn drop(&mut self) {
+        // `start_kill` is non-blocking and won't leave an un-awaited future;
+        // a child that already exited is a no-op. Drop cannot propagate an
+        // error, so the outcome is surfaced through tracing rather than
+        // discarded.
+        if let Err(e) = self.child.start_kill() {
+            tracing::warn!("failed to terminate MCP server subprocess: {e}");
+        }
+    }
 }
 
 impl McpClient {
@@ -36,7 +55,7 @@ impl McpClient {
 
         Ok(Self {
             child,
-            stdin,
+            stdin: Some(stdin),
             stdout,
             next_id: 1,
         })
@@ -46,7 +65,7 @@ impl McpClient {
     pub async fn initialize(&mut self) -> Result<Value> {
         let id = self.next_id();
         send_request(
-            &mut self.stdin,
+            self.stdin.as_mut().context("stdin unavailable")?,
             &mut self.stdout,
             id,
             "initialize",
@@ -65,8 +84,8 @@ impl McpClient {
     /// List all tools offered by the remote server.
     pub async fn list_tools(&mut self) -> Result<Vec<Value>> {
         let id = self.next_id();
-        let result =
-            send_request(&mut self.stdin, &mut self.stdout, id, "tools/list", None).await?;
+        let stdin = self.stdin.as_mut().context("stdin unavailable")?;
+        let result = send_request(stdin, &mut self.stdout, id, "tools/list", None).await?;
         let tools = result
             .get("tools")
             .and_then(|v| v.as_array())
@@ -81,7 +100,7 @@ impl McpClient {
         tokio::time::timeout(
             std::time::Duration::from_secs(30),
             send_request(
-                &mut self.stdin,
+                self.stdin.as_mut().context("stdin unavailable")?,
                 &mut self.stdout,
                 id,
                 "tools/call",
@@ -99,7 +118,7 @@ impl McpClient {
     pub async fn list_resources(&mut self) -> Result<Vec<Value>> {
         let id = self.next_id();
         let result = send_request(
-            &mut self.stdin,
+            self.stdin.as_mut().context("stdin unavailable")?,
             &mut self.stdout,
             id,
             "resources/list",
@@ -118,7 +137,7 @@ impl McpClient {
     pub async fn read_resource(&mut self, uri: &str) -> Result<Value> {
         let id = self.next_id();
         send_request(
-            &mut self.stdin,
+            self.stdin.as_mut().context("stdin unavailable")?,
             &mut self.stdout,
             id,
             "resources/read",
@@ -129,7 +148,11 @@ impl McpClient {
 
     /// Shut down the MCP server subprocess gracefully.
     pub async fn close(mut self) -> Result<()> {
-        drop(self.stdin);
+        // `Option::take` drops the write end of the pipe inside this method.
+        // A bound `Drop` impl forbids moving a field out of `self`, and the
+        // dropped stdin is what makes a pipe-coupled server see EOF and exit,
+        // so the Option is the mechanism rather than a compile-error workaround.
+        drop(self.stdin.take());
         match tokio::time::timeout(std::time::Duration::from_secs(5), self.child.wait()).await {
             Ok(Ok(status)) => {
                 tracing::trace!("MCP server exited: {status}");

@@ -652,13 +652,13 @@ async fn handle_run_module(args: &Value) -> ToolResult {
 // ── Credentials ───────────────────────────────────────────────────────────
 
 async fn handle_list_creds() -> ToolResult {
-    let creds = crate::cred_store::CRED_STORE.list().await;
+    let creds = crate::tenant::resolve().cred_store().list().await;
     ToolResult::json(&creds)
 }
 
 async fn handle_search_creds(args: &Value) -> ToolResult {
     let query = require_str!(args, "query");
-    let results = crate::cred_store::CRED_STORE.search(query).await;
+    let results = crate::tenant::resolve().cred_store().search(query).await;
     ToolResult::json(&results)
 }
 
@@ -695,7 +695,8 @@ async fn handle_add_cred(args: &Value) -> ToolResult {
         _ => crate::cred_store::CredType::Password,
     };
 
-    match crate::cred_store::CRED_STORE
+    match crate::tenant::resolve()
+        .cred_store()
         .add(crate::cred_store::NewCred {
             host,
             port,
@@ -716,7 +717,7 @@ async fn handle_add_cred(args: &Value) -> ToolResult {
 
 async fn handle_delete_cred(args: &Value) -> ToolResult {
     let id = require_str!(args, "id");
-    if crate::cred_store::CRED_STORE.delete(id).await {
+    if crate::tenant::resolve().cred_store().delete(id).await {
         ToolResult::text(format!("Credential {} deleted", id))
     } else {
         ToolResult::error(format!("Credential {} not found", id))
@@ -726,7 +727,7 @@ async fn handle_delete_cred(args: &Value) -> ToolResult {
 // ── Workspace hosts & services ────────────────────────────────────────────
 
 async fn handle_list_hosts() -> ToolResult {
-    let hosts = crate::workspace::WORKSPACE.hosts().await;
+    let hosts = crate::tenant::resolve().workspace().hosts().await;
     ToolResult::json(&hosts)
 }
 
@@ -751,15 +752,24 @@ async fn handle_add_host(args: &Value) -> ToolResult {
             "os_guess too long (max 256) or contains control characters".into(),
         );
     }
-    crate::workspace::WORKSPACE
+    // Same contract as the WS `add_host` RPC: report a rejected entry as an
+    // error instead of "added/updated" for a host that was never stored.
+    if !crate::tenant::resolve()
+        .workspace()
         .add_host(ip, hostname, os_guess)
-        .await;
+        .await
+    {
+        return ToolResult::error(format!(
+            "'{}' is not a valid IP address or hostname (hostnames need at least one dot)",
+            ip
+        ));
+    }
     ToolResult::text(format!("Host {} added/updated", ip))
 }
 
 async fn handle_delete_host(args: &Value) -> ToolResult {
     let ip = require_str!(args, "ip");
-    if crate::workspace::WORKSPACE.delete_host(ip).await {
+    if crate::tenant::resolve().workspace().delete_host(ip).await {
         ToolResult::text(format!("Host {} deleted", ip))
     } else {
         ToolResult::error(format!("Host {} not found", ip))
@@ -767,7 +777,7 @@ async fn handle_delete_host(args: &Value) -> ToolResult {
 }
 
 async fn handle_list_services() -> ToolResult {
-    let services = crate::workspace::WORKSPACE.services().await;
+    let services = crate::tenant::resolve().workspace().services().await;
     ToolResult::json(&services)
 }
 
@@ -789,7 +799,8 @@ async fn handle_add_service(args: &Value) -> ToolResult {
         );
     }
     let version = str_param(args, "version");
-    crate::workspace::WORKSPACE
+    crate::tenant::resolve()
+        .workspace()
         .add_service(host, port, protocol, service_name, version)
         .await;
     ToolResult::text(format!(
@@ -805,7 +816,8 @@ async fn handle_delete_service(args: &Value) -> ToolResult {
         None => return ToolResult::error("Missing required parameter: port".into()),
     };
     let protocol = args.get("protocol").and_then(|v| v.as_str());
-    if crate::workspace::WORKSPACE
+    if crate::tenant::resolve()
+        .workspace()
         .delete_service(host, port, protocol)
         .await
     {
@@ -818,13 +830,13 @@ async fn handle_delete_service(args: &Value) -> ToolResult {
 // ── Loot ──────────────────────────────────────────────────────────────────
 
 async fn handle_list_loot() -> ToolResult {
-    let loot = crate::loot::LOOT_STORE.list().await;
+    let loot = crate::tenant::resolve().loot_store().list().await;
     ToolResult::json(&loot)
 }
 
 async fn handle_search_loot(args: &Value) -> ToolResult {
     let query = require_str!(args, "query");
-    let results = crate::loot::LOOT_STORE.search(query).await;
+    let results = crate::tenant::resolve().loot_store().search(query).await;
     ToolResult::json(&results)
 }
 
@@ -849,7 +861,8 @@ async fn handle_add_loot(args: &Value) -> ToolResult {
         ));
     }
 
-    match crate::loot::LOOT_STORE
+    match crate::tenant::resolve()
+        .loot_store()
         .add_text(host, loot_type, description, data, "mcp")
         .await
     {
@@ -860,7 +873,7 @@ async fn handle_add_loot(args: &Value) -> ToolResult {
 
 async fn handle_delete_loot(args: &Value) -> ToolResult {
     let id = require_str!(args, "id");
-    if crate::loot::LOOT_STORE.delete(id).await {
+    if crate::tenant::resolve().loot_store().delete(id).await {
         ToolResult::text(format!("Loot {} deleted", id))
     } else {
         ToolResult::error(format!("Loot {} not found", id))
@@ -870,14 +883,27 @@ async fn handle_delete_loot(args: &Value) -> ToolResult {
 // ── Global options ────────────────────────────────────────────────────────
 
 async fn handle_list_options() -> ToolResult {
-    let opts = crate::global_options::GLOBAL_OPTIONS.all().await;
+    let opts = crate::tenant::resolve().global_options().all().await;
     ToolResult::json(&opts)
 }
 
 async fn handle_set_option(args: &Value) -> ToolResult {
     let key = require_str!(args, "key");
     let value = require_str!(args, "value");
-    if !crate::global_options::GLOBAL_OPTIONS.set(key, value).await {
+    // Reserved `__`-prefixed keys carry transport state (the API persists
+    // the caller's target under `__target`). The WS set-option RPC rejects
+    // them; this tool accepted them, so an MCP caller could overwrite the
+    // effective target of later runs.
+    if key.starts_with("__") {
+        return ToolResult::error(
+            "Option keys starting with '__' are reserved for internal state".into(),
+        );
+    }
+    if !crate::tenant::resolve()
+        .global_options()
+        .set(key, value)
+        .await
+    {
         return ToolResult::error(format!(
             "Failed to set '{}': key/value too long or entry limit reached",
             key
@@ -888,7 +914,12 @@ async fn handle_set_option(args: &Value) -> ToolResult {
 
 async fn handle_unset_option(args: &Value) -> ToolResult {
     let key = require_str!(args, "key");
-    if crate::global_options::GLOBAL_OPTIONS.unset(key).await {
+    if key.starts_with("__") {
+        return ToolResult::error(
+            "Option keys starting with '__' are reserved for internal state".into(),
+        );
+    }
+    if crate::tenant::resolve().global_options().unset(key).await {
         ToolResult::text(format!("Option '{}' removed", key))
     } else {
         ToolResult::error(format!("Option '{}' not found", key))
@@ -933,8 +964,8 @@ fn handle_kill_job(args: &Value) -> ToolResult {
 // ── Workspace management ──────────────────────────────────────────────────
 
 async fn handle_list_workspaces() -> ToolResult {
-    let workspaces = crate::workspace::WORKSPACE.list_workspaces().await;
-    let current = crate::workspace::WORKSPACE.current_name().await;
+    let workspaces = crate::tenant::resolve().workspace().list_workspaces().await;
+    let current = crate::tenant::resolve().workspace().current_name().await;
     ToolResult::json(&json!({
         "workspaces": workspaces,
         "current": current,
@@ -953,17 +984,17 @@ async fn handle_switch_workspace(args: &Value) -> ToolResult {
             "Workspace name must be 1-64 alphanumeric chars, dashes, or underscores".into(),
         );
     }
-    crate::workspace::WORKSPACE.switch(name).await;
+    crate::tenant::resolve().workspace().switch(name).await;
     ToolResult::text(format!("Switched to workspace: {}", name))
 }
 
 // ── Export ─────────────────────────────────────────────────────────────────
 
 async fn handle_export_data() -> ToolResult {
-    let workspace_name = crate::workspace::WORKSPACE.current_name().await;
-    let workspace_data = crate::workspace::WORKSPACE.get_data().await;
-    let creds = crate::cred_store::CRED_STORE.list().await;
-    let loot = crate::loot::LOOT_STORE.list().await;
+    let workspace_name = crate::tenant::resolve().workspace().current_name().await;
+    let workspace_data = crate::tenant::resolve().workspace().get_data().await;
+    let creds = crate::tenant::resolve().cred_store().list().await;
+    let loot = crate::tenant::resolve().loot_store().list().await;
 
     ToolResult::json(&json!({
         "workspace": workspace_name,

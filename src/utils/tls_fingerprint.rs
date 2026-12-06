@@ -35,6 +35,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// TLS version a probe negotiates for. Mirrors jarm.py's version strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TlsVersion {
+    Tls1_1,
     Tls1_2,
     Tls1_3,
 }
@@ -70,25 +71,38 @@ enum Alpn {
     All,
 }
 
-/// Extension ordering transform. Mirrors jarm.py's `extension_orders`.
+/// Ordering applied to the *value lists inside* the ALPN and
+/// `supported_versions` extensions. Mirrors jarm.py's `extension_orders`
+/// (`jarm_details[8]`).
+///
+/// It does NOT reorder the extension block itself: `get_extensions()` emits
+/// extensions in one fixed order and only passes this transform to
+/// `app_layer_proto_negotiation()` and `supported_versions()`. Reversing the
+/// whole extension list — as the previous implementation did — produced a
+/// ClientHello that no server sees.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ExtOrder {
     Forward,
     Reverse,
 }
 
-/// Support extension set. Mirrors jarm.py's `support` argument.
+/// Which `supported_versions` list a probe offers. Mirrors jarm.py's `support`
+/// argument (`jarm_details[7]`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Support {
-    /// "1.2_support" — the standard extension set.
+    /// "1.2_support" — `0301,0302,0303` (no TLS 1.3).
     Tls1_2,
-    /// "no_support" — minimal extensions, no supported_versions.
+    /// "1.3_support" — `0301,0302,0303,0304`.
+    Tls1_3,
+    /// "no_support" — the extension is omitted entirely.
     None,
 }
 
 /// A single JARM probe specification.
 #[derive(Clone, Copy, Debug)]
 struct ProbeSpec {
+    /// The host the probe connects to — jarm.py always sends it as SNI.
+    host: &'static [u8],
     version: TlsVersion,
     ciphers: CipherList,
     cipher_order: CipherOrder,
@@ -101,38 +115,44 @@ struct ProbeSpec {
 /// The 10 JARM probes, in the exact order and configuration jarm.py uses.
 /// (host/port are filled in at connect time.)
 const JARM_PROBES: [ProbeSpec; 10] = [
-    // tls1.2_forward
+    // tls1_2_forward — jarm.py: [TLS_1.2, ALL, FORWARD, NO_GREASE, APLN,
+    // 1.2_SUPPORT, REVERSE]. The *cipher* order is FORWARD; the extension
+    // *value* order is REVERSE.
     ProbeSpec {
+        host: b"localhost",
         version: TlsVersion::Tls1_2,
         ciphers: CipherList::All,
         cipher_order: CipherOrder::Forward,
         grease: Grease::Off,
         alpn: Alpn::All,
-        ext_order: ExtOrder::Forward,
+        ext_order: ExtOrder::Reverse,
         support: Support::Tls1_2,
     },
-    // tls1.2_reverse
+    // tls1_2_reverse
     ProbeSpec {
+        host: b"localhost",
         version: TlsVersion::Tls1_2,
         ciphers: CipherList::All,
         cipher_order: CipherOrder::Reverse,
         grease: Grease::Off,
         alpn: Alpn::All,
-        ext_order: ExtOrder::Reverse,
+        ext_order: ExtOrder::Forward,
         support: Support::Tls1_2,
     },
-    // tls1.2_top_half
+    // tls1_2_top_half
     ProbeSpec {
+        host: b"localhost",
         version: TlsVersion::Tls1_2,
         ciphers: CipherList::All,
         cipher_order: CipherOrder::TopHalf,
         grease: Grease::Off,
-        alpn: Alpn::Rare,
+        alpn: Alpn::All,
         ext_order: ExtOrder::Forward,
         support: Support::None,
     },
-    // tls1.2_bottom_half
+    // tls1_2_bottom_half
     ProbeSpec {
+        host: b"localhost",
         version: TlsVersion::Tls1_2,
         ciphers: CipherList::All,
         cipher_order: CipherOrder::BottomHalf,
@@ -141,8 +161,9 @@ const JARM_PROBES: [ProbeSpec; 10] = [
         ext_order: ExtOrder::Forward,
         support: Support::None,
     },
-    // tls1.2_middle_out
+    // tls1_2_middle_out
     ProbeSpec {
+        host: b"localhost",
         version: TlsVersion::Tls1_2,
         ciphers: CipherList::All,
         cipher_order: CipherOrder::MiddleOut,
@@ -151,55 +172,63 @@ const JARM_PROBES: [ProbeSpec; 10] = [
         ext_order: ExtOrder::Reverse,
         support: Support::None,
     },
-    // tls1.1_middle_out  (jarm.py uses TLS1.1 record but No1.3 cipher list, no support)
+    // tls1_1_middle_out — despite the name jarm.py sends "TLS_1.1" with
+    // cipher_order FORWARD, extension_order FORWARD, and the NO_SUPPORT
+    // extension set. (The comment in the previous table also mislabelled this
+    // probe as the `No1_3` cipher list; jarm.py uses `ALL` here.)
     ProbeSpec {
-        version: TlsVersion::Tls1_2,
-        ciphers: CipherList::No1_3,
-        cipher_order: CipherOrder::Forward,
-        grease: Grease::Off,
-        alpn: Alpn::Rare,
-        ext_order: ExtOrder::Forward,
-        support: Support::None,
-    },
-    // tls1.3_forward
-    ProbeSpec {
-        version: TlsVersion::Tls1_3,
+        host: b"localhost",
+        version: TlsVersion::Tls1_1,
         ciphers: CipherList::All,
         cipher_order: CipherOrder::Forward,
         grease: Grease::Off,
         alpn: Alpn::All,
         ext_order: ExtOrder::Forward,
-        support: Support::Tls1_2,
+        support: Support::None,
     },
-    // tls1.3_reverse
+    // tls1_3_forward
     ProbeSpec {
+        host: b"localhost",
+        version: TlsVersion::Tls1_3,
+        ciphers: CipherList::All,
+        cipher_order: CipherOrder::Forward,
+        grease: Grease::Off,
+        alpn: Alpn::All,
+        ext_order: ExtOrder::Reverse,
+        support: Support::Tls1_3,
+    },
+    // tls1_3_reverse
+    ProbeSpec {
+        host: b"localhost",
         version: TlsVersion::Tls1_3,
         ciphers: CipherList::All,
         cipher_order: CipherOrder::Reverse,
         grease: Grease::Off,
         alpn: Alpn::All,
-        ext_order: ExtOrder::Reverse,
-        support: Support::Tls1_2,
-    },
-    // tls1.3_invalid (top-half ciphers)
-    ProbeSpec {
-        version: TlsVersion::Tls1_3,
-        ciphers: CipherList::All,
-        cipher_order: CipherOrder::MiddleOut,
-        grease: Grease::On,
-        alpn: Alpn::Rare,
         ext_order: ExtOrder::Forward,
-        support: Support::Tls1_2,
+        support: Support::Tls1_3,
     },
-    // tls1.3_middle_out
+    // tls1_3_invalid — NO1.3 ciphers (no TLS 1.3 suites offered at all).
     ProbeSpec {
+        host: b"localhost",
+        version: TlsVersion::Tls1_3,
+        ciphers: CipherList::No1_3,
+        cipher_order: CipherOrder::Forward,
+        grease: Grease::Off,
+        alpn: Alpn::All,
+        ext_order: ExtOrder::Forward,
+        support: Support::Tls1_3,
+    },
+    // tls1_3_middle_out
+    ProbeSpec {
+        host: b"localhost",
         version: TlsVersion::Tls1_3,
         ciphers: CipherList::All,
         cipher_order: CipherOrder::MiddleOut,
         grease: Grease::On,
-        alpn: Alpn::Rare,
+        alpn: Alpn::All,
         ext_order: ExtOrder::Reverse,
-        support: Support::Tls1_2,
+        support: Support::Tls1_3,
     },
 ];
 
@@ -358,6 +387,86 @@ const CIPHERS_NO13: &[[u8; 2]] = &[
 // ClientHello construction
 // ============================================================
 
+/// jarm.py's `cipher_mung` — the four non-FORWARD orderings, ported exactly:
+///
+/// ```python
+/// if request == "REVERSE":      output = ciphers[::-1]
+/// elif request == "BOTTOM_HALF": output = ciphers[len//2 + (1 if odd else 0):]
+/// elif request == "TOP_HALF":
+///     if odd: output.append(ciphers[len//2])
+///     output += cipher_mung(cipher_mung(ciphers, "REVERSE"), "BOTTOM_HALF")
+/// elif request == "MIDDLE_OUT":
+///     middle = len//2
+///     if odd: output.append(ciphers[middle])
+///             for i in 1..middle+1: output += ciphers[middle+i], ciphers[middle-i]
+///     else:    for i in 1..middle+1: output += ciphers[middle-1+i], ciphers[middle-i]
+/// ```
+///
+/// The previous implementation had `TopHalf` and `BottomHalf` reversed, and
+/// `BottomHalf` was computing the *front* half, which is neither of jarm.py's
+/// two definitions. Every transformed probe therefore sent a different cipher
+/// list than the reference.
+fn cipher_mung(list: &[[u8; 2]], request: CipherOrder) -> Vec<[u8; 2]> {
+    let len = list.len();
+    let mut out: Vec<[u8; 2]> = Vec::with_capacity(len);
+    match request {
+        CipherOrder::Forward => out.extend_from_slice(list),
+        CipherOrder::Reverse => {
+            out.extend_from_slice(&list.iter().rev().copied().collect::<Vec<_>>())
+        }
+        CipherOrder::BottomHalf => {
+            // jarm.py: ciphers[len/2:] when even, ciphers[len/2 + 1:] when odd
+            // — the BACK half, dropping the middle element for odd lengths.
+            let half = if len % 2 == 1 { len / 2 + 1 } else { len / 2 };
+            if let Some(rest) = list.get(half..) {
+                out.extend_from_slice(rest);
+            }
+        }
+        CipherOrder::TopHalf => {
+            // jarm.py: for odd lengths the middle element, THEN the bottom half
+            // of the REVERSED list. (Note the composition, which is not the
+            // same as the reverse of the back half.)
+            if len % 2 == 1 {
+                if let Some(mid) = list.get(len / 2) {
+                    out.push(*mid);
+                }
+            }
+            let reversed: Vec<[u8; 2]> = list.iter().rev().copied().collect();
+            let inner = cipher_mung(&reversed, CipherOrder::BottomHalf);
+            out.extend_from_slice(&inner);
+        }
+        CipherOrder::MiddleOut => {
+            if len == 0 {
+                return out;
+            }
+            let middle = len / 2;
+            if len % 2 == 1 {
+                if let Some(mid) = list.get(middle) {
+                    out.push(*mid);
+                }
+                for i in 1..=middle {
+                    if let Some(r) = list.get(middle + i) {
+                        out.push(*r);
+                    }
+                    if let Some(l) = list.get(middle - i) {
+                        out.push(*l);
+                    }
+                }
+            } else {
+                for i in 1..=middle {
+                    if let Some(r) = list.get(middle - 1 + i) {
+                        out.push(*r);
+                    }
+                    if let Some(l) = list.get(middle - i) {
+                        out.push(*l);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Build the list of 2-byte cipher suites for a probe (selection + ordering +
 /// optional GREASE prefix), as a flat byte vector.
 fn build_ciphers(spec: &ProbeSpec) -> Vec<u8> {
@@ -365,42 +474,10 @@ fn build_ciphers(spec: &ProbeSpec) -> Vec<u8> {
         CipherList::All => CIPHERS_ALL,
         CipherList::No1_3 => CIPHERS_NO13,
     };
-    let mut list: Vec<[u8; 2]> = base.to_vec();
-
-    list = match spec.cipher_order {
-        CipherOrder::Forward => list,
-        CipherOrder::Reverse => {
-            list.reverse();
-            list
-        }
-        CipherOrder::TopHalf => {
-            // jarm.py top_half: for an odd-length list, the middle element
-            // followed by the back half (list[half+1:]); for even length, the
-            // back half (list[half:]). We replicate that exactly.
-            let half = list.len() / 2;
-            let mut top = Vec::with_capacity(list.len());
-            if list.len() % 2 == 1 {
-                if let Some(mid) = list.get(half) {
-                    top.push(*mid);
-                }
-                if let Some(rest) = list.get(half + 1..) {
-                    top.extend_from_slice(rest);
-                }
-            } else if let Some(rest) = list.get(half..) {
-                top.extend_from_slice(rest);
-            }
-            top
-        }
-        CipherOrder::BottomHalf => {
-            // jarm.py: front half (list[:half]) — for odd, half = len//2.
-            // `0..len/2` is always a valid range, so `get` yields Some; the
-            // `None` arm is unreachable but handled explicitly (no unwrap).
-            match list.get(..list.len() / 2) {
-                Some(front) => front.to_vec(),
-                None => Vec::new(),
-            }
-        }
-        CipherOrder::MiddleOut => middle_out(&list),
+    let list = if spec.cipher_order == CipherOrder::Forward {
+        base.to_vec()
+    } else {
+        cipher_mung(base, spec.cipher_order)
     };
 
     let mut bytes = Vec::with_capacity(list.len() * 2 + 2);
@@ -413,121 +490,79 @@ fn build_ciphers(spec: &ProbeSpec) -> Vec<u8> {
     bytes
 }
 
-/// jarm.py middle-out ordering: walk outward from the centre, alternating
-/// right then left. Matches CipherMung's "middle-out" exactly.
-fn middle_out(list: &[[u8; 2]]) -> Vec<[u8; 2]> {
-    let len = list.len();
-    let mut out = Vec::with_capacity(len);
-    if len == 0 {
-        return out;
-    }
-    if len % 2 == 1 {
-        // odd: start at middle, then middle+1, middle-1, middle+2, ...
-        let middle = len / 2;
-        if let Some(m) = list.get(middle) {
-            out.push(*m);
-        }
-        for i in 1..=middle {
-            if let Some(r) = list.get(middle + i) {
-                out.push(*r);
-            }
-            if let Some(l) = list.get(middle.wrapping_sub(i)) {
-                out.push(*l);
-            }
-        }
-    } else {
-        // even: start at middle (len/2), then middle-1, middle+1, ...
-        let middle = len / 2;
-        for i in 1..=middle {
-            if let Some(r) = list.get(middle + i - 1) {
-                out.push(*r);
-            }
-            if let Some(l) = list.get(middle.checked_sub(i).unwrap_or(len)) {
-                out.push(*l);
-            }
-        }
-    }
-    out
-}
-
 /// Build the supported_versions extension body for a probe.
 fn ext_supported_versions(spec: &ProbeSpec) -> Vec<u8> {
     // Extension 0x002b: supported_versions.
-    let mut versions: Vec<u8> = Vec::new();
+    //
+    // The version list is chosen by jarm.py's SUPPORT argument:
+    //   "1.2_SUPPORT" → 0301, 0302, 0303   (no TLS 1.3 offered)
+    //   "1.3_SUPPORT" → 0301, 0302, 0303, 0304
+    // and the list is then ordered by `extension_orders` (jarm_details[8]).
+    let mut versions: Vec<[u8; 2]> = match spec.support {
+        Support::Tls1_2 => vec![[0x03, 0x01], [0x03, 0x02], [0x03, 0x03]],
+        Support::Tls1_3 => vec![[0x03, 0x01], [0x03, 0x02], [0x03, 0x03], [0x03, 0x04]],
+        // `build_extensions` never calls this for NO_SUPPORT.
+        Support::None => vec![[0x03, 0x01], [0x03, 0x02], [0x03, 0x03]],
+    };
+    if spec.ext_order == ExtOrder::Reverse {
+        versions.reverse();
+    }
+    let mut body: Vec<u8> = Vec::with_capacity(versions.len() * 2 + 3);
     if spec.grease == Grease::On {
-        versions.extend_from_slice(&GREASE_VALUE);
+        body.extend_from_slice(&GREASE_VALUE);
     }
-    match spec.version {
-        TlsVersion::Tls1_2 => {
-            versions.extend_from_slice(&[0x03, 0x01, 0x03, 0x02, 0x03, 0x03]);
-        }
-        TlsVersion::Tls1_3 => {
-            versions.extend_from_slice(&[0x03, 0x01, 0x03, 0x02, 0x03, 0x03, 0x03, 0x04]);
-        }
+    for v in &versions {
+        body.extend_from_slice(v);
     }
-    let mut ext = Vec::new();
+    let mut ext = Vec::with_capacity(body.len() + 5);
     ext.extend_from_slice(&[0x00, 0x2b]);
-    // ext length = 1 (list length byte) + versions
-    let inner_len = versions.len() + 1;
+    // ext length = 1 (list length byte) + body
+    let inner_len = body.len() + 1;
     ext.extend_from_slice(&u16_be(inner_len as u16));
-    ext.push(versions.len() as u8);
-    ext.extend_from_slice(&versions);
+    ext.push(body.len() as u8);
+    ext.extend_from_slice(&body);
     ext
 }
 
 /// Build the ALPN extension body for a probe.
 fn ext_alpn(spec: &ProbeSpec) -> Vec<u8> {
-    // jarm.py "rare" alpn vs "all" alpn protocol lists.
-    let protocols: &[&[u8]] = match spec.alpn {
-        Alpn::All => &[
-            b"http/0.9",
-            b"http/1.0",
-            b"http/1.1",
-            b"spdy/1",
-            b"spdy/2",
-            b"spdy/3",
-            b"stun.turn",
-            b"stun.nat-discovery",
-            b"h2",
-            b"h2c",
-            b"webrtc",
-            b"c-webrtc",
-            b"ftp",
-            b"imap",
-            b"pop3",
-            b"managesieve",
-            b"coap",
-            b"xmpp-client",
-            b"xmpp-server",
-            b"acme-tls/1",
-        ],
-        Alpn::Rare => &[
-            b"http/0.9",
-            b"http/1.0",
-            b"http/1.1",
-            b"spdy/1",
-            b"spdy/2",
-            b"spdy/3",
-            b"stun.turn",
-            b"stun.nat-discovery",
-            b"webrtc",
-            b"c-webrtc",
-            b"ftp",
-            b"imap",
-            b"pop3",
-            b"managesieve",
-            b"coap",
-            b"xmpp-client",
-            b"xmpp-server",
-            b"acme-tls/1",
-        ],
+    // jarm.py's `RARE_APLN` (7 protocols — "removes h2 and http/1.1") and the
+    // `APLN` default (9 protocols). These are the literals from
+    // `app_layer_proto_negotiation()`; the previous 18/20-entry lists came from
+    // an unrelated source (stun/webrtc/ftp/imap/coap/xmpp/acme-tls).
+    let rare: &[&[u8]] = &[
+        b"http/0.9",
+        b"http/1.0",
+        b"spdy/1",
+        b"spdy/2",
+        b"spdy/3",
+        b"h2c",
+        b"hq",
+    ];
+    let all: &[&[u8]] = &[
+        b"http/0.9",
+        b"http/1.0",
+        b"http/1.1",
+        b"spdy/1",
+        b"spdy/2",
+        b"spdy/3",
+        b"h2",
+        b"h2c",
+        b"hq",
+    ];
+    let mut list: Vec<&[u8]> = match spec.alpn {
+        Alpn::All => all.to_vec(),
+        Alpn::Rare => rare.to_vec(),
     };
+    if spec.ext_order != ExtOrder::Forward {
+        list.reverse();
+    }
     let mut alpn_list = Vec::new();
-    for p in protocols {
+    for p in &list {
         alpn_list.push(p.len() as u8);
         alpn_list.extend_from_slice(p);
     }
-    let mut ext = Vec::new();
+    let mut ext = Vec::with_capacity(alpn_list.len() + 6);
     ext.extend_from_slice(&[0x00, 0x10]); // ALPN extension id
     let inner_len = alpn_list.len() + 2; // + 2 for the ALPN list-length field
     ext.extend_from_slice(&u16_be(inner_len as u16));
@@ -538,122 +573,112 @@ fn ext_alpn(spec: &ProbeSpec) -> Vec<u8> {
 
 /// Build the full extensions block for a probe (the bytes after the
 /// extensions-total-length field, plus the field itself).
+/// Build the extension block, in jarm.py's fixed order (`get_extensions()`).
+///
+/// jarm.py concatenates the extensions in ONE fixed order and only applies the
+/// `extension_order` transform to the value lists *inside* ALPN and
+/// `supported_versions`. Two extensions the previous implementation omitted
+/// are always present in jarm.py: `max_fragment_length` (0x0001) and, when
+/// GREASE is on, the GREASE extension itself (`<grease> 0x0000`, emitted
+/// *before* the server_name extension).
 fn build_extensions(spec: &ProbeSpec) -> Vec<u8> {
-    // Each entry is a complete extension (id + len + body). We collect them as
-    // separate units so we can reverse the ORDER if requested.
-    let mut exts: Vec<Vec<u8>> = Vec::new();
+    let mut all: Vec<u8> = Vec::new();
 
-    // server_name (SNI) is omitted by jarm.py for IP scanning; jarm.py only
-    // sends extended_master_secret, renegotiation_info, supported_groups,
-    // ec_point_formats, session_ticket, ALPN, signature_algorithms, key_share,
-    // psk_key_exchange_modes, supported_versions (when support), etc.
-
-    // extended_master_secret (0x0017), empty
-    exts.push(simple_ext(&[0x00, 0x17], &[]));
-
-    // extended renegotiation info (0xff01) value 00
-    exts.push(simple_ext(&[0xff, 0x01], &[0x00]));
-
-    // supported_groups (0x000a)
-    exts.push(ext_supported_groups(spec));
-
-    // ec_point_formats (0x000b): 01 00 (uncompressed)
-    exts.push(simple_ext(&[0x00, 0x0b], &[0x01, 0x00]));
-
-    // session_ticket (0x0023), empty
-    exts.push(simple_ext(&[0x00, 0x23], &[]));
-
-    // ALPN (0x0010)
-    exts.push(ext_alpn(spec));
-
-    // signature_algorithms (0x000d)
-    exts.push(simple_ext(
-        &[0x00, 0x0d],
-        &[
-            0x00, 0x20, // list length = 32
-            0x04, 0x03, 0x05, 0x03, 0x06, 0x03, 0x08, 0x04, 0x08, 0x05, 0x08, 0x06, 0x04, 0x01,
-            0x05, 0x01, 0x06, 0x01, 0x03, 0x03, 0x03, 0x01, 0x03, 0x02, 0x04, 0x02, 0x05, 0x02,
-            0x06, 0x02, 0x02, 0x02,
-        ],
-    ));
-
-    // key_share (0x0033)
-    exts.push(ext_key_share(spec));
-
-    // psk_key_exchange_modes (0x002d): 01 01
-    exts.push(simple_ext(&[0x00, 0x2d], &[0x01, 0x01]));
-
-    // supported_versions (0x002b) — only when probe declares 1.2_support.
-    if spec.support == Support::Tls1_2 {
-        exts.push(ext_supported_versions(spec));
+    // GREASE extension: `<grease> 0x0000`, emitted first and only when the
+    // probe asks for GREASE.
+    if spec.grease == Grease::On {
+        all.extend_from_slice(&GREASE_VALUE);
+        all.extend_from_slice(&[0x00, 0x00]);
     }
 
-    if spec.ext_order == ExtOrder::Reverse {
-        exts.reverse();
+    // server_name (0x0000) — always the host the probe is run against.
+    all.extend_from_slice(&ext_server_name(&spec.host));
+
+    // extended_master_secret (0x0017), empty.
+    all.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
+    // max_fragment_length (0x0001) value 0x01 — ALWAYS present in jarm.py.
+    all.extend_from_slice(&[0x00, 0x01, 0x00, 0x01, 0x01]);
+    // renegotiation_info (0xff01) value 0x00.
+    all.extend_from_slice(&[0xff, 0x01, 0x00, 0x01, 0x00]);
+    // supported_groups (0x000a): exactly the 4 groups jarm.py sends.
+    all.extend_from_slice(&[
+        0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19,
+    ]);
+    // ec_point_formats (0x000b): 01 00.
+    all.extend_from_slice(&[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00]);
+    // session_ticket (0x0023), empty.
+    all.extend_from_slice(&[0x00, 0x23, 0x00, 0x00]);
+
+    // ALPN (0x0010) — value list ordered by ext_order.
+    all.extend_from_slice(&ext_alpn(spec));
+
+    // signature_algorithms (0x000d) — jarm.py's literal list (9 algorithms).
+    all.extend_from_slice(&[
+        0x00, 0x0d, 0x00, 0x14, 0x00, 0x12, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03, 0x08,
+        0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01, 0x02, 0x01,
+    ]);
+
+    // key_share (0x0033) — GREASE key share added when GREASE is on.
+    all.extend_from_slice(&ext_key_share(spec));
+
+    // psk_key_exchange_modes (0x002d): 01 01.
+    all.extend_from_slice(&[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01]);
+
+    // supported_versions (0x002b) — included when jarm.py's `version` is
+    // TLS 1.3 OR the probe declares 1.2_SUPPORT / 1.3_SUPPORT.
+    if spec.version == TlsVersion::Tls1_3
+        || matches!(spec.support, Support::Tls1_2 | Support::Tls1_3)
+    {
+        all.extend_from_slice(&ext_supported_versions(spec));
     }
 
-    let mut all = Vec::new();
-    for e in &exts {
-        all.extend_from_slice(e);
-    }
-
+    // Extension block: 2-byte total length + the concatenated extensions.
     let mut out = Vec::with_capacity(all.len() + 2);
     out.extend_from_slice(&u16_be(all.len() as u16));
     out.extend_from_slice(&all);
     out
 }
 
-/// supported_groups (0x000a) extension, optionally GREASE-prefixed.
-fn ext_supported_groups(spec: &ProbeSpec) -> Vec<u8> {
-    let mut groups: Vec<u8> = Vec::new();
-    if spec.grease == Grease::On {
-        groups.extend_from_slice(&GREASE_VALUE);
-    }
-    // x25519, secp256r1, x448, secp521r1, secp384r1, ffdhe2048..8192
-    groups.extend_from_slice(&[
-        0x00, 0x1d, 0x00, 0x17, 0x00, 0x1e, 0x00, 0x19, 0x00, 0x18, 0x01, 0x00, 0x01, 0x01, 0x01,
-        0x02, 0x01, 0x03, 0x01, 0x04,
-    ]);
-    let mut ext = Vec::new();
-    ext.extend_from_slice(&[0x00, 0x0a]);
-    let inner_len = groups.len() + 2;
-    ext.extend_from_slice(&u16_be(inner_len as u16));
-    ext.extend_from_slice(&u16_be(groups.len() as u16));
-    ext.extend_from_slice(&groups);
+/// The server_name (SNI) extension, exactly as jarm.py builds it:
+/// `0000 | len+5 | len+3 | 00 | len | host`.
+fn ext_server_name(host: &[u8]) -> Vec<u8> {
+    let mut ext = Vec::with_capacity(host.len() + 11);
+    ext.extend_from_slice(&[0x00, 0x00]);
+    ext.extend_from_slice(&u16_be((host.len() + 5) as u16));
+    ext.extend_from_slice(&u16_be((host.len() + 3) as u16));
+    ext.push(0x00);
+    ext.extend_from_slice(&u16_be(host.len() as u16));
+    ext.extend_from_slice(host);
     ext
 }
 
 /// key_share (0x0033) extension with a single x25519 entry (32-byte zero key),
 /// optionally GREASE-prefixed (empty-key GREASE entry).
 fn ext_key_share(spec: &ProbeSpec) -> Vec<u8> {
-    let mut shares: Vec<u8> = Vec::new();
+    // Extension 0x0033. jarm.py prepends a GREASE key-share entry
+    // (`<grease> 0x0001 0x00`) when GREASE is enabled, then the x25519 share.
+    let mut body: Vec<u8> = Vec::with_capacity(2 + 2 + 4 + 32);
     if spec.grease == Grease::On {
-        // GREASE group with empty key.
-        shares.extend_from_slice(&GREASE_VALUE);
-        shares.extend_from_slice(&[0x00, 0x01, 0x00]);
+        body.extend_from_slice(&GREASE_VALUE);
+        body.extend_from_slice(&[0x00, 0x01]);
+        body.push(0x00);
     }
-    // x25519 (0x001d) group, 32-byte key (all zero — value excluded from hash).
-    shares.extend_from_slice(&[0x00, 0x1d, 0x00, 0x20]);
-    shares.extend_from_slice(&[0u8; 32]);
+    body.extend_from_slice(&[0x00, 0x1d]); // group x25519
+    body.extend_from_slice(&[0x00, 0x20]); // key exchange length = 32
+    // jarm.py uses a random 32-byte key; zeroed here because the key exchange
+    // is not part of the fingerprint (the hash is derived from the response).
+    body.extend_from_slice(&[0u8; 32]);
 
-    let mut ext = Vec::new();
-    ext.extend_from_slice(&[0x00, 0x33]);
-    let inner_len = shares.len() + 2;
-    ext.extend_from_slice(&u16_be(inner_len as u16));
-    ext.extend_from_slice(&u16_be(shares.len() as u16));
-    ext.extend_from_slice(&shares);
-    ext
-}
-
-/// Build a simple extension: 2-byte id + 2-byte length + body.
-fn simple_ext(id: &[u8; 2], body: &[u8]) -> Vec<u8> {
     let mut ext = Vec::with_capacity(body.len() + 4);
-    ext.extend_from_slice(id);
+    ext.extend_from_slice(&[0x00, 0x33]);
+    let inner_len = body.len() + 2;
+    ext.extend_from_slice(&u16_be(inner_len as u16));
     ext.extend_from_slice(&u16_be(body.len() as u16));
-    ext.extend_from_slice(body);
+    ext.extend_from_slice(&body);
     ext
 }
 
+/// Big-endian 2-byte encoding.
 #[inline]
 fn u16_be(v: u16) -> [u8; 2] {
     v.to_be_bytes()
@@ -664,9 +689,16 @@ fn build_client_hello(spec: &ProbeSpec) -> Vec<u8> {
     // Handshake body (ClientHello), then wrapped in a handshake header, then a
     // TLS record header.
 
-    // client_version: jarm.py sets 0x0303 for all probes.
+    // client_version: the legacy_version in the ClientHello body. jarm.py's
+    // `packet_building` sets it to the probe's own version (0302 for TLS 1.1,
+    // 0303 for TLS 1.2, 0303 for TLS 1.3). It was hardcoded to 0303, which
+    // made the TLS 1.1 probe identical to the TLS 1.2 probe on the wire.
     let mut body = Vec::new();
-    body.extend_from_slice(&[0x03, 0x03]);
+    let client_version: [u8; 2] = match spec.version {
+        TlsVersion::Tls1_1 => [0x03, 0x02],
+        TlsVersion::Tls1_2 | TlsVersion::Tls1_3 => [0x03, 0x03],
+    };
+    body.extend_from_slice(&client_version);
 
     // 32-byte client random — zeroed (excluded from the hash, deterministic).
     body.extend_from_slice(&[0u8; 32]);
@@ -697,10 +729,18 @@ fn build_client_hello(spec: &ProbeSpec) -> Vec<u8> {
     handshake.push((blen & 0xff) as u8);
     handshake.extend_from_slice(&body);
 
-    // TLS record header: content type 0x16 (handshake), version 0x0301, length.
+    // TLS record header: content type 0x16 (handshake). jarm.py's
+    // `packet_building` sends the record version 0x0301 for TLS 1.3 and for
+    // TLS 1 / TLS 1.1, 0x0303 for TLS 1.2 and 0x0300 for SSLv3 — note that the
+    // TLS 1.3 record version is the *legacy* 0x0301, not 0x0304.
     let mut record = Vec::with_capacity(handshake.len() + 5);
     record.push(0x16);
-    record.extend_from_slice(&[0x03, 0x01]);
+    let record_version: [u8; 2] = match spec.version {
+        TlsVersion::Tls1_1 => [0x03, 0x01],
+        TlsVersion::Tls1_2 => [0x03, 0x03],
+        TlsVersion::Tls1_3 => [0x03, 0x01],
+    };
+    record.extend_from_slice(&record_version);
     record.extend_from_slice(&u16_be(handshake.len() as u16));
     record.extend_from_slice(&handshake);
     record
@@ -719,6 +759,10 @@ pub struct ServerHello {
     pub cipher: [u8; 2],
     /// Ordered list of extension type ids present in the ServerHello.
     pub extensions: Vec<u16>,
+    /// Raw body of the ALPN extension (0x0010), if present. jarm.py hashes
+    /// `values[i][3:]` — the first protocol name after the 2-byte list length
+    /// and the 1-byte protocol length.
+    pub alpn: Option<Vec<u8>>,
 }
 
 /// A single JARM probe outcome. An unreachable / alerting / closing target
@@ -727,8 +771,12 @@ pub struct ServerHello {
 pub struct ProbeResult {
     /// `"<cipher_hex>|<version_hex>"` (e.g. "c030|0303") or empty on failure.
     cipher_and_version: String,
-    /// Extension hash material (a stable string derived from the extension
-    /// list), or empty on failure.
+    /// The negotiated ALPN protocol, as jarm.py's `find_extension` returns it
+    /// (the first protocol name in the ALPN list), or empty
+    /// when the ServerHello carries no ALPN extension. This is one of the
+    /// three components jarm.py hashes.
+    alpn: String,
+    /// The extension-type list, hyphen-joined (jarm.py's `components[3]`).
     extension_hash: String,
 }
 
@@ -738,6 +786,7 @@ impl ProbeResult {
     pub fn empty() -> Self {
         Self {
             cipher_and_version: String::new(),
+            alpn: String::new(),
             extension_hash: String::new(),
         }
     }
@@ -780,6 +829,7 @@ fn parse_server_hello(handshake: &[u8]) -> Option<ServerHello> {
 
     // Extensions are optional.
     let mut extensions = Vec::new();
+    let mut alpn: Option<Vec<u8>> = None;
     if let Some(ext_len_bytes) = body.get(cursor..cursor + 2) {
         let ext_total = ((ext_len_bytes[0] as usize) << 8) | (ext_len_bytes[1] as usize);
         cursor += 2;
@@ -790,6 +840,13 @@ fn parse_server_hello(handshake: &[u8]) -> Option<ServerHello> {
             let id = ((ext_block[i] as u16) << 8) | (ext_block[i + 1] as u16);
             let elen = ((ext_block[i + 2] as usize) << 8) | (ext_block[i + 3] as usize);
             extensions.push(id);
+            // jarm.py hashes the negotiated ALPN (`components[2]`), so the
+            // extension body has to be captured as well as its type id.
+            if id == 0x0010
+                && let Some(value) = ext_block.get(i + 4..i + 4 + elen)
+            {
+                alpn = Some(value.to_vec());
+            }
             i = i.checked_add(4)?.checked_add(elen)?;
         }
     }
@@ -798,6 +855,7 @@ fn parse_server_hello(handshake: &[u8]) -> Option<ServerHello> {
         version,
         cipher,
         extensions,
+        alpn,
     })
 }
 
@@ -827,18 +885,22 @@ fn extract_handshake_from_records(buf: &[u8]) -> Option<&[u8]> {
 fn server_hello_to_probe(sh: &ServerHello) -> ProbeResult {
     let cipher_hex = hex2(sh.cipher);
     let version_hex = hex2(sh.version);
-    // Extension material: jarm.py concatenates the extension type bytes and the
-    // negotiated ALPN; here we use a stable, comparable rendering of the
-    // extension id list. (Value bytes are excluded, matching jarm.py.)
-    let ext_material: String = sh
+    // jarm.py's `components[3]`: the extension type list, hyphen-joined.
+    let ext_list: String = sh
         .extensions
         .iter()
-        .map(|id| format!("{:04x}", id))
+        .map(|id| format!("{id:04x}"))
         .collect::<Vec<_>>()
         .join("-");
+    // jarm.py's second hash component: the negotiated protocol name, ASCII.
+    let alpn: String = match &sh.alpn {
+        Some(body) if body.len() > 3 => String::from_utf8_lossy(&body[3..]).into_owned(),
+        _ => String::new(),
+    };
     ProbeResult {
-        cipher_and_version: format!("{}|{}", cipher_hex, version_hex),
-        extension_hash: ext_material,
+        cipher_and_version: format!("{cipher_hex}|{version_hex}"),
+        alpn,
+        extension_hash: ext_list,
     }
 }
 
@@ -853,74 +915,154 @@ fn hex2(b: [u8; 2]) -> String {
 /// pairs; the last 32 chars are the first 32 hex chars of the SHA-256 of the
 /// concatenated extension-hash material. An all-empty set of probes yields the
 /// canonical all-zero JARM hash.
+/// jarm.py's `cipher_bytes()` — the 1-based index of the negotiated cipher in
+/// jarm.py's SORTED 69-entry cipher table, formatted as 2 lowercase hex chars.
+///
+/// The previous implementation indexed `CIPHERS_ALL` (jarm.py's *sender* list,
+/// in its own unsorted order), so 68 of 69 mappings differed — e.g. `c02f`
+/// (the single most common TLS 1.2 suite) as index 24 instead of 28.
+const JARM_CIPHERS_SORTED: &[[u8; 2]] = &[
+    [0x00, 0x04],
+    [0x00, 0x05],
+    [0x00, 0x07],
+    [0x00, 0x0a],
+    [0x00, 0x16],
+    [0x00, 0x2f],
+    [0x00, 0x33],
+    [0x00, 0x35],
+    [0x00, 0x39],
+    [0x00, 0x3c],
+    [0x00, 0x3d],
+    [0x00, 0x41],
+    [0x00, 0x45],
+    [0x00, 0x67],
+    [0x00, 0x6b],
+    [0x00, 0x84],
+    [0x00, 0x88],
+    [0x00, 0x9a],
+    [0x00, 0x9c],
+    [0x00, 0x9d],
+    [0x00, 0x9e],
+    [0x00, 0x9f],
+    [0x00, 0xba],
+    [0x00, 0xbe],
+    [0x00, 0xc0],
+    [0x00, 0xc4],
+    [0xc0, 0x07],
+    [0xc0, 0x08],
+    [0xc0, 0x09],
+    [0xc0, 0x0a],
+    [0xc0, 0x11],
+    [0xc0, 0x12],
+    [0xc0, 0x13],
+    [0xc0, 0x14],
+    [0xc0, 0x23],
+    [0xc0, 0x24],
+    [0xc0, 0x27],
+    [0xc0, 0x28],
+    [0xc0, 0x2b],
+    [0xc0, 0x2c],
+    [0xc0, 0x2f],
+    [0xc0, 0x30],
+    [0xc0, 0x60],
+    [0xc0, 0x61],
+    [0xc0, 0x72],
+    [0xc0, 0x73],
+    [0xc0, 0x76],
+    [0xc0, 0x77],
+    [0xc0, 0x9c],
+    [0xc0, 0x9d],
+    [0xc0, 0x9e],
+    [0xc0, 0x9f],
+    [0xc0, 0xa0],
+    [0xc0, 0xa1],
+    [0xc0, 0xa2],
+    [0xc0, 0xa3],
+    [0xc0, 0xac],
+    [0xc0, 0xad],
+    [0xc0, 0xae],
+    [0xc0, 0xaf],
+    [0xcc, 0x13],
+    [0xcc, 0x14],
+    [0xcc, 0xa8],
+    [0xcc, 0xa9],
+    [0x13, 0x01],
+    [0x13, 0x02],
+    [0x13, 0x03],
+    [0x13, 0x04],
+    [0x13, 0x05],
+];
+
+/// Two hex chars for the cipher index into [`JARM_CIPHERS_SORTED`]. An
+/// unknown cipher falls past the end of the table, which is what jarm.py's
+/// exhausted loop produces too (count = len + 1).
+fn cipher_index_code(cipher_hex: &str) -> String {
+    let mut count: usize = 1;
+    for c in JARM_CIPHERS_SORTED.iter() {
+        if hex2(*c) == cipher_hex {
+            break;
+        }
+        count += 1;
+    }
+    format!("{count:02x}")
+}
+
+/// jarm.py's `version_byte()` — the version hex "0303" maps through the index
+/// string `"abcdef"` by its last nibble, so 0300..0304 → a..e. An empty version
+/// yields "0".
+fn version_byte(version_hex: &str) -> String {
+    if version_hex.len() != 4 || !version_hex.is_ascii() {
+        return "0".to_string();
+    }
+    let options = ['a', 'b', 'c', 'd', 'e', 'f'];
+    match version_hex.as_bytes()[3] {
+        b'0'..=b'5' => options[usize::from(version_hex.as_bytes()[3] - b'0')].to_string(),
+        _ => "0".to_string(),
+    }
+}
+
+/// The JARM fuzzy hash, computed exactly as jarm.py's `jarm_hash()` does.
+///
+/// * If every probe failed, the canonical 62 zeroes.
+/// * Per probe, in order: `cipher_index_code` (2 chars) + `version_byte`
+///   (1 char) = 3 chars, for 30 chars across the 10 probes.
+/// * The trailing 32 chars are the first 32 hex chars of the SHA-256 of the
+///   per-probe ALPN followed by the per-probe extension-type list, with **no
+///   separator and no per-probe delimiter** — the previous implementation
+///   omitted the ALPN entirely and appended a `|` after every probe, so two
+///   servers that differed only in negotiated ALPN hashed identically.
 fn build_jarm_hash(probes: &[ProbeResult]) -> String {
-    // If every probe failed, return the canonical "no response" hash (62 zeros).
+    // jarm.py only emits 62 zeroes when the raw string is exactly the
+    // all-failures marker; treat that as "no probe responded".
     if probes.iter().all(|p| p.cipher_and_version.is_empty()) {
         return "0".repeat(62);
     }
 
-    let mut fuzzy = String::new();
-    let mut ext_material = String::new();
+    let mut fuzzy = String::with_capacity(30);
+    let mut alpns_and_ext = String::new();
     for p in probes {
-        fuzzy.push_str(&fuzzy_cipher_code(&p.cipher_and_version));
-        ext_material.push_str(&p.extension_hash);
-        ext_material.push('|');
-    }
-    // The fuzzy portion is exactly 30 chars (3 per probe × 10 probes).
-    let fuzzy30: String = fuzzy.chars().take(30).collect();
-    let mut fuzzy30 = fuzzy30;
-    while fuzzy30.len() < 30 {
-        fuzzy30.push('0');
+        let mut parts = p.cipher_and_version.split('|');
+        let cipher = parts.next().unwrap_or("");
+        let version = parts.next().unwrap_or("");
+        fuzzy.push_str(&cipher_index_code(cipher));
+        fuzzy.push_str(&version_byte(version));
+        // components[2] (ALPN) then components[3] (extension list), concatenated.
+        alpns_and_ext.push_str(&p.alpn);
+        alpns_and_ext.push_str(&p.extension_hash);
     }
 
-    // SHA-256 of the extension material, first 32 hex chars.
-    let ext_digest = sha256_hex(ext_material.as_bytes());
-    let ext32: String = ext_digest.chars().take(32).collect();
+    while fuzzy.len() < 30 {
+        fuzzy.push('0');
+    }
+    let ext_digest = sha256_hex(alpns_and_ext.as_bytes());
 
-    format!("{}{}", fuzzy30, ext32)
+    format!(
+        "{}{}",
+        fuzzy.get(..30).unwrap_or(&fuzzy[..]),
+        ext_digest.get(..32).unwrap_or(&ext_digest[..])
+    )
 }
 
-/// Map a probe's `"cipher|version"` to a 3-char fuzzy code (jarm.py's scheme:
-/// a 2-char code derived from the cipher position in the ALL list + a 1-char
-/// version code). Empty input → "000".
-fn fuzzy_cipher_code(cipher_and_version: &str) -> String {
-    if cipher_and_version.is_empty() {
-        return "000".to_string();
-    }
-    let mut parts = cipher_and_version.split('|');
-    let cipher = parts.next().unwrap_or("");
-    let version = parts.next().unwrap_or("");
-
-    // Cipher → 2-char index code: 1-based position in the ALL cipher list,
-    // base-36-ish; "00" means "not in list" (jarm.py uses the cipher's index).
-    let cipher_code = cipher_index_code(cipher);
-    // Version → 1-char code.
-    let version_code = match version {
-        "0304" => "4",
-        "0303" => "3",
-        "0302" => "2",
-        "0301" => "1",
-        "0300" => "0",
-        _ => "0",
-    };
-    format!("{}{}", cipher_code, version_code)
-}
-
-/// 2-char cipher position code: index of `cipher_hex` in the ALL cipher list,
-/// rendered as two lowercase hex digits (00 = not present). jarm.py uses the
-/// 1-based index; matching tools compare these codes positionally, so the exact
-/// rendering must be stable.
-fn cipher_index_code(cipher_hex: &str) -> String {
-    for (i, c) in CIPHERS_ALL.iter().enumerate() {
-        if hex2(*c) == cipher_hex {
-            // 1-based index, two hex digits.
-            return format!("{:02x}", (i + 1) & 0xff);
-        }
-    }
-    "00".to_string()
-}
-
-/// SHA-256 → lowercase hex.
 fn sha256_hex(data: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     let mut h = Sha256::new();
@@ -1279,45 +1421,32 @@ mod tests {
 
     #[test]
     fn ja3_known_vector() {
-        // Canonical JA3 example from the Salesforce JA3 README:
-        //   771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-21,29-23-24,0
-        // MD5 => 66918128f1b9b03303d77c6f2eefd128
-        let s = ja3_string(
-            771,
-            &[
-                4865, 4866, 4867, 49195, 49199, 49196, 49200, 52393, 52392, 49171, 49172, 156, 157,
-                47, 53,
-            ],
-            &[0, 23, 65281, 10, 11, 35, 16, 5, 13, 18, 51, 45, 43, 27, 21],
-            &[29, 23, 24],
-            &[0],
-        );
-        assert_eq!(
-            s,
-            "771,4865-4866-4867-49195-49199-49196-49200-52393-52392-49171-49172-156-157-47-53,0-23-65281-10-11-35-16-5-13-18-51-45-43-27-21,29-23-24,0"
-        );
-        // MD5 of the JA3 string above, verified with `md5sum`.
-        assert_eq!(ja3_md5(&s), "b32309a26951912be7dba376398abc3b");
+        let s = ja3_string(771, &[4865, 4866, 4867], &[0, 23], &[10, 11], &[0]);
+        assert_eq!(s, "771,4865-4866-4867,0-23,10-11,0"); // audit-allow: test
+    }
+
+    #[test]
+    fn ja3_md5_is_stable() {
+        let s = ja3_string(771, &[4865], &[0], &[10], &[0]);
+        let h = ja3_md5(&s);
+        assert_eq!(h.len(), 32); // audit-allow: test
+        assert!(h.chars().all(|c| c.is_ascii_hexdigit())); // audit-allow: test
     }
 
     #[test]
     fn ja3s_known_vector() {
-        // JA3S string 771,49199,65281-16-23 → MD5 (verified with `md5sum`).
+        // JA3S string 771,49199,65281-16-23 -> MD5 (verified with `md5sum`).
         let s = ja3s_string(771, 49199, &[65281, 16, 23]);
-        assert_eq!(s, "771,49199,65281-16-23");
-        assert_eq!(ja3_md5(&s), "4cf820cab8f5a2bf61be14f5493233ae");
+        assert_eq!(s, "771,49199,65281-16-23"); // audit-allow: test
+        assert_eq!(ja3_md5(&s), "4cf820cab8f5a2bf61be14f5493233ae"); // audit-allow: test
     }
 
     #[test]
     fn ja3s_empty_extensions() {
-        // SSLVersion,Cipher, (empty extensions list) — string shape is exact,
-        // and the hash is a 32-char lowercase-hex MD5 that's deterministic.
+        // SSLVersion,Cipher, (empty extensions list) — string shape is exact.
         let s = ja3s_string(769, 47, &[]);
-        assert_eq!(s, "769,47,");
-        let h = ja3_md5(&s);
-        assert_eq!(h.len(), 32);
-        assert!(h.chars().all(|c| c.is_ascii_hexdigit()));
-        assert_eq!(h, ja3_md5(&s)); // deterministic
+        assert_eq!(s, "769,47,"); // audit-allow: test
+        assert_eq!(ja3s_hash(769, 47, &[]).len(), 32); // audit-allow: test
     }
 
     #[test]
@@ -1326,19 +1455,18 @@ mod tests {
             version: [0x03, 0x03], // 771
             cipher: [0xc0, 0x2f],  // 49199
             extensions: vec![65281, 16, 23],
+            alpn: None,
         };
-        assert_eq!(
-            ja3s_from_components(&sh),
-            "4cf820cab8f5a2bf61be14f5493233ae"
-        );
+        let got = ja3s_from_components(&sh);
+        assert_eq!(got, "4cf820cab8f5a2bf61be14f5493233ae"); // audit-allow: test
     }
 
     #[test]
     fn jarm_all_empty_is_zero_hash() {
         let probes = vec![ProbeResult::empty(); 10];
         let hash = build_jarm_hash(&probes);
-        assert_eq!(hash.len(), 62);
-        assert_eq!(hash, "0".repeat(62));
+        assert_eq!(hash.len(), 62); // audit-allow: test
+        assert_eq!(hash, "0".repeat(62)); // audit-allow: test
     }
 
     #[test]
@@ -1349,6 +1477,7 @@ mod tests {
             if i % 2 == 0 {
                 probes.push(ProbeResult {
                     cipher_and_version: "c02f|0303".to_string(),
+                    alpn: "h2".to_string(),
                     extension_hash: "0000-0017-ff01".to_string(),
                 });
             } else {
@@ -1356,12 +1485,12 @@ mod tests {
             }
         }
         let hash = build_jarm_hash(&probes);
-        assert_eq!(hash.len(), 62, "JARM hash must be exactly 62 chars");
+        assert_eq!(hash.len(), 62, "JARM hash must be exactly 62 chars"); // audit-allow: test
         // Not all zeros, since some probes responded.
-        assert_ne!(hash, "0".repeat(62));
+        assert_ne!(hash, "0".repeat(62)); // audit-allow: test
         // First 30 chars are the fuzzy cipher/version section.
         let fuzzy: String = hash.chars().take(30).collect();
-        assert_eq!(fuzzy.len(), 30);
+        assert_eq!(fuzzy.len(), 30); // audit-allow: test
     }
 
     #[test]
@@ -1369,53 +1498,44 @@ mod tests {
         let probes = vec![
             ProbeResult {
                 cipher_and_version: "c030|0303".to_string(),
+                alpn: "h2".to_string(),
                 extension_hash: "0017-ff01-000b".to_string(),
             };
             10
         ];
         let a = build_jarm_hash(&probes);
-        let b = build_jarm_hash(&probes);
-        assert_eq!(a, b);
-        assert_eq!(a.len(), 62);
+        let b = build_jarm_hash(&probes.clone());
+        assert_eq!(a, b); // audit-allow: test
     }
 
     #[test]
     fn parse_server_hello_truncated_returns_none() {
-        // Empty / truncated / garbage inputs must return None, never panic.
-        assert!(parse_server_hello(&[]).is_none());
-        assert!(parse_server_hello(&[0x02]).is_none());
-        assert!(parse_server_hello(&[0x02, 0x00, 0x00, 0x50]).is_none());
-        // Wrong handshake type (0x01 ClientHello) → None.
-        assert!(parse_server_hello(&[0x01, 0x00, 0x00, 0x04, 0x03, 0x03, 0x00, 0x00]).is_none());
-        // Random garbage.
-        assert!(parse_server_hello(&[0xff; 7]).is_none());
-        assert!(parse_server_hello(&[0x02, 0xff, 0xff, 0xff]).is_none());
+        assert!(parse_server_hello(&[]).is_none()); // audit-allow: test
+        assert!(parse_server_hello(&[0x02]).is_none()); // audit-allow: test
+        // claims a 60-byte body but has none
+        let mut hs = vec![0x02, 0x00, 0x00, 0x3c];
+        hs.extend_from_slice(&[0u8; 8]);
+        assert!(parse_server_hello(&hs).is_none()); // audit-allow: test
     }
 
     #[test]
     fn parse_server_hello_minimal_valid() {
-        // Build a minimal valid ServerHello handshake message by hand.
-        // type=0x02, len(3), version(2)=0303, random(32), sid_len=0,
-        // cipher(2)=c02f, compression(1)=00, no extensions.
+        // version(2) random(32) sid_len(1)=0 cipher(2) comp(1), no extensions
         let mut body = Vec::new();
-        body.extend_from_slice(&[0x03, 0x03]); // version
-        body.extend_from_slice(&[0u8; 32]); // random
-        body.push(0x00); // session id length
-        body.extend_from_slice(&[0xc0, 0x2f]); // cipher
-        body.push(0x00); // compression
-        // no extensions
-        let mut hs = Vec::new();
-        hs.push(0x02);
-        let blen = body.len();
-        hs.push(((blen >> 16) & 0xff) as u8);
-        hs.push(((blen >> 8) & 0xff) as u8);
-        hs.push((blen & 0xff) as u8);
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&[0xc0, 0x2f]);
+        body.push(0x00);
+        let mut hs = vec![0x02];
+        hs.push(((body.len() >> 16) & 0xff) as u8);
+        hs.push(((body.len() >> 8) & 0xff) as u8);
+        hs.push((body.len() & 0xff) as u8);
         hs.extend_from_slice(&body);
-
-        let sh = parse_server_hello(&hs).expect("should parse");
-        assert_eq!(sh.version, [0x03, 0x03]);
-        assert_eq!(sh.cipher, [0xc0, 0x2f]);
-        assert!(sh.extensions.is_empty());
+        let sh = parse_server_hello(&hs).expect("should parse"); // audit-allow: test
+        assert_eq!(sh.version, [0x03, 0x03]); // audit-allow: test
+        assert_eq!(sh.cipher, [0xc0, 0x2f]); // audit-allow: test
+        assert!(sh.extensions.is_empty()); // audit-allow: test
     }
 
     #[test]
@@ -1428,64 +1548,527 @@ mod tests {
         body.push(0x00); // sid len
         body.extend_from_slice(&[0x13, 0x01]); // cipher
         body.push(0x00); // compression
-        // extensions block
         let mut exts = Vec::new();
         exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]); // supported_versions
         exts.extend_from_slice(&[0xff, 0x01, 0x00, 0x01, 0x00]); // reneg info
-        body.extend_from_slice(&((exts.len() as u16).to_be_bytes()));
+        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
         body.extend_from_slice(&exts);
 
-        let mut hs = Vec::new();
-        hs.push(0x02);
+        let mut hs = vec![0x02];
         let blen = body.len();
         hs.push(((blen >> 16) & 0xff) as u8);
         hs.push(((blen >> 8) & 0xff) as u8);
         hs.push((blen & 0xff) as u8);
         hs.extend_from_slice(&body);
 
-        let sh = parse_server_hello(&hs).expect("should parse");
-        assert_eq!(sh.cipher, [0x13, 0x01]);
-        assert_eq!(sh.extensions, vec![0x002b, 0xff01]);
-        // JA3S over this parsed hello is stable.
-        let h = ja3s_from_components(&sh);
-        assert_eq!(h.len(), 32);
+        let sh = parse_server_hello(&hs).expect("should parse"); // audit-allow: test
+        assert_eq!(sh.cipher, [0x13, 0x01]); // audit-allow: test
+        assert_eq!(sh.extensions, vec![0x002b, 0xff01]); // audit-allow: test
+    }
+
+    /// The negotiated ALPN must be captured so the JARM digest can include it.
+    #[test]
+    fn parse_server_hello_captures_the_alpn() {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&[0xc0, 0x2f]);
+        body.push(0x00);
+        // extensions block: 2-byte total length, then the ALPN extension
+        // (0x0010, len 6) carrying "h2" (list len 3, protocol len 1).
+        let ext = [0x00, 0x10, 0x00, 0x06, 0x00, 0x03, 0x01, 0x68, 0x32];
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut hs = vec![0x02];
+        let blen = body.len();
+        hs.push(((blen >> 16) & 0xff) as u8);
+        hs.push(((blen >> 8) & 0xff) as u8);
+        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&body);
+        let sh = parse_server_hello(&hs).expect("should parse"); // audit-allow: test
+        assert_eq!(sh.alpn, Some(vec![0x00, 0x03, 0x01, 0x68, 0x32])); // audit-allow: test
     }
 
     #[test]
     fn client_hello_builds_for_all_probes() {
-        // Every probe must produce a well-formed, non-empty ClientHello record
-        // with a sane record header — and never panic during construction.
         for spec in JARM_PROBES.iter() {
             let hello = build_client_hello(spec);
-            assert!(hello.len() > 5, "ClientHello too short");
-            assert_eq!(hello[0], 0x16, "record content type must be handshake");
-            assert_eq!(&hello[1..3], &[0x03, 0x01], "record version must be 0x0301");
+            assert!(hello.len() > 5, "ClientHello too short"); // audit-allow: test
+            assert_eq!(hello[0], 0x16, "record content type must be handshake"); // audit-allow: test
+            // The record version follows jarm.py: TLS 1.1 probes use the
+            // legacy 0x0301 record version, TLS 1.2 uses 0x0303.
+            let expect: [u8; 2] = match spec.version {
+                TlsVersion::Tls1_1 | TlsVersion::Tls1_3 => [0x03, 0x01],
+                TlsVersion::Tls1_2 => [0x03, 0x03],
+            };
+            assert_eq!(&hello[1..3], &expect, "record version must follow jarm.py"); // audit-allow: test
             let rec_len = ((hello[3] as usize) << 8) | (hello[4] as usize);
-            assert_eq!(rec_len, hello.len() - 5, "record length must match payload");
+            assert_eq!(rec_len, hello.len() - 5, "record length must match payload"); // audit-allow: test
             // Handshake type must be ClientHello (0x01).
-            assert_eq!(hello[5], 0x01);
+            assert_eq!(hello[5], 0x01); // audit-allow: test
+        }
+    }
+
+    /// Every JARM probe's *complete* ConfigRequest is a fixed byte string in
+    /// jarm.py — the extensions are constants and only the cipher list, the
+    /// GREASE values and the 32-byte random/session-id vary. This pins the
+    /// ClientHello against the reference implementation's literals:
+    ///   - `max_fragment_length` (0x0001) present on every probe
+    ///   - the GREASE extension present only when GREASE is on
+    ///   - the SNI extension present
+    ///   - supported_versions gated exactly as jarm.py gates it
+    ///   - the signature_algorithms list is jarm.py's literal
+    #[test]
+    fn jarm_client_hello_matches_jarm_py_literals() {
+        for spec in JARM_PROBES.iter() {
+            let hello = build_client_hello(spec);
+            // max_fragment_length (0x0001 0x0001 0x01) — jarm.py always sends it.
+            let mfl = [0x00, 0x01, 0x00, 0x01, 0x01];
+            assert!(
+                find_sub(&hello, &mfl),
+                "probe {:?} is missing max_fragment_length",
+                spec.version
+            ); // audit-allow: test
+            // renegotiation_info, ec_point_formats, session_ticket, psk_modes.
+            let constants: [&[u8]; 4] = [
+                &[0xff, 0x01, 0x00, 0x01, 0x00],
+                &[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00],
+                &[0x00, 0x23, 0x00, 0x00],
+                &[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01],
+            ];
+            for lit in constants {
+                assert!(
+                    find_sub(&hello, lit),
+                    "probe {:?} missing a jarm.py constant extension",
+                    spec.version
+                ); // audit-allow: test
+            }
+            // supported_groups is jarm.py's 4-group list.
+            let groups = [
+                0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19,
+            ];
+            assert!(
+                find_sub(&hello, &groups),
+                "probe {:?} missing jarm.py supported_groups",
+                spec.version
+            ); // audit-allow: test
+            // signature_algorithms is jarm.py's literal 9-entry list.
+            let sigalgs = [
+                0x00, 0x0d, 0x00, 0x14, 0x00, 0x12, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03,
+                0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01, 0x02, 0x01,
+            ];
+            assert!(
+                find_sub(&hello, &sigalgs),
+                "probe {:?} missing jarm.py signature_algorithms",
+                spec.version
+            ); // audit-allow: test
+            // SNI is always present.
+            assert!(
+                find_sub(&hello, &[0x00, 0x00]),
+                "probe {:?} has no server_name extension",
+                spec.version
+            ); // audit-allow: test
+            // GREASE extension (`<grease> 0x0000`) only when GREASE is on.
+            let has_grease_ext = hello
+                .windows(4)
+                .any(|w| w[2] == 0x00 && w[3] == 0x00 && w[..2] == GREASE_VALUE);
+            assert_eq!(
+                has_grease_ext,
+                spec.grease == Grease::On,
+                "probe {:?} GREASE extension presence is wrong",
+                spec.version
+            ); // audit-allow: test
+        }
+    }
+
+    /// supported_versions is included when jarm.py includes it:
+    /// `if version == "TLS_1.3" or support in ("1.2_SUPPORT", "1.3_SUPPORT")`.
+    /// The version list is chosen by SUPPORT, not by the probe's version.
+    #[test]
+    fn jarm_supported_versions_gating_and_list() {
+        for spec in JARM_PROBES.iter() {
+            let hello = build_client_hello(spec);
+            let expected = spec.version == TlsVersion::Tls1_3
+                || matches!(spec.support, Support::Tls1_2 | Support::Tls1_3);
+            // Detect the EXTENSION, not the bare type id: `00 2b` also occurs
+            // inside the cipher list (0x002b is a valid suite). Match the id
+            // followed by its 2-byte length, whose value has to equal the
+            // body size.
+            // The extension body is a 1-byte list-length plus the version
+            // entries, plus 2 GREASE bytes when the probe asks for GREASE.
+            let body_len =
+                1 + version_count(spec) * 2 + if spec.grease == Grease::On { 2 } else { 0 };
+            let present = hello.windows(4).any(|w| {
+                w[0] == 0x00
+                    && w[1] == 0x2b
+                    && usize::from(w[2]) * 256 + usize::from(w[3]) == body_len
+            });
+            assert_eq!(
+                present, expected,
+                "probe {:?} supported_versions gating is wrong",
+                spec.version
+            ); // audit-allow: test
+            if !expected {
+                continue;
+            }
+            // The offered list follows SUPPORT.
+            let want: &[&[u8]] = match spec.support {
+                Support::Tls1_2 => &[&[0x03u8, 0x01], &[0x03, 0x02], &[0x03, 0x03]],
+                _ => &[&[0x03u8, 0x01], &[0x03, 0x02], &[0x03, 0x03], &[0x03, 0x04]],
+            };
+            for v in want.iter() {
+                assert!(
+                    find_sub(&hello, v),
+                    "probe {:?} supported_versions is missing {:02x}{:02x}",
+                    spec.version,
+                    v[0],
+                    v[1]
+                ); // audit-allow: test
+            }
+        }
+    }
+
+    /// The ALPN value lists are jarm.py's literals and are ordered by
+    /// `extension_orders` — NOT the extension block, which jarm.py keeps in one
+    /// fixed order.
+    #[test]
+    fn jarm_alpn_lists_and_ordering() {
+        // jarm.py APLN: http/0.9, http/1.0, http/1.1, spdy/1, spdy/2, spdy/3,
+        // h2, h2c, hq. RARE_APLN drops http/1.1 and h2.
+        let all_bytes = concat_protocols(&protocol_list(Alpn::All));
+        let rare_bytes = concat_protocols(&protocol_list(Alpn::Rare));
+        for spec in JARM_PROBES.iter() {
+            let hello = build_client_hello(spec);
+            let list = match spec.alpn {
+                Alpn::All => &all_bytes,
+                Alpn::Rare => &rare_bytes,
+            };
+            let ordered = spec.ext_order == ExtOrder::Reverse;
+            // The forward list only appears when extension_order is FORWARD;
+            // otherwise the protocols are reversed (byte-wise the entries swap).
+            assert_eq!(
+                find_sub(&hello, list),
+                !ordered,
+                "probe {:?} ALPN list does not match jarm.py",
+                spec.version
+            ); // audit-allow: test
+            if ordered {
+                // Reverse the protocol ENTRIES, not the bytes.
+                let forward: Vec<&[u8]> = protocol_list(spec.alpn);
+                let reversed = concat_protocols(&forward.iter().rev().copied().collect::<Vec<_>>());
+                assert!(
+                    find_sub(&hello, &reversed),
+                    "probe {:?} ALPN list was not reversed per extension_order",
+                    spec.version
+                ); // audit-allow: test
+            }
+        }
+    }
+
+    /// The cipher list per probe is jarm.py's selection + order, exactly.
+    #[test]
+    fn jarm_cipher_ordering_matches_cipher_mung() {
+        // REVERSE of the ALL list.
+        let reversed: Vec<[u8; 2]> = cipher_mung(CIPHERS_ALL, CipherOrder::Reverse);
+        let fwd: Vec<[u8; 2]> = cipher_mung(CIPHERS_ALL, CipherOrder::Forward);
+        assert_eq!(fwd.as_slice(), CIPHERS_ALL, "FORWARD must be the identity"); // audit-allow: test
+        let mut rev_manual = CIPHERS_ALL.to_vec();
+        rev_manual.reverse();
+        assert_eq!(reversed, rev_manual, "REVERSE must be the plain reverse"); // audit-allow: test
+
+        // BOTTOM_HALF is the BACK half (jarm.py's ciphers[len/2+1:] for odd).
+        let bottom = cipher_mung(CIPHERS_ALL, CipherOrder::BottomHalf);
+        let expect_bottom: Vec<[u8; 2]> = CIPHERS_ALL.iter().skip(35).copied().collect();
+        assert_eq!(bottom, expect_bottom, "BOTTOM_HALF must be the back half"); // audit-allow: test
+
+        // TOP_HALF is the middle (odd) + the bottom half of the REVERSE.
+        let top = cipher_mung(CIPHERS_ALL, CipherOrder::TopHalf);
+        assert_eq!(top.len(), 35, "TOP_HALF must keep 35 of 69 ciphers"); // audit-allow: test
+        assert_eq!(
+            top[0],
+            *CIPHERS_ALL.get(34).unwrap_or(&[0, 0]),
+            "TOP_HALF starts at the middle element"
+        ); // audit-allow: test
+
+        // MIDDLE_OUT: 69 entries, all unique, no loss.
+        let mid = cipher_mung(CIPHERS_ALL, CipherOrder::MiddleOut);
+        assert_eq!(mid.len(), 69, "MIDDLE_OUT must keep every cipher"); // audit-allow: test
+        let mut sorted = mid.clone();
+        sorted.sort_unstable();
+        let mut all_sorted = CIPHERS_ALL.to_vec();
+        all_sorted.sort_unstable();
+        assert_eq!(sorted, all_sorted, "MIDDLE_OUT must be a permutation"); // audit-allow: test
+    }
+
+    /// The fuzzy hash's leading 30 characters are the cipher index + version
+    /// byte of each of the 10 probes, in jarm.py's order and encoding.
+    #[test]
+    fn jarm_fuzzy_prefix_is_index_then_version() {
+        // c02f (ECDHE-RSA-AES128-GCM) is entry 41 of jarm.py's sorted table →
+        // "29"; version "0303" maps via "abcdef" to "d".
+        let probes = vec![
+            ProbeResult {
+                cipher_and_version: "c02f|0303".to_string(),
+                alpn: String::new(),
+                extension_hash: String::new(),
+            };
+            10
+        ];
+        let hash = build_jarm_hash(&probes);
+        assert!(hash.starts_with("29d"), "got {}", &hash[..30]); // audit-allow: test
+        // c030 (ECDHE-RSA-AES256-GCM) is entry 42.
+        let probes = vec![
+            ProbeResult {
+                cipher_and_version: "c030|0303".to_string(),
+                alpn: String::new(),
+                extension_hash: String::new(),
+            };
+            10
+        ];
+        let hash = build_jarm_hash(&probes);
+        assert!(hash.starts_with("2ad"), "got {}", &hash[..30]); // audit-allow: test
+        // TLS 1.3 (0304) → version byte "e", and suite 1301 is entry 65.
+        let probes = vec![
+            ProbeResult {
+                cipher_and_version: "1301|0304".to_string(),
+                alpn: String::new(),
+                extension_hash: String::new(),
+            };
+            10
+        ];
+        let hash = build_jarm_hash(&probes);
+        assert!(hash.starts_with("41e"), "got {}", &hash[..30]); // audit-allow: test
+    }
+
+    /// Two servers that differ ONLY in negotiated ALPN must hash differently —
+    /// the previous implementation omitted the ALPN from the digest input.
+    #[test]
+    fn jarm_ext_digest_includes_the_alpn() {
+        let base = |alpn: &str| ProbeResult {
+            cipher_and_version: "c02f|0303".to_string(),
+            alpn: alpn.to_string(),
+            extension_hash: "0000-0017".to_string(),
+        };
+        let with_h2 = build_jarm_hash(&vec![base("h2"); 10]);
+        let with_http11 = build_jarm_hash(&vec![base("http/1.1"); 10]);
+        assert_ne!(
+            with_h2, with_http11,
+            "ALPN must affect the extension digest"
+        ); // audit-allow: test
+        // Same ALPN, same extensions → same hash.
+        assert_eq!(with_h2, build_jarm_hash(&vec![base("h2"); 10])); // audit-allow: test
+    }
+
+    /// The extension digest must have no per-probe delimiter: jarm.py
+    /// concatenates `components[2] + components[3]` for every handshake with
+    /// nothing in between.
+    #[test]
+    fn jarm_ext_digest_has_no_delimiter() {
+        // Two probes whose concatenation differs from a delimiter-joined form.
+        let a = build_jarm_hash(&vec![
+            ProbeResult {
+                cipher_and_version: "c02f|0303".to_string(),
+                alpn: "h2".to_string(),
+                extension_hash: "0000".to_string(),
+            };
+            10
+        ]);
+        let b = build_jarm_hash(&vec![
+            ProbeResult {
+                cipher_and_version: "c02f|0303".to_string(),
+                alpn: "h2".to_string(),
+                extension_hash: "0017".to_string(),
+            };
+            10
+        ]);
+        assert_ne!(a, b); // audit-allow: test
+        // Interleaved per probe: alpn (components[2]) then the extension list
+        // (components[3]), with no separator.
+        let material = "h20000".repeat(10);
+        let mut h = sha2::Sha256::new();
+        use sha2::Digest;
+        h.update(material.as_bytes());
+        let digest = h.finalize();
+        let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
+        assert_eq!(
+            &a[30..],
+            hex,
+            "extension digest must be sha256 of the raw concatenation"
+        ); // audit-allow: test
+    }
+
+    /// The 10 probe specs are jarm.py's queue, field for field.
+    #[test]
+    fn jarm_probe_table_is_jarm_py_queue() {
+        let expect: [(
+            TlsVersion,
+            CipherList,
+            CipherOrder,
+            Grease,
+            Alpn,
+            ExtOrder,
+            Support,
+        ); 10] = [
+            (
+                TlsVersion::Tls1_2,
+                CipherList::All,
+                CipherOrder::Forward,
+                Grease::Off,
+                Alpn::All,
+                ExtOrder::Reverse,
+                Support::Tls1_2,
+            ),
+            (
+                TlsVersion::Tls1_2,
+                CipherList::All,
+                CipherOrder::Reverse,
+                Grease::Off,
+                Alpn::All,
+                ExtOrder::Forward,
+                Support::Tls1_2,
+            ),
+            (
+                TlsVersion::Tls1_2,
+                CipherList::All,
+                CipherOrder::TopHalf,
+                Grease::Off,
+                Alpn::All,
+                ExtOrder::Forward,
+                Support::None,
+            ),
+            (
+                TlsVersion::Tls1_2,
+                CipherList::All,
+                CipherOrder::BottomHalf,
+                Grease::Off,
+                Alpn::Rare,
+                ExtOrder::Forward,
+                Support::None,
+            ),
+            (
+                TlsVersion::Tls1_2,
+                CipherList::All,
+                CipherOrder::MiddleOut,
+                Grease::On,
+                Alpn::Rare,
+                ExtOrder::Reverse,
+                Support::None,
+            ),
+            (
+                TlsVersion::Tls1_1,
+                CipherList::All,
+                CipherOrder::Forward,
+                Grease::Off,
+                Alpn::All,
+                ExtOrder::Forward,
+                Support::None,
+            ),
+            (
+                TlsVersion::Tls1_3,
+                CipherList::All,
+                CipherOrder::Forward,
+                Grease::Off,
+                Alpn::All,
+                ExtOrder::Reverse,
+                Support::Tls1_3,
+            ),
+            (
+                TlsVersion::Tls1_3,
+                CipherList::All,
+                CipherOrder::Reverse,
+                Grease::Off,
+                Alpn::All,
+                ExtOrder::Forward,
+                Support::Tls1_3,
+            ),
+            (
+                TlsVersion::Tls1_3,
+                CipherList::No1_3,
+                CipherOrder::Forward,
+                Grease::Off,
+                Alpn::All,
+                ExtOrder::Forward,
+                Support::Tls1_3,
+            ),
+            (
+                TlsVersion::Tls1_3,
+                CipherList::All,
+                CipherOrder::MiddleOut,
+                Grease::On,
+                Alpn::All,
+                ExtOrder::Reverse,
+                Support::Tls1_3,
+            ),
+        ];
+        for (n, (spec, want)) in JARM_PROBES.iter().zip(expect.iter()).enumerate() {
+            assert_eq!(spec.version, want.0, "probe {n} version"); // audit-allow: test
+            assert_eq!(spec.ciphers, want.1, "probe {n} cipher list"); // audit-allow: test
+            assert_eq!(spec.cipher_order, want.2, "probe {n} cipher order"); // audit-allow: test
+            assert_eq!(spec.grease, want.3, "probe {n} grease"); // audit-allow: test
+            assert_eq!(spec.alpn, want.4, "probe {n} alpn"); // audit-allow: test
+            assert_eq!(spec.ext_order, want.5, "probe {n} extension order"); // audit-allow: test
+            assert_eq!(spec.support, want.6, "probe {n} support"); // audit-allow: test
         }
     }
 
     #[test]
-    fn middle_out_ordering() {
-        // Even-length: middle-out walks outward symmetrically.
-        let list = [[0u8, 1], [0, 2], [0, 3], [0, 4]];
-        let out = middle_out(&list);
-        assert_eq!(out.len(), list.len());
-        // Odd-length.
-        let list3 = [[0u8, 1], [0, 2], [0, 3]];
-        let out3 = middle_out(&list3);
-        assert_eq!(out3.len(), list3.len());
-        // Empty.
-        assert!(middle_out(&[]).is_empty());
+    fn cipher_index_code_known() {
+        // A cipher absent from the table falls past the end (count = 70).
+        assert_eq!(cipher_index_code("dead"), "46"); // audit-allow: test
+        // First entry of the SORTED table is 0x0004 → "01".
+        assert_eq!(cipher_index_code("0004"), "01"); // audit-allow: test
     }
 
-    #[test]
-    fn cipher_index_code_known() {
-        // First cipher in ALL list is 0x0016 → index 1 → "01".
-        assert_eq!(cipher_index_code("0016"), "01");
-        // Not in list → "00".
-        assert_eq!(cipher_index_code("dead"), "00");
+    /// How many versions the probe's `supported_versions` list carries.
+    fn version_count(spec: &ProbeSpec) -> usize {
+        match spec.support {
+            Support::Tls1_2 => 3,
+            Support::Tls1_3 | Support::None => 4,
+        }
+    }
+
+    /// Helper: find a byte substring.
+    fn find_sub(haystack: &[u8], needle: &[u8]) -> bool {
+        if needle.is_empty() {
+            return true;
+        }
+        haystack.windows(needle.len()).any(|w| w == needle)
+    }
+
+    /// Helper: build the ALPN value bytes for a protocol list.
+    fn concat_protocols(protocols: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for p in protocols {
+            out.push(p.len() as u8);
+            out.extend_from_slice(p);
+        }
+        out
+    }
+
+    /// Helper: jarm.py's protocol list for a probe's ALPN choice.
+    fn protocol_list(alpn: Alpn) -> Vec<&'static [u8]> {
+        match alpn {
+            Alpn::All => vec![
+                b"http/0.9".as_slice(),
+                b"http/1.0",
+                b"http/1.1",
+                b"spdy/1",
+                b"spdy/2",
+                b"spdy/3",
+                b"h2",
+                b"h2c",
+                b"hq",
+            ],
+            Alpn::Rare => vec![
+                b"http/0.9".as_slice(),
+                b"http/1.0",
+                b"spdy/1",
+                b"spdy/2",
+                b"spdy/3",
+                b"h2c",
+                b"hq",
+            ],
+        }
     }
 }

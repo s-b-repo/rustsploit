@@ -294,15 +294,31 @@ pub fn escape_js_command(cmd: &str, escape_shell_meta: bool) -> String {
 // ============================================================
 
 /// Strip scheme, path, and port from a target string, returning a bare hostname.
+///
+/// The port heuristic must be IPv6-aware. `split(':').next()` was written for
+/// `host:port` and silently truncates every IPv6 target — `[2001:db8::1]`
+/// became `[2001`, and a bare `2001:db8::1` became `2001`, after which
+/// `dmarc_candidates` (parts.len() < 2) skipped the org-domain fallback and
+/// the module queried a bogus DNS name, reporting a false negative instead of
+/// an error. Bracketed and bare forms are both resolved now.
 pub fn sanitize_host(target: &str) -> String {
+    use std::str::FromStr;
     let t = target.trim();
     let t = t
         .strip_prefix("https://")
         .or_else(|| t.strip_prefix("http://"))
         .unwrap_or(t);
     let t = t.split('/').next().unwrap_or(t);
-    let t = t.split(':').next().unwrap_or(t);
-    t.to_string()
+    // `[v6]` / `[v6]:port` — the bracketed form is the unambiguous one.
+    if let Some(rest) = t.strip_prefix('[') {
+        return rest.split(']').next().unwrap_or(rest).to_string();
+    }
+    // Bare IPv6 literal: leave it whole (a port cannot follow without brackets).
+    if std::net::Ipv6Addr::from_str(t).is_ok() {
+        return t.to_string();
+    }
+    // `host:port` — a single colon means port, not address.
+    t.split(':').next().unwrap_or(t).to_string()
 }
 
 /// Extract the registrable domain from a hostname. Handles multi-part ccTLDs

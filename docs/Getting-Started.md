@@ -13,7 +13,10 @@ Rustsploit is a modular offensive tooling framework for embedded targets, writte
 sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev libdbus-1-dev cmake clang lld mold
 ```
 
-> `clang`, `lld`, and `mold` are optional but strongly recommended — the repo's `.cargo/config.toml` is preconfigured to use a fast linker (see [Faster Builds](#faster-builds) below).
+> `clang`, `lld`, and `mold` are **optional**. The crate is linker-agnostic: the
+> repo's `.cargo/config.toml` deliberately does *not* pin a linker, so the default
+> GNU linker (`cc`) always works. Install `mold` (or `lld`) for a faster link —
+> see [Faster Builds](#faster-builds) below for the one-line override.
 
 **Arch Linux:**
 ```bash
@@ -61,14 +64,22 @@ cargo build --release
 
 The repository ships with build-performance tuning already applied:
 
-- **`.cargo/config.toml`** — uses `clang` + `lld` as the linker on Linux and enables the sparse crates.io registry protocol.
+- **`.cargo/config.toml`** — enables the sparse crates.io registry protocol. It intentionally leaves the linker unset, so any machine can build; opt into `mold`/`lld`/`clang` with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` if you want a faster link.
 - **`Cargo.toml` `[profile.dev]`** — `debug = "line-tables-only"` and `codegen-units = 256` for fast incremental builds with usable backtraces.
 - **`[profile.dev.package."*"]`** — dependencies are still compiled at `opt-level = 2` so runtime stays fast.
 - **`[profile.fast-release]`** — `cargo build --profile fast-release` for release-like binaries with thin LTO and parallel codegen (much faster than `--release`).
 
 ### Recommended optional tooling
 
-**1. Install `mold` (fastest linker on Linux).** It's already in the apt install line above. To switch from `lld` to `mold`, edit `.cargo/config.toml` and replace `-fuse-ld=lld` with `-fuse-ld=mold`.
+**1. Install `mold` (fastest linker on Linux).** It's already in the apt install line above. Then point cargo at it with the standard per-triple linker override:
+
+```bash
+export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=mold
+# or lld:   ...=lld
+# or clang: ...=clang
+```
+
+Put that line in `~/.cargo/config.toml` (or `~/.profile`) to make it permanent. No edit to this repository is required — the build works without it.
 
 **2. `cargo check` instead of `cargo build`** during iteration — skips codegen entirely:
 ```bash

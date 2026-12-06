@@ -6,7 +6,7 @@
 # recorded here. Lower it whenever you fix a violation — that is
 # how legacy debt is paid down without the gate going green-blind.
 A	\.unwrap\(\)	20
-A	\.expect\(	65
+A	\.expect\(	43
 A	\.unwrap_or_default\(\)	40
 A	\.parse\(\)\.unwrap\(\)	0
 A	\.parse::<[^>]+>\(\)\.unwrap\(\)	0
@@ -27,14 +27,14 @@ A	panic!\(	8
 A	unreachable!\(	0
 A	todo!\(	0
 A	unimplemented!\(	0
-A	\bassert!\(	145
-A	\bassert_eq!\(	325
-A	\bassert_ne!\(	6
+A	\bassert!\(	123
+A	\bassert_eq!\(	226
+A	\bassert_ne!\(	5
 B	Err\(_\)	3
 B	Err\(_[a-zA-Z]\w*\)	0
 B	if let Err\(_	0
-B	if let Ok\(	186
-B	let\s+_\s*=	5
+B	if let Ok\(	185
+B	let\s+_\s*=	2
 B	let\s+_[a-zA-Z]\w*\s*=.*\.await	11
 B	\.map_err\(\|_\|	0
 B	\.or_else\(\|_\|	0
@@ -47,21 +47,21 @@ B	let\s+_\w+\s*=	32
 C	#\[allow\(	0
 C	#\[deny\(	0
 C	#\[ignore\b	0
-D	\b[a-zA-Z_]\w*\[[0-9]+\][^=]	809
+D	\b[a-zA-Z_]\w*\[[0-9]+\][^=]	778
 D	\&[a-zA-Z_]\w*\[\.\.\w+\]	195
 D	\&[a-zA-Z_]\w*\[\w+\.\.\]	84
-D	\&[a-zA-Z_]\w*\[\w+\.\.\w+\]	53
+D	\&[a-zA-Z_]\w*\[\w+\.\.\w+\]	52
 D	\.split_at\(	2
 D	\.chars\(\)\.nth\(	5
-E	\bas\s+u8\b	339
+E	\bas\s+u8\b	334
 E	\bas\s+i8\b	2
-E	\bas\s+u16\b	128
+E	\bas\s+u16\b	127
 E	\bas\s+i16\b	0
-E	\bas\s+u32\b	181
+E	\bas\s+u32\b	179
 E	\bas\s+i32\b	10
 E	\bas\s+u64\b	153
 E	\bas\s+i64\b	59
-E	\bas\s+usize\b	270
+E	\bas\s+usize\b	266
 E	\bas\s+isize\b	2
 E	\bas\s+f32\b	0
 E	\bas\s+f64\b	98

@@ -66,32 +66,32 @@ impl GlobalOptions {
         if key.is_empty() || key.len() > Self::MAX_KEY_LEN || value.len() > Self::MAX_VALUE_LEN {
             return false;
         }
-        let snapshot = {
-            let mut opts = self.options.write().await;
-            if opts.len() >= Self::MAX_ENTRIES && !opts.contains_key(key) {
-                return false;
-            }
-            opts.insert(key.to_string(), value.to_string());
-            opts.clone()
-        };
+        // Hold the write guard ACROSS the disk write. Releasing it first made
+        // two concurrent `set`s interleave: each snapshots the map, both write
+        // the file, and the rename that lands LAST wins — so the other key is
+        // present in memory but absent on disk, and a restart silently reverts
+        // it. `cred_store`, `loot` and `workspace` all hold their guard across
+        // the save for exactly this reason; this store was the outlier.
+        let mut opts = self.options.write().await;
+        if opts.len() >= Self::MAX_ENTRIES && !opts.contains_key(key) {
+            return false;
+        }
+        opts.insert(key.to_string(), value.to_string());
+        let snapshot = opts.clone();
         self.save_locked(&snapshot).await;
         true
     }
 
     pub async fn unset(&self, key: &str) -> bool {
-        let snapshot = {
-            let mut opts = self.options.write().await;
-            let removed = opts.remove(key).is_some();
-            if removed {
-                let snap = opts.clone();
-                drop(opts);
-                snap
-            } else {
-                return false;
-            }
-        };
-        self.save_locked(&snapshot).await;
-        true
+        // Same ordering contract as `set`: mutate + persist under one guard so
+        // a concurrent `unset` cannot resurrect a removed key on disk.
+        let mut opts = self.options.write().await;
+        let removed = opts.remove(key).is_some();
+        if removed {
+            let snapshot = opts.clone();
+            self.save_locked(&snapshot).await;
+        }
+        removed
     }
 
     /// Get a global option value.

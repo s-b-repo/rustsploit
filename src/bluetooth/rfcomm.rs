@@ -40,6 +40,8 @@ pub mod ctrl {
     pub const SABM: u8 = 0x2F;
     pub const UA: u8 = 0x63;
     pub const DM: u8 = 0x0F;
+    /// `DISC` with the poll/final bit SET (0x10). Frame comparison must strip
+    /// that bit and match the base value `0x43` — see `parse_frame`.
     pub const DISC: u8 = 0x53;
     pub const UIH_CR1: u8 = 0xEF;
     pub const UIH_CR0: u8 = 0xFF;
@@ -231,7 +233,10 @@ pub fn parse_frame(data: &[u8]) -> Result<RfcommFrame> {
         0x2F => FrameKind::Sabm,
         0x63 => FrameKind::Ua,
         0x0F => FrameKind::Dm,
-        0x53 => FrameKind::Disc,
+        // `DISC` is 0x43 with P/F clear and 0x53 with P/F set. The `& 0xEF`
+        // mask clears the P/F bit, so BOTH forms normalise to 0x43 — matching
+        // 0x53 here could never fire and every peer DISC hit the error arm.
+        0x43 => FrameKind::Disc,
         0xEF | 0xFF => FrameKind::Uih,
         _ => return Err(anyhow!("unknown RFCOMM control byte 0x{control:02X}")),
     };

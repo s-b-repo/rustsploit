@@ -256,6 +256,13 @@ where
 /// so that batch-mode tasks (which skip interactive prompts) can find it.
 /// This enables the "configure once, run against all targets" pattern.
 ///
+/// The placeholder host the pre-batch prompt-harvest dry run mounts the
+/// module against (`scheduler::pre_batch_prompt`). It exists only to make
+/// `ModuleCtx::target` non-empty so the module body reaches its prompts; it
+/// is NOT a target the operator chose and must never be persisted or handed
+/// back as a prompt answer.
+pub const PROMPT_HARVEST_PLACEHOLDER_TARGET: &str = "0.0.0.1";
+
 /// Persisting is restricted to the pre-batch prompt-harvest dry run
 /// (`context::is_prompt_harvest()`). Ordinary single-target runs used to hit
 /// this too, which turned every one-off interactive answer into a sticky
@@ -263,6 +270,16 @@ where
 /// share the key.
 async fn persist_prompt_answer(key: &str, value: &str) {
     if !crate::context::is_prompt_harvest() {
+        return;
+    }
+    // The dry run runs against a placeholder target, so a `target` prompt
+    // answered there would otherwise be written to the tenant's persistent
+    // `global_options.json` as `target=0.0.0.1` — the only route by which a
+    // `target` key can enter that store (the shell's `setg target` writes
+    // `config::GLOBAL_CONFIG`, and the WS/API set-option RPCs reject
+    // reserved keys). Every later run of any module reading the `target`
+    // prompt would then be answered with the placeholder.
+    if key == "target" && value == PROMPT_HARVEST_PLACEHOLDER_TARGET {
         return;
     }
     crate::tenant::resolve()
@@ -286,12 +303,14 @@ pub async fn cfg_prompt_required(key: &str, msg: &str) -> Result<String> {
             return Ok(sanitized);
         }
     }
-    // For "target" key, check the per-request RunContext target (API mode)
+    // For "target" key, check the per-request RunContext target (API mode).
+    // The prompt-harvest dry run mounts a placeholder host, which must not be
+    // offered as the answer (see `persist_prompt_answer`).
     if key == "target"
         && let Some(val) = crate::config::get_run_target()
     {
         let sanitized = sanitize_string_input(&val).context("Invalid run target")?;
-        if !sanitized.is_empty() {
+        if !sanitized.is_empty() && sanitized != PROMPT_HARVEST_PLACEHOLDER_TARGET {
             return Ok(sanitized);
         }
     }
@@ -618,6 +637,17 @@ pub async fn cfg_prompt_int_range(
 }
 
 /// Config-aware output file prompt.
+///
+/// The path is reduced to a **filename** (directory components are stripped, so
+/// a run cannot be pointed at an arbitrary directory). When there is no operator
+/// to choose a location — an API/MCP/background run, or a mass-scan batch run
+/// where the prompt resolves to its default — a bare filename used to be
+/// written into the **process's working directory**: an API-triggered scan
+/// therefore littered the API server's CWD instead of the engagement's state
+/// tree. Those runs now land under the tenant's loot directory, which is where
+/// the rest of a run's output (`results_sink`) already goes. An interactive
+/// console run is unchanged: it still writes a relative filename in the CWD,
+/// because that is what the operator typed.
 pub async fn cfg_prompt_output_file(key: &str, msg: &str, default: &str) -> Result<String> {
     let raw = cfg_prompt_default(key, msg, default).await?;
     let filename = match Path::new(&raw).file_name() {
@@ -637,6 +667,31 @@ pub async fn cfg_prompt_output_file(key: &str, msg: &str, default: &str) -> Resu
     }
     if filename.len() > 255 {
         return Err(anyhow!("Output filename too long (max 255 chars)"));
+    }
+    // A bare filename has no directory, so it resolves against the CWD. Only
+    // redirect when nobody is there to answer the prompt — an API/MCP/background
+    // run, a mass-scan batch run, or the prompt-harvest dry run (which mounts a
+    // placeholder host purely to collect the module's prompts, so any file it
+    // writes is wasted work).
+    let has_dir = Path::new(&filename)
+        .parent()
+        .is_some_and(|p| !p.as_os_str().is_empty());
+    if !has_dir {
+        let no_operator = crate::config::get_module_config().api_mode
+            || crate::utils::is_batch_mode()
+            || crate::context::is_prompt_harvest();
+        if no_operator {
+            let loot_dir = crate::tenant::resolve()
+                .loot_store()
+                .loot_directory()
+                .clone();
+            let redirected = loot_dir.join(&filename);
+            crate::meprintln!(
+                "[*] No operator to choose an output path — writing to {}",
+                redirected.display()
+            );
+            return Ok(redirected.to_string_lossy().into_owned());
+        }
     }
     Ok(filename)
 }

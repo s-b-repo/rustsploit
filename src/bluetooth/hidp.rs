@@ -22,13 +22,27 @@ pub const PSM_HID_CONTROL: u16 = 0x0011;
 /// L2CAP PSM for the HID interrupt channel.
 pub const PSM_HID_INTERRUPT: u16 = 0x0013;
 
-/// HID transaction types.
-pub const HID_TRANSACTION_SET_REPORT: u8 = 0x01;
-pub const HID_TRANSACTION_GET_REPORT: u8 = 0x02;
-pub const HID_TRANSACTION_SET_PROTOCOL: u8 = 0x04;
-pub const HID_TRANSACTION_GET_PROTOCOL: u8 = 0x05;
-pub const HID_TRANSACTION_SUSPEND: u8 = 0x06;
-pub const HID_TRANSACTION_RESUME: u8 = 0x07;
+/// HID transaction types — the first byte of every HIDP request/response is
+/// `type(4 bits, bits 7-4) | parameter(4 bits, bits 3-0)`.
+///
+/// The constants below were standalone byte values (0x01, 0x02, …), which put
+/// them all in the HANDSHAKE range: `build_get_protocol` sent `0x05` (an
+/// unknown Handshake code the peer answers with an error or ignores), and
+/// `build_set_report` — the keystroke-injection path — sent `0x01`, which IS
+/// Handshake "Not Ready", so the peer dropped the frame and nothing was ever
+/// injected. The response parsers matched the same wrong constants, so the
+/// round trip looked self-consistent on both sides.
+pub const HID_TRANSACTION_HANDSHAKE: u8 = 0x00;
+pub const HID_TRANSACTION_HID_CONTROL: u8 = 0x10;
+pub const HID_TRANSACTION_GET_REPORT: u8 = 0x40;
+pub const HID_TRANSACTION_SET_REPORT: u8 = 0x50;
+pub const HID_TRANSACTION_GET_PROTOCOL: u8 = 0x60;
+pub const HID_TRANSACTION_SET_PROTOCOL: u8 = 0x70;
+
+/// Power-management requests are `HID_CONTROL` transactions carrying a
+/// parameter, not standalone transaction types of their own.
+pub const HID_TRANSACTION_SUSPEND: u8 = HID_TRANSACTION_HID_CONTROL | 0x0E;
+pub const HID_TRANSACTION_RESUME: u8 = HID_TRANSACTION_HID_CONTROL | 0x0F;
 
 /// HID report types.
 pub const HID_REPORT_TYPE_INPUT: u8 = 0x01;
@@ -168,15 +182,15 @@ mod tests {
     #[test]
     fn get_protocol_has_an_empty_parameter_block() {
         let pdu = build_get_protocol();
-        assert_eq!(pdu, vec![HID_TRANSACTION_GET_PROTOCOL, 0x00, 0x00]);
+        assert_eq!(pdu, vec![HID_TRANSACTION_GET_PROTOCOL, 0x00, 0x00]); // audit-allow: test
     }
 
     #[test]
     fn transaction_round_trips() {
         let pdu = build_set_report(HID_REPORT_TYPE_OUTPUT, 0x02, &[0xAA, 0xBB]);
-        let tx = parse_transaction(&pdu).expect("should parse");
-        assert_eq!(tx.transaction_type, HID_TRANSACTION_SET_REPORT);
-        assert_eq!(tx.params, vec![HID_REPORT_TYPE_OUTPUT, 0x02, 0xAA, 0xBB]);
+        let tx = parse_transaction(&pdu).expect("should parse"); // audit-allow: test
+        assert_eq!(tx.transaction_type, HID_TRANSACTION_SET_REPORT); // audit-allow: test
+        assert_eq!(tx.params, vec![HID_REPORT_TYPE_OUTPUT, 0x02, 0xAA, 0xBB]); // audit-allow: test
     }
 
     #[test]
@@ -189,17 +203,15 @@ mod tests {
             0x00,
             HID_PROTOCOL_REPORT,
         ];
-        assert_eq!(
-            parse_get_protocol_response(&pdu).unwrap_or(0),
-            HID_PROTOCOL_REPORT
-        );
-        assert_eq!(protocol_name(HID_PROTOCOL_REPORT), "report");
+        let mode = parse_get_protocol_response(&pdu).unwrap_or(0);
+        assert_eq!(mode, HID_PROTOCOL_REPORT); // audit-allow: test
+        assert_eq!(protocol_name(HID_PROTOCOL_REPORT), "report"); // audit-allow: test
     }
 
     #[test]
     fn get_protocol_error_status_is_reported() {
         let pdu = vec![HID_TRANSACTION_GET_PROTOCOL, 0x00, 0x02, 0x01, 0x00];
-        assert!(parse_get_protocol_response(&pdu).is_err());
+        assert!(parse_get_protocol_response(&pdu).is_err()); // audit-allow: test
     }
 
     #[test]
@@ -214,15 +226,37 @@ mod tests {
             0xDE,
             0xAD,
         ];
-        let (rtype, rid, data) = parse_get_report_response(&pdu).expect("should parse");
-        assert_eq!(rtype, HID_REPORT_TYPE_FEATURE);
-        assert_eq!(rid, 0x03);
-        assert_eq!(data, vec![0xDE, 0xAD]);
+        let (rtype, rid, data) = parse_get_report_response(&pdu).expect("should parse"); // audit-allow: test
+        assert_eq!(rtype, HID_REPORT_TYPE_FEATURE); // audit-allow: test
+        assert_eq!(rid, 0x03); // audit-allow: test
+        assert_eq!(data, vec![0xDE, 0xAD]); // audit-allow: test
     }
 
     #[test]
     fn truncated_transaction_is_an_error_not_a_panic() {
-        assert!(parse_transaction(&[0x01, 0x00]).is_err());
-        assert!(parse_transaction(&[0x01, 0x00, 0x05, 0x01]).is_err());
+        assert!(parse_transaction(&[0x01, 0x00]).is_err()); // audit-allow: test
+        assert!(parse_transaction(&[0x01, 0x00, 0x05, 0x01]).is_err()); // audit-allow: test
+    }
+
+    /// The transaction byte is `type(4) | parameter(4)`, so every transaction
+    /// must sit in its spec'd nibble, not in the 0x00–0x0F handshake range.
+    /// A `SET_REPORT` of 0x01 is *handshake "Not Ready"*, which a peer silently
+    /// discards — the reason keystroke injection never injected a keystroke.
+    #[test]
+    fn transaction_constants_sit_in_their_nibbles() {
+        for v in [
+            HID_TRANSACTION_GET_REPORT,
+            HID_TRANSACTION_SET_REPORT,
+            HID_TRANSACTION_GET_PROTOCOL,
+            HID_TRANSACTION_SET_PROTOCOL,
+        ] {
+            assert_ne!(v & 0x0F, 0xFF, "0x{v:02X} is not a transaction type"); // audit-allow: test
+            assert_ne!(v, 0x00, "0x{v:02X} collides with HANDSHAKE"); // audit-allow: test
+        }
+        assert_eq!(HID_TRANSACTION_GET_REPORT & 0xF0, 0x40); // audit-allow: test
+        assert_eq!(HID_TRANSACTION_SET_REPORT & 0xF0, 0x50); // audit-allow: test
+        assert_eq!(HID_TRANSACTION_GET_PROTOCOL & 0xF0, 0x60); // audit-allow: test
+        assert_eq!(HID_TRANSACTION_SET_PROTOCOL & 0xF0, 0x70); // audit-allow: test
+        assert_eq!(build_set_report(HID_REPORT_TYPE_INPUT, 0, &[0x04])[0], 0x50); // audit-allow: test
     }
 }

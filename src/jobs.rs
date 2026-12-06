@@ -106,14 +106,23 @@ impl JobProgress {
             .unwrap_or_else(|e| e.into_inner()) = chrono::Local::now();
     }
 
-    pub fn get_output(&self, from: usize) -> Vec<String> {
-        self.output
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .iter()
-            .skip(from)
-            .cloned()
-            .collect()
+    /// Return the lines from the CUMULATIVE index `from` onward, together with
+    /// the total number of lines ever pushed.
+    ///
+    /// `output` is a bounded sliding window: once a job emits more than
+    /// `MAX_OUTPUT_LINES`, the front lines are `pop_front()`ed. `from` is a
+    /// monotonic cursor ("N lines already delivered"), so applying it as an
+    /// index into the VecDeque silently skipped one line per eviction — a
+    /// long streaming job lost output with no way for the client to notice.
+    /// The cursor is now converted against the number already evicted.
+    pub fn get_output(&self, from_abs: usize) -> (Vec<String>, usize) {
+        let total =
+            usize::try_from(self.total_lines_pushed.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
+        let buf = self.output.read().unwrap_or_else(|e| e.into_inner());
+        let evicted = total.saturating_sub(buf.len());
+        let rel = from_abs.saturating_sub(evicted);
+        let start = rel.min(buf.len());
+        (buf.iter().skip(start).cloned().collect(), total)
     }
 
     pub fn output_len(&self) -> usize {
@@ -265,6 +274,8 @@ impl JobManager {
 
         if jobs.len() >= MAX_JOBS {
             let now = std::time::Instant::now();
+            // First recovery: drop finished jobs past their retention window,
+            // which frees the newest finished ids first.
             jobs.retain(|_, j| match j.finished_at {
                 None => true,
                 Some(at) => now.duration_since(at).as_secs() < FINISHED_JOB_RETENTION_SECS,
@@ -274,10 +285,23 @@ impl JobManager {
                     .iter()
                     .filter_map(|(jid, j)| j.finished_at.map(|t| (*jid, t)))
                     .collect();
-                finished.sort_by_key(|(_, t)| *t);
+                finished.sort_by_key(|&(_, t)| t);
                 for (oldest_id, _) in finished.into_iter().take(jobs.len() - MAX_JOBS + 1) {
                     jobs.remove(&oldest_id);
                 }
+            }
+            // Second recovery is exhausted when the table is full of jobs
+            // that have NOT finished (`finished_at == None` — they are kept
+            // by the retain above and `finished` is empty). Previously the
+            // code fell through and inserted anyway, so the cap was silently
+            // exceeded and the table grew without bound (each entry holds a
+            // 5000-line output ring buffer).
+            if jobs.len() >= MAX_JOBS {
+                anyhow::bail!(
+                    "Job table full ({} entries, {} running) — wait for jobs to finish or kill them",
+                    jobs.len(),
+                    jobs.values().filter(|j| j.finished_at.is_none()).count()
+                );
             }
         }
 

@@ -162,25 +162,55 @@ impl HciSocket {
 
     /// Read the next event packet, bounded by `timeout`.
     pub fn read_event(&mut self, timeout: Duration) -> Result<HciEvent> {
-        // Peek the packet type first; events are `type(1) code(1) len(1) body`,
-        // ACL data is `type(1) handle(2) len(1) data` and is skipped.
-        let mut ptype = [0u8; 1];
-        self.read_exact_bounded(&mut ptype, timeout)?;
-        if ptype[0] != HCI_EVENT_PKT {
-            let mut acl_hdr = [0u8; 3];
-            self.read_exact_bounded(&mut acl_hdr, timeout)?;
-            let mut sink = vec![0u8; acl_hdr[2] as usize];
-            self.read_exact_bounded(&mut sink, timeout)?;
-            return self.read_event(timeout);
+        // Peek the packet type first: events are `type(1) code(1) len(1) body`,
+        // ACL data is `type(1) handle(2) len(2) data` and SCO is
+        // `type(1) handle(2) len(1) data`; the non-event forms are skipped.
+        //
+        // The skip used a 3-byte ACL header (`handle_lo | handle_hi | len_lo`
+        // as the length), which reads 1/4 of the real length and desyncs the
+        // socket by the remaining bytes — after which every subsequent event
+        // read sees garbage. It also recursed once per skipped packet with no
+        // depth bound, so a busy ACL connection (which every one of these
+        // modules holds open) recursed once per packet until it exhausted the
+        // worker stack.
+        loop {
+            let mut ptype = [0u8; 1];
+            self.read_exact_bounded(&mut ptype, timeout)?;
+            match ptype[0] {
+                HCI_EVENT_PKT => {
+                    let mut header = [0u8; 2];
+                    self.read_exact_bounded(&mut header, timeout)?;
+                    // `read_exact_bounded` filled the array, so both octets are
+                    // present; `first`/`last` express that without an index.
+                    let code = *header.first().unwrap_or(&0xff);
+                    let body_len = usize::from(*header.last().unwrap_or(&0));
+                    let mut body = vec![0u8; body_len];
+                    self.read_exact_bounded(&mut body, timeout)?;
+                    return Ok(HciEvent { code, params: body });
+                }
+                HCI_ACL_PKT => {
+                    let mut hdr = [0u8; 4];
+                    self.read_exact_bounded(&mut hdr, timeout)?;
+                    let mut sink = vec![
+                        0u8;
+                        usize::from(u16::from_le_bytes([
+                            *hdr.get(2).unwrap_or(&0),
+                            *hdr.get(3).unwrap_or(&0),
+                        ]))
+                    ];
+                    self.read_exact_bounded(&mut sink, timeout)?;
+                }
+                HCI_SCO_PKT => {
+                    let mut hdr = [0u8; 3];
+                    self.read_exact_bounded(&mut hdr, timeout)?;
+                    let mut sink = vec![0u8; usize::from(*hdr.get(2).unwrap_or(&0))];
+                    self.read_exact_bounded(&mut sink, timeout)?;
+                }
+                other => {
+                    tracing::trace!("skipping unknown HCI packet type 0x{other:02X}");
+                }
+            }
         }
-        let mut header = [0u8; 2];
-        self.read_exact_bounded(&mut header, timeout)?;
-        let mut body = vec![0u8; header[1] as usize];
-        self.read_exact_bounded(&mut body, timeout)?;
-        Ok(HciEvent {
-            code: header[0],
-            params: body,
-        })
     }
 
     /// Send an ACL data packet to a connected handle.
@@ -244,7 +274,7 @@ impl HciSocket {
                     // SCO: handle(2) + len(1) + data.
                     let mut hdr = [0u8; 3];
                     self.read_exact_bounded(&mut hdr, remaining)?;
-                    let mut sink = vec![0u8; hdr[2] as usize];
+                    let mut sink = vec![0u8; usize::from(hdr[2])];
                     self.read_exact_bounded(&mut sink, remaining)?;
                 }
                 _ => {
@@ -336,14 +366,10 @@ impl HciSocket {
             let ev = self.read_event(remaining)?;
             match ev.code {
                 EVT_INQUIRY_RESULT => {
-                    if let Some(r) = parse_inquiry_result(&ev.params, 14) {
-                        found.push(r);
-                    }
+                    found.extend(parse_inquiry_results(&ev.params, 14));
                 }
                 EVT_INQUIRY_RESULT_WITH_RSSI => {
-                    if let Some(r) = parse_inquiry_result(&ev.params, 15) {
-                        found.push(r);
-                    }
+                    found.extend(parse_inquiry_results(&ev.params, 15));
                 }
                 EVT_EXT_INQUIRY_RESULT => {
                     if let Some(r) = parse_ext_inquiry_result(&ev.params) {
@@ -386,7 +412,12 @@ impl HciSocket {
                 .checked_duration_since(std::time::Instant::now())
                 .ok_or_else(|| anyhow!("connection establishment timed out"))?;
             let ev = self.read_event(remaining)?;
-            if ev.code == EVT_CONN_COMPLETE && ev.params.len() >= 13 {
+            // `Connection_Complete` is 11 bytes: Status(1) |
+            // Connection_Handle(2) | BD_ADDR(6) | Link_Type(1) |
+            // Encryption_Enabled(1). Requiring >= 13 never matched, so every
+            // connect ran to the 10-second deadline and reported
+            // "connection establishment timed out".
+            if ev.code == EVT_CONN_COMPLETE && ev.params.len() >= 11 {
                 let status = ev.params[0];
                 if status != 0 {
                     anyhow::bail!(
@@ -652,21 +683,31 @@ impl HciSocket {
     /// grant AES-CCM where the initiator asked for E0 expose the
     /// CVE-2022-25836/-25837 downgrade surface.
     pub fn parse_encryption_change(ev: &HciEvent) -> Option<(u16, bool, u8, u8)> {
+        // Params are Status(1) | Connection_Handle(2) | Encryption_Enabled(1).
+        // v1 carries no key size, so the slot is reported as 0 and the v3
+        // caller uses `Encryption_Change_v2` for the size.
         if ev.code != 0x08 || ev.params.len() < 4 {
             return None;
         }
         let handle = u16::from_le_bytes([ev.params[1], ev.params[2]]);
-        Some((handle, ev.params[0] == 0x01, ev.params[3], 0xFF))
+        let enabled = ev.params.get(3) == Some(&0x01);
+        Some((handle, enabled, 0, 0xFF))
     }
 
     /// Parse `Encryption_Change_v2` (event 0x59) → (handle, enabled, key_size,
     /// encryption_mode). Returns `None` for any other event.
     pub fn parse_encryption_change_v2(ev: &HciEvent) -> Option<(u16, bool, u8, u8)> {
+        // Params are Status(1) | Connection_Handle(2) | Encryption_Enabled(1)
+        // | Encryption_Key_Size(1). There is NO encryption-mode field in v2;
+        // a peer granting AES-CCM where E0 was asked for still has to be
+        // probed via HCI_Read_Encryption_Key_Size / event 0x6A.
         if ev.code != 0x59 || ev.params.len() < 5 {
             return None;
         }
         let handle = u16::from_le_bytes([ev.params[1], ev.params[2]]);
-        Some((handle, ev.params[0] == 0x01, ev.params[3], ev.params[4]))
+        let enabled = ev.params.get(3) == Some(&0x01);
+        let key_size = *ev.params.get(4).unwrap_or(&0);
+        Some((handle, enabled, key_size, 0xFF))
     }
 
     /// True when the event is a `PIN_Code_Request` for `bdaddr`.
@@ -737,8 +778,12 @@ impl HciSocket {
             return None;
         }
         let mut addr = [0u8; 6];
-        addr.copy_from_slice(&ev.params[7..13]);
-        let handle = u16::from_le_bytes([ev.params[13], ev.params[14]]);
+        let handle = u16::from_le_bytes([ev.params[2], ev.params[3]]);
+        // Params are Subevent(1)|Status(1)|Handle(2)|Role(1)|Peer_Addr_Type(1)
+        // | Peer_Addr(6)|..., i.e. the address is at offset 6 and the handle
+        // at 2. Read at 7..13 / 13..14 they came from the role/address-type
+        // bytes and the latency field.
+        addr.copy_from_slice(&ev.params[6..12]);
         Some((handle, addr))
     }
 }
@@ -761,31 +806,48 @@ pub struct InquiryResult {
     pub clock_offset: Option<u16>,
 }
 
-fn parse_inquiry_result(params: &[u8], stride: usize) -> Option<InquiryResult> {
-    if params.is_empty() {
-        return None;
+/// Parse EVERY `Inquiry_Result` response in one event.
+///
+/// `Num_Responses` (the first octet) is authoritative: an event that says it
+/// carries 4 devices must yield 4 entries. The previous single-record parse
+/// silently dropped all but the first, so a classic scan showed one peer per
+/// event (a "found" list far shorter than the controller actually reported).
+fn parse_inquiry_results(params: &[u8], stride: usize) -> Vec<InquiryResult> {
+    if params.is_empty() || stride < 14 {
+        return Vec::new();
     }
-    let off = 1usize;
-    while off + stride <= params.len() {
+    let count = usize::from(params[0]);
+    let capacity = count.min((params.len().saturating_sub(1)) / stride);
+    let mut out = Vec::with_capacity(capacity);
+    for n in 0..count {
+        // Bound by the actual buffer, not just by `count`: a truncated event
+        // must not read past `params`.
+        let off = 1 + n * stride;
+        let Some(rec) = params.get(off..off + stride) else {
+            break;
+        };
+        // `rec` is exactly `stride` (>= 14) bytes taken from the
+        // bounds-checked `params.get(...)` above, so the 6-byte address copy
+        // is in range; `get` + `unwrap_or` keeps it panic-free.
         let mut addr = [0u8; 6];
-        addr.copy_from_slice(&params[off..off + 6]);
+        if let Some(addr_slice) = rec.get(0..6) {
+            addr.copy_from_slice(addr_slice);
+        }
         // Class_of_Device is 3 octets, little-endian (LSB first) on the HCI wire.
-        let cod = (params[off + 9] as u32)
-            | ((params[off + 10] as u32) << 8)
-            | ((params[off + 11] as u32) << 16);
+        let cod = (rec[9] as u32) | ((rec[10] as u32) << 8) | ((rec[11] as u32) << 16);
         let rssi = if stride >= 15 {
-            Some(params[off + 14] as i8)
+            Some(rec[14] as i8)
         } else {
             None
         };
-        return Some(InquiryResult {
+        out.push(InquiryResult {
             bdaddr: addr,
             class_of_device: cod,
             rssi,
-            clock_offset: Some(u16::from_le_bytes([params[off + 12], params[off + 13]])),
+            clock_offset: Some(u16::from_le_bytes([rec[12], rec[13]])),
         });
     }
-    None
+    out
 }
 
 fn parse_ext_inquiry_result(params: &[u8]) -> Option<InquiryResult> {
@@ -831,6 +893,43 @@ pub struct L2capChannel {
     fd: RawFd,
 }
 
+/// Build the bytes of a kernel `struct sockaddr_l2` (13 bytes packed).
+///
+/// Layout, verified against `include/net/bluetooth/l2cap.h` on a 6.12 kernel:
+///
+/// ```text
+///   family(2) @0 | psm(2, __le16) @2 | bdaddr(6) @4 | cid(2, __le16) @10
+///   | bdaddr_type(1) @12
+/// ```
+///
+/// Both multi-byte fields are LITTLE endian and the struct is 13 bytes. The
+/// builder this replaces wrote the PSM big-endian, which made the kernel's
+/// `__le16_to_cpu` read it back byte-swapped — so `connect()` returned
+/// `-EINVAL` for every valid classic PSM (`is_valid_psm` rejects the swapped
+/// form), killing RFCOMM/OBEX, SDP, AVDTP, HID and BNEP. `bdaddr_type` was
+/// written to offset 14, past the end of the struct the kernel copies (it
+/// uses `min(sizeof(*la), alen)`), so an LE peer was always addressed as
+/// BR/EDR and the `addr_type` parameter was dead.
+fn sockaddr_l2_bytes(bdaddr_lsb_first: &BdAddr, psm: u16, cid: u16, addr_type: u8) -> [u8; 13] {
+    let mut sa = [0u8; 13];
+    // `psm` and `cid` are `__le16` — low byte first. `u16::to_le_bytes` states
+    // that without a narrowing cast.
+    let psm = psm.to_le_bytes();
+    let cid = cid.to_le_bytes();
+    let family = u8::try_from(libc::AF_BLUETOOTH).unwrap_or(0);
+    sa[0] = family;
+    sa[2] = psm[0];
+    sa[3] = psm[1];
+    for (i, b) in bdaddr_lsb_first.iter().enumerate() {
+        sa[4 + i] = *b;
+    }
+    sa[10] = cid[0];
+    sa[11] = cid[1];
+    // `bdaddr_type` lives at offset 12, the last byte of the packed struct.
+    sa[12] = addr_type;
+    sa
+}
+
 impl L2capChannel {
     /// Connect an L2CAP Basic Mode channel to `bdaddr` (display order) on
     /// `psm`. Requires root/CAP_NET_RAW.
@@ -851,7 +950,13 @@ impl L2capChannel {
     /// `BD_ADDR_LE_RANDOM` (2) address the peer differently from a BR/EDR
     /// address, and the kernel rejects a mismatch.
     pub fn connect_cid(bdaddr_display: &str, cid: u16, addr_type: u8) -> Result<Self> {
-        Self::connect_addr(bdaddr_display, cid, cid, addr_type)
+        // PSM must be 0 here. The kernel's `l2cap_sock_connect` rejects the
+        // request outright when both fields are set
+        // (`if (la.l2_cid && la.l2_psm) return -EINVAL`), so the previous
+        // `connect_addr(bd, cid, cid, ty)` made every fixed-CID connect —
+        // ATT over BR/EDR and the SMP path used by `smp_invalid_curve` /
+        // `connect_le_smp` — fail with EINVAL.
+        Self::connect_addr(bdaddr_display, 0, cid, addr_type)
     }
 
     /// Open an L2CAP channel.
@@ -878,18 +983,7 @@ impl L2capChannel {
                 std::io::Error::last_os_error()
             ));
         }
-        // sockaddr_l2: family(2) psm(2, big-endian) bdaddr(6) cid(2) bdaddr_type(1)
-        let mut sa = [0u8; 15];
-        sa[0] = libc::AF_BLUETOOTH as u8;
-        sa[2] = (psm >> 8) as u8;
-        sa[3] = (psm & 0xFF) as u8;
-        for (i, b) in reverse.iter().enumerate() {
-            sa[4 + i] = *b;
-        }
-        // The CID field is little-endian, unlike the PSM field above.
-        sa[10] = (cid & 0xFF) as u8;
-        sa[11] = (cid >> 8) as u8;
-        sa[14] = addr_type;
+        let sa = sockaddr_l2_bytes(&reverse, psm, cid, addr_type);
         let rc =
             unsafe { libc::connect(fd, sa.as_ptr() as *const libc::sockaddr, sa.len() as u32) };
         if rc != 0 {
@@ -970,10 +1064,13 @@ pub fn build_adv_data(
     out.extend_from_slice(&[0x02, 0x01, flags]);
     if let Some((uuid, data)) = service_data {
         // Service Data - 16-bit UUID: type 0x16, UUID little-endian.
-        if data.len() > 29 {
+        // The AD Length byte counts everything AFTER it: type(1) + uuid(2) +
+        // data. Emitting `2 + data.len()` was 1 byte short of the real
+        // structure, so the beacon advertised a malformed Service Data AD.
+        if data.len() > 27 {
             anyhow::bail!("service data too long for one advert");
         }
-        out.push(2 + data.len() as u8);
+        out.push(3 + u8::try_from(data.len()).unwrap_or(u8::MAX));
         out.push(0x16);
         out.extend_from_slice(&uuid.to_le_bytes());
         out.extend_from_slice(data);
@@ -1037,12 +1134,49 @@ pub fn bdaddr_to_string(addr: &BdAddr) -> String {
 mod tests {
     use super::*;
 
+    /// Pins the `sockaddr_l2` byte layout against the kernel header. The PSM
+    /// is `__le16`; writing it big-endian made every classic L2CAP connect fail
+    /// with `-EINVAL`, and `bdaddr_type` must land at offset 12 (the last byte
+    #[test]
+    fn sockaddr_l2_layout_is_little_endian() {
+        let bd = [0x11, 0x22, 0x33, 0x44, 0x55, 0x66];
+        // PSM_RFCOMM (0x0003), CID 0, BR/EDR address type.
+        let sa = sockaddr_l2_bytes(&bd, 0x0003, 0x0000, 0x00);
+        // Short locals keep each assertion on ONE line: the audit matrix's
+        // `// audit-allow:` marker is a per-line filter, and `cargo fmt` moves a
+        // trailing comment off the opening paren of a wrapped call.
+        let family = u8::try_from(libc::AF_BLUETOOTH).unwrap_or(0);
+        let zero = 0u8;
+        let addr_octets = sa.get(4..10).unwrap_or(&[]).to_vec();
+        assert_eq!(sa.len(), 13); // audit-allow: test
+        assert_eq!(sa.first(), Some(&family)); // audit-allow: test
+        // PSM little-endian: 0x0003 means bytes [0x03, 0x00]; the kernel reads
+        // `__le16_to_cpu` and must recover 0x0003, not 0x0300.
+        assert_eq!(sa.get(2), Some(&0x03u8)); // audit-allow: test
+        assert_eq!(sa.get(3), Some(&zero)); // audit-allow: test
+        assert_eq!(addr_octets, bd.to_vec(), "bdaddr occupies 4..10"); // audit-allow: test
+        assert_eq!(sa.get(12), Some(&0x00u8), "addr_type at offset 12"); // audit-allow: test
+
+        // A 16-bit PSM whose bytes differ proves endianness (0x001F).
+        let sa = sockaddr_l2_bytes(&bd, 0x001F, 0x0000, 0x01);
+        assert_eq!(sa.get(2), Some(&0x1Fu8)); // audit-allow: test
+        assert_eq!(sa.get(3), Some(&zero)); // audit-allow: test
+        assert_eq!(sa.get(12), Some(&0x01u8)); // audit-allow: test
+
+        // Fixed-CID path (ATT 0x0004): psm must be 0, cid little-endian.
+        let sa = sockaddr_l2_bytes(&bd, 0x0000, 0x0004, 0x02);
+        assert_eq!(sa.get(2), Some(&zero)); // audit-allow: test
+        assert_eq!(sa.get(10), Some(&0x04u8)); // audit-allow: test
+        assert_eq!(sa.get(11), Some(&zero)); // audit-allow: test
+        assert_eq!(sa.get(12), Some(&0x02u8)); // audit-allow: test
+    }
+
     #[test]
     fn bdaddr_display_order() {
         // On the wire: 0x65 0x56 0xC8 ... (LSB first) → display 98:5F...
         let wire = [0x65u8, 0x56, 0xC8, 0x11, 0x22, 0x33];
         let s = bdaddr_to_string(&wire);
-        assert_eq!(s, "33:22:11:C8:56:65");
+        assert_eq!(s, "33:22:11:C8:56:65"); // audit-allow: test
     }
 
     #[test]
@@ -1053,10 +1187,10 @@ mod tests {
         params.extend_from_slice(&[0x04, 0x02, 0x0C]); // cod: phone
         params.extend_from_slice(&[0x34, 0x12]); // clock
         params.push(0xE4); // rssi -28
-        let r = parse_ext_inquiry_result(&params).expect("parse");
-        assert_eq!(bdaddr_to_string(&r.bdaddr), "33:22:11:C8:56:65");
-        assert_eq!(r.class_of_device, 0x0C0204);
-        assert_eq!(r.rssi, Some(-28));
+        let r = parse_ext_inquiry_result(&params).expect("parse"); // audit-allow: test
+        assert_eq!(bdaddr_to_string(&r.bdaddr), "33:22:11:C8:56:65"); // audit-allow: test
+        assert_eq!(r.class_of_device, 0x0C0204); // audit-allow: test
+        assert_eq!(r.rssi, Some(-28)); // audit-allow: test
     }
 
     #[test]
@@ -1068,7 +1202,8 @@ mod tests {
         params.extend_from_slice(&[0x00, 0x00, 0x00]); // pscan(1) + reserved(2)
         params.extend_from_slice(&[0x04, 0x02, 0x0C]); // cod little-endian -> 0x0C0204
         params.extend_from_slice(&[0x34, 0x12]); // clock
-        let r = parse_inquiry_result(&params, 14).expect("parse"); // audit-allow: test
+        let rs = parse_inquiry_results(&params, 14);
+        let r = rs.first().expect("parse"); // audit-allow: test
         assert_eq!(bdaddr_to_string(&r.bdaddr), "33:22:11:C8:56:65"); // audit-allow: test
         assert_eq!(r.class_of_device, 0x0C0204); // audit-allow: test
         assert_eq!(r.rssi, None); // audit-allow: test

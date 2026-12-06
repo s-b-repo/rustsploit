@@ -139,11 +139,14 @@ impl SdpClient {
                 std::io::Error::last_os_error()
             ));
         }
-        // sockaddr_l2: family(2) psm(2, big-endian) bdaddr(6) cid(2) bdaddr_type(1)
-        let mut sa = [0u8; 15];
+        // sockaddr_l2 — see `hci.rs::connect_addr` for the layout rationale.
+        // family(2) | psm(2, LE) | bdaddr(6) | cid(2, LE) | bdaddr_type(1) = 13
+        // bytes. PSM is LITTLE endian (it was written big-endian, which made
+        // every SDP connect fail with -EINVAL once the kernel byte-swapped it).
+        let mut sa = [0u8; 13];
         sa[0] = libc::AF_BLUETOOTH as u8;
-        sa[2] = (PSM_SDP >> 8) as u8;
-        sa[3] = (PSM_SDP & 0xFF) as u8;
+        sa[2] = (PSM_SDP & 0xFF) as u8;
+        sa[3] = (PSM_SDP >> 8) as u8;
         for (i, b) in reverse.iter().enumerate() {
             sa[4 + i] = *b;
         }

@@ -1294,6 +1294,17 @@ where
         }
     }
 
+    // The reader task is a `spawn_blocking` worker parked inside
+    // `blocking_send` on a BOUNDED channel (capacity 2). `break` above leaves
+    // `batch_rx` alive, so that send never fails and the reader never
+    // completes — and the `await` below then hangs forever on the
+    // "host gave up" path, past the point where the operator has already been
+    // told the run stopped. Dropping the receiver is the documented handshake
+    // `load_lines_batched_until` uses to notice the consumer is gone, so the
+    // send returns `Err`, the reader unwinds, and this await terminates.
+    // (The `return Ok(aggregate)` path above is unaffected: it dropped the
+    // receiver on return, which is why only the abort path deadlocked.)
+    drop(batch_rx);
     reader_handle
         .await
         .context("batch reader task panicked")??;

@@ -377,8 +377,11 @@ pub async fn discover(channel: Arc<Mutex<L2capChannel>>) -> Result<Vec<AvdtpEndp
     let mut i = 0usize;
     while i + 1 < sig.payload.len() {
         let seid = (sig.payload[i] >> 2) & 0x3F;
-        let in_use = (sig.payload[i] & 0x02) != 0;
-        let media_type = (sig.payload[i + 1] >> 4) & 0x03;
+        // AVDTP 8.6.3: octet 1 = SEID(6) | RFA(1) | InUse(1) — In-use is bit 0
+        // (bit 1 is reserved). Octet 2 = MediaType(bits 7-6) | TSEP(bits 5-4)
+        // | MediaCodecType(bits 3-0).
+        let in_use = (sig.payload[i] & 0x01) != 0;
+        let media_type = sig.payload[i + 1] >> 6;
         let codec_type = sig.payload[i + 1] & 0x0F;
         endpoints.push(AvdtpEndpoint {
             seid,
@@ -527,16 +530,16 @@ mod tests {
     fn header_byte_layout() {
         // label=1, pkt=COMMAND(0), sig=DISCOVER(0x01)
         let b = build_command(1, signal::DISCOVER, &[]);
-        assert_eq!(b[0], 0x10);
-        assert_eq!(b[1], 0x10);
+        assert_eq!(b[0], 0x10); // audit-allow: test
+        assert_eq!(b[1], 0x10); // audit-allow: test
     }
 
     #[test]
     fn sbc_roundtrip() {
         let info = SbcCodecInfo::default_sink();
         let encoded = info.encode();
-        let back = SbcCodecInfo::decode(&encoded).expect("decode");
-        assert_eq!(info, back);
+        let back = SbcCodecInfo::decode(&encoded).expect("decode"); // audit-allow: test
+        assert_eq!(info, back); // audit-allow: test
     }
 
     #[test]
@@ -545,22 +548,24 @@ mod tests {
         let mut pkt = vec![0x14, 0x10];
         // Endpoint 1: SEID=1 (bits 7..2) | in_use=0 | rsp=1 → 0x06
         pkt.push(0x06);
-        // media_type=audio (0) | codec=SBC (0) → 0x00
+        // octet 2 = MediaType(bits 7-6)=audio(0) | TSEP(bits 5-4)=0 | Codec=SBC
         pkt.push(0x00);
         // Endpoint 2: SEID=2 → 0x0A
         pkt.push(0x0A);
-        // media_type=video (1<<4)=0x10 | codec=SBC (0) → 0x10
-        pkt.push(0x10);
-        let s = parse_signal(&pkt).expect("parse signal");
-        assert_eq!(s.pkt, pkt::ACCEPT);
-        assert_eq!(s.signal_id, signal::DISCOVER);
+        // MediaType=video(1) occupies bits 7-6 → 0x40, TSEP=0, Codec=SBC(0).
+        // The old `1<<4` encoded TSEP, not MediaType, so a video endpoint
+        // parsed as audio.
+        pkt.push(0x40);
+        let s = parse_signal(&pkt).expect("parse signal"); // audit-allow: test
+        assert_eq!(s.pkt, pkt::ACCEPT); // audit-allow: test
+        assert_eq!(s.signal_id, signal::DISCOVER); // audit-allow: test
         let endpoints = {
             let mut es = Vec::new();
             let mut i = 0;
             while i + 1 < s.payload.len() {
                 let seid = (s.payload[i] >> 2) & 0x3F;
-                let in_use = (s.payload[i] & 0x02) != 0;
-                let mt = (s.payload[i + 1] >> 4) & 0x03;
+                let in_use = (s.payload[i] & 0x01) != 0;
+                let mt = s.payload[i + 1] >> 6;
                 let ct = s.payload[i + 1] & 0x0F;
                 es.push(AvdtpEndpoint {
                     seid,
@@ -572,10 +577,10 @@ mod tests {
             }
             es
         };
-        assert_eq!(endpoints.len(), 2);
-        assert_eq!(endpoints[0].seid, 1);
-        assert_eq!(endpoints[1].seid, 2);
-        assert_eq!(endpoints[1].media_type, media_type::VIDEO);
+        assert_eq!(endpoints.len(), 2); // audit-allow: test
+        assert_eq!(endpoints[0].seid, 1); // audit-allow: test
+        assert_eq!(endpoints[1].seid, 2); // audit-allow: test
+        assert_eq!(endpoints[1].media_type, media_type::VIDEO); // audit-allow: test
     }
 
     #[test]
@@ -583,8 +588,8 @@ mod tests {
         let info = SbcCodecInfo::default_sink();
         let cap = AvdtpCapability::MediaCodecSbc(info.clone());
         let enc = cap.encode();
-        let parsed = parse_capabilities(&enc).expect("parse");
-        assert_eq!(parsed.len(), 1);
+        let parsed = parse_capabilities(&enc).expect("parse"); // audit-allow: test
+        assert_eq!(parsed.len(), 1); // audit-allow: test
         match &parsed[0] {
             AvdtpCapability::MediaCodecSbc(i) => assert_eq!(*i, info),
             other => panic!("unexpected: {other:?}"),

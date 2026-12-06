@@ -237,11 +237,19 @@ pub fn parse_control(data: &[u8]) -> Result<BnepControl> {
             })
         }
         BNEP_CMD_FILTER_NET_TYPE_SET => {
+            // Indexing the request unguarded made a peer's `[0x03]` or
+            // `[0x03, 0x00]` panic with "index out of bounds" on PSM 0x000F.
+            if data.len() < 3 {
+                return Err(anyhow!("BNEP: filter-net-type-set truncated"));
+            }
             let count = u16::from_be_bytes([data[1], data[2]]);
             let types = data.get(3..).unwrap_or(&[]).to_vec();
             Ok(BnepControl::FilterNetTypeSet { count, types })
         }
         BNEP_CMD_FILTER_NET_TYPE_RESP => {
+            if data.len() < 3 {
+                return Err(anyhow!("BNEP: filter-net-type-response truncated"));
+            }
             let count = u16::from_be_bytes([data[1], data[2]]);
             let types = data.get(3..).unwrap_or(&[]).to_vec();
             Ok(BnepControl::FilterNetTypeResponse { count, types })

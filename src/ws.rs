@@ -1659,7 +1659,17 @@ async fn rpc_add_host(params: &Value) -> RpcResult {
         ));
     }
     let s = crate::tenant::resolve();
-    s.workspace().add_host(ip, hostname, os_guess).await;
+    // `add_host` rejects entries that are neither an IP nor a dotted
+    // hostname; surface that as `INVALID_INPUT` rather than reporting success.
+    if !s.workspace().add_host(ip, hostname, os_guess).await {
+        return Err(rpc_err(
+            "INVALID_INPUT",
+            format!(
+                "'{}' is not a valid IP address or hostname (hostnames need at least one dot)",
+                ip
+            ),
+        ));
+    }
     Ok(json!({"added": ip}))
 }
 
@@ -2008,7 +2018,7 @@ async fn rpc_get_job(params: &Value) -> RpcResult {
     let s = crate::tenant::resolve();
     match s.job_manager().get_detail(id) {
         Some((module, target, started, status, progress)) => {
-            let output = progress.get_output(from);
+            let (output, total_pushed) = progress.get_output(from);
             Ok(json!({
                 "id": id,
                 "module": module,
@@ -2016,7 +2026,12 @@ async fn rpc_get_job(params: &Value) -> RpcResult {
                 "started": started,
                 "status": status,
                 "output": output,
-                "output_offset": from + output.len(),
+                // Absolute cumulative cursor, not `from + output.len()`:
+                // with a sliding output buffer those differ once the window
+                // has wrapped, which is exactly when a client starts to lose
+                // lines. Advancing to the true total is also idempotent for a
+                // client that re-polls the same `from`.
+                "output_offset": total_pushed.max(from),
                 "success_count": progress.success_count.load(Ordering::Relaxed),
                 "fail_count": progress.fail_count.load(Ordering::Relaxed),
                 "total_targets": progress.total_targets.load(Ordering::Relaxed),

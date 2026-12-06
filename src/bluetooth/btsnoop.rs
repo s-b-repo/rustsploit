@@ -190,12 +190,16 @@ pub fn extract_smp_addresses(records: &[BtsnoopRecord]) -> Result<SmpAddresses> 
         if r.packet_type != HCI_EVENT_PKT || r.payload.len() < 4 {
             continue;
         }
-        if r.payload[0] != 0x3E || r.payload[1] != 0x01 {
+        // `payload` is `[event_code][param_length][params...]` — H4 drops the
+        // packet-type byte but KEEPS the opcode and the parameter-length byte.
+        // So the opcode is the FIRST byte and the params begin two
+        // octets later; payload 1 is the length, not the sub-event code.
+        let is_conn_complete = r.payload.first() == Some(&0x3E) && r.payload.get(2) == Some(&0x01);
+        if !is_conn_complete {
             continue;
         }
-        // The 2-byte subevent code occupies bytes 1-2 of the event params;
-        // payload of the LE_Meta_Event is in `r.payload[2..]`.
-        let p = &r.payload[2..];
+        // params = Subevent(1)|Status(1)|Handle(2)|Role(1)|AddrType(1)|Addr(6)...
+        let p = &r.payload[3..];
         if p.len() < 22 {
             continue;
         }
@@ -229,13 +233,14 @@ pub fn extract_smp_addresses(records: &[BtsnoopRecord]) -> Result<SmpAddresses> 
 pub fn extract_encryption_changes(records: &[BtsnoopRecord]) -> Vec<(u16, bool, u8)> {
     let mut out = Vec::new();
     for r in records {
-        if r.packet_type != HCI_EVENT_PKT || r.payload.is_empty() || r.payload[0] != 0x08 {
+        if r.packet_type != HCI_EVENT_PKT || r.payload.first() != Some(&0x08) {
             continue;
         }
-        let p = &r.payload[1..];
+        // payload = [event_code][param_length][Status][Handle(2)][Enabled]
+        let p = &r.payload[2..];
         if p.len() >= 4 {
             let handle = u16::from_le_bytes([p[1], p[2]]);
-            out.push((handle, p[0] == 0x01, p[3]));
+            out.push((handle, p[3] == 0x01, 0));
         }
     }
     out

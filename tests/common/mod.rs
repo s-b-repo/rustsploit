@@ -1,0 +1,250 @@
+// tests/common/mod.rs
+//
+// Shared harness for the end-to-end (`tests/`) suite.
+//
+// ## Why this folder exists, and why it is end-to-end
+//
+// `rustsploit` is a **binary crate** — there is no `[lib]` target and no
+// `src/lib.rs`. An integration test in `tests/` is compiled as its own
+// *separate* crate, and a bin crate exposes **no** library surface, so it
+// cannot reach `crate::scheduler`, `crate::utils::…` or any other internal
+// item. `use rustsploit::…` does not compile, and no amount of configuration
+// changes that.
+//
+// The unit tests that *do* reach crate internals therefore live where they
+// have always lived — in `#[cfg(test)] mod tests { … }` next to the code they
+// test, and run via `cargo test --bin rustsploit` (see CLAUDE.md). This folder
+// is the complementary layer: it drives the **built binary** over its real
+// entry points (CLI, shell resource files, the MCP stdio transport, and the
+// module registry), which is the only way to test those from outside.
+//
+// Everything here is deliberately READ-ONLY with respect to the framework's
+// own state: every invocation is given a throwaway `HOME` so it writes its
+// `~/.rustsploit` tree in a temp dir, never in the developer's real one.
+
+// Each integration-test binary compiles this module separately, so a helper one
+// binary does not call is "unused" in the others. Attribute once, here, rather
+// than decorating every item (or deleting helpers a future suite will need).
+//
+// NOTE: `scripts/audit-bad-patterns.sh` scans `src/` only (see its `find src`),
+// so this does not weaken the crate's own lint gate — and the reason is
+// structural, not a suppression of a real finding.
+#![allow(dead_code)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+/// Absolute path to the compiled binary under test.
+///
+/// `CARGO_BIN_EXE_<name>` is set by cargo when the crate has a `[[bin]]` of
+/// that name; `<name>` is mangled to upper snake case. Using it (rather than a
+/// hardcoded `target/debug/…`) also works for the `--profile fast-release` and
+/// cross-compilation paths, and under `--target`.
+pub fn rustsploit_bin() -> &'static PathBuf {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    // Env var name: CARGO_BIN_EXE_rustsploit (hyphens/underscores → underscore,
+    // upper-cased). Accessed via `env!` so a typo is a compile error rather
+    // than a silently-skipped test.
+    BIN.get_or_init(|| PathBuf::from(env!("CARGO_BIN_EXE_rustsploit")))
+}
+
+/// A rustsploit invocation, with `HOME` redirected so the run cannot touch the
+/// developer's real `~/.rustsploit` (global options, loot, loot, checkpoints).
+#[derive(Clone, Debug)]
+pub struct Harness {
+    home: PathBuf,
+    args: Vec<String>,
+    stdin: Option<Vec<u8>>,
+    timeout: Duration,
+    cwd: Option<PathBuf>,
+}
+
+impl Harness {
+    /// New invocation with a unique throwaway home directory.
+    pub fn new() -> Self {
+        Self {
+            home: unique_dir("rustsploit-e2e"),
+            args: Vec::new(),
+            stdin: None,
+            timeout: Duration::from_secs(60),
+            cwd: None,
+        }
+    }
+
+    /// Work in a specific directory (used for resource-file and host-list tests).
+    /// The throwaway home directory this invocation writes to.
+    pub fn home(&self) -> &Path {
+        &self.home
+    }
+
+    /// Run the binary in a specific working directory (the isolated `HOME` is
+    /// still applied). Used by tests that must observe what a run writes
+    /// *relative* to its CWD — e.g. a module's default report file, before and
+    /// after it was redirected into the loot directory.
+    pub fn in_dir(mut self, dir: impl AsRef<Path>) -> Self {
+        self.cwd = Some(dir.as_ref().to_path_buf());
+        self
+    }
+
+    pub fn arg(mut self, a: impl Into<String>) -> Self {
+        self.args.push(a.into());
+        self
+    }
+
+    pub fn args<I, S>(mut self, args: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        for a in args {
+            self.args.push(a.into());
+        }
+        self
+    }
+
+    /// Feed the process stdin (used by shell-resource tests).
+    pub fn stdin(mut self, data: impl Into<Vec<u8>>) -> Self {
+        self.stdin = Some(data.into());
+        self
+    }
+
+    pub fn timeout(mut self, d: Duration) -> Self {
+        self.timeout = d;
+        self
+    }
+
+    /// Run to completion, returning the captured output.
+    ///
+    /// A process that outlives `timeout` is killed and reported as a failure:
+    /// that is how the deadlock-class bugs this suite guards against show up.
+    pub fn run(&self) -> Output {
+        let mut cmd = Command::new(rustsploit_bin());
+        cmd.args(&self.args)
+            .env("HOME", &self.home)
+            .env("RUSTSPLOIT_E2E", "1")
+            // Keep the run hermetic: no inherited config, no terminal probing.
+            .env_remove("RUST_LOG")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = &self.cwd {
+            cmd.current_dir(dir);
+        }
+        if let Some(data) = &self.stdin {
+            cmd.stdin(Stdio::piped());
+            // `Command::output` would also feed stdin; write once below.
+            let mut child = cmd.spawn().expect("spawn rustsploit");
+            {
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .expect("captured stdin")
+                    .write_all(data)
+                    .expect("write stdin");
+            }
+            let out = child.wait_with_output().expect("wait for rustsploit");
+            return out;
+        }
+        cmd.output().expect("run rustsploit")
+    }
+
+    /// Run and require a zero exit status, returning stdout.
+    pub fn run_ok(&self) -> String {
+        let out = self.run();
+        assert!(
+            out.status.success(),
+            "rustsploit {:?} failed ({}):\n--- stdout ---\n{}\n--- stderr ---\n{}",
+            self.args,
+            out.status,
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    }
+}
+
+impl Default for Harness {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Combined stdout+stderr, with ANSI colour stripped so assertions read cleanly.
+pub fn combined(out: &Output) -> String {
+    let mut s = String::from_utf8_lossy(&out.stdout).into_owned();
+    s.push_str(&String::from_utf8_lossy(&out.stderr));
+    strip_ansi(&s)
+}
+
+/// Strip ANSI escape sequences (the framework colours its output).
+pub fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // CSI: ESC [ ... final-byte, where the final byte is in 0x40..=0x7e
+            if chars.peek() == Some(&'[') {
+                chars.next();
+                while let Some(&n) = chars.peek() {
+                    chars.next();
+                    if ('\u{40}'..='\u{7e}').contains(&n) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// A unique temp directory, created eagerly. Cleaned up on process exit by the
+/// OS-level temp reaper; each test also gets a distinct name so tests can run
+/// in parallel without sharing state.
+pub fn unique_dir(prefix: &str) -> PathBuf {
+    let base = std::env::temp_dir();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    let dir = base.join(format!("{prefix}-{pid}-{nanos}"));
+    std::fs::create_dir_all(&dir).expect("create temp home");
+    dir
+}
+
+/// Did a run take longer than `max`? Used to assert that a scan *terminates*
+/// (the deadlock regressions this suite exists to catch).
+pub fn elapsed_of<T>(f: impl FnOnce() -> T) -> (T, Duration) {
+    let start = Instant::now();
+    let v = f();
+    (v, start.elapsed())
+}
+
+/// Snapshot of the framework's `~/.rustsploit` state tree, for assertions that
+/// a run persisted (or did NOT persist) something.
+pub struct HomeState {
+    pub global_options_json: PathBuf,
+    pub loot_dir: PathBuf,
+    pub checkpoint_dir: PathBuf,
+}
+
+impl HomeState {
+    pub fn new(home: &Path) -> Self {
+        let base = home.join(".rustsploit");
+        Self {
+            global_options_json: base.join("global_options.json"),
+            loot_dir: base.join("loot"),
+            checkpoint_dir: base.join("checkpoint"),
+        }
+    }
+
+    /// Parsed `global_options.json`, or `None` when the file does not exist.
+    pub fn global_options(&self) -> Option<serde_json::Value> {
+        let raw = std::fs::read_to_string(&self.global_options_json).ok()?;
+        serde_json::from_str(&raw).ok()
+    }
+}

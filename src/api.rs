@@ -689,20 +689,25 @@ async fn api_dispatcher(
             "module_info"
         }
         // ArcticFox-compatible: POST /api/modules/{module}/run — module name in URL path.
+        //
+        // The path value is inserted AFTER the body merge: previously the body
+        // keys overwrote it, so `POST /api/modules/scanners/foo/run` with body
+        // `{"module":"exploits/bar"}` ran `exploits/bar` and attributed the run
+        // in the access log to `foo`.
         ("POST", "modules", Some(_), Some("run")) => {
+            body_into_params!(params, body_obj);
             if let Some(module_name) = sub {
                 params.insert("module".to_string(), Value::String(module_name.to_string()));
             }
-            body_into_params!(params, body_obj);
             "run_module"
         }
         // ArcticFox-compatible: POST /api/modules/{module}/check — module check
         // (runs module.check() if the module exposes one, otherwise returns 404).
         ("POST", "modules", Some(_), Some("check")) => {
+            body_into_params!(params, body_obj);
             if let Some(module_name) = sub {
                 params.insert("module".to_string(), Value::String(module_name.to_string()));
             }
-            body_into_params!(params, body_obj);
             "check_module"
         }
 
@@ -1130,8 +1135,14 @@ pub async fn start_api_server(
             }
 
             let mut limiter = cleanup_rate_limiter.lock().await;
+            // Use the SAME window the request path gates on: the old 120 s
+            // value disagreed with `HANDSHAKE_RATE_WINDOW_SECS` (60 s), so an
+            // entry could be pruned while its timestamps still counted toward
+            // the per-IP limit, or kept long after they stopped counting.
+            let window =
+                std::time::Duration::from_secs(crate::pq_middleware::HANDSHAKE_RATE_WINDOW_SECS);
             limiter.retain(|_, timestamps| {
-                timestamps.retain(|t| t.elapsed() < std::time::Duration::from_secs(120));
+                timestamps.retain(|t| t.elapsed() < window);
                 !timestamps.is_empty()
             });
         }

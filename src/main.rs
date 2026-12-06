@@ -358,9 +358,17 @@ async fn run() -> Result<()> {
         return Ok(());
     }
 
-    // Validate target if provided
+    // Validate target if provided.
+    //
+    // Use `Target::parse`, NOT `utils::normalize_target`. `normalize_target`
+    // only understands IPs/hostnames/CIDRs, so it rejected a host-list file with
+    // "Invalid CIDR format" — even though `Target::parse` handles `Target::File`
+    // and the scheduler has `fanout_file` for exactly that. The shell path
+    // (`set target <file>`, via `GlobalConfig::set_target`) accepted files all
+    // along, so only the CLI form was broken. Keeping ONE authority for what a
+    // target means also means the two transports cannot drift again.
     if let Some(ref target) = cli_args.target
-        && let Err(e) = utils::normalize_target(target)
+        && let Err(e) = crate::module::Target::parse(target)
     {
         return Err(anyhow!("Invalid target '{}': {}", target, e));
     }

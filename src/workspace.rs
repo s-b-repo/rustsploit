@@ -318,13 +318,21 @@ impl Workspace {
             .unwrap_or_else(|_| host.to_string())
     }
 
-    pub async fn add_host(&self, ip: &str, hostname: Option<&str>, os_guess: Option<&str>) {
+    /// Add (or refresh) a host entry.
+    ///
+    /// Returns `false` when the entry was REJECTED — an empty / over-long /
+    /// control-character-bearing key, or a value that is neither a parseable
+    /// `IpAddr` nor a dotted hostname. Returned rather than swallowed so the
+    /// WS `add_host` RPC and the MCP `add_host` tool can answer `INVALID_INPUT`
+    /// instead of an unconditional `{"added": ip}` for a host that was never
+    /// stored (which made `list_hosts` contradict the success report).
+    pub async fn add_host(&self, ip: &str, hostname: Option<&str>, os_guess: Option<&str>) -> bool {
         // Input validation
         if ip.is_empty() || ip.len() > 256 {
-            return;
+            return false;
         }
         if ip.chars().any(|c| c.is_control()) {
-            return;
+            return false;
         }
         let is_ip = ip.parse::<std::net::IpAddr>().is_ok();
         let is_hostname = !is_ip
@@ -337,7 +345,7 @@ impl Workspace {
                 ip,
                 "workspace add_host rejected: not a valid IP or hostname shape"
             );
-            return;
+            return false;
         }
         let ip = Self::normalize_host_key(ip);
         let ip = ip.as_str();
@@ -364,6 +372,7 @@ impl Workspace {
             }
         }
         self.save().await;
+        true
     }
 
     /// Add a note to a host.

@@ -45,7 +45,7 @@ pub struct PqSharedState {
 }
 
 const MAX_PQ_SESSIONS: usize = 1000;
-const HANDSHAKE_RATE_WINDOW_SECS: u64 = 60;
+pub(crate) const HANDSHAKE_RATE_WINDOW_SECS: u64 = 60;
 const HANDSHAKE_RATE_MAX_PER_IP: usize = 10;
 
 /// Identity proven by AEAD on the current request. Injected as a request
@@ -111,9 +111,16 @@ pub async fn handshake_handler(
         }
         timestamps.push(now);
         // Evict stale entries (IPs with no recent timestamps) to prevent unbounded growth
+        //
+        // The bucket for THIS IP was pruned above, so every entry's Vec is
+        // non-empty — `retain(|_, ts| !ts.is_empty())` therefore matched
+        // nothing and `evicted` was permanently 0 (dead code that also
+        // misled the next reader). An IP that simply went quiet keeps a Vec
+        // full of *old* Instants, and only its own next request ever pruned
+        // it. Drop entries whose newest timestamp fell out of the window.
         let before = limiter.len();
         limiter.retain(|ip, ts| {
-            let keep = !ts.is_empty();
+            let keep = ts.iter().any(|t| now.duration_since(*t) < window);
             if !keep {
                 tracing::trace!("Evicting stale rate-limit entry for {}", ip);
             }

@@ -745,10 +745,25 @@ pub fn process_handshake(
     // cost of `ct_eq` is trivial and it removes the question entirely. Walk
     // the whole list before returning so the failure path doesn't reveal
     // partial-match position via timing either.
+    //
+    // The walk is exhaustive, so the LAST match wins. `upsert_authorized_key`
+    // replaces by NAME, so enrolling one keypair under two names leaves two
+    // live entries carrying the same public key — and then only the last name
+    // is ever reachable: every handshake from that keypair resolves to that
+    // tenant, and the other tenant's store looks permanently empty. Refuse the
+    // ambiguity instead of silently picking a winner.
     use subtle::ConstantTimeEq;
     let mut matched: Option<&ClientPublicIdentity> = None;
     for k in authorized_keys.iter() {
         if bool::from(k.x25519_public.ct_eq(&client_id_arr)) {
+            if matched.is_some() {
+                anyhow::bail!(
+                    "authorized_keys holds this identity key under more than one name \
+                     ({} and {}) — remove one so the tenant is unambiguous",
+                    matched.map(|m| m.name.as_str()).unwrap_or(""),
+                    k.name
+                );
+            }
             matched = Some(k);
         }
     }

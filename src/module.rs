@@ -461,8 +461,18 @@ impl ModuleCtx {
         let mut cfg = crate::config::get_module_config();
         // Surface ModuleOptions into custom_prompts so legacy `cfg_prompt_*`
         // callers see the operator's answers without further plumbing.
+        //
+        // `entry().or_insert_with()`, NOT `insert()`: `cfg` already carries the
+        // *per-request* `custom_prompts` an API/WS caller supplied, and the
+        // documented precedence is per-request → global options → stdin.
+        // Overwriting here meant a caller's explicit `{"prompts":{"port":"8080"}}`
+        // was silently replaced by the tenant-wide `setg port 22` whenever
+        // `commands::run_module` seeded ModuleOptions from `setg` — the exact
+        // inversion the precedence order exists to prevent.
         for (k, v) in self.options.iter() {
-            cfg.custom_prompts.insert(k.clone(), v.clone());
+            cfg.custom_prompts
+                .entry(k.clone())
+                .or_insert_with(|| v.clone());
         }
         let mut rc = if let Some(cache) = &self.prompt_cache {
             crate::context::RunContext::with_prompt_cache(cfg, cache.clone(), target_str)

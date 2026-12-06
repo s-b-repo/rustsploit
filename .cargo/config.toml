@@ -3,14 +3,26 @@
 # Set CARGO_TARGET_DIR in your shell to share build artifacts across projects.
 
 [target.x86_64-unknown-linux-gnu]
-linker = "clang"
-# Prefer mold or lld when installed (`sudo apt install mold` / `lld`);
-# plain rustflags keep the build working on systems that only ship
-# the default GNU linker.
+# No `linker` pin on purpose. The repository used to hard-pin `linker = "clang"`
+# here, which made *every* build — and therefore every test and every CI gate —
+# fail on a machine that does not ship clang ("error: linker `clang` not found"),
+# even though the crate itself has no dependency on it. Cargo's config format
+# has no conditional, so a hard pin cannot express "clang when you have it, the
+# default GNU linker when you don't". Leaving the linker unset picks `cc`, which
+# ships with rustc everywhere and always exists.
+#
+# To get the old clang/lld behaviour (and mold, which links fastest), set the
+# standard per-triple override in your shell or in `~/.cargo/config.toml`:
+#
+#   export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang   # + `-Cfuse-ld=lld`
+#   export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=mold    # `cargo install mold` / apt
+#
+# Both work; the crate is linker-agnostic.
 rustflags = []
 
 [target.aarch64-unknown-linux-gnu]
-linker = "clang"
+# Same rationale as above: no hard clang pin. Cross builds use
+# CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER when a specific linker is wanted.
 rustflags = []
 
 [registries.crates-io]

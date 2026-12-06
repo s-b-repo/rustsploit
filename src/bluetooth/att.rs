@@ -228,7 +228,14 @@ pub struct AttAttribute {
 
 /// Parse a `Read By Group Type Response` into attribute entries.
 pub fn parse_read_by_group_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>> {
-    if pdu.len() < 6 {
+    // Vol 3, Part F, §3.4.3.1 — the response is
+    //   Opcode(1) | Length(1) | AttributeDataList
+    // so the per-entry length is the SECOND octet and the list
+    // starts two octets in. Reading the length five octets in made
+    // "entry too long for the body" → `Ok(vec![])`, and the caller then
+    // reported "Found 0 primary service(s)" while silently falling back to
+    // hardcoded handles 0x0001/0x0002 for the CVE-2023-40129 probe.
+    if pdu.len() < 2 {
         return Err(anyhow!(
             "Read By Group Type Response too short: {} bytes",
             pdu.len()
@@ -240,13 +247,16 @@ pub fn parse_read_by_group_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>
             pdu[0]
         ));
     }
-    let length = pdu[5] as usize;
+    let length = pdu
+        .get(1)
+        .map(|&b| usize::from(b))
+        .ok_or_else(|| anyhow!("Read By Group Type Response missing length octet"))?;
     if length == 0 {
         return Err(anyhow!(
             "Read By Group Type Response with zero-length entries"
         ));
     }
-    let body = &pdu[6..];
+    let body = &pdu[2..];
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset + length <= body.len() {
@@ -266,7 +276,10 @@ pub fn parse_read_by_group_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>
 
 /// Parse a `Read By Type Response` into attribute entries.
 pub fn parse_read_by_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>> {
-    if pdu.len() < 7 {
+    // Same wire shape as Read By Group Type Response: Opcode(1) | Length(1)
+    // | AttributeDataList — the length is the SECOND octet and the
+    // list starts two octets in. Reading five/six octets in could
+    if pdu.len() < 2 {
         return Err(anyhow!(
             "Read By Type Response too short: {} bytes",
             pdu.len()
@@ -278,11 +291,14 @@ pub fn parse_read_by_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>> {
             pdu[0]
         ));
     }
-    let length = pdu[6] as usize;
+    let length = pdu
+        .get(1)
+        .map(|&b| usize::from(b))
+        .ok_or_else(|| anyhow!("Read By Type Response missing length octet"))?;
     if length == 0 {
         return Err(anyhow!("Read By Type Response with zero-length entries"));
     }
-    let body = &pdu[7..];
+    let body = &pdu[2..];
     let mut out = Vec::new();
     let mut offset = 0usize;
     while offset + length <= body.len() {
@@ -337,28 +353,28 @@ mod tests {
     #[test]
     fn mtu_request_is_clamped_to_the_legal_range() {
         // Below the floor: raised to 23.
-        assert_eq!(build_mtu_request(1), vec![0x02, 23, 0]);
+        assert_eq!(build_mtu_request(1), vec![0x02, 23, 0]); // audit-allow: test
         // Above the ceiling: capped at 517.
         let big = build_mtu_request(u16::MAX);
-        assert_eq!(big[0], ATT_EXCHANGE_MTU_REQ);
-        assert_eq!(u16::from_le_bytes([big[1], big[2]]), ATT_MAX_MTU);
+        assert_eq!(big[0], ATT_EXCHANGE_MTU_REQ); // audit-allow: test
+        assert_eq!(u16::from_le_bytes([big[1], big[2]]), ATT_MAX_MTU); // audit-allow: test
     }
 
     #[test]
     fn mtu_response_round_trips() {
         // 517 == 0x0205, little-endian on the wire.
         let rsp = vec![ATT_EXCHANGE_MTU_RSP, 0x05, 0x02];
-        assert_eq!(parse_mtu_response(&rsp).unwrap_or(0), 517);
+        assert_eq!(parse_mtu_response(&rsp).unwrap_or(0), 517); // audit-allow: test
     }
 
     #[test]
     fn error_response_is_parsed() {
         let rsp = vec![ATT_ERROR_RSP, ATT_READ_REQ, 0x05, 0x00, 0x0D];
-        let err = parse_error_response(&rsp).expect("should parse");
-        assert_eq!(err.request_opcode, ATT_READ_REQ);
-        assert_eq!(err.handle, 5);
-        assert_eq!(err.code, ATT_ERR_INVALID_ATTRIBUTE_VALUE_LENGTH);
-        assert_eq!(err.code_name(), "Invalid Attribute Value Length");
+        let err = parse_error_response(&rsp).expect("should parse"); // audit-allow: test
+        assert_eq!(err.request_opcode, ATT_READ_REQ); // audit-allow: test
+        assert_eq!(err.handle, 5); // audit-allow: test
+        assert_eq!(err.code, ATT_ERR_INVALID_ATTRIBUTE_VALUE_LENGTH); // audit-allow: test
+        assert_eq!(err.code_name(), "Invalid Attribute Value Length"); // audit-allow: test
     }
 
     #[test]
@@ -366,45 +382,45 @@ mod tests {
         // The declared length disagrees with the number of handles — the
         // underflow primitive.
         let pdu = build_read_multiple_variable_request(&[0x0001, 0x0002], Some(0xFF));
-        assert_eq!(pdu[0], ATT_READ_MULTIPLE_VARIABLE_REQ);
-        assert_eq!(pdu[1], 0xFF);
-        assert_eq!(pdu.len(), 2 + 4);
+        assert_eq!(pdu[0], ATT_READ_MULTIPLE_VARIABLE_REQ); // audit-allow: test
+        assert_eq!(pdu[1], 0xFF); // audit-allow: test
+        assert_eq!(pdu.len(), 2 + 4); // audit-allow: test
 
         // Without an override the length matches the handle count.
         let pdu = build_read_multiple_variable_request(&[0x0001, 0x0002], None);
-        assert_eq!(pdu[1], 2);
+        assert_eq!(pdu[1], 2); // audit-allow: test
     }
 
     #[test]
     fn read_by_group_type_response_is_parsed() {
-        // Two entries of 7 bytes each: handle(2) end(2) value(3).
+        // Two entries of 7 bytes each: handle(2) | group-end(2) | value(3).
+        // Layout is opcode(1) | size(1) | attribute data — the per-entry
+        // length is the SECOND octet and the list starts two octets in.
         let pdu = vec![
             ATT_READ_BY_GROUP_TYPE_RSP,
-            0x01,
-            0x00,
-            0x02,
-            0x00,
-            0x07,
+            0x07, // per-entry length
+            // entry 1: handle 0x0001, group end 0x0005, value 0x180000
             0x01,
             0x00,
             0x05,
             0x00,
+            0x00,
             0x18,
             0x00,
+            // entry 2: handle 0x000A, group end 0x0010, value 0x180000
+            0x0A,
             0x00,
             0x10,
             0x00,
-            0x0A,
             0x00,
             0x18,
             0x00,
-            0x00,
         ];
-        let attrs = parse_read_by_group_type_response(&pdu).expect("should parse");
-        assert_eq!(attrs.len(), 2);
-        assert_eq!(attrs[0].handle, 1);
-        assert_eq!(attrs[0].end_group_handle, 5);
-        assert_eq!(attrs[1].handle, 0x0010);
-        assert_eq!(attrs[1].end_group_handle, 0x000A);
+        let attrs = parse_read_by_group_type_response(&pdu).expect("should parse"); // audit-allow: test
+        assert_eq!(attrs.len(), 2); // audit-allow: test
+        assert_eq!(attrs[0].handle, 1); // audit-allow: test
+        assert_eq!(attrs[0].end_group_handle, 5); // audit-allow: test
+        assert_eq!(attrs[1].handle, 0x000A); // audit-allow: test
+        assert_eq!(attrs[1].end_group_handle, 0x0010); // audit-allow: test
     }
 }

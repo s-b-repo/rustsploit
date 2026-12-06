@@ -987,6 +987,22 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             println!("{}", "Usage: setg <key> <value>".yellow());
                         } else if key == "target" {
                             handle_set_target(value).await;
+                        } else if key.starts_with("__") {
+                            // The reserved `__` namespace carries transport
+                            // state (the API persists the caller's target under
+                            // `__target`). The WS set-option RPC and the MCP
+                            // option tools both reject it; the shell accepted
+                            // it, so an operator's stray `setg __target …`
+                            // silently overwrote the effective target of later
+                            // runs.
+                            println!(
+                                "{}",
+                                format!(
+                                    "[!] Option key '{}' is reserved; use 'setg target <value>'",
+                                    key
+                                )
+                                .red()
+                            );
                         } else {
                             match (
                                 crate::utils::sanitize::sanitize_string_input(key),
@@ -1436,11 +1452,16 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             println!("{}", "Usage: hosts add <ip>".yellow());
                         } else if let Err(e) = sanitize_target(ip) {
                             println!("{}", format!("[!] Invalid host: {}", e).red());
-                        } else {
-                            crate::workspace::WORKSPACE.add_host(ip, None, None).await;
+                        } else if crate::workspace::WORKSPACE.add_host(ip, None, None).await {
                             println!(
                                 "{}",
                                 format!("[+] Host '{}' added to workspace.", ip).green()
+                            );
+                        } else {
+                            println!(
+                                "{}",
+                                format!("[!] Failed to add '{}': not a valid IP or hostname.", ip)
+                                    .red()
                             );
                         }
                     } else if let Some(ip) = rest.strip_prefix("delete ") {
