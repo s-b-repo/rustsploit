@@ -51,6 +51,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/l2tp_bruteforce",
             defaults: DEFAULTS,
             password_only: true,
+            skip_precheck: true,
         },
         |host, port, user, pass, timeout| async move {
             drop((user, pass));
@@ -122,11 +123,55 @@ async fn detect(host: &str, port: u16, timeout: Duration) -> LoginResult {
     // (0xC0), and byte 1's low nibble is the protocol version (2). Requiring the
     // version stops an unrelated UDP responder whose first byte merely has the top
     // bits set from being reported as a live L2TP tunnel.
+    //
+    // The verdict must ALSO be SCCRP (Message-Type AVP == 2): a StopCCN
+    // carries a result code that explicitly REFUSES the tunnel (4 = not
+    // authorized, 5 = unsupported version), and treating any control packet as
+    // success reported a "valid credential" on a gateway that told us to go
+    // away. Walk the AVPs for attribute 0 before deciding.
     if n >= 12 && (buf[0] & 0xC0) == 0xC0 && (buf[1] & 0x0F) == 2 {
-        LoginResult::Success
+        match l2tp_message_type(&buf[..n]) {
+            Some(2) => LoginResult::Success, // SCCRP — tunnel control accepted
+            Some(mt) => {
+                tracing::debug!("l2tp {host}:{port}: control reply message-type {mt}");
+                LoginResult::AuthFailed
+            }
+            // A control packet with no parseable Message-Type AVP: the peer
+            // answered, so the service exists, but we cannot claim a session.
+            None => LoginResult::Error {
+                message: "L2TP control reply without a Message-Type AVP".to_string(),
+                retryable: false,
+            },
+        }
     } else {
         LoginResult::AuthFailed
     }
+}
+
+/// Walk the AVPs of an L2TPv2 control message and return the Message-Type
+/// (attribute 0) value. The 12-byte header is present when the length (L) bit
+/// is set, which both our SCCRQ and every peer reply use.
+///
+/// AVP layout (RFC 2661 §5.4.2): `flags|length` (2, length = low 10 bits,
+/// including the 6-byte header), `vendor id` (2), `attribute` (2), value.
+fn l2tp_message_type(msg: &[u8]) -> Option<u16> {
+    let mut off = 12usize;
+    while off + 6 <= msg.len() {
+        let flags_len = u16::from_be_bytes([msg[off], msg[off + 1]]);
+        let len = (flags_len & 0x03FF) as usize;
+        let hidden = flags_len & 0x4000 != 0;
+        let attr = u16::from_be_bytes([msg[off + 4], msg[off + 5]]);
+        // A hidden AVP carries a 4-octet offset before its (encrypted) value.
+        let value_off = off + 6 + if hidden { 4 } else { 0 };
+        if attr == 0 && value_off + 2 <= msg.len() {
+            return Some(u16::from_be_bytes([msg[value_off], msg[value_off + 1]]));
+        }
+        if len < 6 {
+            return None;
+        }
+        off += len;
+    }
+    None
 }
 
 /// Minimal L2TPv2 SCCRQ packet with the required AVPs:

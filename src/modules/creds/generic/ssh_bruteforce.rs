@@ -123,7 +123,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 output_file,
                 service_name: "ssh",
                 jitter_ms: 50,
-                source_module: "creds/generic/ssh_credcheck",
+                source_module: "creds/generic/ssh_bruteforce",
                 skip_tcp_check: false,
                 state_file: None,
             },
@@ -307,34 +307,41 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
-    // Add default credentials if requested
+    // Default credentials are PAIRS. Appending each side to its own list and then
+    // running the cross-product would try every user with every default
+    // password (~7× more attempts, multiplied lockout risk) instead of the
+    // intended pairs. Keep them as explicit combos.
+    let mut default_combos: Vec<(String, String)> = Vec::new();
     if use_defaults {
         for (user, pass) in DEFAULT_CREDENTIALS {
-            if !usernames.contains(&user.to_string()) {
-                usernames.push(user.to_string());
-            }
-            if !passwords.contains(&pass.to_string()) {
-                passwords.push(pass.to_string());
-            }
+            default_combos.push((user.to_string(), pass.to_string()));
         }
         crate::mprintln!(
             "{}",
             format!(
-                "[*] Added {} default credentials",
+                "[*] Added {} default credential pair(s)",
                 DEFAULT_CREDENTIALS.len()
             )
             .green()
         );
     }
 
-    if usernames.is_empty() {
-        return Err(anyhow!("No usernames available"));
-    }
-    if passwords.is_empty() {
-        return Err(anyhow!("No passwords available"));
+    // Wordlists may legitimately be empty when built-in default pairs are
+    // enabled — the run is only impossible when NOTHING is left to try.
+    if usernames.is_empty() && passwords.is_empty() && default_combos.is_empty() {
+        return Err(anyhow!(
+            "No usernames or passwords available (supply a wordlist or enable default credentials)"
+        ));
     }
 
-    let mut combos = generate_combos_mode(&usernames, &passwords, parse_combo_mode(&combo_input));
+    // Defaults first (they are pairs, not list inputs), then the wordlist cross
+    // product, then any operator credential-file pairs.
+    let mut combos = default_combos;
+    combos.extend(generate_combos_mode(
+        &usernames,
+        &passwords,
+        parse_combo_mode(&combo_input),
+    ));
     if cfg_prompt_yes_no(
         "cred_file",
         "Load additional user:pass combos from file?",
@@ -383,7 +390,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             max_retries,
             service_name: "ssh",
             jitter_ms: 50,
-            source_module: "creds/generic/ssh_credcheck",
+            source_module: "creds/generic/ssh_bruteforce",
         },
         combos,
         try_login,

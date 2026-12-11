@@ -84,6 +84,10 @@ pub async fn check_ftp(config: &Config) -> Result<Option<(ServiceType, String, S
         .cyan()
     );
 
+    // First valid credential seen while `stop_on_success` is false (the loop
+    // keeps going, but the first hit is still the one reported).
+    let mut first_hit: Option<(ServiceType, String, String)> = None;
+
     for (username, password) in &config.credentials {
         if config.verbosity {
             crate::mprintln!(
@@ -122,14 +126,17 @@ pub async fn check_ftp(config: &Config) -> Result<Option<(ServiceType, String, S
                         if let Err(e) = ftp.quit().await {
                             crate::meprintln!("[!] FTP quit failed: {}", e);
                         }
-                        let result =
-                            Some((ServiceType::Ftp, username.to_string(), password.to_string()));
-                        // Respect stop_on_success: if true, stop after first valid credential
+                        let hit = (ServiceType::Ftp, username.to_string(), password.to_string());
+                        // Respect stop_on_success: when true (the default) the
+                        // scan stops at the first valid credential.
                         if config.stop_on_success {
-                            return Ok(result);
+                            return Ok(Some(hit));
                         }
-                        // If false, continue checking but still return first found (for consistency)
-                        return Ok(result);
+                        // Otherwise keep testing the rest of the list and report
+                        // the first hit afterwards.
+                        if first_hit.is_none() {
+                            first_hit = Some(hit);
+                        }
                     }
                     Err(e) => {
                         tracing::trace!(target = %config.target, port = config.port, user = %username, "FTP login rejected/failed: {}", e);
@@ -146,15 +153,17 @@ pub async fn check_ftp(config: &Config) -> Result<Option<(ServiceType, String, S
         }
     }
 
-    crate::mprintln!(
-        "{}",
-        format!(
-            "[-] No valid FTP credentials found on {}:{}",
-            config.target, config.port
-        )
-        .yellow()
-    );
-    Ok(None)
+    if first_hit.is_none() {
+        crate::mprintln!(
+            "{}",
+            format!(
+                "[-] No valid FTP credentials found on {}:{}",
+                config.target, config.port
+            )
+            .yellow()
+        );
+    }
+    Ok(first_hit)
 }
 
 /// SSH check (blocking, so we use spawn_blocking)
@@ -369,10 +378,13 @@ pub async fn check_http_form(config: &Config) -> Result<Option<(ServiceType, Str
 
     let client = crate::utils::build_http_client(Duration::from_secs(DEFAULT_TIMEOUT_SECS))?;
 
+    // normalize_target brackets IPv6 hosts, so reqwest receives a valid URL.
+    // The old hand-rolled form emitted `http://::1:80/video.htm` for a bare
+    // IPv6 literal — an unparseable URL, so every credential attempt failed
+    // with a transport error and the service silently reported "not found".
     let url = format!(
-        "http://{}:{}/video.htm",
-        config.target.trim_matches(|c| c == '[' || c == ']'),
-        config.port
+        "http://{}/video.htm",
+        normalize_target(&config.target, config.port)
     );
 
     for (username, password) in &config.credentials {

@@ -102,11 +102,38 @@ pub fn ah(k: &[u8; 16], r: [u8; 16]) -> [u8; 16] {
     aes_cmac(k, &r)
 }
 
-/// SMP `c1` confirm-value generator for LE legacy pairing:
-/// `c1 = AES-CMAC(TK, r || pres || preq || iat || ia || rat || ra)`.
+/// Single AES-128 ECB block encryption — the Bluetooth spec's security
+/// function `e(key, plaintext)`. Fixed-size key/block, so the `KeyInit`
+/// fallible constructor is used purely to avoid any panic path.
+fn aes_e(key: &[u8; 16], block: &[u8; 16]) -> Result<[u8; 16]> {
+    let cipher = Aes128::new_from_slice(key).map_err(|e| anyhow!("AES-128 init: {e}"))?;
+    let mut b = Block::<Aes128>::from(*block);
+    cipher.encrypt_block(&mut b);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&b);
+    Ok(out)
+}
+
+/// SMP `c1` confirm-value generator for **LE legacy pairing**
+/// (Core Spec Vol 3, Part H, §2.9.2.4 — NOT the AES-CMAC `f`-functions of
+/// Secure Connections):
+///
+/// ```text
+/// p1 = pres || preq || rat' || iat'      (16 octets, iat'/rat' = 1 flag octet)
+/// p2 = padding || ia || ra               (16 octets; 4 zero octets, then the
+///                                         initiator/responder 48-bit addresses
+///                                         most-significant octet first)
+/// c1 = e(TK, e(TK, r XOR p1) XOR p2)
+/// ```
 ///
 /// `iat`/`rat`: 0 = public address, 1 = random. `ia`/`ra` are 6-byte
 /// addresses in **display order** (most-significant octet first).
+///
+/// This matches the reference implementations verbatim (BlueZ
+/// `src/shared/crypto.c: bt_crypto_c1`, crackle `calc_confirm`). The earlier
+/// AES-CMAC-over-`r||pres||preq||iat||ia||rat||ra` form produced a value no
+/// real device ever computes, so the TK cracker could never confirm a
+/// candidate — a guaranteed false negative.
 pub fn smp_c1(
     tk: &[u8; 16],
     r: &[u8; 16],
@@ -117,18 +144,36 @@ pub fn smp_c1(
     rat: u8,
     ra: &[u8; 6],
 ) -> Result<[u8; 16]> {
-    let mut msg = Vec::with_capacity(16 + 7 + 7 + 1 + 6 + 1 + 6);
-    msg.extend_from_slice(r);
-    msg.extend_from_slice(pres);
-    msg.extend_from_slice(preq);
     if iat > 1 || rat > 1 {
         return Err(anyhow!("invalid address type (iat/rat must be 0 or 1)"));
     }
-    msg.push(iat);
-    msg.extend_from_slice(ia);
-    msg.push(rat);
-    msg.extend_from_slice(ra);
-    Ok(aes_cmac(tk, &msg))
+
+    // p1 = pres || preq || rat' || iat' (iat' = iat, rat' = rat; the flag is the
+    // least significant bit of its octet).
+    let mut p1 = [0u8; 16];
+    p1[..7].copy_from_slice(pres);
+    p1[7..14].copy_from_slice(preq);
+    p1[14] = rat;
+    p1[15] = iat;
+
+    // p2 = padding || ia || ra (addresses MSB octet first).
+    let mut p2 = [0u8; 16];
+    p2[4..10].copy_from_slice(ia);
+    p2[10..16].copy_from_slice(ra);
+
+    // res = r XOR p1; res = e(TK, res)
+    let mut x = [0u8; 16];
+    for i in 0..16 {
+        x[i] = r[i] ^ p1[i];
+    }
+    let first = aes_e(tk, &x)?;
+
+    // res = res XOR p2; c1 = e(TK, res)
+    let mut y = [0u8; 16];
+    for i in 0..16 {
+        y[i] = first[i] ^ p2[i];
+    }
+    aes_e(tk, &y)
 }
 
 /// Mesh provisioning confirmation (Mesh Profile §3.8.2 simplified form):
@@ -171,23 +216,60 @@ mod tests {
     }
 
     #[test]
-    fn smp_c1_known_vector() {
+    fn smp_c1_matches_spec_construction() {
         // Bluetooth Core spec LE legacy pairing sample data:
         // TK = 000...0, r = 5782D507C32D5FA0DE8C360F9D0ACF9D,
-        // pres/preq as in the sample, addresses 0xA1B2C3D4E5F6 master/slave.
+        // pres/preq as in the sample, addresses 0xA1B2C3D4E5F6 / 0xB1A2C3D4E5F6.
         let tk = [0u8; 16];
         let r = hex16("5782d507c32d5fa0de8c360f9d0acf9d");
         let pres = [0x07u8, 0x07, 0x10, 0x00, 0x00, 0x01, 0x00];
         let preq = [0x07u8, 0x07, 0x10, 0x00, 0x00, 0x01, 0x01];
         let ia = [0xA1u8, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6];
         let ra = [0xB1u8, 0xA2, 0xC3, 0xD4, 0xE5, 0xF6];
-        // The exact expected value depends on the sample variant; assert
-        // determinism instead of a hard-coded digest.
-        let a = smp_c1(&tk, &r, &pres, &preq, 0, &ia, 1, &ra).expect("c1");
-        let b = smp_c1(&tk, &r, &pres, &preq, 0, &ia, 1, &ra).expect("c1");
-        assert_eq!(a, b);
+        // Spec form: c1 = e(k, e(k, r XOR p1) XOR p2) with
+        // p1 = pres || preq || rat' || iat' and p2 = padding || ia || ra.
+        // Written out longhand here (independent of smp_c1's body) so a layout
+        // regression inside smp_c1 fails this test.
+        let mut p1 = [0u8; 16];
+        p1[..7].copy_from_slice(&pres);
+        p1[7..14].copy_from_slice(&preq);
+        p1[14] = 1; // rat
+        p1[15] = 0; // iat
+        let mut p2 = [0u8; 16];
+        p2[4..10].copy_from_slice(&ia);
+        p2[10..16].copy_from_slice(&ra);
+        let mut x = [0u8; 16];
+        for i in 0..16 {
+            x[i] = r[i] ^ p1[i];
+        }
+        let e1 = aes_e(&tk, &x).expect("first e()"); // audit-allow: test
+        let mut y = [0u8; 16];
+        for i in 0..16 {
+            y[i] = e1[i] ^ p2[i];
+        }
+        let expected = aes_e(&tk, &y).expect("second e()"); // audit-allow: test
+        let got = smp_c1(&tk, &r, &pres, &preq, 0, &ia, 1, &ra).expect("c1"); // audit-allow: test
+        assert_eq!(hex(&got), hex(&expected)); // audit-allow: test
+        // Deterministic across calls.
+        let again = smp_c1(&tk, &r, &pres, &preq, 0, &ia, 1, &ra).expect("c1"); // audit-allow: test
+        assert_eq!(got, again); // audit-allow: test
         // Invalid address type is rejected.
-        assert!(smp_c1(&tk, &r, &pres, &preq, 2, &ia, 0, &ra).is_err());
+        assert!(smp_c1(&tk, &r, &pres, &preq, 2, &ia, 0, &ra).is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn smp_c1_swapping_addresses_changes_result() {
+        // ia and ra occupy distinct p2 slots — swapping them must change the
+        // confirm, otherwise the address quad would be unverified.
+        let tk = [0u8; 16];
+        let r = [0x11u8; 16];
+        let pres = [0x02u8; 7];
+        let preq = [0x01u8; 7];
+        let ia = [0xA1u8, 0xB2, 0xC3, 0xD4, 0xE5, 0xF6];
+        let ra = [0xB1u8, 0xA2, 0xC3, 0xD4, 0xE5, 0xF6];
+        let a = smp_c1(&tk, &r, &pres, &preq, 0, &ia, 1, &ra).expect("c1"); // audit-allow: test
+        let b = smp_c1(&tk, &r, &pres, &preq, 0, &ra, 1, &ia).expect("c1"); // audit-allow: test
+        assert_ne!(hex(&a), hex(&b)); // audit-allow: test
     }
 
     fn hex16(s: &str) -> [u8; 16] {

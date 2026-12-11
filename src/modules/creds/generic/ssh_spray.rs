@@ -337,6 +337,10 @@ pub async fn password_spray(
 
     let results = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let stats = Arc::new(Statistics::new());
+    // Clamp the operator-supplied concurrency: 0 would park every worker forever
+    // and a value above the semaphore's ceiling would panic in `Semaphore::new`
+    // (same guard `run_bruteforce` applies).
+    let threads = threads.clamp(1, Semaphore::MAX_PERMITS);
     let semaphore = Arc::new(Semaphore::new(threads));
     let stop = Arc::new(AtomicBool::new(false));
     let success_stop = Arc::new(AtomicBool::new(false));
@@ -428,7 +432,7 @@ pub async fn password_spray(
                                         username: &user,
                                         secret: &password,
                                         cred_type: crate::cred_store::CredType::Password,
-                                        source_module: "creds/generic/ssh_sweep",
+                                        source_module: "creds/generic/ssh_spray",
                                     },
                                 )
                                 .await;

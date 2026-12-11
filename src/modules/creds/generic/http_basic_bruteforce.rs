@@ -229,7 +229,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 output_file,
                 service_name: "http-basic",
                 jitter_ms: 50,
-                source_module: "creds/generic/http_basic_credcheck",
+                source_module: "creds/generic/http_basic_bruteforce",
                 skip_tcp_check: false,
                 state_file: None,
             },
@@ -391,20 +391,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
-    // Add default credentials if requested
+    // Default credentials are PAIRS. Appending the two halves to independent lists
+    // turns them into a cross product (6×11 = 66 combos instead of 14, with the
+    // matching lockout amplification). Keep them as explicit combos.
+    let mut default_combos: Vec<(String, String)> = Vec::new();
     if use_defaults {
         for (user, pass) in DEFAULT_CREDENTIALS {
-            if !usernames.contains(&user.to_string()) {
-                usernames.push(user.to_string());
-            }
-            if !passwords.contains(&pass.to_string()) {
-                passwords.push(pass.to_string());
-            }
+            default_combos.push((user.to_string(), pass.to_string()));
         }
         crate::mprintln!(
             "{}",
             format!(
-                "[*] Added {} default credentials",
+                "[*] Added {} default credential pair(s)",
                 DEFAULT_CREDENTIALS.len()
             )
             .green()
@@ -418,7 +416,14 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         return Err(anyhow!("No passwords available"));
     }
 
-    let mut combos = generate_combos_mode(&usernames, &passwords, parse_combo_mode(&combo_input));
+    // Defaults (pairs) first, then the wordlist cross product, then any
+    // operator credential-file pairs.
+    let mut combos = default_combos;
+    combos.extend(generate_combos_mode(
+        &usernames,
+        &passwords,
+        parse_combo_mode(&combo_input),
+    ));
     if cfg_prompt_yes_no(
         "cred_file",
         "Load additional user:pass combos from file?",
@@ -471,7 +476,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             max_retries,
             service_name: "http-basic",
             jitter_ms: 50,
-            source_module: "creds/generic/http_basic_credcheck",
+            source_module: "creds/generic/http_basic_bruteforce",
         },
         combos,
         try_login,
@@ -583,7 +588,11 @@ async fn try_http_login(
         .await
         .context("HTTP baseline request failed")?;
     let baseline_status = baseline.status().as_u16();
-    let server_enforces_basic_auth = baseline_status == 401;
+    // 401 is the canonical Basic challenge, but many appliances / nginx
+    // `auth_basic` deployments answer an anonymous request with 403 (or 407
+    // through a proxy). All three mean the endpoint IS protected; treating
+    // only 401 as a challenge silently discards genuine credentials.
+    let server_enforces_basic_auth = matches!(baseline_status, 401 | 403 | 407);
 
     let response = client
         .get(url)

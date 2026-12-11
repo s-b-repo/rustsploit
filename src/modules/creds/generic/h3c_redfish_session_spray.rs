@@ -28,6 +28,12 @@
 //! FOR AUTHORIZED TESTING ONLY.
 
 use anyhow::{Context, Result, anyhow};
+
+/// Hard cap on materialised credential pairs — keeps a large user × password
+/// cross product from building billions of tuples in memory before the first
+/// attempt (the h3c_oem_kvm module streams instead; this spray needs the whole
+/// ordered list up front, so it refuses rather than OOMs).
+const MAX_PAIRS: usize = 500_000;
 use colored::*;
 use std::collections::HashMap;
 use std::time::Duration;
@@ -211,6 +217,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     if let (Some(ufile), Some(pfile)) = (user_path.as_ref(), pass_path.as_ref()) {
         let users = read_lines(ufile).await?;
         let passwords = read_lines(pfile).await?;
+        // Cap the materialised cross product: a 100k × 100k wordlist pair would
+        // otherwise build 10^10 tuples and OOM before the first attempt.
+        let would_be = users.len().saturating_mul(passwords.len());
+        if would_be > MAX_PAIRS {
+            anyhow::bail!(
+                "user × password wordlist would produce {would_be} pairs (cap {MAX_PAIRS}) — \
+                 narrow the lists or use the password-only / defaults modes"
+            );
+        }
         for u in &users {
             for p in &passwords {
                 pairs.push((u.clone(), p.clone()));
@@ -218,6 +233,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     } else if let Some(pfile) = pass_path.as_ref() {
         let passwords = read_lines(pfile).await?;
+        if passwords.len() > MAX_PAIRS {
+            anyhow::bail!(
+                "password wordlist has {} entries (cap {MAX_PAIRS}) — narrow the list",
+                passwords.len()
+            );
+        }
         // Default to "admin" if only a password wordlist was given.
         let users: Vec<&str> = vec!["admin"];
         for u in &users {
@@ -227,6 +248,13 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     } else if let Some(ufile) = user_path.as_ref() {
         let users = read_lines(ufile).await?;
+        if users.len().saturating_mul(3) > MAX_PAIRS {
+            anyhow::bail!(
+                "username wordlist has {} entries (cap {MAX_PAIRS} after default expansion) — \
+                 narrow the list",
+                users.len()
+            );
+        }
         for u in &users {
             pairs.push((u.clone(), "admin".to_string()));
             pairs.push((u.clone(), "password".to_string()));

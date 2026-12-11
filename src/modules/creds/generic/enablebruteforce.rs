@@ -127,13 +127,14 @@ async fn raise_ulimit() -> Result<()> {
         .cyan()
     );
 
-    // Determine the target limits
+    // Try to raise both limits at once; if the caller may not raise its own HARD
+    // limit (unprivileged → EPERM), fall back to raising only the soft limit up
+    // to the existing hard ceiling.
     let target_hard = if current_hard >= TARGET_FILE_LIMIT {
         current_hard
     } else {
         TARGET_FILE_LIMIT
     };
-
     let target_soft = TARGET_FILE_LIMIT.min(target_hard);
 
     // Try to set the limit using setrlimit syscall (works for current process)

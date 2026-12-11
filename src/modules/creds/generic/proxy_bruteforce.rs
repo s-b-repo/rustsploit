@@ -100,8 +100,11 @@ async fn try_http_connect_auth(
 
     // Basic auth header
     let cred = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
+    // The header block must be terminated by a blank line. Without it the proxy
+    // never sees end-of-headers, waits for more, and the attempt always ends
+    // in a read timeout — no credential could ever be confirmed.
     let req = format!(
-        "CONNECT httpbin.org:80 HTTP/1.1\r\nHost: httpbin.org\r\nProxy-Authorization: Basic {}",
+        "CONNECT httpbin.org:80 HTTP/1.1\r\nHost: httpbin.org\r\nProxy-Authorization: Basic {}\r\n\r\n",
         cred
     );
 
@@ -143,6 +146,11 @@ async fn try_http_connect_auth(
     match http_status_code(&resp) {
         Some(c) if (200..=299).contains(&c) => LoginResult::Success,
         Some(407) | Some(401) | Some(403) => LoginResult::AuthFailed,
+        // Gateway/upstream failures are transient, not a credential verdict.
+        Some(408 | 502 | 503 | 504) => LoginResult::Error {
+            message: "HTTP 502/503/504/408 — upstream/proxy transient".to_string(),
+            retryable: true,
+        },
         Some(c) => LoginResult::Error {
             message: format!("HTTP {c}"),
             retryable: false,
@@ -492,7 +500,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 output_file,
                 service_name: "proxy",
                 jitter_ms: 50,
-                source_module: "creds/generic/proxy_credcheck",
+                source_module: "creds/generic/proxy_bruteforce",
                 skip_tcp_check: false,
                 state_file: None,
             },
@@ -624,7 +632,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             jitter_ms: 50,
             max_retries: 2,
             service_name: "proxy",
-            source_module: "creds/generic/proxy_credcheck",
+            source_module: "creds/generic/proxy_bruteforce",
         },
         combos,
         move |target: String, port: u16, user: String, pass: String| {

@@ -46,6 +46,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/elasticsearch_bruteforce",
             defaults: DEFAULTS,
             password_only: false,
+            skip_precheck: false,
         },
         |host, port, user, pass, timeout| async move { probe(&host, port, &user, &pass, timeout).await },
     )
@@ -80,7 +81,10 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             // not proof — without this guard every password is a false positive on
             // an open node. Confirm an UNauthenticated GET is rejected (401) first.
             match client.get(&url).send().await {
-                Ok(r) if r.status().as_u16() == 401 => LoginResult::Success,
+                // 401 (or 403 from a proxy / hardened setup) means the node
+                // IS protected — only then does a credentialed 200 confirm a
+                // valid credential.
+                Ok(r) if matches!(r.status().as_u16(), 401 | 403) => LoginResult::Success,
                 Ok(r) => {
                     tracing::debug!(
                         "elasticsearch {host}:{port}: unauthenticated GET returned {} — node not secured, not a credential",

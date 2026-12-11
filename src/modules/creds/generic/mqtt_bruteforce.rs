@@ -49,6 +49,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/mqtt_bruteforce",
             defaults: DEFAULTS,
             password_only: false,
+            skip_precheck: false,
         },
         |host, port, user, pass, timeout| async move { probe(&host, port, &user, &pass, timeout).await },
     )

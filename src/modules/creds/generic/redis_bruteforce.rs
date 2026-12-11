@@ -236,7 +236,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 output_file,
                 service_name: "redis",
                 jitter_ms: 50,
-                source_module: "creds/generic/redis_credcheck",
+                source_module: "creds/generic/redis_bruteforce",
                 skip_tcp_check: false,
                 state_file: None,
             },
@@ -447,34 +447,27 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
-    // Add default credentials
+    // Default credentials are PAIRS. Appending each half to its own list turns
+    // them into a cross product (lockout amplification); keep them explicit.
+    let mut default_combos: Vec<(String, String)> = Vec::new();
     if use_defaults {
         if use_acl {
             for (user, pass) in DEFAULT_ACL_CREDENTIALS {
-                if !usernames.contains(&user.to_string()) {
-                    usernames.push(user.to_string());
-                }
-                if !passwords.contains(&pass.to_string()) {
-                    passwords.push(pass.to_string());
-                }
+                default_combos.push((user.to_string(), pass.to_string()));
             }
             crate::mprintln!(
                 "{}",
                 format!(
-                    "[*] Added {} default ACL credentials",
+                    "[*] Added {} default ACL credential pair(s)",
                     DEFAULT_ACL_CREDENTIALS.len()
                 )
                 .green()
             );
         } else {
-            // Password-only mode: single empty username
-            if usernames.is_empty() {
-                usernames.push(String::new());
-            }
+            // Password-only mode: a single empty username pairs with each
+            // default password.
             for pass in DEFAULT_PASSWORDS {
-                if !passwords.contains(&pass.to_string()) {
-                    passwords.push(pass.to_string());
-                }
+                default_combos.push((String::new(), pass.to_string()));
             }
             crate::mprintln!(
                 "{}",
@@ -491,11 +484,16 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             "No usernames available (ACL mode requires usernames)"
         ));
     }
-    if passwords.is_empty() {
+    if passwords.is_empty() && default_combos.is_empty() {
         return Err(anyhow!("No passwords available"));
     }
 
-    let mut combos = generate_combos_mode(&usernames, &passwords, parse_combo_mode(&combo_input));
+    let mut combos = default_combos;
+    combos.extend(generate_combos_mode(
+        &usernames,
+        &passwords,
+        parse_combo_mode(&combo_input),
+    ));
     if cfg_prompt_yes_no(
         "cred_file",
         "Load additional user:pass combos from file?",
@@ -546,7 +544,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             max_retries,
             service_name: "redis",
             jitter_ms: 50,
-            source_module: "creds/generic/redis_credcheck",
+            source_module: "creds/generic/redis_bruteforce",
         },
         combos,
         try_login,
@@ -788,9 +786,12 @@ fn attempt_redis_login(
         return Ok(false);
     }
 
-    // Server requires no password — treat empty-password probe as success
-    if response.contains("-NOAUTH") && pass.is_empty() {
-        return Ok(true);
+    // `-NOAUTH` means the server REJECTED the command because no password was
+    // accepted — a failure signal, never a valid credential. The genuinely
+    // open (no-auth) Redis case is already reported by the pre-flight PING
+    // probe, which answers `+PONG`.
+    if response.contains("-NOAUTH") {
+        return Ok(false);
     }
 
     Err(RedisError {

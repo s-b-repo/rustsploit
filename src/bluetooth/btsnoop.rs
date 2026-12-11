@@ -172,6 +172,46 @@ pub struct SmpAddresses {
     pub ra: [u8; 6],
 }
 
+/// HCI Command_Complete event code.
+const HCI_CMD_COMPLETE: u8 = 0x0E;
+/// HCI opcode for `Read_BD_ADDR`.
+const OP_READ_BD_ADDR: u16 = 0x1009;
+
+/// Recover the capturing adapter's own BD_ADDR from a `Read_BD_ADDR`
+/// Command_Complete event, if the capture contains one.
+///
+/// The btsnoop v1 header has no local-address field, so without this the
+/// local half of the SMP `c1` address pair stays all-zero. btmon / Android HCI
+/// snoops routinely include the reply when a tool (or the stack itself)
+/// queries the controller address, which is exactly what the LE legacy-pairing
+/// cracker needs on its side of the pairing.
+fn local_bdaddr_from_capture(records: &[BtsnoopRecord]) -> Option<[u8; 6]> {
+    for r in records {
+        // Event payload = [event_code][param_len][params...]; params start
+        // with Num_HCI_Command_Packets(1) + Command_Opcode(2 LE).
+        if r.packet_type != HCI_EVENT_PKT || r.payload.first() != Some(&HCI_CMD_COMPLETE) {
+            continue;
+        }
+        let p = &r.payload[2..];
+        // Num_HCI_Command_Packets(1) + Command_Opcode(2) + Status(1) + BD_ADDR(6).
+        if p.len() < 10 {
+            continue;
+        }
+        let opcode = u16::from_le_bytes([p[1], p[2]]);
+        if opcode != OP_READ_BD_ADDR || p[3] != 0 {
+            continue; // not our command, or a failed read
+        }
+        // BD_ADDR is transmitted least-significant octet first; store it in
+        // display order like every other address this module returns.
+        let mut addr = [0u8; 6];
+        for (dst, src) in addr.iter_mut().zip(p[4..10].iter().rev()) {
+            *dst = *src;
+        }
+        return Some(addr);
+    }
+    None
+}
+
 /// Walk the records for the first `LE_Connection_Complete` event
 /// (event 0x3E, subevent 0x01) and extract the initiator/responder address
 /// quadruple the SMP `c1` confirm generator needs. The event payload (after
@@ -209,17 +249,30 @@ pub fn extract_smp_addresses(records: &[BtsnoopRecord]) -> Result<SmpAddresses> 
         }
         let role = p[3];
         let peer_addr_type = p[4];
+        // HCI carries BD_ADDR least-significant octet first; reverse the six
+        // on-air octets into display order (most-significant first), which is
+        // what this struct's contract — and the SMP c1 `p2` layout — expect.
         let mut peer_addr = [0u8; 6];
-        peer_addr.copy_from_slice(&p[5..11]);
-        // btsnoop v1 has no local-bdaddr in the header — leave ra as zero
-        // rather than fabricate one.
-        let local_addr = [0u8; 6];
+        for (dst, src) in peer_addr.iter_mut().zip(p[5..11].iter().rev()) {
+            *dst = *src;
+        }
+        // btsnoop v1 has no local-bdaddr in the header — recover it from a
+        // `Read_BD_ADDR` command-complete elsewhere in the same capture when
+        // one was logged, rather than always leaving the local half of the
+        // address pair zero (with a zero address the c1 confirm can never be
+        // reproduced, so no candidate TK would ever match).
+        let local_addr = local_bdaddr_from_capture(records).unwrap_or([0u8; 6]);
         let (iat, ia, rat, ra) = if role == 0 {
-            // Capture belongs to the master: ia = peer_addr, ra = local.
-            (peer_addr_type & 0x01, peer_addr, 0u8, local_addr)
-        } else {
-            // Capture belongs to the slave: ra = peer_addr, ia = local.
+            // Local device is the master. In LE the initiator (the Central that
+            // sends Pairing Request) becomes the master, so ia/iat are the LOCAL
+            // address and ra/rat are the peer's. (The event carries the peer's
+            // address type; the local type is not disclosed here and defaults
+            // to public — the local RPA field, when the address is random, is
+            // left alone rather than fabricating one.)
             (0u8, local_addr, peer_addr_type & 0x01, peer_addr)
+        } else {
+            // Local device is the slave/responder: the peer is the initiator.
+            (peer_addr_type & 0x01, peer_addr, 0u8, local_addr)
         };
         return Ok(SmpAddresses { iat, ia, rat, ra });
     }
@@ -282,5 +335,93 @@ mod tests {
     #[test]
     fn rejects_bad_magic() {
         assert!(parse(b"nope").is_err());
+    }
+
+    /// Wrap one H4 packet in a btsnoop record.
+    fn push_record(data: &mut Vec<u8>, pkt: &[u8], sent_by_host: bool) {
+        data.extend_from_slice(&(pkt.len() as u32).to_be_bytes()); // original len
+        data.extend_from_slice(&(pkt.len() as u32).to_be_bytes()); // included len
+        // Flags bit0: 0 = host→controller, 1 = controller→host.
+        let flags: u32 = if sent_by_host { 0 } else { 1 };
+        data.extend_from_slice(&flags.to_be_bytes());
+        data.extend_from_slice(&0u32.to_be_bytes()); // drops
+        data.extend_from_slice(&0u64.to_be_bytes()); // timestamp
+        data.extend_from_slice(pkt);
+    }
+
+    #[test]
+    fn smp_addresses_are_display_order_with_local_bdaddr() {
+        // BT spec Byte / sample-data style on-air addresses (LSO first):
+        //   peer (responder) = 11:22:33:44:55:66, local = 0a:1b:2c:3d:4e:5f
+        let mut data = Vec::new();
+        data.extend_from_slice(b"btsnoop\0");
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(&DATALINK_H4.to_be_bytes());
+
+        // Read_BD_ADDR Command_Complete — discloses the local controller address.
+        let mut rd = vec![HCI_EVENT_PKT, HCI_CMD_COMPLETE];
+        let mut params: Vec<u8> = vec![1]; // Num_HCI_Command_Packets
+        params.extend_from_slice(&0x1009u16.to_le_bytes()); // Command_Opcode
+        params.push(0); // Status = success
+        params.extend_from_slice(&[0x0A, 0x1B, 0x2C, 0x3D, 0x4E, 0x5F]); // BD_ADDR
+        rd.push(params.len() as u8); // Parameter_Total_Length
+        rd.extend_from_slice(&params);
+        push_record(&mut data, &rd, false);
+
+        // LE_Connection_Complete — this device is the master.
+        let mut ev = vec![HCI_EVENT_PKT, 0x3E]; // H4 type + LE Meta event code
+        let mut p: Vec<u8> = Vec::new();
+        p.push(0x01); // Subevent_Code = LE Connection Complete
+        p.push(0); // Status
+        p.extend_from_slice(&0x0040u16.to_le_bytes()); // Connection_Handle
+        p.push(0); // Role = master
+        p.push(1); // Peer_Address_Type = random
+        p.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]); // Peer_Address
+        p.extend_from_slice(&[0u8; 6]); // Local_Resolvable_Private_Address
+        p.extend_from_slice(&[0u8; 6]); // Peer_Resolvable_Private_Address
+        ev.push(p.len() as u8); // Parameter_Total_Length
+        ev.extend_from_slice(&p);
+        push_record(&mut data, &ev, false);
+
+        let records = parse(&data).expect("parse"); // audit-allow: test
+        let addr = extract_smp_addresses(&records).expect("addresses"); // audit-allow: test
+        // Master-side capture: the local controller is the INITIATOR, so ia is
+        // the local address recovered from Read_BD_ADDR and ra is the peer.
+        // Both most-significant octet first.
+        assert_eq!(addr.ia, [0x5F, 0x4E, 0x3D, 0x2C, 0x1B, 0x0A]); // audit-allow: test
+        assert_eq!(addr.ra, [0x66, 0x55, 0x44, 0x33, 0x22, 0x11]); // audit-allow: test
+        assert_eq!(addr.iat, 0); // audit-allow: test
+        assert_eq!(addr.rat, 1); // audit-allow: test
+    }
+
+    #[test]
+    fn smp_addresses_fall_back_to_zero_local_without_bdaddr() {
+        // Same capture minus the Read_BD_ADDR reply: the local address stays
+        // zero rather than being fabricated.
+        let mut data = Vec::new();
+        data.extend_from_slice(b"btsnoop\0");
+        data.extend_from_slice(&1u32.to_be_bytes());
+        data.extend_from_slice(&DATALINK_H4.to_be_bytes());
+
+        let mut ev = vec![HCI_EVENT_PKT, 0x3E]; // H4 type + LE Meta event code
+        let mut p: Vec<u8> = Vec::new();
+        p.push(0x01); // Subevent_Code = LE Connection Complete
+        p.push(0); // Status
+        p.extend_from_slice(&0x0040u16.to_le_bytes());
+        p.push(0); // master
+        p.push(0); // public
+        p.extend_from_slice(&[0x11, 0x22, 0x33, 0x44, 0x55, 0x66]);
+        p.extend_from_slice(&[0u8; 6]);
+        p.extend_from_slice(&[0u8; 6]);
+        ev.push(p.len() as u8); // Parameter_Total_Length
+        ev.extend_from_slice(&p);
+        push_record(&mut data, &ev, false);
+
+        let records = parse(&data).expect("parse"); // audit-allow: test
+        let addr = extract_smp_addresses(&records).expect("addresses"); // audit-allow: test
+        // Master-side capture: ia = local (no Read_BD_ADDR in this capture, so
+        // it stays zero), ra = the peer.
+        assert_eq!(addr.ia, [0u8; 6]); // audit-allow: test
+        assert_eq!(addr.ra, [0x66, 0x55, 0x44, 0x33, 0x22, 0x11]); // audit-allow: test
     }
 }

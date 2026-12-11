@@ -7,6 +7,7 @@ use std::time::Duration;
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::LoginResult;
 use crate::utils::creds_helper::{self, CredsRun};
+use colored::Colorize;
 
 const DEFAULT_PORT: u16 = 554;
 
@@ -41,6 +42,53 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("rtsp_bruteforce requires a single-host target")?;
+    // Resolve host/port (honours `setg port` and a `host:port` target).
+    let effective_port = crate::tenant::resolve()
+        .global_options()
+        .try_get("port")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .unwrap_or(DEFAULT_PORT);
+    let (host, port) = crate::utils::creds_helper::parse_host_port(target, effective_port)?;
+
+    // Baseline: one DESCRIBE with NO credentials. A camera that answers 200 to
+    // an anonymous request on the configured path serves an open stream — a
+    // credentialed 200 then proves nothing, and every pair would be a false
+    // positive. Only when the server challenges (401) does a credentialed 200
+    // confirm a real login.
+    let timeout = Duration::from_secs(
+        crate::tenant::resolve()
+            .global_options()
+            .try_get("timeout")
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(5)
+            .clamp(1, 60),
+    );
+    let path = crate::tenant::resolve()
+        .global_options()
+        .try_get("rtsp_path")
+        .unwrap_or_else(|| "/".to_string());
+    let anonymous_status = describe_status(&host, port, &path, None, timeout).await;
+    let server_enforces_auth = match anonymous_status {
+        Some(code) => {
+            if code != 401 {
+                crate::mprintln!(
+                    "{}",
+                    format!(
+                        "[!] rtsp://{}:{}{} answered {code} WITHOUT credentials — \
+                         credentialed 200s will not be reported as valid",
+                        host, port, path
+                    )
+                    .yellow()
+                );
+            }
+            code == 401
+        }
+        // No baseline answer (timeout / non-RTSP): keep probing, but do not
+        // treat a bare 200 as proof either — the verdict below requires the
+        // challenge we just failed to observe.
+        None => false,
+    };
+
     creds_helper::run(
         target,
         CredsRun {
@@ -49,13 +97,83 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/rtsp_bruteforce",
             defaults: DEFAULTS,
             password_only: false,
+            skip_precheck: false,
         },
-        |host, port, user, pass, timeout| async move { probe(&host, port, &user, &pass, timeout).await },
+        move |host: String, port: u16, user: String, pass: String, timeout: Duration| {
+            let path = path.clone();
+            async move {
+                probe(
+                    &host,
+                    port,
+                    &user,
+                    &pass,
+                    timeout,
+                    &path,
+                    server_enforces_auth,
+                )
+                .await
+            }
+        },
     )
     .await
 }
 
-async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration) -> LoginResult {
+/// Send one DESCRIBE and return the numeric RTSP status code, or None when no
+/// parseable status line came back.
+async fn describe_status(
+    host: &str,
+    port: u16,
+    path: &str,
+    auth: Option<&str>,
+    timeout: Duration,
+) -> Option<u16> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let addr = format!("{}:{}", host, port);
+    let mut stream = crate::utils::creds_helper::connect_with_timeout(&addr, timeout)
+        .await
+        .ok()?;
+    let auth_line = match auth {
+        Some(basic) => format!("Authorization: Basic {}\r\n", basic),
+        None => String::new(),
+    };
+    let req = format!(
+        "DESCRIBE rtsp://{}:{}{} RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: rustsploit/rtsp_bruteforce\r\n{}\r\n",
+        host, port, path, auth_line
+    );
+    if tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
+        .await
+        .ok()?
+        .is_err()
+    {
+        return None;
+    }
+    let mut buf = [0u8; 1024];
+    let n = tokio::time::timeout(timeout, stream.read(&mut buf))
+        .await
+        .ok()?
+        .ok()?;
+    if n < 12 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&buf[..n]);
+    let status_line = text.lines().next().unwrap_or("").trim();
+    status_line
+        .strip_prefix("RTSP/1.0 ")
+        .or_else(|| status_line.strip_prefix("RTSP/2.0 "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|c| c.parse::<u16>().ok())
+}
+
+async fn probe(
+    host: &str,
+    port: u16,
+    user: &str,
+    pass: &str,
+    timeout: Duration,
+    path: &str,
+    server_enforces_auth: bool,
+) -> LoginResult {
     use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -70,13 +188,9 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
         }
     };
 
-    let path = crate::tenant::resolve()
-        .global_options()
-        .try_get("rtsp_path")
-        .unwrap_or_else(|| "/".to_string());
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
     let req = format!(
-        "DESCRIBE rtsp://{}:{}{}{}{} RTSP/1.0\r\n\
+        "DESCRIBE rtsp://{}:{}{}{} RTSP/1.0\r\n\
          CSeq: 1\r\n\
          User-Agent: rustsploit/rtsp_bruteforce\r\n\
          Authorization: Basic {}\r\n\r\n",
@@ -84,7 +198,6 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
         port,
         if path.starts_with('/') { "" } else { "/" },
         path,
-        "",
         basic
     );
 
@@ -135,7 +248,15 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|c| c.parse::<u16>().ok());
     match code {
-        Some(200) => LoginResult::Success,
+        Some(200) if server_enforces_auth => LoginResult::Success,
+        Some(200) => {
+            // The same resource answered the anonymous baseline too — the 200
+            // says nothing about these credentials.
+            tracing::debug!(
+                "rtsp {addr}: 200 but the path is not auth-protected (anonymous baseline also succeeded)"
+            );
+            LoginResult::AuthFailed
+        }
         Some(other) => {
             // 404 for every credential usually means `setg rtsp_path` is wrong, not
             // that the creds are — surfaced at debug so -v shows it without spamming.

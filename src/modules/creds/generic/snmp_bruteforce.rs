@@ -52,6 +52,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/snmp_bruteforce",
             defaults: DEFAULT_COMMUNITIES,
             password_only: true,
+            skip_precheck: false,
         },
         |host, port, user, community, timeout| async move {
             drop(user);
@@ -126,10 +127,11 @@ async fn probe(host: &str, port: u16, community: &str, timeout: Duration) -> Log
         }
     };
     // A valid community elicits a GetResponse PDU; a wrong one is silently
-    // dropped (→ timeout → AuthFailed above). The old check accepted any packet
-    // whose bytes merely *contained* 0xa2 anywhere (request-id, a length, payload
-    // data) — a false positive. Walk the structure and require the PDU tag to be
-    // GetResponse (0xa2) at its proper position.
+    // dropped (no negative ack in SNMPv2c), so a missing reply surfaces as a
+    // retryable timeout Error above. Walk the structure and require the PDU tag
+    // to be GetResponse (0xa2) at its proper position — the old check accepted
+    // any packet whose bytes merely *contained* 0xa2 anywhere (request-id, a
+    // length, payload data), a false positive.
     if snmp_is_get_response(&buf[..n]) {
         LoginResult::Success
     } else {

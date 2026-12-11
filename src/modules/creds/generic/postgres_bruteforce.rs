@@ -56,6 +56,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/postgres_bruteforce",
             defaults: DEFAULT_PG_CREDS,
             password_only: false,
+            skip_precheck: false,
         },
         |host: String, port: u16, user: String, pass: String, timeout: std::time::Duration| async move {
             probe(&host, port, &user, &pass, timeout).await

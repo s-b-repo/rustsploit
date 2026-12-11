@@ -76,12 +76,22 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // --- Standard Single Target Logic ---
     let verbose = cfg_prompt_yes_no("verbose", "Verbose output?", false).await?;
 
-    let addr = format_addr(target, 21);
-    let domain = target
-        .trim_start_matches('[')
-        .split(&[']', ':'][..])
-        .next()
-        .unwrap_or(target);
+    // Resolve the host/port once: honour `setg port` and a `host:port` target
+    // (the old code hardcoded 21 and split the target by naive `:`/`]` peeling,
+    // which reduced a bare IPv6 literal like `::1` to an EMPTY host — the
+    // credential then landed in the store under host "" and in a finding with
+    // an empty target). parse_host_port brackets IPv6 correctly.
+    let effective_port = match crate::tenant::resolve()
+        .global_options()
+        .try_get("port")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+    {
+        Some(p) => p,
+        None => 21,
+    };
+    let (host, port) = crate::utils::creds_helper::parse_host_port(target, effective_port)?;
+    let addr = format_addr(target, port);
+    let domain = host.as_str();
 
     crate::mprintln!("{}", format!("[*] Target: {}", target).cyan());
     crate::mprintln!(
@@ -156,10 +166,13 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     // Persist credential to framework credential store
                     if crate::cred_store::store_credential(crate::cred_store::NewCred {
                         host: domain,
-                        port: 21,
+                        port,
                         service: "ftp",
                         username: "anonymous",
-                        secret: "anonymous@",
+                        // Store what was actually put on the wire. The old code
+                        // persisted "anonymous@" — a password this module never
+                        // sends — so a later `creds validate` re-ran and failed.
+                        secret: "anonymous",
                         cred_type: crate::cred_store::CredType::Password,
                         source_module: "creds/generic/ftp_anonymous",
                     })
@@ -171,10 +184,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     outcome.findings.push(Finding {
                         target: domain.to_string(),
                         kind: FindingKind::Credential,
-                        message: format!("FTP anonymous login at {}:21", domain),
+                        message: format!("FTP anonymous login at {}:{}", domain, port),
                         data: Some(serde_json::json!({
-                            "service": "ftp", "host": domain, "port": 21,
-                            "username": "anonymous", "password": "anonymous@",
+                            "service": "ftp", "host": domain, "port": port,
+                            "username": "anonymous", "password": "anonymous",
                             "tls": false,
                         })),
                     });
@@ -326,10 +339,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             // Persist credential to framework credential store
             if crate::cred_store::store_credential(crate::cred_store::NewCred {
                 host: domain,
-                port: 21,
+                port,
                 service: "ftp",
                 username: "anonymous",
-                secret: "anonymous@",
+                secret: "anonymous",
                 cred_type: crate::cred_store::CredType::Password,
                 source_module: "creds/generic/ftp_anonymous",
             })
@@ -341,10 +354,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             outcome.findings.push(Finding {
                 target: domain.to_string(),
                 kind: FindingKind::Credential,
-                message: format!("FTPS anonymous login at {}:21", domain),
+                message: format!("FTPS anonymous login at {}:{}", domain, port),
                 data: Some(serde_json::json!({
-                    "service": "ftp", "host": domain, "port": 21,
-                    "username": "anonymous", "password": "anonymous@",
+                    "service": "ftp", "host": domain, "port": port,
+                    "username": "anonymous", "password": "anonymous",
                     "tls": true,
                 })),
             });

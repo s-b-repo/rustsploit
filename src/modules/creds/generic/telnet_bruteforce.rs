@@ -54,6 +54,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/telnet_bruteforce",
             defaults: DEFAULTS,
             password_only: false,
+            skip_precheck: false,
         },
         |host, port, user, pass, timeout| async move { probe(&host, port, &user, &pass, timeout).await },
     )
@@ -69,11 +70,18 @@ async fn probe(
 ) -> LoginResult {
     use std::net::SocketAddr;
 
-    let socket: SocketAddr = match format!("{}:{}", host, port).parse() {
+    // A bare IPv6 literal (`::1`) would form the unparseable `::1:23` and then
+    // fail DNS too — bracket colon-containing hosts before resolving.
+    let host_hp = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    };
+    let socket: SocketAddr = match host_hp.parse() {
         Ok(sa) => sa,
         Err(e) => {
             tracing::debug!("parse socket addr failed: {e}");
-            match tokio::net::lookup_host(format!("{}:{}", host, port)).await {
+            match tokio::net::lookup_host(&host_hp).await {
                 Ok(mut iter) => match iter.next() {
                     Some(sa) => sa,
                     None => {

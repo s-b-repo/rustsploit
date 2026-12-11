@@ -493,7 +493,9 @@ async fn attempt_pair(
                             .dimmed()
                         );
                     }
-                    let backoff = Duration::from_millis(250u64 * (1u64 << (attempt - 1)));
+                    // Exponential backoff with jitter, via the shared helper so a larger
+                    // MAX_TRANSIENT_RETRIES can never overflow the shift.
+                    let backoff = crate::utils::backoff_delay(250, (attempt - 1) as u32, 16);
                     tokio::time::sleep(backoff).await;
                     continue;
                 }

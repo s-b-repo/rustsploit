@@ -50,6 +50,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/fortinet_bruteforce",
             defaults: DEFAULTS,
             password_only: false,
+            skip_precheck: false,
         },
         |host, port, user, pass, timeout| async move { probe(&host, port, &user, &pass, timeout).await },
     )
@@ -110,10 +111,15 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     };
     let capped = &bytes[..bytes.len().min(MAX_BODY)];
     let txt = String::from_utf8_lossy(capped).into_owned();
-    // FortiOS replies with `ret=1,...` on success and `ret=0,error=...` on
-    // failure. SAML / 2FA replies start with `redir=`.
-    if txt.starts_with("ret=1") || txt.contains("redir=/sslvpn/") {
+    // FortiOS replies with `ret=1,...` only on an accepted login. A `redir=`
+    // (SAML/2FA challenge, or a rejection path on some firmware lines) means
+    // the password alone did NOT establish a session — never report that as a
+    // valid credential.
+    if txt.starts_with("ret=1") {
         LoginResult::Success
+    } else if txt.contains("redir=") {
+        tracing::debug!("fortinet: auth intermediate (redir=) — 2FA/challenge, not a login");
+        LoginResult::AuthFailed
     } else if txt.starts_with("ret=0") || status == 401 || status == 403 {
         LoginResult::AuthFailed
     } else {

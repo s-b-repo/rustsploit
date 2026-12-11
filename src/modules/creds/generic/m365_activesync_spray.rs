@@ -157,24 +157,38 @@ async fn try_http_basic(
         {
             authed_signature = true;
         } else {
-            // Fall back to a capped body sniff for protocol-shaped content.
-            match crate::utils::network::read_http_body_text_capped(resp, 256 * 1024).await {
-                Ok(body) => {
-                    let trimmed = body.trim_start();
-                    authed_signature = trimmed.starts_with('<')
-                        || body.contains("Envelope")
-                        || body.contains("ActiveSync");
-                }
-                Err(e) => {
-                    tracing::debug!("auth-signature body sniff failed: {e}");
-                    // Signature not observable — the 200 stays unconfirmed.
-                    authed_signature = false;
-                }
+            // For ActiveSync, a 200 is only proof when the protocol headers are
+            // present. The old fallback sniffed the body for "<" / "Envelope" /
+            // "ActiveSync", which a captive portal or proxy error page containing
+            // any of those words satisfies — turning a non-M365 200 into a
+            // "valid credential". For the EWS/SOAP branch the header check above
+            // already establishes the content type; nothing else is accepted.
+            if !is_as {
+                authed_signature = matches!(
+                    crate::utils::network::header_string(hdrs, "content-type")
+                        .to_lowercase()
+                        .as_str(),
+                    c if c.contains("xml") || c.contains("soap")
+                );
+            } else {
+                tracing::debug!("m365: 200 without MS-ASProtocol* headers — signature unconfirmed");
+                authed_signature = false;
             }
         }
     }
 
     Ok((status, diag, authed_signature))
+}
+
+/// Sleep that ends early when the operator cancels the run, so a 60s throttle
+/// back-off or inter-round delay never blocks shutdown.
+async fn cancellable_sleep(ctx: &crate::module::ModuleCtx, dur: Duration) {
+    tokio::select! {
+        _ = tokio::time::sleep(dur) => {}
+        _ = ctx.cancel.cancelled() => {
+            crate::meprintln!("[!] Cancelled during back-off.");
+        }
+    }
 }
 
 /// Render the optional X-MS-Diagnostics header for display.
@@ -887,7 +901,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 "{}",
                 "[!] Throttling detected — backing off 60s before the next password round".yellow()
             );
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            cancellable_sleep(ctx, Duration::from_secs(60)).await;
         }
 
         // Delay between rounds (lockout evasion)
@@ -900,7 +914,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 )
                 .dimmed()
             );
-            tokio::time::sleep(Duration::from_secs(delay_secs)).await;
+            cancellable_sleep(ctx, Duration::from_secs(delay_secs)).await;
         }
     }
 

@@ -52,6 +52,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             source_module: "creds/generic/vnc_bruteforce",
             defaults: DEFAULTS,
             password_only: true,
+            skip_precheck: false,
         },
         |host, port, user, pass, timeout| async move {
             drop(user);

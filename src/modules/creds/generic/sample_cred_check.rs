@@ -57,7 +57,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     );
     crate::mprintln!();
 
-    let url = format!("http://{}/login", target);
+    // Resolve host/port (brackets IPv6 literals so reqwest gets a valid URL) and
+    // report the port the probe actually used instead of a hardcoded 80.
+    let (host, port) = crate::utils::creds_helper::parse_host_port(target, 80)?;
+    let url = format!("http://{}:{}/login", host, port);
     let client = crate::utils::build_http_client(Duration::from_secs(DEFAULT_TIMEOUT_SECS))?;
 
     let resp = client

@@ -154,12 +154,21 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let login_timeout = Duration::from_millis(login_timeout_ms);
 
     let mut found_any = false;
+    // Every credential found during this run, for the optional results dump.
+    let mut found_creds: Vec<(String, u16, String, String)> = Vec::new();
     for &port in &ports {
-        let socket: SocketAddr = match format!("{}:{}", host, port).parse() {
+        // A bare IPv6 literal (`::1`) would form the unparseable `::1:23` and then
+        // fail DNS too — bracket colon-containing hosts before resolving.
+        let host_hp = if host.contains(':') && !host.starts_with('[') {
+            format!("[{}]:{}", host, port)
+        } else {
+            format!("{}:{}", host, port)
+        };
+        let socket: SocketAddr = match host_hp.parse() {
             Ok(sa) => sa,
             Err(e) => {
                 tracing::debug!("parse socket addr failed: {e}");
-                let lookup = format!("{}:{}", host, port);
+                let lookup = host_hp.clone();
                 match tokio::net::lookup_host(&lookup).await {
                     Ok(mut iter) => match iter.next() {
                         Some(sa) => sa,
@@ -198,7 +207,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         "username": user,
                         "password": pass,
                     });
-                    if let Some(id) = crate::loot::store_loot(
+                    match crate::loot::store_loot(
                         &host,
                         "credential",
                         &format!("telnet {}:{}@{}:{}", user, pass, host, port),
@@ -212,7 +221,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     )
                     .await
                     {
-                        crate::mprintln!("    loot id: {}", id.dimmed());
+                        Some(id) => crate::mprintln!("    loot id: {}", id.dimmed()),
+                        None => {
+                            crate::meprintln!("[!] Failed to persist credential to loot store")
+                        }
                     }
                     crate::workspace::track_service(&host, port, "tcp", "telnet", None).await;
                     outcome.findings.push(Finding {
@@ -222,6 +234,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         data: Some(payload),
                     });
                     found_any = true;
+                    found_creds.push((host.clone(), port, user.to_string(), pass.to_string()));
                     break;
                 }
                 Ok(false) => continue,
@@ -251,7 +264,31 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 cfg_prompt_output_file("output_file", "Output path", "telnet_hose_results.txt")
                     .await
         {
-            tracing::debug!(path = %path, "telnet_hose: file already written via loot store");
+            // Write the results the operator asked for (0600, current dir).
+            // The prompt used to be a no-op: the answer was swallowed and
+            // nothing was written to the path the operator named.
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true).mode(0o600);
+            match opts.open(&path) {
+                Ok(mut file) => {
+                    use std::io::Write;
+                    for (host, port, user, pass) in &found_creds {
+                        if let Err(e) = writeln!(file, "{}:{} {}:{}", host, port, user, pass) {
+                            crate::meprintln!("[!] Write to '{}' failed: {}", path, e);
+                        }
+                    }
+                    crate::mprintln!(
+                        "{}",
+                        format!("[+] {} result(s) saved to '{}'", found_creds.len(), path).green()
+                    );
+                }
+                Err(e) => {
+                    crate::meprintln!("[!] Could not open '{}': {}", path, e);
+                }
+            }
+        } else if want_file {
+            crate::meprintln!("[!] Could not resolve an output path (prompt failed).");
         }
     }
 
@@ -353,7 +390,12 @@ async fn do_telnet_session(
 
     let stream = match crate::utils::network::tcp_connect_addr(*socket, connect_timeout).await {
         Ok(s) => s,
-        _ => return Ok((false, false)), // Connect fail
+        // A transport failure is not an auth verdict — surface it as an error
+        // so the engine retries and reports it instead of typing every
+        // credential as definitively rejected.
+        Err(e) => {
+            return Err(anyhow::anyhow!("telnet connect to {socket} failed: {e}"));
+        }
     };
 
     let (reader, mut writer) = tokio::io::split(stream);
@@ -370,11 +412,18 @@ async fn do_telnet_session(
         // Simple Read with Timeout
         let read_future = reader.read(&mut buf);
         let n = match timeout(Duration::from_millis(1500), read_future).await {
-            Ok(Ok(0)) => return Ok((false, banner_detected)), // EOF
+            // EOF / read error: no rejection was observed, so this is a
+            // transport outcome (server closed, throttled, or reset) — not a
+            // definitive wrong-credential verdict.
+            Ok(Ok(0)) => {
+                return Err(anyhow::anyhow!(
+                    "telnet: connection closed by peer before a reply (EOF)"
+                ));
+            }
             Ok(Ok(n)) => n,
             Ok(Err(e)) => {
                 tracing::debug!("telnet read error: {e}");
-                return Ok((false, banner_detected));
+                return Err(anyhow::anyhow!("telnet read error: {e}"));
             }
             Err(e) => {
                 tracing::debug!("timeout: {e}");
@@ -500,7 +549,7 @@ async fn do_telnet_session(
                     .await
                 {
                     crate::meprintln!("[!] Username write error: {}", e);
-                    return Ok((false, banner_detected));
+                    return Err(anyhow::anyhow!("telnet username write error: {e}"));
                 }
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 state = TelnetState::WaitingForPasswordPrompt;
@@ -511,14 +560,16 @@ async fn do_telnet_session(
                     .await
                 {
                     crate::meprintln!("[!] Password write error: {}", e);
-                    return Ok((false, banner_detected));
+                    return Err(anyhow::anyhow!("telnet password write error: {e}"));
                 }
                 state = TelnetState::WaitingForResult;
             }
             TelnetState::SendingHelp => {
                 if let Err(e) = writer.write_all(b"help\r\n").await {
+                    // A failed write is NOT evidence of a working session — the
+                    // sibling arms below correctly return `false` here.
                     crate::meprintln!("[!] Help write error: {}", e);
-                    return Ok((true, banner_detected));
+                    return Ok((false, banner_detected));
                 }
                 state = TelnetState::WaitingForHelpResponse;
             }
@@ -526,7 +577,12 @@ async fn do_telnet_session(
         }
     }
 
-    Ok((false, banner_detected))
+    // Ran out of `login_timeout` without a conclusion: transport/timeout, not
+    // an observed rejection.
+    Err(anyhow::anyhow!(
+        "telnet login attempt against {socket} timed out after {:?} without a reply",
+        max_duration
+    ))
 }
 
 crate::register_native_module!(

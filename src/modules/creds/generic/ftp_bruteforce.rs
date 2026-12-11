@@ -177,7 +177,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 output_file,
                 service_name: "ftp",
                 jitter_ms: 50,
-                source_module: "creds/generic/ftp_credcheck",
+                // Registration path, not the legacy "ftp_credcheck" alias —
+                // the cred store groups findings by this string.
+                source_module: "creds/generic/ftp_bruteforce",
                 skip_tcp_check: false,
                 state_file: None,
             },
@@ -337,7 +339,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             max_retries,
             service_name: "ftp",
             jitter_ms: 50,
-            source_module: "creds/generic/ftp_credcheck",
+            source_module: "creds/generic/ftp_bruteforce",
         },
         users,
         Some(&passwords_file_ref),

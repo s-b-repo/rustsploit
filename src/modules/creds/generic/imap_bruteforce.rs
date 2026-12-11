@@ -1,15 +1,14 @@
 use anyhow::{Context, Result, anyhow};
 use colored::*;
 use native_tls::TlsConnector;
-use std::io::{Read, Write};
+use std::io::Write;
 use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::{
-    BruteforceConfig, LoginResult, SubnetScanConfig, backoff_delay, generate_combos_mode,
-    is_subnet_target, load_credential_file, parse_combo_mode, run_bruteforce,
-    run_subnet_bruteforce,
+    BruteforceConfig, LoginResult, SubnetScanConfig, generate_combos_mode, is_subnet_target,
+    load_credential_file, parse_combo_mode, run_bruteforce, run_subnet_bruteforce,
 };
 use crate::utils::{
     cfg_prompt_default, cfg_prompt_existing_file, cfg_prompt_int_range, cfg_prompt_output_file,
@@ -67,6 +66,25 @@ enum ImapErrorType {
     TlsError,
     ProtocolError,
     Unknown,
+}
+
+/// Read from `stream` until a CRLF is seen (or the buffer fills / the socket
+/// times out), returning the number of bytes written into `buf`. TCP does not
+/// preserve message boundaries, so a single `read()` can return a partial IMAP
+/// reply — looping is what makes the banner/response checks reliable.
+fn read_imap_reply(stream: &mut dyn std::io::Read, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = stream.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        if buf[..total].windows(2).any(|w| w == b"\r\n") || buf[..total].ends_with(b"\n") {
+            break;
+        }
+    }
+    Ok(total)
 }
 
 impl ImapErrorType {
@@ -213,7 +231,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 output_file,
                 service_name: "imap",
                 jitter_ms: 50,
-                source_module: "creds/generic/imap_credcheck",
+                source_module: "creds/generic/imap_bruteforce",
                 skip_tcp_check: false,
                 state_file: None,
             },
@@ -238,10 +256,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         Ok(Ok(true)) => LoginResult::Success,
                         Ok(Ok(false)) => LoginResult::AuthFailed,
                         Ok(Err(e)) => {
+                            // Retry back-off is the engine's job (it applies an
+                            // exponential+jitter delay before its own retries);
+                            // a constant 500ms sleep here only duplicated it.
                             let retryable = e.error_type.is_retryable();
-                            if retryable {
-                                tokio::time::sleep(backoff_delay(250, 1, 4)).await;
-                            }
                             LoginResult::Error {
                                 message: e.message,
                                 retryable,
@@ -417,12 +435,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 Ok(Ok(true)) => LoginResult::Success,
                 Ok(Ok(false)) => LoginResult::AuthFailed,
                 Ok(Err(e)) => {
+                    // Retry back-off is the engine's job (exponential + jitter);
+                    // a constant 500ms sleep here only duplicated it.
                     let retryable = e.error_type.is_retryable();
-                    // Back off before returning a retryable error so the next attempt
-                    // doesn't hammer a rate-limiting/exhausted server immediately.
-                    if retryable {
-                        tokio::time::sleep(backoff_delay(250, 1, 4)).await;
-                    }
                     LoginResult::Error {
                         message: e.message,
                         retryable,
@@ -447,7 +462,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             max_retries,
             service_name: "imap",
             jitter_ms: 50,
-            source_module: "creds/generic/imap_credcheck",
+            source_module: "creds/generic/imap_bruteforce",
         },
         combos,
         try_login,
@@ -593,11 +608,17 @@ fn attempt_imap_login(
             message: e.to_string(),
         })?;
 
-        // Read IMAP greeting banner
+        // Read IMAP greeting banner — loop to a full CRLF so a greeting split
+        // across TCP segments is not misread as a protocol error.
         let mut buffer = [0u8; 2048];
-        let n = stream
-            .read(&mut buffer)
-            .map_err(|e| ImapError::from_anyhow(e.into()))?;
+        let n = read_imap_reply(&mut stream, &mut buffer)
+            .map_err(|e| ImapError::from_anyhow(anyhow::anyhow!("IMAP banner: {e}")))?;
+        if n == 0 {
+            return Err(ImapError {
+                error_type: ImapErrorType::ConnectionRefused,
+                message: "server closed the connection before the greeting".to_string(),
+            });
+        }
         let banner = String::from_utf8_lossy(&buffer[..n]);
         if !banner.contains("* OK") && !banner.contains("* PREAUTH") {
             return Err(ImapError {
@@ -611,9 +632,14 @@ fn attempt_imap_login(
             .write_all(login_cmd.as_bytes())
             .map_err(|e| ImapError::from_anyhow(e.into()))?;
 
-        let n = stream
-            .read(&mut buffer)
-            .map_err(|e| ImapError::from_anyhow(e.into()))?;
+        let n = read_imap_reply(&mut stream, &mut buffer)
+            .map_err(|e| ImapError::from_anyhow(anyhow::anyhow!("IMAP LOGIN response: {e}")))?;
+        if n == 0 {
+            return Err(ImapError {
+                error_type: ImapErrorType::ConnectionRefused,
+                message: "server closed the connection during LOGIN".to_string(),
+            });
+        }
         let response = String::from_utf8_lossy(&buffer[..n]);
 
         if response.contains("A001 OK") {
@@ -623,8 +649,17 @@ fn attempt_imap_login(
             }
             return Ok(true);
         }
-        if response.contains("A001 NO") || response.contains("A001 BAD") {
+        // `A001 NO` is the definitive rejection. `A001 BAD` (RFC 3501 §7.1.3)
+        // means the COMMAND was malformed/refused — not that the password was
+        // wrong — so report it as a protocol error instead of a verdict.
+        if response.contains("A001 NO") {
             return Ok(false);
+        }
+        if response.contains("A001 BAD") {
+            return Err(ImapError {
+                error_type: ImapErrorType::ProtocolError,
+                message: format!("server rejected the LOGIN command: {}", response.trim()),
+            });
         }
 
         Err(ImapError {
@@ -653,11 +688,17 @@ fn attempt_imap_login(
             .set_write_timeout(Some(timeout))
             .map_err(|e| ImapError::from_anyhow(e.into()))?;
 
-        // Read IMAP greeting banner
+        // Read IMAP greeting banner — loop to a full CRLF so a greeting split
+        // across TCP segments is not misread as a protocol error.
         let mut buffer = [0u8; 2048];
-        let n = stream
-            .read(&mut buffer)
-            .map_err(|e| ImapError::from_anyhow(e.into()))?;
+        let n = read_imap_reply(&mut stream, &mut buffer)
+            .map_err(|e| ImapError::from_anyhow(anyhow::anyhow!("IMAP banner: {e}")))?;
+        if n == 0 {
+            return Err(ImapError {
+                error_type: ImapErrorType::ConnectionRefused,
+                message: "server closed the connection before the greeting".to_string(),
+            });
+        }
         let banner = String::from_utf8_lossy(&buffer[..n]);
         if !banner.contains("* OK") && !banner.contains("* PREAUTH") {
             return Err(ImapError {
@@ -671,9 +712,14 @@ fn attempt_imap_login(
             .write_all(login_cmd.as_bytes())
             .map_err(|e| ImapError::from_anyhow(e.into()))?;
 
-        let n = stream
-            .read(&mut buffer)
-            .map_err(|e| ImapError::from_anyhow(e.into()))?;
+        let n = read_imap_reply(&mut stream, &mut buffer)
+            .map_err(|e| ImapError::from_anyhow(anyhow::anyhow!("IMAP LOGIN response: {e}")))?;
+        if n == 0 {
+            return Err(ImapError {
+                error_type: ImapErrorType::ConnectionRefused,
+                message: "server closed the connection during LOGIN".to_string(),
+            });
+        }
         let response = String::from_utf8_lossy(&buffer[..n]);
 
         if response.contains("A001 OK") {
@@ -683,8 +729,17 @@ fn attempt_imap_login(
             }
             return Ok(true);
         }
-        if response.contains("A001 NO") || response.contains("A001 BAD") {
+        // `A001 NO` is the definitive rejection. `A001 BAD` (RFC 3501 §7.1.3)
+        // means the COMMAND was malformed/refused — not that the password was
+        // wrong — so report it as a protocol error instead of a verdict.
+        if response.contains("A001 NO") {
             return Ok(false);
+        }
+        if response.contains("A001 BAD") {
+            return Err(ImapError {
+                error_type: ImapErrorType::ProtocolError,
+                message: format!("server rejected the LOGIN command: {}", response.trim()),
+            });
         }
 
         Err(ImapError {

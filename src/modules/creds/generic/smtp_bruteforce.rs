@@ -84,7 +84,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 output_file,
                 service_name: "smtp",
                 jitter_ms: 50,
-                source_module: "creds/generic/smtp_credcheck",
+                source_module: "creds/generic/smtp_bruteforce",
                 skip_tcp_check: false,
                 state_file: None,
             },
@@ -205,6 +205,23 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     };
 
+    // Honour the operator's global retry policy (`setg bruteforce_retries`)
+    // instead of a hardcoded 2 — the same precedence creds_helper uses.
+    const MAX_BRUTEFORCE_RETRIES: usize = 10;
+    let max_retries = match crate::tenant::resolve()
+        .global_options()
+        .try_get("bruteforce_retries")
+    {
+        Some(s) => match s.trim().parse::<usize>() {
+            Ok(n) => n.min(MAX_BRUTEFORCE_RETRIES),
+            Err(e) => {
+                tracing::debug!("bruteforce_retries '{}' invalid ({e}); using 2", s.trim());
+                2
+            }
+        },
+        None => 2,
+    };
+
     let result = run_bruteforce(
         &BruteforceConfig {
             target: target.to_string(),
@@ -213,10 +230,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             stop_on_success,
             verbose,
             delay_ms,
-            max_retries: 2,
+            max_retries,
             service_name: "smtp",
             jitter_ms: 50,
-            source_module: "creds/generic/smtp_credcheck",
+            source_module: "creds/generic/smtp_bruteforce",
         },
         combos,
         try_login,
@@ -312,7 +329,15 @@ fn try_smtp_login(
         }
     }
     if !ehlo_seen {
-        return Ok(false);
+        // A missing/failed EHLO is a protocol-level condition (server rejects
+        // EHLO, wants STARTTLS first, rate-limits with 4xx, or speaks only
+        // HELO). Reporting `Ok(false)` would type every credential as
+        // definitively rejected; surface it as an error instead.
+        return Err(anyhow!(
+            "SMTP EHLO not accepted on {}:{} — cannot attempt AUTH (STARTTLS-only or EHLO not implemented?)",
+            target,
+            port
+        ));
     }
 
     // Try AUTH PLAIN
@@ -335,6 +360,15 @@ fn try_smtp_login(
             }
             return Ok(true);
         }
+        if resp.starts_with('4') {
+            // 4xx = temporary failure (TLS not available, throttling, "too many
+            // messages"). Not a credential verdict — retry instead of typing
+            // the guess as wrong.
+            return Err(anyhow!(
+                "SMTP temporary failure during AUTH PLAIN: {}",
+                resp.trim()
+            ));
+        }
         if resp.starts_with('5') {
             return Ok(false);
         }
@@ -347,6 +381,12 @@ fn try_smtp_login(
 
         // Wait for username prompt (334)
         let prompt1 = read_smtp_line(&mut reader).context("Auth Login prompt")?;
+        if prompt1.starts_with('4') {
+            return Err(anyhow!(
+                "SMTP temporary failure at AUTH LOGIN prompt: {}",
+                prompt1.trim()
+            ));
+        }
         if !prompt1.starts_with("334") {
             return Ok(false);
         }
@@ -360,6 +400,12 @@ fn try_smtp_login(
 
         // Wait for password prompt (334)
         let prompt2 = read_smtp_line(&mut reader).context("Auth Pass prompt")?;
+        if prompt2.starts_with('4') {
+            return Err(anyhow!(
+                "SMTP temporary failure at AUTH LOGIN password prompt: {}",
+                prompt2.trim()
+            ));
+        }
         if !prompt2.starts_with("334") {
             return Ok(false);
         }
@@ -381,12 +427,28 @@ fn try_smtp_login(
             }
             return Ok(true);
         }
+        if resp.starts_with('4') {
+            return Err(anyhow!(
+                "SMTP temporary failure during AUTH LOGIN: {}",
+                resp.trim()
+            ));
+        }
         if resp.starts_with('5') {
             return Ok(false);
         }
+        // Neither success, rejection, nor a temporary failure — an unexpected
+        // protocol state we should not report as a wrong-credential verdict.
+        return Err(anyhow!(
+            "SMTP unexpected AUTH LOGIN response: {}",
+            resp.trim()
+        ));
     }
 
-    Ok(false)
+    // No advertised mechanism matched — report the protocol state rather than
+    // a wrong-credential verdict.
+    Err(anyhow!(
+        "SMTP server advertised no usable AUTH mechanism (PLAIN={plain_ok}, LOGIN={login_ok})"
+    ))
 }
 
 crate::register_native_module!(

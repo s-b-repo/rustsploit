@@ -13,6 +13,7 @@ use ssh2::Session;
 use std::{
     fs::File,
     io::{BufRead, BufReader, Write},
+    net::ToSocketAddrs,
     time::{Duration, Instant},
 };
 
@@ -102,12 +103,31 @@ fn normalize_target(target: &str) -> String {
 
 /// Time a single authentication attempt
 fn time_auth_attempt(host: &str, port: u16, username: &str, timeout_secs: u64) -> Option<f64> {
+    // `host` may be a hostname (or a bare IPv6 literal) — parse as a socket
+    // address first, and fall back to DNS so a non-IP target still works
+    // instead of silently dropping every sample.
     let addr = format!("{}:{}", host, port);
+    let socket = match addr.parse() {
+        Ok(sa) => sa,
+        Err(e) => {
+            tracing::trace!(target = %addr, "not a literal socket addr: {e}");
+            match addr.to_socket_addrs() {
+                Ok(mut iter) => match iter.next() {
+                    Some(sa) => sa,
+                    None => {
+                        tracing::debug!(target = %addr, "DNS returned no addresses");
+                        return None;
+                    }
+                },
+                Err(e) => {
+                    tracing::debug!(target = %addr, "DNS lookup failed: {e}");
+                    return None;
+                }
+            }
+        }
+    };
 
-    let tcp = match crate::utils::blocking_tcp_connect(
-        &addr.parse().ok()?,
-        Duration::from_secs(timeout_secs),
-    ) {
+    let tcp = match crate::utils::blocking_tcp_connect(&socket, Duration::from_secs(timeout_secs)) {
         Ok(s) => s,
         Err(e) => {
             tracing::trace!(target = %addr, user = username, "SSH user-enum TCP connect failed: {}", e);
@@ -494,27 +514,42 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         // can reach run() via custom_prompts/options in API/multi-tenant mode)
         // would otherwise truncate arbitrary writable paths (same defence as
         // ssh_spray's output file).
+        // A bad filename must not throw away the findings the run just produced —
+        // report it and keep the ModuleOutcome (the findings already went to
+        // loot via the scheduler).
         let output_path = match std::path::Path::new(&raw_output_path).file_name() {
             Some(name) => name.to_string_lossy().into_owned(),
             None => {
-                return Err(anyhow!(
-                    "invalid output file '{}': no filename component",
+                crate::meprintln!(
+                    "[!] Invalid output file '{}' (no filename component) — results kept in loot only",
                     raw_output_path
-                ));
+                );
+                return Ok(outcome);
             }
         };
         if output_path.is_empty() || output_path.starts_with('.') {
-            return Err(anyhow!(
-                "invalid output file name '{}' (must be a plain, non-dotfile name in the current directory)",
+            crate::meprintln!(
+                "[!] Invalid output file name '{}' (must be a plain, non-dotfile name in the current directory) — results kept in loot only",
                 output_path
-            ));
+            );
+            return Ok(outcome);
         }
-        let mut file = {
+        let mut file = match {
             use std::os::unix::fs::OpenOptionsExt;
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
             opts.mode(0o600);
-            opts.open(&output_path)?
+            opts.open(&output_path)
+        } {
+            Ok(f) => f,
+            Err(e) => {
+                crate::meprintln!(
+                    "[!] Could not open '{}': {} — results kept in loot only",
+                    output_path,
+                    e
+                );
+                return Ok(outcome);
+            }
         };
         writeln!(file, "# Valid SSH users for {}:{}", host, port)?;
         for user in &valid_users {

@@ -67,6 +67,10 @@ pub struct CredsRun {
     /// True if the protocol uses passwords only (no usernames). Disables
     /// the username-wordlist prompt.
     pub password_only: bool,
+    /// Skip the TCP precheck. The precheck connects with TCP, which would
+    /// always fail for a UDP-only service (L2TP/1701, SNMP, …) and make the
+    /// module return before attempting anything.
+    pub skip_precheck: bool,
 }
 
 /// Run a single-target credential probe with prompt-driven wordlists +
@@ -102,8 +106,9 @@ where
     let (host, port) = parse_host_port(target, effective_port)?;
 
     // Quick TCP precheck — skip the wordlist prompt round-trip for closed
-    // ports during big batch scans.
-    if !is_port_open(&host, port).await {
+    // ports during big batch scans. Skipped for UDP transports, where a TCP
+    // connect can never succeed.
+    if !cfg.skip_precheck && !is_port_open(&host, port).await {
         if !crate::utils::is_batch_mode() {
             crate::mprintln!(
                 "{}",
