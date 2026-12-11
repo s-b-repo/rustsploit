@@ -602,3 +602,109 @@ refresh and RAII `TOTAL_WS_CONNECTIONS` decrement, `uring_connect`'s
 GCRA timestamp math (no background tasks, tenant-scoped `reload`), 
 `sessions.rs`'s listener registration and transient-accept tolerance, and
 `send_batch_raw`'s bounds check.
+
+---
+
+# Part III — the credential modules (34 modules + the shared engine)
+
+Narrative: [`changelogs/fragments/creds-module-bug-fixes.md`](../fragments/creds-module-bug-fixes.md).
+The same standard as Parts I and II: every defect below was verified in the
+tree before it was changed, and no module or feature was removed.
+
+## The cracker that could never succeed
+
+`creds/bluetooth/le_legacy_crack` recomputes the LE legacy-pairing confirm
+value for every candidate TK. `crypto_extra::smp_c1` had implemented that
+confirm as AES-CMAC over `r || pres || preq || iat || ia || rat || ra`. The
+spec construction (Vol 3 Part H §2.9.2.4, as implemented verbatim by BlueZ
+`src/shared/crypto.c: bt_crypto_c1` and by crackle) is
+`c1 = e(TK, e(TK, r ⊕ p1) ⊕ p2)` with `p1 = pres || preq || rat || iat` and
+`p2 = 0³² || ia || ra` — two AES block encryptions, not CMAC. No real device
+computes the old value, so no candidate could ever confirm. Three further
+defects compounded it: the responder's confirm was compared against the
+*initiator's* random (a confirm is always computed from the random of the
+same side); the candidate TK was built little-endian in the low four octets
+where the spec wants the big-endian 128-bit passkey; and
+`extract_smp_addresses` re-parsed the whole capture inside the candidate
+loop, turning a 10⁶-candidate run into 10⁶ full capture parses. The address
+quadruple was also swapped for master-side captures (in LE the Central
+initiates *and* becomes master, so `ia` is the local address) and left in
+on-air byte order where `p2` wants display order; the local address is now
+recovered from a `Read_BD_ADDR` command-complete when the capture carries
+one. `aes_e`, the new spec test (two-`e()` longhand re-derivation plus an
+address-sensitivity check) and btsnoop tests pin the layout.
+
+## Verdicts that lied about a live target
+
+- **telnet** — a failed `help` write returned `Ok((true, …))`: success on an
+  I/O error. Every transport failure (connect, EOF, read error, username /
+  password write error, deadline) was laundered into `Ok(false)`, which
+  `telnet_bruteforce` reported as `AuthFailed` — the engine's "do not retry,
+  definitively rejected" verdict. A host that merely failed to connect was
+  typed as having rejected the password, the retry / back-off and lockout
+  paths were dead for telnet, and the operator got no diagnostics. IPv6
+  targets were skipped entirely (`::1:23` parses as neither a `SocketAddr`
+  nor a DNS name).
+- **SMTP** — a rejected or unavailable EHLO (`502`, a STARTTLS-first server,
+  a `4xx` throttle) returned `Ok(false)` for every credential, and any `4xx`
+  during AUTH fell through into a second `AUTH LOGIN` on an already-failed
+  session, producing the inevitable `503 Bad sequence`.
+- **HTTP CONNECT proxy** — the request literal ended at
+  `Proxy-Authorization: Basic …` with no terminating `\r\n\r\n`, so the proxy
+  never saw end-of-headers and every attempt died on the read timeout.
+- **Redis** — `-NOAUTH` (the server *rejecting* the command because no
+  password was accepted) returned `Ok(true)` for the empty-password pair.
+- **RTSP** — any 200 was reported as a valid credential; an anonymous
+  baseline DESCRIBE now gates the verdict, the pattern already used by the
+  couchdb / elasticsearch / http_basic modules.
+- **L2TP** — two defects: `creds_helper`'s TCP precheck can never succeed for
+  a UDP-only service, so the module returned before attempting anything
+  (new `CredsRun::skip_precheck`); and any L2TPv2 control packet — including
+  a `StopCCN` whose result code *refuses* the tunnel — counted as a login.
+  The Message-Type AVP is now parsed and only `SCCRP` passes.
+- **M365** — the ActiveSync "authenticated signature" fell back to sniffing
+  the body for `<` / `Envelope` / `ActiveSync`, which a captive portal or
+  proxy error page satisfies.
+- **FortiOS** — `redir=` (an SAML/2FA challenge, or a rejection path on some
+  firmware lines) was reported as a successful login.
+- **http_basic / elasticsearch** — a baseline `403` (very common on
+  appliances and `auth_basic` setups) was read as "endpoint not protected",
+  discarding genuine credentials.
+- **ftp_anonymous** — port 21 was hardcoded, a bare IPv6 target collapsed to
+  an empty host (credential stored under host `""`), and the stored secret
+  was a password the module never sent.
+- **acti_camera_default** — the HTTP form URL was built unbracketed for IPv6
+  (`http://::1:80/video.htm`, unparseable), and `stop_on_success` was a
+  no-op.
+- **ssh_user_enum** — hostname targets never resolved, so every sample was
+  dropped and the module always failed with "cannot reach target"; an invalid
+  `output_file` name discarded the whole run's findings.
+- **camxploit** — every RTSP basic-auth probe sent a corrupted header
+  (`Authorization: Basic <b64> 1` — a stray `1` after the blob).
+- **IMAP** — `A001 BAD` (our command was malformed or the server throttled
+  us) was classified as a wrong password; the banner and tagged response
+  were read with a single unlooped `read()`, so a reply split across TCP
+  segments became a non-retryable protocol error; a constant 500 ms retry
+  sleep duplicated the engine's exponential back-off.
+- **ssh_spray** — an unclamped operator concurrency reached
+  `Semaphore::new`: `0` parks every worker forever, and a value above the
+  semaphore ceiling panics the process.
+
+## Attempt-count math
+
+Default credentials were appended to the *user* list and *password* list
+separately, so combo mode tried the full cross product — roughly 6× more
+attempts than the intended pairs, with the matching lockout risk — in
+`ssh_bruteforce`, `http_basic_bruteforce` and `redis_bruteforce` (ACL mode).
+They are now explicit pairs tried first. `h3c_redfish_session_spray` now
+refuses rather than building an unbounded `users × passwords` list;
+`h3c_oem_kvm`'s transient back-off uses the shared `backoff_delay` instead of
+an unclamped `1u64 << (attempt - 1)`; `enablebruteforce`'s limit-raising path
+no longer asks an unprivileged process to raise its own hard limit first.
+
+## Provenance
+
+Credentials were attributed to module paths that do not exist in the
+registry (`ssh_credcheck`, `ssh_sweep`, and the `imap` / `pop3` / `smtp` /
+`http_basic` / `proxy` / `redis` `_credcheck` aliases). Every one now uses
+its module's registration path, matching the `ftp_credcheck` fix.
