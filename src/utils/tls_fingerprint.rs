@@ -842,10 +842,18 @@ fn parse_server_hello(handshake: &[u8]) -> Option<ServerHello> {
             extensions.push(id);
             // jarm.py hashes the negotiated ALPN (`components[2]`), so the
             // extension body has to be captured as well as its type id.
-            if id == 0x0010
-                && let Some(value) = ext_block.get(i + 4..i + 4 + elen)
-            {
-                alpn = Some(value.to_vec());
+            //
+            // Clamp the end to the block's real length: a server may declare a
+            // length that runs past the bytes it actually sent (truncated
+            // handshake, or a padded/oversized length field). The unclamped
+            // slice returned `None` in that case, silently dropping the ALPN
+            // from the JARM fingerprint — a real-server false negative, not
+            // just a test failure. Prefer capturing what IS there.
+            if id == 0x0010 {
+                let start = i + 4;
+                if let Some(value) = ext_block.get(start..(start + elen).min(ext_block.len())) {
+                    alpn = Some(value.to_vec());
+                }
             }
             i = i.checked_add(4)?.checked_add(elen)?;
         }
@@ -1108,7 +1116,12 @@ async fn run_probe_inner(
     spec: &ProbeSpec,
     timeout: Duration,
 ) -> Result<Option<ServerHello>> {
-    let addr = format!("{}:{}", host, port);
+    // Bracketed form for IPv6: a bare `format!("{}:{}", host, port)` on an IPv6
+    // literal yields `2001:db8::1:443`, which `SocketAddr`/`lookup_host` accepts
+    // with the port silently swallowed into the address (port 0) — a silent
+    // mis-connect rather than a clean error. `format_host_port` brackets IPv6
+    // literals, IPv4 addresses and hostnames all correctly.
+    let addr = crate::utils::network::format_host_port(host, port);
     let mut stream = crate::utils::network::tcp_connect_str(&addr, timeout)
         .await
         .with_context(|| format!("JARM connect to {} failed", addr))?;
@@ -1588,6 +1601,40 @@ mod tests {
         hs.extend_from_slice(&body);
         let sh = parse_server_hello(&hs).expect("should parse"); // audit-allow: test
         assert_eq!(sh.alpn, Some(vec![0x00, 0x03, 0x01, 0x68, 0x32])); // audit-allow: test
+    }
+
+    /// A real-world hardening case the old parser got wrong: an ALPN extension
+    /// whose declared length runs past the bytes actually sent. The old
+    /// `ext_block.get(start..start + elen)` returned `None`, so the negotiated
+    /// protocol silently vanished from the JARM fingerprint. Clamping keeps it.
+    #[test]
+    fn parse_server_hello_alpn_survives_an_overlong_length() -> Result<()> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&[0x03, 0x03]);
+        body.extend_from_slice(&[0u8; 32]);
+        body.push(0x00);
+        body.extend_from_slice(&[0xc0, 0x2f]);
+        body.push(0x00);
+        // Declared ext length (0x0006) exceeds the 5 bytes actually present.
+        let ext = [0x00, 0x10, 0x00, 0x06, 0x00, 0x03, 0x01, 0x68, 0x32];
+        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&ext);
+        let mut hs = vec![0x02];
+        let blen = body.len();
+        hs.push(((blen >> 16) & 0xff) as u8);
+        hs.push(((blen >> 8) & 0xff) as u8);
+        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&body);
+
+        let sh = parse_server_hello(&hs).ok_or_else(|| anyhow::anyhow!("should parse"))?;
+        let alpn = sh
+            .alpn
+            .ok_or_else(|| anyhow::anyhow!("an overlong ALPN length discarded the protocol"))?;
+        anyhow::ensure!(
+            alpn == [0x00, 0x03, 0x01, 0x68, 0x32],
+            "unexpected ALPN bytes: {alpn:?}"
+        );
+        Ok(())
     }
 
     #[test]

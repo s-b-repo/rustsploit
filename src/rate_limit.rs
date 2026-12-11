@@ -16,124 +16,88 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use once_cell::sync::Lazy;
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 
-/// One token-bucket. `rps == 0` means "no limit, fast path".
+/// Reservation-based token bucket (GCRA). `rps == 0` means "no limit, fast path".
+///
+/// Uses monotonic `Instant` slot scheduling rather than a background ticker task:
+/// safe to construct outside a Tokio runtime, spawns zero background tasks per
+/// bucket, and remains accurate at high RPS without timer-slack drift.
 pub struct Bucket {
     rps: usize,
-    sem: Arc<Semaphore>,
+    interval: Duration,
+    next_slot: Mutex<Instant>,
 }
 
 impl Bucket {
     pub fn new(rps: usize) -> Self {
-        let cap = rps.max(1);
-        let sem = Arc::new(Semaphore::new(cap));
-        if rps > 0 {
-            // Replenish a permit every (1/rps) seconds. Keep a long-lived
-            // ticker on the tokio runtime; aborted cleanly when the limiter
-            // drops (Arc<Semaphore> outlives the ticker only if there are
-            // active borrowers).
-            let sem_w = Arc::downgrade(&sem);
-            let interval = Duration::from_micros((1_000_000 / rps as u64).max(1));
-            tokio::spawn(async move {
-                let mut tick = tokio::time::interval(interval);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                loop {
-                    tick.tick().await;
-                    let Some(sem) = sem_w.upgrade() else { break };
-                    if sem.available_permits() < cap {
-                        sem.add_permits(1);
-                    }
-                }
-            });
+        let interval = if rps > 0 {
+            Duration::from_nanos((1_000_000_000u64 / rps as u64).max(1))
+        } else {
+            Duration::ZERO
+        };
+        let now = Instant::now();
+        // Allow an initial 1-second burst (`rps` tokens), matching the previous
+        // Semaphore::new(rps) initial capacity.
+        let initial_slot = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+        Self {
+            rps,
+            interval,
+            next_slot: Mutex::new(initial_slot),
         }
-        Self { rps, sem }
     }
 
-    /// Acquire one permit, awaiting if the bucket is empty.
+    /// Acquire one permit, awaiting until its scheduled slot if the bucket is throttled.
     pub async fn acquire(&self) {
         if self.rps == 0 {
             return;
         }
-        // forget() the permit so it's only refilled by the ticker.
-        match self.sem.clone().acquire_owned().await {
-            Ok(p) => p.forget(),
-            Err(e) => tracing::debug!("rate limiter semaphore closed during acquire: {e}"),
+        let scheduled = {
+            let mut slot = self.next_slot.lock().await;
+            let now = Instant::now();
+            let burst_floor = now.checked_sub(Duration::from_secs(1)).unwrap_or(now);
+            let s = (*slot).max(burst_floor);
+            *slot = s + self.interval;
+            s
+        };
+        let now = Instant::now();
+        if scheduled > now {
+            tokio::time::sleep_until(tokio::time::Instant::from_std(scheduled)).await;
         }
     }
 }
 
-/// Process-wide rate limiter with global + per-module + per-target tiers.
-pub struct GlobalLimiter {
-    global: tokio::sync::Mutex<Bucket>,
+struct TenantLimiter {
+    global: Arc<Bucket>,
     per_module: Mutex<HashMap<String, Arc<Bucket>>>,
     per_target: Mutex<HashMap<String, (Arc<Bucket>, Instant)>>,
     target_noop: Arc<Bucket>,
-    module_default: AtomicUsize,
-    target_default: AtomicUsize,
+    module_default: usize,
+    target_default: usize,
 }
 
-impl GlobalLimiter {
-    fn new(global_rps: usize, module_default: usize, target_default: usize) -> Self {
+impl TenantLimiter {
+    const MAX_TARGET_BUCKETS: usize = 16_384;
+
+    fn from_options() -> Self {
+        let global_rps = rps_option("global_rps");
+        let module_default = rps_option("module_rps");
+        let target_default = rps_option("target_rps");
         Self {
-            global: tokio::sync::Mutex::new(Bucket::new(global_rps)),
+            global: Arc::new(Bucket::new(global_rps)),
             per_module: Mutex::new(HashMap::new()),
             per_target: Mutex::new(HashMap::new()),
             target_noop: Arc::new(Bucket::new(0)),
-            module_default: AtomicUsize::new(module_default),
-            target_default: AtomicUsize::new(target_default),
+            module_default,
+            target_default,
         }
     }
 
-    /// Re-read the per-module / per-target rps defaults from the active options
-    /// and drop the cached buckets so the next access rebuilds them at the
-    /// current limits. Called at the start of each scheduler run.
-    ///
-    /// Without this the lazily-built process singleton would honour only the
-    /// rps values present at its *first* use: a later `setg target_rps` /
-    /// `setg module_rps` (e.g. for the next scan in a long-lived shell/API
-    /// process) was silently ignored for any module/target already seen.
-    ///
-    /// `global_rps` is fixed at first construction; changing it needs a restart.
-    pub async fn reload(&self) {
-        let new_global_rps = rps_option("global_rps");
-        self.module_default
-            .store(rps_option("module_rps"), Ordering::Relaxed);
-        self.target_default
-            .store(rps_option("target_rps"), Ordering::Relaxed);
-        self.per_module.lock().await.clear();
-        self.per_target.lock().await.clear();
-        let mut global = self.global.lock().await;
-        *global = Bucket::new(new_global_rps);
-    }
-
-    /// Acquire all three tiers. Call once per network round trip.
-    /// `module` is the module path (e.g. `"scanners/port_scanner"`),
-    /// `target` is the host (without port).
-    pub async fn acquire(&self, module: &str, target: &str) {
-        // Acquire global tier: read rps/sem, drop mutex guard, then await
-        let global_sem = {
-            let guard = self.global.lock().await;
-            if guard.rps == 0 {
-                return self.acquire_module_target(module, target).await;
-            }
-            guard.sem.clone()
-        };
-        // semaphore await happens WITHOUT holding the global mutex
-        if let Ok(p) = global_sem.acquire_owned().await {
-            p.forget();
-        }
-        let mb = self.module_bucket(module).await;
-        mb.acquire().await;
-        let tb = self.target_bucket(target).await;
-        tb.acquire().await;
-    }
-
-    async fn acquire_module_target(&self, module: &str, target: &str) {
+    async fn acquire(&self, module: &str, target: &str) {
+        self.global.acquire().await;
         let mb = self.module_bucket(module).await;
         mb.acquire().await;
         let tb = self.target_bucket(target).await;
@@ -145,17 +109,14 @@ impl GlobalLimiter {
         if let Some(b) = m.get(module) {
             return b.clone();
         }
-        let rps = module_rps_from_options(module)
-            .unwrap_or_else(|| self.module_default.load(Ordering::Relaxed));
+        let rps = module_rps_from_options(module).unwrap_or(self.module_default);
         let b = Arc::new(Bucket::new(rps));
         m.insert(module.to_string(), b.clone());
         b
     }
 
-    const MAX_TARGET_BUCKETS: usize = 16_384;
-
     async fn target_bucket(&self, target: &str) -> Arc<Bucket> {
-        let rps = self.target_default.load(Ordering::Relaxed);
+        let rps = self.target_default;
         // No per-target limit configured: hand back a shared no-op bucket and
         // never touch the map. This is the common case under a mass scan that
         // visits tens of thousands of hosts, so it must not allocate per host.
@@ -170,23 +131,83 @@ impl GlobalLimiter {
         // Cap the number of per-target buckets to prevent unbounded growth.
         // Evict the least-recently-used bucket rather than an arbitrary one,
         // so an actively-rate-limited target isn't dropped under churn.
-        if m.len() >= Self::MAX_TARGET_BUCKETS {
-            if let Some(old_key) = m
+        if m.len() >= Self::MAX_TARGET_BUCKETS
+            && let Some(old_key) = m
                 .iter()
                 .min_by_key(|(_, (_, last))| *last)
                 .map(|(k, _)| k.clone())
-            {
-                tracing::debug!(
-                    "Rate limiter: evicting LRU target bucket '{}' (cap {} reached)",
-                    old_key,
-                    Self::MAX_TARGET_BUCKETS
-                );
-                m.remove(&old_key);
-            }
+        {
+            tracing::debug!(
+                "Rate limiter: evicting LRU target bucket '{}' (cap {} reached)",
+                old_key,
+                Self::MAX_TARGET_BUCKETS
+            );
+            m.remove(&old_key);
         }
         let b = Arc::new(Bucket::new(rps));
         m.insert(target.to_string(), (b.clone(), Instant::now()));
         b
+    }
+}
+
+/// Process-wide rate limiter isolated per tenant, with global + per-module + per-target tiers.
+pub struct GlobalLimiter {
+    tenants: Mutex<HashMap<String, Arc<TenantLimiter>>>,
+}
+
+impl GlobalLimiter {
+    const MAX_TENANTS: usize = 256;
+
+    fn new() -> Self {
+        Self {
+            tenants: Mutex::new(HashMap::new()),
+        }
+    }
+
+    fn current_tenant_key() -> String {
+        crate::tenant::CURRENT_TENANT
+            .try_with(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    async fn tenant_limiter(&self) -> Arc<TenantLimiter> {
+        let key = Self::current_tenant_key();
+        let mut map = self.tenants.lock().await;
+        if let Some(t) = map.get(&key) {
+            return t.clone();
+        }
+        if map.len() >= Self::MAX_TENANTS
+            && let Some(evict_key) = map.keys().find(|k| !k.is_empty()).cloned()
+        {
+            map.remove(&evict_key);
+        }
+        let t = Arc::new(TenantLimiter::from_options());
+        map.insert(key, t.clone());
+        t
+    }
+
+    /// Re-read the active tenant's `global_rps` / `module_rps` / `target_rps`
+    /// options and replace ONLY that tenant's cached buckets so concurrent
+    /// tenants remain isolated. Called at the start of each scheduler run.
+    pub async fn reload(&self) {
+        let key = Self::current_tenant_key();
+        let fresh = Arc::new(TenantLimiter::from_options());
+        let mut map = self.tenants.lock().await;
+        if map.len() >= Self::MAX_TENANTS
+            && !map.contains_key(&key)
+            && let Some(evict_key) = map.keys().find(|k| !k.is_empty()).cloned()
+        {
+            map.remove(&evict_key);
+        }
+        map.insert(key, fresh);
+    }
+
+    /// Acquire all three tiers. Call once per network round trip.
+    /// `module` is the module path (e.g. `"scanners/port_scanner"`),
+    /// `target` is the host (without port).
+    pub async fn acquire(&self, module: &str, target: &str) {
+        let tl = self.tenant_limiter().await;
+        tl.acquire(module, target).await;
     }
 }
 
@@ -222,24 +243,8 @@ fn rps_option(key: &str) -> usize {
     }
 }
 
-/// Process-wide singleton initialised lazily from `global_options`.
-pub static LIMITER: Lazy<Arc<GlobalLimiter>> = Lazy::new(|| {
-    let scope = crate::tenant::resolve();
-    let opts = scope.global_options();
-    let global = opts
-        .try_get("global_rps")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let module = opts
-        .try_get("module_rps")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    let target = opts
-        .try_get("target_rps")
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    Arc::new(GlobalLimiter::new(global, module, target))
-});
+/// Process-wide singleton initialised lazily without spawning background tasks.
+pub static LIMITER: Lazy<Arc<GlobalLimiter>> = Lazy::new(|| Arc::new(GlobalLimiter::new()));
 
 /// Convenience accessor for `ModuleCtx::limiter`.
 pub fn shared() -> Arc<GlobalLimiter> {

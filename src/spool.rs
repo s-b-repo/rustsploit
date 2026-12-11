@@ -103,7 +103,41 @@ impl SpoolState {
         if let Err(e) = file.flush() {
             eprintln!("[!] Flush error: {}", e);
         }
+        // Close any previous spool BEFORE splicing in the new one. Dropping the
+        // old `File` alone closes the fd without flushing a buffered writer and
+        // without the `# Spool ended` trailer, so a second `spool other.log`
+        // silently truncated the first transcript — the operator saw a complete
+        // log in one file and a partial one in the other with no warning.
+        // Fixing it here rather than at the call site covers every path that
+        // starts a spool (shell, WS, and any future caller).
+        //
+        // Everything below talks to the old file DIRECTLY. Going through
+        // `crate::meprintln!` here would re-enter `SPOOL.write_line` while this
+        // function already holds the spool write lock — a self-deadlock on a
+        // std::sync::RwLock, which would hang the whole shell.
+        let superseded_name = if let Some((mut old_file, old_name, _)) = guard.take() {
+            let end_ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+            if let Err(e) = writeln!(old_file, "\n# Spool ended {} (superseded)", end_ts) {
+                eprintln!("[!] Spool trailer write to '{}' failed: {}", old_name, e);
+            }
+            if let Err(e) = old_file.flush() {
+                eprintln!("[!] Flushing superseded spool '{}' failed: {}", old_name, e);
+            }
+            Some(old_name)
+        } else {
+            None
+        };
+
         *guard = Some((file, display_name.to_string(), owner.map(|s| s.to_string())));
+        // Release the guard before notifying, so the notice (and the fresh
+        // spool) are not written under the lock we are about to drop.
+        drop(guard);
+        if let Some(old_name) = superseded_name {
+            crate::meprintln!(
+                "{}",
+                format!("[!] Spool to '{}' was closed and superseded.", old_name).yellow()
+            );
+        }
         Ok(())
     }
 

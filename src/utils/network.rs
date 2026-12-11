@@ -199,6 +199,151 @@ pub fn get_global_source_port_sync() -> Option<u16> {
         .filter(|&p| p > 0)
 }
 
+/// Format a host (IPv4, IPv6, or hostname) and port as `host:port` or `[ipv6]:port`.
+/// Safe for bare IPv6 literals (`2001:db8::1`), bracketed IPv6 (`[2001:db8::1]`),
+/// IPv4 addresses, and hostnames.
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.parse::<Ipv6Addr>().is_ok() || bare.contains(':') {
+        format!("[{}]:{}", bare, port)
+    } else {
+        format!("{}:{}", bare, port)
+    }
+}
+
+/// Bind a TCP socket to an explicit local `port` (with `SO_REUSEADDR` and, on
+/// Linux, `SO_REUSEPORT` so concurrent probes sharing a source port to distinct
+/// destinations succeed) and perform a non-blocking connect with `timeout`.
+async fn connect_addr_with_bound_source(
+    addr: SocketAddr,
+    timeout: Duration,
+    port: u16,
+) -> std::io::Result<TcpStream> {
+    let domain = if addr.is_ipv4() {
+        socket2::Domain::IPV4
+    } else {
+        socket2::Domain::IPV6
+    };
+
+    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
+        .map_err(std::io::Error::other)?;
+
+    socket.set_reuse_address(true)?;
+    #[cfg(target_os = "linux")]
+    if let Err(e) = socket.set_reuse_port(true) {
+        tracing::debug!("set_reuse_port on TCP source-port socket failed: {e}");
+    }
+    socket.set_nonblocking(true)?;
+
+    let bind_addr = if addr.is_ipv4() {
+        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
+    } else {
+        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
+    };
+    socket.bind(&bind_addr.into())?;
+
+    // Initiate non-blocking connect — returns EINPROGRESS on success.
+    // Surface anything else (EACCES from a privileged source port,
+    // EAFNOSUPPORT, etc.) so the caller doesn't block forever on writable().
+    if let Err(e) = socket.connect(&addr.into())
+        && !is_in_progress(&e)
+    {
+        return Err(e);
+    }
+    let std_stream: std::net::TcpStream = socket.into();
+    let stream = TcpStream::from_std(std_stream)?;
+
+    tokio::time::timeout(timeout, stream.writable())
+        .await
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("Connection timed out: {e}"),
+            )
+        })??;
+
+    if let Some(err) = stream.take_error()? {
+        return Err(err);
+    }
+
+    Ok(stream)
+}
+
+/// Resolve `addr` with a bounded timeout and return up to `MAX_RESOLVED_ADDRS`
+/// candidate `SocketAddr`s.
+async fn resolve_addrs_bounded(addr: &str, timeout: Duration) -> std::io::Result<Vec<SocketAddr>> {
+    const MAX_RESOLVED_ADDRS: usize = 16;
+    let dns_timeout = timeout.max(Duration::from_secs(5));
+    let iter = tokio::time::timeout(dns_timeout, tokio::net::lookup_host(addr))
+        .await
+        .map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                format!("DNS resolution timed out for '{}': {e}", addr),
+            )
+        })?
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let addrs: Vec<SocketAddr> = iter.take(MAX_RESOLVED_ADDRS).collect();
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("Cannot resolve address: {}", addr),
+        ));
+    }
+    Ok(addrs)
+}
+
+/// Resolve `host`/`port` into candidate `SocketAddr`s.
+///
+/// The host may be a bare IPv6 literal (`2001:db8::1`), an already-bracketed
+/// IPv6 literal (`[2001:db8::1]`), an IPv4 address, or a hostname. It goes
+/// through [`format_host_port`] first, because the naive
+/// `format!("{}:{}", host, port)` produces `2001:db8::1:80` — which
+/// `lookup_host` cannot parse (a bare IPv6 literal already contains colons) —
+/// and would break every IPv6 target that took that path.
+///
+/// Uses the same bounded-timeout resolver as the connect helpers, so a
+/// blackholed DNS server cannot hang a scan.
+pub async fn resolve_host_port(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+    resolve_addrs_bounded(&format_host_port(host, port), Duration::from_secs(5)).await
+}
+
+/// Resolve `host`/`port` to a single `SocketAddr`, taking the first candidate.
+/// Convenience wrapper over [`resolve_host_port`] for callers that need one
+/// address (the UDP scanners probe one remote endpoint per socket).
+pub async fn resolve_host_port_one(host: &str, port: u16) -> std::io::Result<SocketAddr> {
+    match resolve_host_port(host, port).await?.into_iter().next() {
+        Some(addr) => Ok(addr),
+        None => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("No address candidates for {}:{}", host, port),
+        )),
+    }
+}
+
+/// Compute per-candidate connect budget given an overall deadline and remaining
+/// address count so a single blackholed address doesn't starve the next one.
+fn per_candidate_timeout(
+    deadline: tokio::time::Instant,
+    remaining_addrs: usize,
+) -> Option<Duration> {
+    let now = tokio::time::Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    if remaining_addrs <= 1 {
+        Some(remaining)
+    } else {
+        let fair_share = remaining / remaining_addrs as u32;
+        Some(fair_share.max(Duration::from_millis(250)).min(remaining))
+    }
+}
+
 /// Create a TCP connection to `addr` with an optional source port binding.
 /// Checks the global `source_port` option automatically.
 /// Falls back to OS-assigned source port if none is configured.
@@ -219,111 +364,42 @@ pub async fn tcp_connect_with_source(
         None => get_global_source_port().await,
     };
 
-    if let Some(port) = src_port {
-        let dest: SocketAddr = tokio::net::lookup_host(addr)
-            .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
-            .next()
-            .ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("Cannot resolve address: {}", addr),
-                )
-            })?;
-
-        let domain = if dest.is_ipv4() {
-            socket2::Domain::IPV4
-        } else {
-            socket2::Domain::IPV6
-        };
-
-        let socket =
-            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-                .map_err(std::io::Error::other)?;
-
-        socket.set_reuse_address(true)?;
-        socket.set_nonblocking(true)?;
-
-        let bind_addr = if dest.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
-        };
-        socket.bind(&bind_addr.into())?;
-
-        // Initiate non-blocking connect — returns EINPROGRESS on success.
-        // Surface anything else (EACCES from a privileged source port,
-        // EAFNOSUPPORT, etc.) so the caller doesn't block forever on writable().
-        if let Err(e) = socket.connect(&dest.into())
-            && !is_in_progress(&e)
-        {
-            return Err(e);
-        }
-        let std_stream: std::net::TcpStream = socket.into();
-        let stream = TcpStream::from_std(std_stream)?;
-
-        // Wait for connection to complete with timeout
-        tokio::time::timeout(timeout, stream.writable())
-            .await
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("Connection timed out: {e}"),
-                )
-            })??;
-
-        // Check for connection errors
-        if let Some(err) = stream.take_error()? {
-            return Err(err);
-        }
-
-        Ok(stream)
-    } else {
-        // Standard connect without source port binding — try all resolved addresses.
-        // Cap the resolved address list: a malicious DNS responder can hand back
-        // hundreds of A/AAAA records and force us to try them all serially.
-        const MAX_RESOLVED_ADDRS: usize = 16;
-        let addrs: Vec<SocketAddr> = tokio::net::lookup_host(addr)
-            .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
-            .take(MAX_RESOLVED_ADDRS)
-            .collect();
-        if addrs.is_empty() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("Cannot resolve address: {}", addr),
-            ));
-        }
-        let mut last_err = std::io::Error::new(
-            std::io::ErrorKind::ConnectionRefused,
-            "all addresses failed",
-        );
-        for sa in &addrs {
-            // Route through tcp_connect_addr so every resolved address gets
-            // io_uring-backed connect when the feature is on.
-            match tokio::time::timeout(timeout, tcp_connect_addr(*sa, timeout)).await {
-                Ok(Ok(stream)) => return Ok(stream),
-                Ok(Err(e)) => last_err = e,
-                Err(e) => {
-                    last_err = std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        format!("Connection timed out: {e}"),
-                    )
-                }
-            }
-        }
-        Err(last_err)
+    // Fast path: a literal `ip:port` needs no DNS lookup. Handle the failure
+    // explicitly rather than with a bare `if let Ok(..)`, so a refused-parse
+    // falls through to the resolver below (and never silently looks like a
+    // resolved address).
+    match addr.parse::<SocketAddr>() {
+        Ok(sa) => return tcp_connect_addr_with_resolved_source(sa, timeout, src_port).await,
+        Err(e) => tracing::trace!(addr, "not a literal SocketAddr, falling back to DNS: {}", e),
     }
+
+    let addrs = resolve_addrs_bounded(addr, timeout).await?;
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_err = std::io::Error::new(
+        std::io::ErrorKind::ConnectionRefused,
+        "all addresses failed",
+    );
+    for (idx, &sa) in addrs.iter().enumerate() {
+        let Some(slice_timeout) = per_candidate_timeout(deadline, addrs.len() - idx) else {
+            last_err = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Connection timed out across resolved addresses",
+            );
+            break;
+        };
+        match tcp_connect_addr_with_resolved_source(sa, slice_timeout, src_port).await {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
 }
 
-/// Create a TCP connection to a resolved `SocketAddr` with optional source port binding.
-/// Skips DNS resolution — use this when you already have an IP address.
-/// Under the `io_uring` feature (no source port configured), routes the connect
-/// through the dedicated io_uring ring service for lower CPU and higher throughput.
-#[inline]
-pub async fn tcp_connect_addr(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
-    let src_port = get_global_source_port().await;
-
+async fn tcp_connect_addr_with_resolved_source(
+    addr: SocketAddr,
+    timeout: Duration,
+    src_port: Option<u16>,
+) -> std::io::Result<TcpStream> {
     // io_uring connect path — only when no source port is needed (the ring
     // service uses tokio_uring::net::TcpStream::connect which doesn't support
     // socket2-level source port binding).
@@ -332,6 +408,7 @@ pub async fn tcp_connect_addr(addr: SocketAddr, timeout: Duration) -> std::io::R
         if src_port.is_none() {
             if let Some(result) = crate::utils::uring_connect::connect(addr, timeout).await {
                 return result.and_then(|std_stream| {
+                    std_stream.set_nonblocking(true)?;
                     TcpStream::from_std(std_stream).map_err(|e| {
                         std::io::Error::new(
                             std::io::ErrorKind::Other,
@@ -345,51 +422,7 @@ pub async fn tcp_connect_addr(addr: SocketAddr, timeout: Duration) -> std::io::R
     }
 
     if let Some(port) = src_port {
-        let domain = if addr.is_ipv4() {
-            socket2::Domain::IPV4
-        } else {
-            socket2::Domain::IPV6
-        };
-
-        let socket =
-            socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-                .map_err(std::io::Error::other)?;
-
-        socket.set_reuse_address(true)?;
-        socket.set_nonblocking(true)?;
-
-        let bind_addr = if addr.is_ipv4() {
-            SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
-        } else {
-            SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
-        };
-        socket.bind(&bind_addr.into())?;
-
-        // Non-blocking connect — returns EINPROGRESS, which we surface only if
-        // it's a synchronous failure (EACCES, EAFNOSUPPORT, etc.). Real connect
-        // result is checked via take_error() once the socket becomes writable.
-        if let Err(e) = socket.connect(&addr.into())
-            && !is_in_progress(&e)
-        {
-            return Err(e);
-        }
-        let std_stream: std::net::TcpStream = socket.into();
-        let stream = TcpStream::from_std(std_stream)?;
-
-        tokio::time::timeout(timeout, stream.writable())
-            .await
-            .map_err(|e| {
-                std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("Connection timed out: {e}"),
-                )
-            })??;
-
-        if let Some(err) = stream.take_error()? {
-            return Err(err);
-        }
-
-        Ok(stream)
+        connect_addr_with_bound_source(addr, timeout, port).await
     } else {
         match tokio::time::timeout(timeout, TcpStream::connect(addr)).await {
             Ok(Ok(stream)) => Ok(stream),
@@ -400,6 +433,16 @@ pub async fn tcp_connect_addr(addr: SocketAddr, timeout: Duration) -> std::io::R
             )),
         }
     }
+}
+
+/// Create a TCP connection to a resolved `SocketAddr` with optional source port binding.
+/// Skips DNS resolution — use this when you already have an IP address.
+/// Under the `io_uring` feature (no source port configured), routes the connect
+/// through the dedicated io_uring ring service for lower CPU and higher throughput.
+#[inline]
+pub async fn tcp_connect_addr(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+    let src_port = get_global_source_port().await;
+    tcp_connect_addr_with_resolved_source(addr, timeout, src_port).await
 }
 
 /// Like [`tcp_connect_addr`] but with an explicit source port override.
@@ -415,47 +458,14 @@ pub async fn tcp_connect_addr_with_source(
     let Some(port) = source_port else {
         return tcp_connect_addr(addr, timeout).await;
     };
-
-    let domain = if addr.is_ipv4() {
-        socket2::Domain::IPV4
-    } else {
-        socket2::Domain::IPV6
-    };
-    let socket = socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))
-        .map_err(std::io::Error::other)?;
-    socket.set_reuse_address(true)?;
-    socket.set_nonblocking(true)?;
-    let bind_addr = if addr.is_ipv4() {
-        SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
-    } else {
-        SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port)
-    };
-    socket.bind(&bind_addr.into())?;
-    if let Err(e) = socket.connect(&addr.into())
-        && !is_in_progress(&e)
-    {
-        return Err(e);
-    }
-    let std_stream: std::net::TcpStream = socket.into();
-    let stream = TcpStream::from_std(std_stream)?;
-    tokio::time::timeout(timeout, stream.writable())
-        .await
-        .map_err(|e| {
-            std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                format!("Connection timed out: {e}"),
-            )
-        })??;
-    if let Some(err) = stream.take_error()? {
-        return Err(err);
-    }
-    Ok(stream)
+    connect_addr_with_bound_source(addr, timeout, port).await
 }
 
 /// Quick TCP port open check with global source port support.
 /// Uses zero-alloc SocketAddr path — no format!() or DNS resolution.
 #[inline]
 pub async fn tcp_port_open(ip: std::net::IpAddr, port: u16, timeout: Duration) -> bool {
+    let src_port = get_global_source_port().await;
     // Under the `io_uring` feature, the no-source-port probe (the mass-scan
     // common case) is routed to the dedicated io_uring connect service, which
     // drives many connects on one ring instead of a connect()/writable()
@@ -464,7 +474,7 @@ pub async fn tcp_port_open(ip: std::net::IpAddr, port: u16, timeout: Duration) -
     // tokio path below. Source-port binding always uses the socket2/tokio path.
     #[cfg(feature = "io_uring")]
     {
-        if get_global_source_port().await.is_none() {
+        if src_port.is_none() {
             if let Some(open) =
                 crate::utils::uring_connect::probe(SocketAddr::new(ip, port), timeout).await
             {
@@ -472,7 +482,7 @@ pub async fn tcp_port_open(ip: std::net::IpAddr, port: u16, timeout: Duration) -
             }
         }
     }
-    tcp_connect_addr(SocketAddr::new(ip, port), timeout)
+    tcp_connect_addr_with_resolved_source(SocketAddr::new(ip, port), timeout, src_port)
         .await
         .is_ok()
 }
@@ -489,51 +499,78 @@ pub async fn tcp_connect_str(addr_str: &str, timeout: Duration) -> std::io::Resu
     use std::collections::HashMap;
     use std::sync::LazyLock;
     use std::time::Instant;
-    use tokio::net::lookup_host;
     use tokio::sync::Mutex;
+
+    // Fast path: a literal `ip:port` needs no cache lock or DNS lookup.
+    match addr_str.parse::<SocketAddr>() {
+        Ok(sa) => return tcp_connect_addr(sa, timeout).await,
+        Err(e) => {
+            tracing::trace!(
+                addr_str,
+                "not a literal SocketAddr, resolving via DNS: {}",
+                e
+            )
+        }
+    }
 
     static DNS_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>> =
         LazyLock::new(|| Mutex::new(HashMap::new()));
     const DNS_TTL: Duration = Duration::from_secs(30);
-    const MAX_RESOLVED_ADDRS: usize = 16;
+    const MAX_DNS_CACHE_ENTRIES: usize = 4096;
 
     let addrs = {
-        let mut cache = DNS_CACHE.lock().await;
-        // Evict stale entries periodically
-        cache.retain(|_, (t, _)| t.elapsed() < DNS_TTL);
-        if let Some((_, cached)) = cache.get(addr_str) {
-            cached.clone()
-        } else {
-            drop(cache); // Release lock before DNS resolve
-            let resolved: Vec<SocketAddr> = lookup_host(addr_str)
-                .await
-                .map_err(|e| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("DNS resolve '{}': {}", addr_str, e),
-                    )
-                })?
-                .take(MAX_RESOLVED_ADDRS)
-                .collect();
-            if resolved.is_empty() {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::InvalidInput,
-                    format!("no address resolved for '{}'", addr_str),
-                ));
+        let now = Instant::now();
+        let cached = {
+            let mut cache = DNS_CACHE.lock().await;
+            if let Some((t, addrs)) = cache.get(addr_str) {
+                if now.duration_since(*t) < DNS_TTL {
+                    Some(addrs.clone())
+                } else {
+                    cache.remove(addr_str);
+                    None
+                }
+            } else {
+                None
             }
-            DNS_CACHE
-                .lock()
-                .await
-                .insert(addr_str.to_string(), (Instant::now(), resolved.clone()));
+        };
+
+        if let Some(addrs) = cached {
+            addrs
+        } else {
+            let resolved = resolve_addrs_bounded(addr_str, timeout).await?;
+            let mut cache = DNS_CACHE.lock().await;
+            if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                cache.retain(|_, (t, _)| now.duration_since(*t) < DNS_TTL);
+                if cache.len() >= MAX_DNS_CACHE_ENTRIES {
+                    // Cache still full with fresh entries: drop the oldest entry.
+                    if let Some(oldest_key) = cache
+                        .iter()
+                        .min_by_key(|(_, (t, _))| *t)
+                        .map(|(k, _)| k.clone())
+                    {
+                        cache.remove(&oldest_key);
+                    }
+                }
+            }
+            cache.insert(addr_str.to_string(), (Instant::now(), resolved.clone()));
             resolved
         }
     };
+    let src_port = get_global_source_port().await;
+    let deadline = tokio::time::Instant::now() + timeout;
     let mut last_err = std::io::Error::new(
         std::io::ErrorKind::ConnectionRefused,
         "all addresses failed",
     );
-    for sa in addrs {
-        match tcp_connect_addr(sa, timeout).await {
+    for (idx, &sa) in addrs.iter().enumerate() {
+        let Some(slice_timeout) = per_candidate_timeout(deadline, addrs.len() - idx) else {
+            last_err = std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "Connection timed out across resolved addresses",
+            );
+            break;
+        };
+        match tcp_connect_addr_with_resolved_source(sa, slice_timeout, src_port).await {
             Ok(stream) => return Ok(stream),
             Err(e) => {
                 tracing::trace!(addr_str, candidate = %sa, "tcp_connect_str candidate failed: {}", e);
@@ -817,10 +854,14 @@ pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::
     // Build outside the lock so a slow `build()` can't serialise other callers.
     let client = build_http_client_with(timeout, opts)?;
 
+    const MAX_CLIENT_CACHE: usize = 64;
     let mut cache = match CACHE.lock() {
         Ok(guard) => guard,
         Err(poisoned) => poisoned.into_inner(),
     };
+    if cache.len() >= MAX_CLIENT_CACHE && !cache.contains_key(&key) {
+        cache.clear();
+    }
     // A concurrent caller may have inserted an equivalent client meanwhile; last
     // writer wins and both are interchangeable, so just overwrite.
     cache.insert(key, client.clone());
@@ -940,10 +981,10 @@ pub async fn quick_honeypot_check(ip: &str) -> bool {
         None => return false,
     };
 
-    // Skip check for hostnames (only check bare IPs)
-    if parsed_ip.contains(|c: char| c.is_alphabetic() && c != ':') && !parsed_ip.contains(':') {
+    // Only check bare IP literals (skip hostnames).
+    let Ok(ip_addr) = parsed_ip.parse::<IpAddr>() else {
         return false;
-    }
+    };
 
     const QUICK_PORTS: &[u16] = &[
         21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 993, 995, 1433, 1723, 3306, 3389,
@@ -953,12 +994,16 @@ pub async fn quick_honeypot_check(ip: &str) -> bool {
     let scan_timeout = Duration::from_millis(200);
     let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(30));
     let open_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let detected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut tasks = Vec::with_capacity(QUICK_PORTS.len());
 
     for &port in QUICK_PORTS {
-        let ip_clone = parsed_ip.clone();
+        if detected.load(std::sync::atomic::Ordering::Relaxed) {
+            break;
+        }
         let sem = semaphore.clone();
         let count = open_count.clone();
+        let flag = detected.clone();
         tasks.push(tokio::spawn(async move {
             let _permit = match sem.acquire().await {
                 Ok(permit) => permit,
@@ -967,9 +1012,13 @@ pub async fn quick_honeypot_check(ip: &str) -> bool {
                     return;
                 }
             };
-            let addr = format!("{}:{}", ip_clone, port);
-            if tcp_connect(&addr, scan_timeout).await.is_ok() {
-                count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
+            if tcp_port_open(ip_addr, port, scan_timeout).await
+                && count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= 11
+            {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
             }
         }));
     }
@@ -1304,194 +1353,129 @@ pub async fn http_request_with_bypass(
 }
 
 #[cfg(test)]
-mod connect_bench {
+mod host_port_format_tests {
     use super::*;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::Instant;
-    use tokio::net::TcpListener;
-    use tokio::sync::{Notify, Semaphore};
+    use anyhow::Context;
+    // `Result<()>` below is anyhow's alias; without this the bare `Result<()>`
+    // in the test signatures would resolve to `core::result::Result`.
+    use anyhow::Result;
 
-    /// Only run when explicitly asked, so the default test suite stays fast and
-    /// we avoid `#[ignore]` (a banned lint-suppression pattern here).
-    fn bench_enabled() -> bool {
-        matches!(std::env::var("BENCH_RUN").ok().as_deref(), Some("1"))
-    }
-
-    fn env_usize(key: &str, default: usize) -> usize {
-        match std::env::var(key)
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
-        {
-            Some(v) if v > 0 => v,
-            _ => default,
+    fn check_eq<T, E>(actual: T, expected: E, what: &str) -> Result<()>
+    where
+        T: PartialEq<E> + std::fmt::Debug,
+        E: std::fmt::Debug,
+    {
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!(
+                "{what}: expected {expected:?}, got {actual:?}"
+            ))
         }
     }
 
-    /// (utime, stime) in clock ticks for the whole process (all worker threads),
-    /// read from /proc — no `libc`/`unsafe`, no external tools. Per proc(5) the
-    /// fields after the final ')' are: state, ppid, ... cmajflt, utime, stime —
-    /// i.e. utime is index 11 and stime index 12 in that tail.
-    fn proc_cpu_jiffies() -> Option<(u64, u64)> {
-        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-        let rparen = stat.rfind(')')?;
-        let tail = stat.get(rparen + 1..)?;
-        let fields: Vec<&str> = tail.split_whitespace().collect();
-        let utime = fields.get(11)?.parse::<u64>().ok()?;
-        let stime = fields.get(12)?.parse::<u64>().ok()?;
-        Some((utime, stime))
-    }
-
-    /// Peak resident set size (VmHWM) in kB from /proc/self/status.
-    fn proc_peak_rss_kb() -> Option<u64> {
-        let status = std::fs::read_to_string("/proc/self/status").ok()?;
-        for line in status.lines() {
-            if let Some(v) = line.strip_prefix("VmHWM:") {
-                return v.split_whitespace().next()?.parse::<u64>().ok();
-            }
-        }
-        None
-    }
-
-    /// Reserve then release an ephemeral port so connects to it get a fast
-    /// ECONNREFUSED (the closed-port path that dominates a real internet sweep,
-    /// and which leaves no TIME_WAIT sockets behind).
-    async fn reserve_closed_port() -> Option<SocketAddr> {
-        let l = TcpListener::bind(("127.0.0.1", 0u16)).await.ok()?;
-        let a = l.local_addr().ok()?;
-        drop(l);
-        Some(a)
-    }
-
-    async fn run_storm(label: &str, addr: SocketAddr, total: usize, conc: usize) {
-        let sem = Arc::new(Semaphore::new(conc));
-        let opened = Arc::new(AtomicU64::new(0));
-        let done = Arc::new(AtomicU64::new(0));
-        let cpu0 = proc_cpu_jiffies();
-        let start = Instant::now();
-        let mut handles = Vec::with_capacity(total);
-        for _ in 0..total {
-            let permit = match sem.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("[bench] semaphore closed early: {e}");
-                    break;
-                }
-            };
-            let opened = opened.clone();
-            let done = done.clone();
-            let ip = addr.ip();
-            let port = addr.port();
-            handles.push(tokio::spawn(async move {
-                if tcp_port_open(ip, port, Duration::from_secs(2)).await {
-                    opened.fetch_add(1, Ordering::Relaxed);
-                }
-                done.fetch_add(1, Ordering::Relaxed);
-                drop(permit);
-            }));
-        }
-        for h in handles {
-            if let Err(e) = h.await {
-                eprintln!("[bench] task join error: {e}");
-            }
-        }
-        let elapsed = start.elapsed();
-        let cpu1 = proc_cpu_jiffies();
-        let n_done = done.load(Ordering::Relaxed);
-        let n_open = opened.load(Ordering::Relaxed);
-        let (du, ds) = match (cpu0, cpu1) {
-            (Some((u0, s0)), Some((u1, s1))) => (u1.saturating_sub(u0), s1.saturating_sub(s0)),
-            _ => (0u64, 0u64),
-        };
-        let rss = proc_peak_rss_kb().unwrap_or(0);
-        let secs = elapsed.as_secs_f64().max(1e-9);
-        let rate = (n_done as f64) / secs; // audit-allow: bench throughput float math
-        let user_s = (du as f64) / 100.0; // audit-allow: jiffies→seconds (SC_CLK_TCK≈100)
-        let sys_s = (ds as f64) / 100.0; // audit-allow: jiffies→seconds (SC_CLK_TCK≈100)
-        println!("[{label}]");
-        println!("  attempts={n_done} opened={n_open} concurrency={conc}");
-        println!("  elapsed={secs:.3}s  throughput={rate:.0} conn/s");
-        println!("  cpu_user={du}j ({user_s:.2}s)  cpu_sys={ds}j ({sys_s:.2}s)  peak_rss={rss} kB");
-    }
-
-    /// Runs a closed-port then an open-port connect storm and prints metrics.
-    /// `runtime_label` records which runtime drove it for the results table.
-    async fn run_scenarios(runtime_label: &str) {
-        let closed_total = env_usize("BENCH_CLOSED", 30_000);
-        let open_total = env_usize("BENCH_OPEN", 10_000);
-        let conc = env_usize("BENCH_CONCURRENCY", 1_000);
-        println!("==== rustsploit connect-storm ({runtime_label}) ====");
-        println!("runtime={runtime_label}");
-
-        match reserve_closed_port().await {
-            Some(addr) => run_storm("closed-port ECONNREFUSED", addr, closed_total, conc).await,
-            None => eprintln!("[bench] could not reserve a closed port; skipping"),
-        }
-
-        match TcpListener::bind(("127.0.0.1", 0u16)).await {
-            Ok(listener) => match listener.local_addr() {
-                Ok(addr) => {
-                    let stop = Arc::new(Notify::new());
-                    let stop_rx = stop.clone();
-                    let acceptor = tokio::spawn(async move {
-                        loop {
-                            tokio::select! {
-                                _ = stop_rx.notified() => break,
-                                res = listener.accept() => match res {
-                                    Ok((s, _)) => drop(s),
-                                    Err(e) => {
-                                        eprintln!("[bench] accept error: {e}");
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                    run_storm("open-port full handshake", addr, open_total, conc).await;
-                    stop.notify_one();
-                    if let Err(e) = acceptor.await {
-                        eprintln!("[bench] acceptor join error: {e}");
-                    }
-                }
-                Err(e) => eprintln!("[bench] local_addr failed: {e}"),
-            },
-            Err(e) => eprintln!("[bench] listener bind failed: {e}"),
-        }
-        println!("================================================================");
-    }
-
-    /// Before/after harness. Always drives the storm on a multi-thread Tokio
-    /// runtime mirroring `#[tokio::main]` — that is the real production path.
-    /// With `io_uring`, `tcp_port_open` routes the probe to the dedicated ring
-    /// service thread; without it, the standard tokio connect is used. So the
-    /// same harness measures both, labelled by which path is active.
     #[test]
-    fn bench_connect_storm() {
-        if !bench_enabled() {
-            eprintln!("[bench] skipped (set BENCH_RUN=1 to run)");
-            return;
+    fn ipv4_is_not_bracketed() -> Result<()> {
+        check_eq(
+            format_host_port("192.168.1.1", 80),
+            "192.168.1.1:80",
+            "ipv4",
+        )?;
+        check_eq(
+            format_host_port(" 10.0.0.1 ", 443),
+            "10.0.0.1:443",
+            "trimming",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn hostnames_are_not_bracketed() -> Result<()> {
+        check_eq(
+            format_host_port("example.com", 8080),
+            "example.com:8080",
+            "hostname",
+        )?;
+        check_eq(
+            format_host_port("localhost", 22),
+            "localhost:22",
+            "localhost",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn bare_ipv6_is_bracketed() -> Result<()> {
+        // The failure mode this guards: `format!("{}:{}", host, port)` on a bare
+        // IPv6 literal yields `2001:db8::1:80`, which `SocketAddr` parses with
+        // the port swallowed into the address (port 0) — a silent mis-connect.
+        check_eq(
+            format_host_port("2001:db8::1", 443),
+            "[2001:db8::1]:443",
+            "bare ipv6",
+        )?;
+        check_eq(format_host_port("::1", 1900), "[::1]:1900", "loopback v6")?;
+        check_eq(
+            format_host_port("fe80::1", 53),
+            "[fe80::1]:53",
+            "link-local v6",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn already_bracketed_ipv6_is_not_double_wrapped() -> Result<()> {
+        check_eq(
+            format_host_port("[2001:db8::1]", 443),
+            "[2001:db8::1]:443",
+            "bracketed",
+        )?;
+        check_eq(
+            format_host_port("[::1]", 80),
+            "[::1]:80",
+            "bracketed loopback",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn ip_literals_always_parse_back_as_a_socket_addr_with_the_right_port() -> Result<()> {
+        // This is the regression guard. For an IP literal the round-trip must
+        // preserve the port — with the old unbracketed `format!("{}:{}", ..)` a
+        // bare IPv6 literal silently absorbed the port into the address.
+        for (host, port) in [
+            ("127.0.0.1", 80u16),
+            ("10.0.0.8", 443),
+            ("2001:db8::1", 8443),
+            ("::1", 53),
+            ("fe80::abcd", 1900),
+            ("[2001:db8::1]", 443),
+        ] {
+            let formatted = format_host_port(host, port);
+            let parsed: SocketAddr = formatted
+                .parse()
+                .with_context(|| format!("'{formatted}' must parse as a SocketAddr"))?;
+            check_eq(
+                parsed.port(),
+                port,
+                &format!("port must survive for {host}"),
+            )?;
         }
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4);
-        let rt = match tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(workers)
-            .enable_all()
-            .build()
-        {
-            Ok(rt) => rt,
-            Err(e) => {
-                eprintln!("[bench] runtime build failed: {e}");
-                return;
-            }
-        };
-        #[cfg(feature = "io_uring")]
-        let label = format!(
-            "tokio mt x{workers} + io_uring x{} rings",
-            crate::utils::uring_connect::ring_count()
-        );
-        #[cfg(not(feature = "io_uring"))]
-        let label = format!("tokio mt x{workers} (tokio connect)");
-        rt.block_on(run_scenarios(&label));
+        Ok(())
+    }
+
+    #[test]
+    fn hostnames_stay_a_dns_lookup_not_a_literal() -> Result<()> {
+        // Hostnames are NOT parseable SocketAddrs — they go through
+        // `ToSocketAddrs`. What matters is that no colon other than the port
+        // separator leaks into the host part.
+        let formatted = format_host_port("example.com", 443);
+        check_eq(&formatted, "example.com:443", "hostname round-trip")?;
+        check_eq(
+            formatted.matches(':').count(),
+            1,
+            "only the port separator may be a colon",
+        )?;
+        Ok(())
     }
 }

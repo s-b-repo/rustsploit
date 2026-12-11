@@ -725,12 +725,17 @@ impl HciSocket {
         ev.code == EVT_USER_CONFIRM_REQ && ev.params.len() >= 6 && ev.params[0..6] == *bdaddr
     }
 
-    /// Start non-connectable LE advertising with `adv_data` (≤31 bytes of AD
-    /// structures) on a dedicated user-channel socket. Returns once the
+    /// Start connectable, scannable LE advertising with `adv_data` (≤31 bytes
+    /// of AD structures) on a dedicated user-channel socket. Returns once the
     /// controller confirms advertising is enabled.
+    ///
+    /// The advertising type is `ADV_IND` (connectable + scannable). The
+    /// previous `ADV_NONCONN_IND` made the controller refuse every
+    /// connection attempt, so every rogue-device module that waits for
+    /// `LE_Connection_Complete` reported "0 connections" in every field run.
     pub fn le_advertise(dev_id: u16, adv_data: &[u8], interval_ms: u16) -> Result<HciSocket> {
         let mut sock = HciSocket::open(dev_id, HCI_CHANNEL_USER)?;
-        // LE_SET_ADV_PARAMS: min(2) max(2) type(1)=0x03 non-connectable
+        // LE_SET_ADV_PARAMS: min(2) max(2) type(1)=0x00 ADV_IND (connectable)
         // own_addr(1)=0 public filter(1)=0x00 all.
         let interval = (interval_ms * 16 / 10).clamp(0x20, 0xFF);
         let mut params = [0u8; 15];
@@ -738,7 +743,7 @@ impl HciSocket {
         params[1] = (interval >> 8) as u8;
         params[2] = interval as u8;
         params[3] = (interval >> 8) as u8;
-        params[4] = 0x03; // ADV_NONCONN_IND — beacon
+        params[4] = 0x00; // ADV_IND — connectable, scannable
         sock.command(HCI_OP_LE_SET_ADV_PARAMS, &params, Duration::from_secs(2))?;
         // Advertising data (must be ≤31 bytes).
         if adv_data.len() > 31 {
@@ -1051,17 +1056,43 @@ impl std::fmt::Debug for L2capChannel {
     }
 }
 
-/// Build LE advertising data (AD structures) from flags + service data +
-/// manufacturer data. Returns ≤31 bytes or an error.
+/// Build LE advertising data (AD structures) from flags, a 16-bit service
+/// UUID list, service data, an appearance value, manufacturer data and a
+/// local name. Returns ≤31 bytes or an error.
+///
+/// AD types follow the Bluetooth Core Supplement, Part A, § 11:
+/// `0x01` Flags, `0x03` Complete List of 16-bit Service UUIDs, `0x09`
+/// Complete Local Name, `0x16` Service Data, `0x19` Appearance and `0xFF`
+/// Manufacturer Specific Data.
+///
+/// The service-UUID list and the appearance value are what make a host
+/// *recognise* the peripheral: publishing a UUID as an (empty) Service Data
+/// structure means no host ever lists the device as a keyboard, and the
+/// appearance value belongs in AD type `0x19`, not in the manufacturer blob.
 pub fn build_adv_data(
     flags: u8,
+    service_uuids: &[u16],
     service_data: Option<(u16, &[u8])>,
+    appearance: Option<u16>,
     manufacturer: Option<(u16, &[u8])>,
     local_name: Option<&str>,
 ) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(31);
     // Flags AD structure: len=2, type=0x01.
     out.extend_from_slice(&[0x02, 0x01, flags]);
+    if !service_uuids.is_empty() {
+        // Complete List of 16-bit Service UUIDs: type 0x03. The AD Length
+        // byte counts the type octet plus two bytes per UUID.
+        let payload_len = 1 + 2 * service_uuids.len();
+        if payload_len > 255 {
+            anyhow::bail!("too many service UUIDs for one advert");
+        }
+        out.push(u8::try_from(payload_len).unwrap_or(u8::MAX));
+        out.push(0x03);
+        for uuid in service_uuids {
+            out.extend_from_slice(&uuid.to_le_bytes());
+        }
+    }
     if let Some((uuid, data)) = service_data {
         // Service Data - 16-bit UUID: type 0x16, UUID little-endian.
         // The AD Length byte counts everything AFTER it: type(1) + uuid(2) +
@@ -1074,6 +1105,12 @@ pub fn build_adv_data(
         out.push(0x16);
         out.extend_from_slice(&uuid.to_le_bytes());
         out.extend_from_slice(data);
+    }
+    if let Some(appearance) = appearance {
+        // Appearance: type 0x19, 2-byte little-endian value.
+        out.push(0x03);
+        out.push(0x19);
+        out.extend_from_slice(&appearance.to_le_bytes());
     }
     if let Some((company, data)) = manufacturer {
         if data.len() > 29 {

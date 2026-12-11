@@ -79,6 +79,16 @@ pub async fn prompt_required(msg: &str) -> Result<String> {
 }
 
 /// Prompts the user for input, using a default value if empty.
+/// Like [`prompt_required`], but returns a pre-supplied value when one is
+/// available and never touches stdin. Used by commands that accept both a
+/// one-shot form (`services add <host> <port> <svc>`) and an interactive one.
+pub async fn prompt_required_or(msg: &str, pre: Option<&str>) -> Result<String> {
+    match pre {
+        Some(v) => Ok(v.to_string()),
+        None => prompt_required(msg).await,
+    }
+}
+
 pub async fn prompt_default(msg: &str, default: &str) -> Result<String> {
     print!("{}", format!("{} [{}]: ", msg, default).cyan().bold());
     let Some(input) = read_safe_input().await? else {

@@ -13,6 +13,7 @@ use crate::utils::{
 };
 use anyhow::{Context, Result};
 use colored::*;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -221,7 +222,7 @@ async fn test_community(
     ctx: &ModuleCtx,
     target: &str,
     socket: &tokio::net::UdpSocket,
-    addr: &str,
+    remote: SocketAddr,
     community: &str,
     oid: &[u8],
     version: u8,
@@ -233,14 +234,22 @@ async fn test_community(
     // Honor the global/per-module/per-target rate limiter before every UDP probe
     // (matches nbns_scanner / reflect_scanner) so fan-out scans don't flood targets.
     ctx.rate_limit(target).await;
+    // Connected socket: filters the reply source so an unrelated host answering
+    // this ephemeral port can't fake an SNMP response, and lets Linux deliver
+    // ICMP Port Unreachable — an unconnected socket never sees it, so every
+    // closed port would wait out the full timeout.
     socket
-        .send_to(&packet, addr)
+        .connect(remote)
+        .await
+        .context("Failed to connect SNMP UDP socket")?;
+    socket
+        .send(&packet)
         .await
         .context("Failed to send SNMP packet")?;
 
     let mut buf = [0u8; 4096];
-    match timeout(timeout_dur, socket.recv_from(&mut buf)).await {
-        Ok(Ok((n, _src))) => {
+    match timeout(timeout_dur, socket.recv(&mut buf)).await {
+        Ok(Ok(n)) => {
             let data = &buf[..n];
             if is_valid_snmp_response(data) {
                 let value =
@@ -333,8 +342,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         _ => vec![(0x00, "v1"), (0x01, "v2c")],
     };
 
-    let addr = format!("{}:{}", target, port);
-    let socket = crate::utils::udp_bind(None)
+    // Resolve once, in the target's address family. A bare IPv6 literal plus
+    // `:port` is not a parseable SocketAddr, and `udp_bind(None)` binds the IPv4
+    // wildcard so `send_to`/`connect` to an IPv6 SNMP agent fails with
+    // EAFNOSUPPORT.
+    let remote = crate::utils::network::resolve_host_port_one(target, port)
+        .await
+        .with_context(|| format!("Failed to resolve target '{}:{}'", target, port))?;
+    let addr = crate::utils::network::format_host_port(target, port);
+    let socket = crate::utils::udp_bind(Some(remote.ip()))
         .await
         .context("Failed to bind UDP socket")?;
 
@@ -374,7 +390,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         target: &str,
         batch: &[String],
         socket: &tokio::net::UdpSocket,
-        addr: &str,
+        remote: SocketAddr,
         versions: &[(u8, &str)],
         timeout_dur: Duration,
         valid: &mut Vec<String>,
@@ -393,7 +409,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     ctx,
                     target,
                     socket,
-                    addr,
+                    remote,
                     community,
                     OID_SYS_DESCR,
                     *ver_byte,
@@ -409,7 +425,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             ctx,
                             target,
                             socket,
-                            addr,
+                            remote,
                             community,
                             OID_SYS_NAME,
                             *ver_byte,
@@ -432,7 +448,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             ctx,
                             target,
                             socket,
-                            addr,
+                            remote,
                             community,
                             OID_SYS_LOCATION,
                             *ver_byte,
@@ -452,21 +468,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             }
                         }
 
-                        let (ev_host, ev_port) = match addr.rsplit_once(':') {
-                            Some((h, p)) => match p.parse::<u16>() {
-                                Ok(port_num) => (h.to_string(), port_num),
-                                Err(e) => {
-                                    tracing::warn!(
-                                        "SNMP addr '{}' port '{}' is not numeric ({}); defaulting event port to 161",
-                                        addr,
-                                        p,
-                                        e
-                                    );
-                                    (h.to_string(), 161)
-                                }
-                            },
-                            None => (addr.to_string(), 161),
-                        };
+                        // Derive the event host/port from the resolved
+                        // SocketAddr, not the display string: splitting a
+                        // bracketed IPv6 `[…]` form on the last ':' yields
+                        // `[2001:db8::1]` as the "host".
+                        let (ev_host, ev_port) = (remote.ip().to_string(), remote.port());
                         crate::events::emit(crate::events::ModuleEvent::ServiceDetected {
                             host: ev_host,
                             port: ev_port,
@@ -498,7 +504,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 target,
                 &communities,
                 &socket,
-                &addr,
+                remote,
                 &versions,
                 timeout_dur,
                 &mut valid_communities,
@@ -536,7 +542,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     target,
                     &batch,
                     &socket,
-                    &addr,
+                    remote,
                     &versions,
                     timeout_dur,
                     &mut valid_communities,

@@ -121,16 +121,23 @@ pub fn aes128_ecb_decrypt_block(key: &[u8; 16], block: &[u8; 16]) -> Result<[u8;
 
 /// AES-128 CTR exactly as Fast Pair "Additional Data" uses it (AOSP
 /// `AesCtrMultipleBlockEncryption`): the keystream block for data block index
-/// `i` is `AES-ECB(key, [i] || nonce(8) || 0x00*7)`. This is NOT a generic
-/// incrementing-counter CTR — only byte 0 (the block index) changes per block,
-/// the 8-byte nonce sits at offsets 1..9, and bytes 9..16 are zero. Encryption
-/// and decryption are the same operation.
+/// `counter[i]` is `AES-ECB(key, concat((uint8) i, 0x00000000000000, nonce))`
+/// — that is, the **block index in octet 0, seven zero octets, then the
+/// 8-byte nonce in the low half of the block** (Fast Pair spec, Additional
+/// Data §3.3.5: `concat((uint8) i, 0x00000000000000, nonce)`).
+///
+/// This is NOT a generic incrementing-counter CTR: only byte 0 (the block
+/// index) changes per block, and the 7 octets between it and the nonce are
+/// zero. The previous implementation put the nonce at octets 1..9 and zeros at
+/// 9..16, which swapped the two halves of the counter block. Encryption and
+/// decryption are the same operation.
 pub fn fast_pair_ctr(key: &[u8; 16], nonce: &[u8; 8], data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
     for (i, chunk) in data.chunks(16).enumerate() {
         let mut counter = [0u8; 16];
         counter[0] = i as u8;
-        counter[1..9].copy_from_slice(nonce);
+        // Octets 1..8 are zero; the nonce occupies the low 8 octets.
+        counter[8..16].copy_from_slice(nonce);
         let keystream = aes128_ecb_encrypt_block(key, &counter)?;
         for (j, byte) in chunk.iter().enumerate() {
             out.push(byte ^ keystream[j]);
@@ -185,7 +192,7 @@ mod tests {
             0x2e, 0x32, 0xcf, 0xf7,
         ];
         let result = hmac_sha256(&key, data);
-        assert_eq!(result, expected, "RFC 4231 Test Case 1 failed");
+        assert_eq!(result, expected, "RFC 4231 Test Case 1 failed"); // audit-allow: test
     }
 
     #[test]
@@ -198,7 +205,7 @@ mod tests {
             0x64, 0xec, 0x38, 0x43,
         ];
         let result = hmac_sha256(key, data);
-        assert_eq!(result, expected, "RFC 4231 Test Case 2 failed");
+        assert_eq!(result, expected, "RFC 4231 Test Case 2 failed"); // audit-allow: test
     }
 
     #[test]
@@ -213,7 +220,7 @@ mod tests {
             0x0e, 0xe3, 0x7f, 0x54,
         ];
         let result = hmac_sha256(&key, data);
-        assert_eq!(result, expected, "RFC 4231 Test Case 6 failed");
+        assert_eq!(result, expected, "RFC 4231 Test Case 6 failed"); // audit-allow: test
     }
 
     #[test]
@@ -223,8 +230,8 @@ mod tests {
         let shared = p256::ecdh::diffie_hellman(secret.to_nonzero_scalar(), pubkey.as_affine());
         let z = shared.raw_secret_bytes();
         let digest = Sha256::digest(z.as_slice());
-        let k: [u8; 16] = digest[..16].try_into().unwrap();
-        assert!(!k.iter().all(|&b| b == 0), "K must not be all-zero");
+        let k: [u8; 16] = digest[..16].try_into().unwrap(); // audit-allow: test
+        assert!(!k.iter().all(|&b| b == 0), "K must not be all-zero"); // audit-allow: test
     }
 
     #[test]
@@ -232,27 +239,49 @@ mod tests {
         let secret = generate_ephemeral();
         let pubkey = secret.public_key();
         let k = derive_k(&secret, &pubkey);
-        assert_eq!(k.len(), 16);
+        assert_eq!(k.len(), 16); // audit-allow: test
     }
 
     #[test]
     fn aes_ecb_roundtrip() {
         let key = [0x2bu8; 16];
         let plain = [0x6bu8; 16];
-        let enc = aes128_ecb_encrypt_block(&key, &plain).unwrap();
-        assert_ne!(enc, plain);
-        let dec = aes128_ecb_decrypt_block(&key, &enc).unwrap();
-        assert_eq!(dec, plain);
+        let enc = aes128_ecb_encrypt_block(&key, &plain).unwrap(); // audit-allow: test
+        assert_ne!(enc, plain); // audit-allow: test
+        let dec = aes128_ecb_decrypt_block(&key, &enc).unwrap(); // audit-allow: test
+        assert_eq!(dec, plain); // audit-allow: test
     }
 
+    /// Google's published AES-CTR test vector (Fast Pair spec, Appendix "Crypto
+    /// Test Cases", AES-CTR Encryption). The counter block is
+    /// `index(1) || 0x00000000000000(7) || nonce(8)` — the nonce sits in the
+    /// **low** half. The previous builder placed it at octets 1..9 and produced
+    /// a completely different, unrecoverable ciphertext while the HMAC stayed
+    /// valid over it.
     #[test]
-    fn fast_pair_ctr_roundtrip() {
-        let key = [0x2bu8; 16];
-        let nonce = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
-        let plain = b"Hello Fast Pair test data with more than sixteen bytes";
-        let enc = fast_pair_ctr(&key, &nonce, plain).unwrap();
-        assert_ne!(&enc[..], plain);
-        let dec = fast_pair_ctr(&key, &nonce, &enc).unwrap();
-        assert_eq!(dec, plain.to_vec());
+    fn fast_pair_ctr_matches_the_published_vector() {
+        let key = [
+            0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF, 0x01, 0x23, 0x45, 0x67, 0x89, 0xAB,
+            0xCD, 0xEF,
+        ];
+        let nonce = [0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07];
+        let plain = "Someone's Google Headphone";
+        let enc = fast_pair_ctr(&key, &nonce, plain.as_bytes()).unwrap(); // audit-allow: test
+        let expected: Vec<u8> = vec![
+            0xEE, 0x4A, 0x24, 0x83, 0x73, 0x80, 0x52, 0xE4, 0x4E, 0x9B, 0x2A, 0x14, 0x5E, 0x5D,
+            0xDF, 0xAA, 0x44, 0xB9, 0xE5, 0x53, 0x6A, 0xF4, 0x38, 0xE1, 0xE5, 0xC6,
+        ];
+        assert_eq!(enc, expected); // audit-allow: test
+
+        // And the HMAC over `nonce || ciphertext`, from the same appendix.
+        let mut mac_input = Vec::with_capacity(8 + enc.len());
+        mac_input.extend_from_slice(&nonce);
+        mac_input.extend_from_slice(&enc);
+        let tag = hmac_sha256(&key, &mac_input);
+        let expected_tag = [
+            0x55, 0xEC, 0x5E, 0x60, 0x55, 0xAF, 0x6E, 0x92, 0x61, 0x8B, 0x7D, 0x87, 0x10, 0xD4,
+            0x41, 0x37, 0x09, 0xAB, 0x5D, 0xA2, 0x7C, 0xA2, 0x6A, 0x66,
+        ];
+        assert_eq!(&tag[..24], &expected_tag[..]); // audit-allow: test
     }
 }

@@ -552,6 +552,16 @@ impl JobManager {
                 Some(j) => j,
                 None => return false,
             };
+            // Only a RUNNING job can be killed. `record_terminal` already
+            // guards its transitions with this same test, and its comment
+            // spells out why: without it, killing a job that already completed
+            // overwrote its `Completed`/`Failed` record with `Cancelled`, so a
+            // post-incident review showed a successfully finished scan as having
+            // been aborted — and the shell still printed green "cancelled".
+            if !matches!(job.status, JobStatus::Running) {
+                crate::meprintln!("[!] Job {} already finished ({}).", id, job.status);
+                return false;
+            }
             if let Err(e) = job.cancel_tx.send(true) {
                 crate::meprintln!("[!] Job cancel signal error: {}", e);
             }
@@ -673,19 +683,28 @@ impl JobManager {
             .map(|j| j.progress.clone())
     }
 
-    pub fn cleanup(&self) {
+    /// Drop every job that has already finished, regardless of how long ago.
+    ///
+    /// The old implementation stamped `finished_at = now` for a still-running
+    /// job and then kept it (because `now - now` is under the retention
+    /// window), so for anything finished less than FINISHED_JOB_RETENTION_SECS
+    /// ago it removed NOTHING — while the shell printed "[+] Finished jobs
+    /// cleaned up." The retention window already runs on every `display()`;
+    /// `cleanup` exists to let the operator clear the table on demand, so it
+    /// must actually do that.
+    ///
+    /// Returns the number of entries removed so the caller can report the
+    /// truth instead of a fixed success line.
+    pub fn cleanup(&self) -> usize {
         let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        for job in jobs.values_mut() {
-            let finished = job.handle.as_ref().map(|h| h.is_finished()).unwrap_or(true);
-            if finished && job.finished_at.is_none() {
-                job.finished_at = Some(now);
-            }
-        }
-        jobs.retain(|_, job| match job.finished_at {
-            None => true,
-            Some(at) => now.duration_since(at).as_secs() < FINISHED_JOB_RETENTION_SECS,
+        let before = jobs.len();
+        // Keep a job only while it is still running. A job whose handle is gone
+        // never finished a task we can join, so treat it as terminal.
+        jobs.retain(|_, job| match &job.handle {
+            Some(handle) => !handle.is_finished(),
+            None => false,
         });
+        before.saturating_sub(jobs.len())
     }
 
     pub fn display(&self) {

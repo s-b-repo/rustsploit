@@ -1,18 +1,20 @@
 //! AVDTP 1.3 (Audio/Video Distribution Transport Protocol) signaling codec
 //! + transport helpers over L2CAP PSM 0x0019.
 //!
-//! Signaling message layout:
+//! Signalling message layout (AVDTP 1.3 §8.1; BlueZ
+//! `profiles/audio/avdtp.c`; Wireshark `packet-btavdtp.c`):
 //!
-//! | field               | size | notes                                          |
-//! |---------------------|------|------------------------------------------------|
-//! | transaction label   | 4b   | per-connection id                              |
-//! | packet type         | 2b   | 0=Command 1=Accept 2=Reject 3=Reserved         |
-//! | signal id           | 6b   | see [`signal`] constants                       |
-//! | payload             | var  | per-signal parameters (see spec)               |
+//! | octet | bits | field                                             |
+//! |-------|------|---------------------------------------------------|
+//! | 0     | 7-4  | Transaction Label                                 |
+//! | 0     | 3-2  | Packet Type (0 = single, 1 = start, 2 = continue) |
+//! | 0     | 1-0  | Message Type (0 = command, 1 = general reject, 2 = accept, 3 = reject) |
+//! | 1     | 7-6  | RFA (zero)                                        |
+//! | 1     | 5-0  | Signal Identifier                                 |
 //!
-//! The byte layout is: `(label << 4) | (packet_type << 2) | (signal_id >> 4)`
-//! then a second byte `(signal_id << 4) | …`. AVDTP does NOT use big-endian
-//! for the header; the 16-bit value `(label | pkt | sigid)` is laid out
+//! The byte layout is: `(label << 4) | (packet_type << 2) | message_type`
+//! then `(signal_id & 0x3F)`. AVDTP does NOT use big-endian for the header;
+//! the 16-bit value `(label | packet_type | msg_type)` is laid out
 //! left-to-right MSB-first.
 
 use std::sync::Arc;
@@ -23,7 +25,7 @@ use tokio::sync::Mutex;
 use tokio::task;
 
 use super::hci::L2capChannel;
-use super::lmp::{PSM_AVDTP, PSM_AVDTP_MEDIA};
+use super::lmp::PSM_AVDTP;
 
 pub mod signal {
     pub const DISCOVER: u8 = 0x01;
@@ -42,19 +44,52 @@ pub mod signal {
 }
 
 pub mod pkt {
-    pub const COMMAND: u8 = 0;
-    pub const ACCEPT: u8 = 1;
-    pub const REJECT: u8 = 2;
+    /// AVDTP signalling **message type** — the low two bits of the first
+    /// header octet (AVDTP 1.3 §8.1, BlueZ `AVDTP_MSG_TYPE_*`,
+    /// Wireshark `MESSAGE_TYPE_*`).
+    ///
+    /// The previous constants used `ACCEPT = 1` / `REJECT = 2`, which are the
+    /// *general reject* and *accept* codes of the **packet type** field, not
+    /// of the message type: every response this module read back was
+    /// classified as a command, so no AVDTP exchange could ever succeed.
+    pub const COMMAND: u8 = 0x00;
+    /// General Reject.
+    pub const GENERAL_REJECT: u8 = 0x01;
+    /// Accept — the peer's positive response.
+    pub const ACCEPT: u8 = 0x02;
+    /// Reject — the peer's negative response.
+    pub const REJECT: u8 = 0x03;
+}
+
+/// AVDTP signalling **packet type** — bits 3-2 of the first header octet
+/// (BlueZ `AVDTP_PKT_TYPE_*`). It describes the fragmentation state; every
+/// frame this module sends is a single packet.
+pub mod fragment {
+    pub const SINGLE: u8 = 0x00;
+    pub const START: u8 = 0x01;
+    pub const CONTINUE: u8 = 0x02;
+    pub const END: u8 = 0x03;
 }
 
 pub mod capability {
+    /// AVDTP service categories (AVDTP 1.3 §8.7 "Service Category
+    /// definitions", BlueZ `profiles/audio/avdtp.h`, Wireshark
+    /// `SERVICE_CATEGORY_*`).
+    ///
+    /// The previous table used 0x02 for the Media Codec and 0x03/0x04/0x05
+    /// for Content Protection / Header Compression / Multiplexing — in the
+    /// real assignment those slots are Reporting / Recovery / Reporting /
+    /// Header Compression. A SetConfiguration built with the old table
+    /// offered a "Reporting" capability where the peer expected a Media
+    /// Codec, so the configuration was refused.
     pub const MEDIA_TRANSPORT: u8 = 0x01;
-    pub const MEDIA_CODEC: u8 = 0x02;
-    pub const CONTENT_PROTECTION: u8 = 0x03;
-    pub const HEADER_COMPRESSION: u8 = 0x04;
-    pub const MULTIPLEXING_FRAGMENT: u8 = 0x05;
-    pub const REED_SOLOMON: u8 = 0x06;
-    pub const CONTENT_PROTECTION_EXT: u8 = 0x07;
+    pub const REPORTING: u8 = 0x02;
+    pub const RECOVERY: u8 = 0x03;
+    pub const CONTENT_PROTECTION: u8 = 0x04;
+    pub const HEADER_COMPRESSION: u8 = 0x05;
+    pub const MULTIPLEXING: u8 = 0x06;
+    pub const MEDIA_CODEC: u8 = 0x07;
+    pub const DELAY_REPORTING: u8 = 0x08;
 }
 
 pub mod media_type {
@@ -178,7 +213,15 @@ impl AvdtpCapability {
         match self {
             AvdtpCapability::MediaTransport => vec![capability::MEDIA_TRANSPORT, 0x00],
             AvdtpCapability::MediaCodecSbc(info) => {
-                let mut v = vec![capability::MEDIA_CODEC, 6, media_type::AUDIO, codec::SBC];
+                // Media Codec capability: category | length | media type (high
+                // nibble) | codec type | codec-specific info. The length
+                // counts the category body only (2 + 4 for SBC).
+                let mut v = vec![
+                    capability::MEDIA_CODEC,
+                    6,
+                    media_type::AUDIO << 4,
+                    codec::SBC,
+                ];
                 v.extend_from_slice(&info.encode());
                 v
             }
@@ -192,7 +235,7 @@ impl AvdtpCapability {
                 let mut v = vec![
                     capability::MEDIA_CODEC,
                     6,
-                    media_type::AUDIO,
+                    media_type::AUDIO << 4,
                     codec::MPEG_1_2_AUDIO,
                     *layer,
                     *sampling_bitmap,
@@ -211,7 +254,7 @@ impl AvdtpCapability {
                 let mut v = vec![
                     capability::MEDIA_CODEC,
                     (bytes.len() + 2) as u8,
-                    *media_type,
+                    (media_type & 0x0F) << 4,
                     *codec_type,
                 ];
                 v.extend_from_slice(bytes);
@@ -230,8 +273,8 @@ impl AvdtpCapability {
             AvdtpCapability::HeaderCompression { recovery } => {
                 vec![capability::HEADER_COMPRESSION, 1, *recovery as u8]
             }
-            AvdtpCapability::MultiplexingFragment => vec![capability::MULTIPLEXING_FRAGMENT, 0],
-            AvdtpCapability::ReedSolomon => vec![capability::REED_SOLOMON, 0],
+            AvdtpCapability::MultiplexingFragment => vec![capability::MULTIPLEXING, 0],
+            AvdtpCapability::ReedSolomon => vec![capability::RECOVERY, 0],
         }
     }
 }
@@ -241,29 +284,59 @@ pub struct AvdtpEndpoint {
     pub seid: u8,
     pub in_use: bool,
     pub media_type: u8,
-    pub codec_type: u8,
+    /// 0 = Source, 1 = Sink (the SEP's role). The SEP info octet carries no
+    /// codec type — the previous code read the low nibble of the second
+    /// octet as a codec, but those bits are reserved.
+    pub tsep: u8,
 }
 
-fn hdr_byte(label: u8, pkt: u8, sig: u8) -> u8 {
-    ((label & 0x0F) << 4) | ((pkt & 0x03) << 2) | ((sig >> 4) & 0x03)
+/// AVDTP signalling header octet 0:
+/// `Transaction Label (bits 7-4) | Packet Type (bits 3-2) | Message Type
+/// (bits 1-0)`.
+///
+/// The previous builder put two bits of the **signal identifier** in the
+/// message-type slot and shifted the identifier across both octets, so a
+/// peer read every frame as the wrong message type and the wrong signal.
+fn hdr_byte(label: u8, msg: u8) -> u8 {
+    ((label & 0x0F) << 4) | (msg & 0x03)
 }
 
+/// AVDTP signalling header octet 1: `RFA (bits 7-6) | Signal Identifier
+/// (bits 5-0)`.
 fn hdr_byte2(sig: u8) -> u8 {
-    (sig & 0x0F) << 4
+    sig & 0x3F
 }
 
+/// Build a signalling command frame (single-packet form).
 pub fn build_command(label: u8, sig: u8, params: &[u8]) -> Vec<u8> {
+    build_message(label, pkt::COMMAND, sig, params)
+}
+
+/// Build a signalling frame with an explicit message type.
+pub fn build_message(label: u8, msg: u8, sig: u8, params: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(2 + params.len());
-    out.push(hdr_byte(label, pkt::COMMAND, sig));
+    out.push(hdr_byte(label, msg));
     out.push(hdr_byte2(sig));
     out.extend_from_slice(params);
     out
 }
 
+/// AVDTP SEID octet: `RFA (bits 7-6) | SEID (bits 5-0)`.
+///
+/// The reserved bits must be zero. The previous code set one of them, and
+/// strict peers reject a SEID octet with a non-zero RFA.
+fn seid_byte(seid: u8) -> u8 {
+    (seid & 0x3F) << 2
+}
+
 #[derive(Debug, Clone)]
 pub struct AvdtpSignal {
+    /// Transaction label.
     pub label: u8,
+    /// Packet type (fragmentation state).
     pub pkt: u8,
+    /// Message type — command / general reject / accept / reject.
+    pub msg: u8,
     pub signal_id: u8,
     pub payload: Vec<u8>,
 }
@@ -274,12 +347,12 @@ pub fn parse_signal(data: &[u8]) -> Result<AvdtpSignal> {
     }
     let label = (data[0] >> 4) & 0x0F;
     let pkt = (data[0] >> 2) & 0x03;
-    let sig_high = (data[0] & 0x03) << 4;
-    let sig_low = data[1] >> 4;
-    let sig = sig_high | sig_low;
+    let msg = data[0] & 0x03;
+    let sig = data[1] & 0x3F;
     Ok(AvdtpSignal {
         label,
         pkt,
+        msg,
         signal_id: sig,
         payload: data[2..].to_vec(),
     })
@@ -302,7 +375,9 @@ pub fn parse_capabilities(payload: &[u8]) -> Result<Vec<AvdtpCapability>> {
                 if body.len() < 2 {
                     return Err(anyhow!("AVDTP media codec body too short"));
                 }
-                let mt = body[0];
+                // Media type is the high nibble of the first body octet; the
+                // codec type is the second octet.
+                let mt = body[0] >> 4;
                 let ct = body[1];
                 let specific = &body[2..];
                 match (mt, ct) {
@@ -349,8 +424,8 @@ pub fn parse_capabilities(payload: &[u8]) -> Result<Vec<AvdtpCapability>> {
                 let recovery = body.first().is_some_and(|b| *b != 0);
                 out.push(AvdtpCapability::HeaderCompression { recovery });
             }
-            capability::MULTIPLEXING_FRAGMENT => out.push(AvdtpCapability::MultiplexingFragment),
-            capability::REED_SOLOMON => out.push(AvdtpCapability::ReedSolomon),
+            capability::MULTIPLEXING => out.push(AvdtpCapability::MultiplexingFragment),
+            capability::RECOVERY => out.push(AvdtpCapability::ReedSolomon),
             other => {
                 tracing::debug!("AVDTP: unknown capability 0x{other:02X}");
             }
@@ -366,48 +441,60 @@ pub async fn discover(channel: Arc<Mutex<L2capChannel>>) -> Result<Vec<AvdtpEndp
     let mut buf = [0u8; 512];
     let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
     let sig = parse_signal(&buf[..n])?;
-    if sig.pkt != pkt::ACCEPT || sig.signal_id != signal::DISCOVER {
+    if sig.msg != pkt::ACCEPT || sig.signal_id != signal::DISCOVER {
         anyhow::bail!(
-            "AVDTP Discover: expected Accept+Discover, got pkt={} sig=0x{:02X}",
-            sig.pkt,
+            "AVDTP Discover: expected Accept+Discover, got msg={} sig=0x{:02X}",
+            sig.msg,
             sig.signal_id
         );
     }
+    let endpoints = parse_endpoints(&sig.payload);
+    Ok(endpoints)
+}
+
+/// Parse the SEP list of a "Get All SEPs" response.
+///
+/// AVDTP 1.3 §8.6.3, two octets per SEP:
+///   octet 0: RFA(1) | InUse(1) | ACP SEID(6)
+///   octet 1: RFA(3) | TSEP(1) | MediaType(4)
+///
+/// The previous parser read InUse from bit 0 (it is bit 1) and took the
+/// media type from bits 7-6 (it is the high nibble), so every endpoint came
+/// back as "not in use" and "audio".
+pub fn parse_endpoints(payload: &[u8]) -> Vec<AvdtpEndpoint> {
     let mut endpoints = Vec::new();
     let mut i = 0usize;
-    while i + 1 < sig.payload.len() {
-        let seid = (sig.payload[i] >> 2) & 0x3F;
-        // AVDTP 8.6.3: octet 1 = SEID(6) | RFA(1) | InUse(1) — In-use is bit 0
-        // (bit 1 is reserved). Octet 2 = MediaType(bits 7-6) | TSEP(bits 5-4)
-        // | MediaCodecType(bits 3-0).
-        let in_use = (sig.payload[i] & 0x01) != 0;
-        let media_type = sig.payload[i + 1] >> 6;
-        let codec_type = sig.payload[i + 1] & 0x0F;
+    while i + 1 < payload.len() {
+        let seid = (payload[i] >> 2) & 0x3F;
+        let in_use = (payload[i] & 0x02) != 0;
+        let media_type = (payload[i + 1] >> 4) & 0x0F;
+        let tsep = (payload[i + 1] >> 3) & 0x01;
         endpoints.push(AvdtpEndpoint {
             seid,
             in_use,
             media_type,
-            codec_type,
+            tsep,
         });
         i += 2;
     }
-    Ok(endpoints)
+    endpoints
 }
 
 pub async fn get_capabilities(
     channel: Arc<Mutex<L2capChannel>>,
     seid: u8,
 ) -> Result<Vec<AvdtpCapability>> {
-    let mut params = vec![0u8; 2];
-    params[0] = 0x00;
-    params[1] = (seid << 2) | 0x02;
+    // GetCapabilities carries a single SEID octet (AVDTP 1.3 §8.7). The
+    // previous builder appended a second, redundant octet, so the peer read
+    // the SEID from the wrong byte and answered BAD_ACP_SEID.
+    let params = vec![seid_byte(seid)];
     let req = build_command(2, signal::GET_CAPABILITIES, &params);
     send_signal(channel.clone(), &req).await?;
     let mut buf = [0u8; 512];
     let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
     let sig = parse_signal(&buf[..n])?;
-    if sig.pkt != pkt::ACCEPT {
-        anyhow::bail!("AVDTP GetCapabilities: not Accept (pkt={})", sig.pkt);
+    if sig.msg != pkt::ACCEPT {
+        anyhow::bail!("AVDTP GetCapabilities: not Accept (msg={})", sig.msg);
     }
     parse_capabilities(&sig.payload)
 }
@@ -418,9 +505,11 @@ pub async fn set_configuration(
     int_seid: u8,
     caps: &[AvdtpCapability],
 ) -> Result<()> {
+    // SetConfiguration: ACP SEID octet, INT SEID octet, then the service
+    // capabilities (AVDTP 1.3 §8.7). Both reserved bit pairs must be zero.
     let mut params = Vec::new();
-    params.push((acp_seid << 2) | 0x02);
-    params.push((int_seid << 2) | 0x02);
+    params.push(seid_byte(acp_seid));
+    params.push(seid_byte(int_seid));
     for c in caps {
         params.extend_from_slice(&c.encode());
     }
@@ -429,10 +518,10 @@ pub async fn set_configuration(
     let mut buf = [0u8; 256];
     let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
     let sig = parse_signal(&buf[..n])?;
-    if sig.pkt != pkt::ACCEPT {
+    if sig.msg != pkt::ACCEPT {
         anyhow::bail!(
-            "AVDTP SetConfiguration: not Accept (pkt={}, sig=0x{:02X})",
-            sig.pkt,
+            "AVDTP SetConfiguration: not Accept (msg={}, sig=0x{:02X})",
+            sig.msg,
             sig.signal_id
         );
     }
@@ -440,35 +529,47 @@ pub async fn set_configuration(
 }
 
 pub async fn open_stream(channel: Arc<Mutex<L2capChannel>>, acp_seid: u8) -> Result<()> {
-    let params = vec![(acp_seid << 2) | 0x02];
+    let params = vec![seid_byte(acp_seid)];
     let req = build_command(4, signal::OPEN, &params);
     send_signal(channel.clone(), &req).await?;
     let mut buf = [0u8; 32];
     let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
     let sig = parse_signal(&buf[..n])?;
-    if sig.pkt != pkt::ACCEPT {
-        anyhow::bail!("AVDTP Open: not Accept (pkt={})", sig.pkt);
+    if sig.msg != pkt::ACCEPT {
+        anyhow::bail!("AVDTP Open: not Accept (msg={})", sig.msg);
     }
     Ok(())
 }
 
 pub async fn start_stream(channel: Arc<Mutex<L2capChannel>>, acp_seid: u8) -> Result<()> {
-    let params = vec![(acp_seid << 2) | 0x02];
+    let params = vec![seid_byte(acp_seid)];
     let req = build_command(5, signal::START, &params);
     send_signal(channel.clone(), &req).await?;
     let mut buf = [0u8; 32];
     let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
     let sig = parse_signal(&buf[..n])?;
-    if sig.pkt != pkt::ACCEPT {
-        anyhow::bail!("AVDTP Start: not Accept (pkt={})", sig.pkt);
+    if sig.msg != pkt::ACCEPT {
+        anyhow::bail!("AVDTP Start: not Accept (msg={})", sig.msg);
     }
     Ok(())
 }
 
+/// Open the AVDTP media transport channel.
+///
+/// AVDTP does **not** use a dedicated media PSM. The transport is a second
+/// L2CAP channel on the *same* PSM as the signalling channel (0x0019) — the
+/// peer demultiplexes the two by their L2CAP CIDs (see AVDTP 1.3 §6.1 and
+/// BlueZ's `profiles/audio/avdtp.c`, which connects the transport with
+/// `BT_IO_OPT_PSM, AVDTP_PSM` too).
+///
+/// The previous code connected to PSM 0x001B under the name
+/// "AVDTP-Media"; 0x001B is the *AVCTP Browsing* PSM in the Bluetooth
+/// Assigned Numbers, so the media channel never existed and the hijack
+/// module always failed to establish a transport.
 pub async fn get_media_l2cap(bdaddr: &str) -> Result<L2capChannel> {
     let owned = bdaddr.to_string();
     task::spawn_blocking(move || -> Result<L2capChannel> {
-        L2capChannel::connect(&owned, PSM_AVDTP_MEDIA)
+        L2capChannel::connect(&owned, PSM_AVDTP)
     })
     .await
     .map_err(|e| anyhow!("AVDTP media L2CAP task: {e}"))?
@@ -526,12 +627,52 @@ pub async fn connect_signaling(bdaddr: &str) -> Result<Arc<Mutex<L2capChannel>>>
 mod tests {
     use super::*;
 
+    /// The signalling header is two octets:
+    ///   octet 0 = transaction label (7-4) | packet type (3-2) | message type (1-0)
+    ///   octet 1 = RFA (7-6) | signal identifier (5-0)
+    ///
+    /// The reference byte sequence is the one Wireshark's own AVDTP capture
+    /// generator emits: `bytes([(trans & 0xf) << 4 | ptype << 2 | msg]) +
+    /// bytes([sigid])`.
     #[test]
     fn header_byte_layout() {
-        // label=1, pkt=COMMAND(0), sig=DISCOVER(0x01)
+        // label=1, message type=COMMAND(0), signal=DISCOVER(0x01).
         let b = build_command(1, signal::DISCOVER, &[]);
-        assert_eq!(b[0], 0x10); // audit-allow: test
-        assert_eq!(b[1], 0x10); // audit-allow: test
+        assert_eq!(b, vec![0x10, 0x01]); // audit-allow: test
+
+        // An Accept response with label 4 and signal DISCOVER.
+        let b = build_message(4, pkt::ACCEPT, signal::DISCOVER, &[]);
+        assert_eq!(b, vec![0x42, 0x01]); // audit-allow: test
+
+        // A Reject response with label 0xA and signal SET_CONFIGURATION (0x03).
+        let b = build_message(0xA, pkt::REJECT, signal::SET_CONFIGURATION, &[]);
+        assert_eq!(b, vec![0xA3, 0x03]); // audit-allow: test
+    }
+
+    /// The previous builder put two bits of the signal identifier where the
+    /// message type belongs and lost the identifier's low bits entirely.
+    #[test]
+    fn parse_signal_reads_the_specified_fields() {
+        // Accept, signal = SET_CONFIGURATION (0x03).
+        let s = parse_signal(&[0x42, 0x03]).expect("parse"); // audit-allow: test
+        assert_eq!(s.label, 4); // audit-allow: test
+        assert_eq!(s.pkt, fragment::SINGLE); // audit-allow: test
+        assert_eq!(s.msg, pkt::ACCEPT); // audit-allow: test
+        assert_eq!(s.signal_id, signal::SET_CONFIGURATION); // audit-allow: test
+
+        // A 6-bit signal identifier must survive the round trip.
+        let s = parse_signal(&[0x00, 0x3F]).expect("parse"); // audit-allow: test
+        assert_eq!(s.signal_id, 0x3F); // audit-allow: test
+        assert_eq!(s.msg, pkt::COMMAND); // audit-allow: test
+    }
+
+    /// The SEID octet is `RFA(2) | SEID(6)`; the reserved bits must be zero.
+    #[test]
+    fn seid_octet_has_no_reserved_bits() {
+        assert_eq!(seid_byte(0), 0x00); // audit-allow: test
+        assert_eq!(seid_byte(1), 0x04); // audit-allow: test
+        assert_eq!(seid_byte(7), 0x1C); // audit-allow: test
+        assert_eq!(seid_byte(0x3F), 0xFC); // audit-allow: test
     }
 
     #[test]
@@ -542,57 +683,64 @@ mod tests {
         assert_eq!(info, back); // audit-allow: test
     }
 
+    /// AVDTP 1.3 §8.6.3 "Get All SEPs response": two octets per SEP.
+    ///   octet 0 = RFA(1) | InUse(1) | ACP SEID(6)
+    ///   octet 1 = RFA(3) | TSEP(1) | MediaType(4)
     #[test]
     fn discover_response_parses_two_endpoints() {
-        // Accept, sig=DISCOVER, two endpoints: SEID=1 audio SBC, SEID=2 video.
-        let mut pkt = vec![0x14, 0x10];
-        // Endpoint 1: SEID=1 (bits 7..2) | in_use=0 | rsp=1 → 0x06
-        pkt.push(0x06);
-        // octet 2 = MediaType(bits 7-6)=audio(0) | TSEP(bits 5-4)=0 | Codec=SBC
-        pkt.push(0x00);
-        // Endpoint 2: SEID=2 → 0x0A
-        pkt.push(0x0A);
-        // MediaType=video(1) occupies bits 7-6 → 0x40, TSEP=0, Codec=SBC(0).
-        // The old `1<<4` encoded TSEP, not MediaType, so a video endpoint
-        // parsed as audio.
-        pkt.push(0x40);
-        let s = parse_signal(&pkt).expect("parse signal"); // audit-allow: test
-        assert_eq!(s.pkt, pkt::ACCEPT); // audit-allow: test
+        // Accept, signal DISCOVER, two endpoints.
+        let mut frame = vec![0x42, 0x01];
+        // Endpoint 1: SEID=1, in_use=0, source, audio → 0x04 | 0x00.
+        frame.push(0x04);
+        frame.push(0x00);
+        // Endpoint 2: SEID=2, in_use=1, sink, video → 0x0A | 0x18.
+        frame.push(0x0A);
+        frame.push(0x18);
+        let s = parse_signal(&frame).expect("parse signal"); // audit-allow: test
+        assert_eq!(s.msg, pkt::ACCEPT); // audit-allow: test
         assert_eq!(s.signal_id, signal::DISCOVER); // audit-allow: test
-        let endpoints = {
-            let mut es = Vec::new();
-            let mut i = 0;
-            while i + 1 < s.payload.len() {
-                let seid = (s.payload[i] >> 2) & 0x3F;
-                let in_use = (s.payload[i] & 0x01) != 0;
-                let mt = s.payload[i + 1] >> 6;
-                let ct = s.payload[i + 1] & 0x0F;
-                es.push(AvdtpEndpoint {
-                    seid,
-                    in_use,
-                    media_type: mt,
-                    codec_type: ct,
-                });
-                i += 2;
-            }
-            es
-        };
+
+        let endpoints = parse_endpoints(&s.payload);
         assert_eq!(endpoints.len(), 2); // audit-allow: test
         assert_eq!(endpoints[0].seid, 1); // audit-allow: test
+        assert!(!endpoints[0].in_use); // audit-allow: test
+        assert_eq!(endpoints[0].media_type, media_type::AUDIO); // audit-allow: test
+        assert_eq!(endpoints[0].tsep, 0); // audit-allow: test
         assert_eq!(endpoints[1].seid, 2); // audit-allow: test
+        assert!(endpoints[1].in_use); // audit-allow: test
         assert_eq!(endpoints[1].media_type, media_type::VIDEO); // audit-allow: test
+        assert_eq!(endpoints[1].tsep, 1); // audit-allow: test
     }
 
+    /// The service categories come from AVDTP 1.3 §8.7 / BlueZ
+    /// `profiles/audio/avdtp.h`: the Media Codec is 0x07, not 0x02.
     #[test]
     fn media_codec_sbc_roundtrip() {
         let info = SbcCodecInfo::default_sink();
         let cap = AvdtpCapability::MediaCodecSbc(info.clone());
         let enc = cap.encode();
+        // category 0x07, length 6, media type (audio) in the high nibble of
+        // the first body octet, codec type 0x00 (SBC), then the 4 SBC octets.
+        assert_eq!(enc[0], 0x07); // audit-allow: test
+        assert_eq!(enc[1], 6); // audit-allow: test
+        assert_eq!(enc[2], 0x00); // audit-allow: test
+        assert_eq!(enc[3], 0x00); // audit-allow: test
         let parsed = parse_capabilities(&enc).expect("parse"); // audit-allow: test
         assert_eq!(parsed.len(), 1); // audit-allow: test
         match &parsed[0] {
-            AvdtpCapability::MediaCodecSbc(i) => assert_eq!(*i, info),
-            other => panic!("unexpected: {other:?}"),
+            AvdtpCapability::MediaCodecSbc(i) => assert_eq!(*i, info), // audit-allow: test
+            other => panic!("unexpected: {other:?}"),                  // audit-allow: test
         }
+    }
+
+    /// The Media Transport capability is category 0x01 with a zero-length
+    /// body (AVDTP 1.3 §8.7).
+    #[test]
+    fn media_transport_capability_layout() {
+        let enc = AvdtpCapability::MediaTransport.encode();
+        assert_eq!(enc, vec![0x01, 0x00]); // audit-allow: test
+        let parsed = parse_capabilities(&enc).expect("parse"); // audit-allow: test
+        assert_eq!(parsed.len(), 1); // audit-allow: test
+        assert!(matches!(parsed[0], AvdtpCapability::MediaTransport)); // audit-allow: test
     }
 }

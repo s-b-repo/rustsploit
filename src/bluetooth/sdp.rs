@@ -68,38 +68,62 @@ impl SdpData {
     }
 
     /// True when the record advertises the HID profile.
+    ///
+    /// HID is `0x1124` only. `0x111E`/`0x111F` are the Hands-Free profiles
+    /// and were wrongly counted as HID, so every hands-free headset was
+    /// reported as a HID device and pushed onto the keystroke-injection path.
     pub fn is_hid(&self) -> bool {
+        self.uuids().iter().any(|u| *u == 0x1124)
+    }
+
+    /// True when the record advertises A2DP (source, sink or the profile
+    /// itself). `0x110C` is *A/V Remote Control Target* (AVRCP), not A2DP.
+    pub fn is_a2dp(&self) -> bool {
         self.uuids()
             .iter()
-            .any(|u| *u == 0x1124 || *u == 0x111E || *u == 0x111F)
+            .any(|u| *u == 0x110A || *u == 0x110B || *u == 0x110D)
     }
 
-    /// True when the record advertises A2DP sink/source.
-    pub fn is_a2dp(&self) -> bool {
-        self.uuids().iter().any(|u| *u == 0x110B || *u == 0x110C)
-    }
-
-    /// True when the record advertises HFP/HSP.
+    /// True when the record advertises HFP (0x111E/0x111F) or HSP
+    /// (0x1108/0x1112). `0x1203` is *Generic Audio* and matched nothing
+    /// hands-free related.
     pub fn is_handsfree(&self) -> bool {
         self.uuids()
             .iter()
-            .any(|u| *u == 0x111E || *u == 0x1108 || *u == 0x1203)
+            .any(|u| *u == 0x111E || *u == 0x111F || *u == 0x1108 || *u == 0x1112)
     }
 }
 
 /// Human-readable label for well-known profile UUIDs.
+///
+/// Values follow the Bluetooth SIG assigned-numbers service-class registry
+/// (as transcribed in BlueZ's `lib/bluetooth/uuid.h`): `0x110A` is an Audio
+/// **Source** and `0x110B` an Audio **Sink**; `0x110C`/`0x110E` are the
+/// AVRCP target/remote pair; `0x111E`/`0x111F` are Hands-Free / AG
+/// Hands-Free; `0x1124` is Human Interface Device; `0x1203` is Generic Audio.
 pub fn profile_name(u: u128) -> String {
     match u {
         0x1101 => "SPP (Serial Port)".into(),
+        0x1104 => "OBEX Synchronization".into(),
+        0x1105 => "OBEX Object Push".into(),
+        0x1106 => "OBEX File Transfer".into(),
         0x1108 => "HSP Headset".into(),
-        0x110B => "A2DP Sink".into(),
-        0x110C => "A2DP Source".into(),
-        0x110E => "AVRCP".into(),
-        0x111E => "HID Device".into(),
-        0x111F => "HID Pointing".into(),
-        0x1124 => "HID Device Class".into(),
-        0x1112 => "Headset Audio Gateway".into(),
-        0x1203 => "PANU".into(),
+        0x110A => "Audio Source (A2DP)".into(),
+        0x110B => "Audio Sink (A2DP)".into(),
+        0x110C => "A/V Remote Control Target (AVRCP)".into(),
+        0x110D => "Advanced Audio Distribution (A2DP)".into(),
+        0x110E => "A/V Remote Control (AVRCP)".into(),
+        0x1112 => "Headset Audio Gateway (HSP)".into(),
+        0x1115 => "PANU (Personal Area Network User)".into(),
+        0x1116 => "NAP (Network Access Point)".into(),
+        0x1117 => "GN (Group Network)".into(),
+        0x111E => "Hands-Free (HFP)".into(),
+        0x111F => "AG Hands-Free (HFP)".into(),
+        0x1124 => "Human Interface Device (HID)".into(),
+        0x112E => "Phonebook Access - PCE (PBAP)".into(),
+        0x112F => "Phonebook Access - PSE (PBAP)".into(),
+        0x1130 => "Phonebook Access (PBAP)".into(),
+        0x1203 => "Generic Audio".into(),
         other => format!("0x{other:04X}"),
     }
 }
@@ -402,15 +426,19 @@ pub fn parse_sdp_response_full(pdu: &[u8]) -> Result<(Vec<SdpRecord>, Vec<u8>)> 
                     }
                     i += 2;
                 }
-                record.hid = record
-                    .uuids
-                    .iter()
-                    .any(|u| *u == 0x1124 || *u == 0x111E || *u == 0x111F);
-                record.a2dp = record.uuids.iter().any(|u| *u == 0x110B || *u == 0x110C);
-                record.handsfree = record
-                    .uuids
-                    .iter()
-                    .any(|u| *u == 0x1108 || *u == 0x1112 || *u == 0x1203 || *u == 0x111E);
+                // Reuse the shared classifiers so the per-record flags and
+                // the `SdpData` helpers can never drift apart.
+                let class_list = SdpData::Seq(
+                    record
+                        .uuids
+                        .clone()
+                        .into_iter()
+                        .map(SdpData::Uuid)
+                        .collect(),
+                );
+                record.hid = class_list.is_hid();
+                record.a2dp = class_list.is_a2dp();
+                record.handsfree = class_list.is_handsfree();
                 if !record.uuids.is_empty() {
                     records.push(record);
                 }
@@ -689,17 +717,17 @@ mod tests {
     fn parses_u16_element() {
         // u16 is type index 2 with a fixed 2-octet size → header 0x10.
         let data = [hdr(2), 0x01, 0x02];
-        let parsed = parse_data_element(&data).expect("parse");
-        assert_eq!(parsed, SdpData::U16(0x0102));
-        assert_eq!(element_size(&data).expect("size"), 3);
+        let parsed = parse_data_element(&data).expect("parse"); // audit-allow: test
+        assert_eq!(parsed, SdpData::U16(0x0102)); // audit-allow: test
+        assert_eq!(element_size(&data).expect("size"), 3); // audit-allow: test
     }
 
     #[test]
     fn parses_u8_element() {
         // u8 is type index 1 → header 0x08.
         let data = [hdr(1), 0x07];
-        assert_eq!(parse_data_element(&data).expect("parse"), SdpData::U8(7));
-        assert_eq!(element_size(&data).expect("size"), 2);
+        assert_eq!(parse_data_element(&data).expect("parse"), SdpData::U8(7)); // audit-allow: test
+        assert_eq!(element_size(&data).expect("size"), 2); // audit-allow: test
     }
 
     #[test]
@@ -707,7 +735,8 @@ mod tests {
         // u32 is type index 3 → header 0x18.
         let data = [hdr(3), 0x00, 0x01, 0x00, 0x00];
         assert_eq!(
-            parse_data_element(&data).expect("parse"),
+            // audit-allow: test
+            parse_data_element(&data).expect("parse"), // audit-allow: test
             SdpData::U32(0x00010000)
         );
     }
@@ -717,7 +746,8 @@ mod tests {
         // UUID, 2 octets → type index 11 → header 0x58.
         let data = [hdr(11), 0x01, 0x01];
         assert_eq!(
-            parse_data_element(&data).expect("parse"),
+            // audit-allow: test
+            parse_data_element(&data).expect("parse"), // audit-allow: test
             SdpData::Uuid(0x0101)
         );
     }
@@ -730,9 +760,9 @@ mod tests {
         data.push(6);
         data.extend_from_slice(&[hdr(11), 0x01, 0x01]); // uuid 0x0101
         data.extend_from_slice(&[hdr(11), 0x00, 0x03]); // uuid 0x0003 (RFCOMM)
-        let parsed = parse_data_element(&data).expect("parse");
+        let parsed = parse_data_element(&data).expect("parse"); // audit-allow: test
         let uuids = parsed.uuids();
-        assert_eq!(uuids, vec![0x0101, 0x0003]);
+        assert_eq!(uuids, vec![0x0101, 0x0003]); // audit-allow: test
     }
 
     #[test]
@@ -753,19 +783,19 @@ mod tests {
         let mut outer = vec![hdr(16) | 6];
         outer.push(seq.len() as u8);
         outer.extend_from_slice(&seq);
-        let parsed = parse_data_element(&outer).expect("parse");
-        assert_eq!(parsed.rfcomm_channel(), Some(5));
+        let parsed = parse_data_element(&outer).expect("parse"); // audit-allow: test
+        assert_eq!(parsed.rfcomm_channel(), Some(5)); // audit-allow: test
     }
 
     #[test]
     fn request_is_wellformed() {
         let req = build_service_search_attribute_request();
         // PDU id 0x04 = ServiceSearchAttributeRequest.
-        assert_eq!(req[0], 0x04);
+        assert_eq!(req[0], 0x04); // audit-allow: test
         // The first parameter is a sequence (type 16) with a 1-byte length.
-        assert_eq!(req[5], hdr(16) | 6);
+        assert_eq!(req[5], hdr(16) | 6); // audit-allow: test
         // Inside it, a 128-bit UUID (type 13).
-        assert_eq!(req[7], hdr(13));
+        assert_eq!(req[7], hdr(13)); // audit-allow: test
     }
 
     /// Build a spec-shaped `ServiceSearchAttributeResponse` carrying one
@@ -808,26 +838,27 @@ mod tests {
     #[test]
     fn response_records_are_parsed() {
         let pdu = build_response(&[0x1101, 0x110B], None);
-        let records = parse_sdp_response(&pdu).expect("should parse");
-        assert_eq!(records.len(), 2);
-        assert!(records.iter().any(|r| r.uuids.contains(&0x1101)));
-        assert!(records.iter().any(|r| r.a2dp));
+        let records = parse_sdp_response(&pdu).expect("should parse"); // audit-allow: test
+        assert_eq!(records.len(), 2); // audit-allow: test
+        assert!(records.iter().any(|r| r.uuids.contains(&0x1101))); // audit-allow: test
+        assert!(records.iter().any(|r| r.a2dp)); // audit-allow: test
     }
 
     #[test]
     fn continuation_state_is_reported() {
         // A peer with more records than fit in one PDU returns a token.
         let pdu = build_response(&[0x1101], Some(&[0x00, 0x40]));
-        let (records, continuation) = parse_sdp_response_full(&pdu).expect("should parse");
-        assert_eq!(records.len(), 1);
-        assert_eq!(continuation, vec![0x00, 0x40]);
+        let (records, continuation) = parse_sdp_response_full(&pdu).expect("should parse"); // audit-allow: test
+        assert_eq!(records.len(), 1); // audit-allow: test
+        assert_eq!(continuation, vec![0x00, 0x40]); // audit-allow: test
 
         // And the token can be put back into the next request.
         let req = build_service_search_attribute_request_continued(&continuation);
-        assert_eq!(req[0], 0x04);
+        assert_eq!(req[0], 0x04); // audit-allow: test
         // The continuation state is the last data element.
         let param_len = u16::from_be_bytes([req[3], req[4]]) as usize;
         assert_eq!(
+            // audit-allow: test
             &req[5 + param_len - 3..5 + param_len],
             &[hdr(2), 0x00, 0x40]
         );
@@ -836,7 +867,7 @@ mod tests {
     #[test]
     fn no_continuation_state_yields_an_empty_token() {
         let pdu = build_response(&[0x1101], None);
-        let (_records, continuation) = parse_sdp_response_full(&pdu).expect("should parse");
-        assert!(continuation.is_empty());
+        let (_records, continuation) = parse_sdp_response_full(&pdu).expect("should parse"); // audit-allow: test
+        assert!(continuation.is_empty()); // audit-allow: test
     }
 }

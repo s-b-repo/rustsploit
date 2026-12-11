@@ -550,37 +550,67 @@ pub fn send_batch_raw(
     pkt_len: usize,
     dsts: &[libc::sockaddr_in],
 ) -> (usize, Option<i32>) {
+    // Convenience wrapper over `send_batch_raw_with`: allocates fresh iovec /
+    // mmsghdr scratch buffers per call. Callers that send many batches back to
+    // back (raw-flood modules) should hold on to the two Vecs and call
+    // `send_batch_raw_with` instead, so the only allocation is amortised away.
+    let mut iovecs: Vec<libc::iovec> = Vec::new();
+    let mut msgs: Vec<libc::mmsghdr> = Vec::new();
+    send_batch_raw_with(fd, bufs, pkt_len, dsts, &mut iovecs, &mut msgs)
+}
+
+/// [`send_batch_raw`] with caller-owned scratch buffers.
+///
+/// `iovecs` and `msgs` are cleared and re-filled on every call, so a flood loop
+/// can allocate them once outside the loop instead of paying two heap
+/// allocations per batch. Both are only borrowed for the duration of the
+/// `sendmmsg(2)` call; callers must not alias them across concurrent batches.
+pub fn send_batch_raw_with(
+    fd: i32,
+    bufs: &mut [Vec<u8>],
+    pkt_len: usize,
+    dsts: &[libc::sockaddr_in],
+    iovecs: &mut Vec<libc::iovec>,
+    msgs: &mut Vec<libc::mmsghdr>,
+) -> (usize, Option<i32>) {
     let count = bufs.len().min(dsts.len());
-    if count == 0 {
+    if count == 0 || pkt_len == 0 {
         return (0, None);
     }
+    // Every buffer must actually hold `pkt_len` bytes: building an iovec whose
+    // `iov_len` exceeds the backing allocation would make `sendmmsg` read past
+    // the end of the `Vec<u8>` — an out-of-bounds read, not a clean EINVAL.
+    if bufs[..count].iter().any(|b| b.len() < pkt_len) {
+        return (0, Some(libc::EINVAL));
+    }
 
-    let mut iovecs: Vec<libc::iovec> = bufs[..count]
-        .iter_mut()
-        .map(|b| libc::iovec {
+    iovecs.clear();
+    iovecs.reserve(count);
+    for b in &mut bufs[..count] {
+        iovecs.push(libc::iovec {
             iov_base: b.as_mut_ptr() as *mut libc::c_void,
             iov_len: pkt_len,
-        })
-        .collect();
+        });
+    }
 
     let dst_len = std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t;
 
-    let mut msgs: Vec<libc::mmsghdr> = (0..count)
-        .map(|i| {
-            // SAFETY: `mmsghdr` is a POSIX POD struct (libc Linux extension);
-            // zero is its canonical empty state. Every field sendmmsg observes
-            // is written explicitly below.
-            let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
-            // `i < count <= dsts.len()` and `iovecs.len() == count`, so both
-            // indexes are in-bounds; `&dsts[i]` / `&mut iovecs[i]` reference
-            // storage that outlives the `sendmmsg` call below.
-            msg.msg_hdr.msg_name = &dsts[i] as *const libc::sockaddr_in as *mut libc::c_void;
-            msg.msg_hdr.msg_namelen = dst_len;
-            msg.msg_hdr.msg_iov = &mut iovecs[i] as *mut libc::iovec;
-            msg.msg_hdr.msg_iovlen = 1;
-            msg
-        })
-        .collect();
+    msgs.clear();
+    msgs.reserve(count);
+    for i in 0..count {
+        // SAFETY: `mmsghdr` is a POSIX POD struct (libc Linux extension);
+        // zero is its canonical empty state. Every field sendmmsg observes
+        // is written explicitly below.
+        let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
+        // `i < count <= dsts.len()` and `iovecs.len() == count`, so both
+        // indexes are in-bounds; `&dsts[i]` / `&mut iovecs[i]` reference
+        // storage that outlives the `sendmmsg` call below.
+        msg.msg_hdr.msg_name = &dsts[i] as *const libc::sockaddr_in as *mut libc::c_void;
+        msg.msg_hdr.msg_namelen = dst_len;
+        msg.msg_hdr.msg_iov = &mut iovecs[i] as *mut libc::iovec;
+        msg.msg_hdr.msg_iovlen = 1;
+        msgs.push(msg);
+    }
 
     // On Linux `c_uint == u32`, so the cast cannot truncate a realistic batch;
     // saturate anyway for exotic targets.

@@ -76,7 +76,7 @@ pub fn is_batch_mode() -> bool {
 pub use prompt::{
     cfg_prompt_default, cfg_prompt_existing_file, cfg_prompt_int_range, cfg_prompt_output_file,
     cfg_prompt_port, cfg_prompt_required, cfg_prompt_wordlist, cfg_prompt_yes_no, prompt_default,
-    prompt_required, prompt_yes_no,
+    prompt_required, prompt_required_or, prompt_yes_no,
 };
 
 // --- sanitize.rs ---

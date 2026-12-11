@@ -128,6 +128,7 @@ pub fn run_guide() -> io::Result<()> {
     let mut buf = String::new();
     let mut idx: usize = 0;
     let total = PAGES.len();
+    let last_index = total.saturating_sub(1);
 
     loop {
         clear_and_render(idx, total)?;
@@ -179,7 +180,7 @@ pub fn run_guide() -> io::Result<()> {
                 return Ok(());
             }
             "g" | "start" | "first" => idx = 0,
-            "e" | "end" | "last" => idx = total - 1,
+            "e" | "end" | "last" => idx = last_index,
             "h" | "?" | "help" => {
                 show_help_overlay();
                 pause(&mut input, &mut buf)?;
@@ -211,7 +212,22 @@ fn clear_and_render(idx: usize, total: usize) -> io::Result<()> {
     write!(out, "\x1b[2J\x1b[H")?;
     out.flush()?;
 
-    let page = &PAGES[idx];
+    let page = match PAGES.get(idx) {
+        Some(p) => p,
+        // An out-of-range page renders nothing; never index past the end.
+        None => return Ok(()),
+    };
+    // Page bodies are consts that predate any templating, so they contain
+    // {MODULE_COUNT} and key-name placeholders. Substitute them once here rather
+    // than letting the operator read literal braces.
+    let body = page
+        .body
+        .replace("{MODULE_COUNT}", &crate::module::count().to_string())
+        .replace("{Enter}", "Enter")
+        .replace("{d}", "d")
+        .replace("{a}", "a")
+        .replace("{q}", "q")
+        .replace("{h}", "h");
     print_banner();
     println!();
     println!(
@@ -223,7 +239,7 @@ fn clear_and_render(idx: usize, total: usize) -> io::Result<()> {
         format!("— {}", page.title).bold().underline()
     );
     println!();
-    println!("{}", page.body);
+    println!("{}", body);
     println!();
     println!(
         "{}",
@@ -348,7 +364,7 @@ const SHELL: &str = r#"
 "#;
 
 const FIND: &str = r#"
-   There are 800+ modules. To browse:
+   There are {MODULE_COUNT} registered modules. To browse:
 
        modules           list every loaded module
        find <keyword>    fuzzy-match the registry
@@ -377,7 +393,7 @@ const TARGET: &str = r#"
        set target 192.168.1.10
        set target example.com
        set target 10.0.0.0/24
-       set target file:/path/to/ips.txt
+       set target /path/to/ips.txt   (one IP per line; file: works too)
        set target 10.0.0.1,10.0.0.2,10.0.0.3   (comma list)
 
    To check what's set:
@@ -412,7 +428,7 @@ const RUN: &str = r#"
 
        use scanners/port_scanner
        show options
-       set port 1-1024
+       set port 22
        run
 
    Module-specific options are prompted at run-time, so you don't have
@@ -470,7 +486,7 @@ const SCANNERS: &str = r#"
        scanners/cors_reflection_scanner
        scanners/security_headers_scanner
 
-   Pipe one into the next with `&`:
+   Chain commands sequentially with `&` (no piping, no background):
 
        set target 10.0.0.0/24 & use scanners/port_scanner & run
                             & use scanners/service_scanner & run
@@ -515,7 +531,10 @@ const EXPLOITS: &str = r#"
        exploits/routers/...        dlink, netgear, mikrotik, tplink, ...
        exploits/cameras/...        hikvision, abus, acti, ...
        exploits/vnc/...            libvnc / tigervnc / tightvnc / x11vnc
-       exploits/honeytrap/...      Cowrie, Dionaea, HoneyTrap, SNARE
+       exploits/cowrie/...         Cowrie
+       exploits/dionaea/...        Dionaea
+       exploits/honeytrap/...      HoneyTrap
+       exploits/snare/...          SNARE
        exploits/ssh/...            CVE-2024-6387 regreSSHion, ...
        exploits/voip/...           FreePBX, MagnusBilling, ...
        exploits/payloadgens/...    payload generators
@@ -548,15 +567,16 @@ const OSINT: &str = r#"
 
 const PLUGINS: &str = r#"
    Plugins are third-party modules. Drop a `.rs` file into
-   `src/modules/plugins/` and rebuild; the build-time registry picks
-   it up automatically (no manual mod.rs editing required for the
-   plugin discovery path).
+   `src/modules/plugins/`, add a `pub mod <name>;` line to
+   `src/modules/plugins/mod.rs`, and rebuild — there is no build.rs
+   magic, so forgetting that line leaves the module uncompiled and it
+   will never appear in the registry (audit-deadcode.sh flags this).
 
    See:
 
        sample_plugin.rs   in src/modules/plugins/
 
-   for a 30-line template. Most operators keep client-specific or
+   for a 66-line template. Most operators keep client-specific or
    non-public modules here.
 "#;
 
@@ -601,7 +621,7 @@ const LOOT: &str = r#"
    evidence.
 
        loot                       list all loot
-       loot add <path>            add a file as loot
+       loot add /path/to/file      add a file on disk as loot
        loot search <keyword>
        loot delete <id>
        loot clear
@@ -657,7 +677,7 @@ const API: &str = r#"
        * a REST + WebSocket API with post-quantum encrypted transport
          see `docs/API-Server.md`
 
-       * an MCP (Model Context Protocol) server — 38 tools exposed
+       * an MCP (Model Context Protocol) server — 29 tools exposed
          over stdio for AI-assisted pentesting
          see `docs/Module-Catalog.md` + `src/mcp/`
 
@@ -737,7 +757,7 @@ const BUILD: &str = r#"
 
        bash scripts/audit-bad-patterns.sh
 
-   See `docs/BAD_PATTERNS.md` for the 133-regex grep matrix every
+   See `docs/BAD_PATTERNS.md` for the 136-regex grep matrix every
    module must pass.
 "#;
 

@@ -13,19 +13,52 @@ use serde::{Deserialize, Serialize};
 use super::BtDevice;
 
 /// A stored inventory entry (device + bookkeeping).
+///
+/// Every field carries a `serde` default so an inventory written by an older
+/// build still loads. Without that, the first field added to this struct
+/// (here: `fastpair_pairing_mode`) made every previously-collected inventory
+/// unparseable, and the loader silently started from an empty map — the
+/// operator lost the whole engagement history on the next scan.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct InventoryEntry {
+    #[serde(default)]
     pub mac: String,
+    #[serde(default)]
     pub name: String,
+    #[serde(default)]
     pub rssi: Option<i16>,
+    #[serde(default)]
     pub classic: bool,
+    #[serde(default)]
     pub le: bool,
+    #[serde(default)]
     pub class_of_device: Option<u32>,
+    #[serde(default)]
     pub fastpair_model_id: Option<u32>,
+    /// The device advertised service data under a Google Fast Pair service
+    /// UUID (`0xFE2C` or `0xFCF1`).
+    #[serde(default)]
+    pub fastpair_service: bool,
+    /// The device was observed in Fast Pair pairing mode.
+    #[serde(default)]
+    pub fastpair_pairing_mode: bool,
+    /// The device advertised a Fast Pair account-key filter (steady state).
+    #[serde(default)]
+    pub fastpair_steady_state: bool,
+    #[serde(default)]
     pub uuids: Vec<String>,
+    /// Manufacturer-specific data, keyed by company ID.
+    #[serde(default)]
+    pub manufacturer_data: Vec<(u16, Vec<u8>)>,
+    /// Advertised service data, keyed by service UUID.
+    #[serde(default)]
+    pub service_data: Vec<(uuid::Uuid, Vec<u8>)>,
+    #[serde(default)]
     pub first_seen: String,
+    #[serde(default)]
     pub last_seen: String,
     /// Modules that have been run against this device.
+    #[serde(default)]
     pub attacks_attempted: Vec<String>,
 }
 
@@ -40,7 +73,12 @@ impl From<&BtDevice> for InventoryEntry {
             le: d.le,
             class_of_device: d.class_of_device,
             fastpair_model_id: d.fastpair_model_id,
+            fastpair_service: d.fastpair_service,
+            fastpair_pairing_mode: d.fastpair_pairing_mode,
+            fastpair_steady_state: d.fastpair_steady_state,
             uuids: d.uuids.clone(),
+            manufacturer_data: d.manufacturer_data.clone(),
+            service_data: d.service_data.clone(),
             first_seen: now.clone(),
             last_seen: now,
             attacks_attempted: Vec::new(),
@@ -58,10 +96,12 @@ impl From<&InventoryEntry> for BtDevice {
             le: e.le,
             class_of_device: e.class_of_device,
             fastpair_model_id: e.fastpair_model_id,
-            fastpair_pairing_mode: false,
-            fastpair_steady_state: false,
+            fastpair_service: e.fastpair_service,
+            fastpair_pairing_mode: e.fastpair_pairing_mode,
+            fastpair_steady_state: e.fastpair_steady_state,
             uuids: e.uuids.clone(),
-            manufacturer_data: Vec::new(),
+            manufacturer_data: e.manufacturer_data.clone(),
+            service_data: e.service_data.clone(),
         }
     }
 }
@@ -111,16 +151,41 @@ pub fn upsert(entries: &mut HashMap<String, InventoryEntry>, dev: &BtDevice) {
             if dev.name != "(unknown)" {
                 existing.name = dev.name.clone();
             }
-            existing.rssi = existing.rssi.or(dev.rssi);
+            // Newest RSSI wins — keeping the first sample forever meant the
+            // operator never saw a target approach or leave.
+            if dev.rssi.is_some() {
+                existing.rssi = dev.rssi;
+            }
             existing.classic |= dev.classic;
             existing.le |= dev.le;
             existing.class_of_device = existing.class_of_device.or(dev.class_of_device);
-            if existing.fastpair_model_id.is_none() {
+            if dev.fastpair_model_id.is_some() {
                 existing.fastpair_model_id = dev.fastpair_model_id;
             }
+            existing.fastpair_service |= dev.fastpair_service;
+            existing.fastpair_pairing_mode |= dev.fastpair_pairing_mode;
+            existing.fastpair_steady_state |= dev.fastpair_steady_state;
             for u in &dev.uuids {
                 if !existing.uuids.contains(u) {
                     existing.uuids.push(u.clone());
+                }
+            }
+            for (company, data) in &dev.manufacturer_data {
+                if !existing
+                    .manufacturer_data
+                    .iter()
+                    .any(|(c, d)| c == company && d == data)
+                {
+                    existing.manufacturer_data.push((*company, data.clone()));
+                }
+            }
+            for (service, data) in &dev.service_data {
+                if !existing
+                    .service_data
+                    .iter()
+                    .any(|(s, d)| s == service && d == data)
+                {
+                    existing.service_data.push((*service, data.clone()));
                 }
             }
             existing.last_seen = chrono::Utc::now().to_rfc3339();
@@ -203,4 +268,75 @@ pub fn lookup_account_key(mac: &str) -> Result<Option<String>> {
     let map: std::collections::HashMap<String, String> =
         serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
     Ok(map.get(&mac.to_ascii_uppercase()).cloned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An inventory written by an older build must still load. The first
+    /// field added to `InventoryEntry` (`fastpair_pairing_mode`) otherwise
+    /// made every pre-existing inventory unparseable, and the scanner
+    /// silently started from an empty map — the operator lost the whole
+    /// engagement history.
+    #[test]
+    fn legacy_inventory_entries_still_parse() {
+        let legacy = r#"{
+            "AA:BB:CC:DD:EE:FF": {
+                "mac": "AA:BB:CC:DD:EE:FF",
+                "name": "legacy-tag",
+                "rssi": -60,
+                "classic": false,
+                "le": true,
+                "class_of_device": null,
+                "fastpair_model_id": null,
+                "uuids": ["0000fe2c-0000-1000-8000-00805f9b34fb"],
+                "first_seen": "2026-01-01T00:00:00+00:00",
+                "last_seen": "2026-01-01T00:00:00+00:00",
+                "attacks_attempted": []
+            }
+        }"#;
+        let parsed: HashMap<String, InventoryEntry> =
+            serde_json::from_str(legacy).expect("legacy inventory parses"); // audit-allow: test
+        let entry = parsed.get("AA:BB:CC:DD:EE:FF").expect("entry present"); // audit-allow: test
+        assert_eq!(entry.name, "legacy-tag"); // audit-allow: test
+        assert_eq!(entry.rssi, Some(-60)); // audit-allow: test
+        assert!(entry.le); // audit-allow: test
+        assert!(!entry.fastpair_pairing_mode); // audit-allow: test
+        assert!(!entry.fastpair_steady_state); // audit-allow: test
+        assert!(!entry.fastpair_service); // audit-allow: test
+        assert!(entry.manufacturer_data.is_empty()); // audit-allow: test
+        assert!(entry.service_data.is_empty()); // audit-allow: test
+    }
+
+    /// The current format must round-trip through the sidecar structures.
+    #[test]
+    fn entry_round_trips_the_new_fields() {
+        let dev = BtDevice {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            name: "fp-tag".into(),
+            le: true,
+            rssi: Some(-42),
+            fastpair_model_id: Some(0x0582FD),
+            fastpair_service: true,
+            fastpair_pairing_mode: true,
+            fastpair_steady_state: false,
+            manufacturer_data: vec![(0x004C, vec![0x10, 0x01])],
+            service_data: vec![(
+                super::super::discovery::svc_uuid(0xFE2C),
+                vec![0x05, 0x82, 0xFD],
+            )],
+            ..Default::default()
+        };
+        let entry = InventoryEntry::from(&dev);
+        let json = serde_json::to_string(&entry).expect("serialise"); // audit-allow: test
+        let back: InventoryEntry = serde_json::from_str(&json).expect("deserialise"); // audit-allow: test
+        assert_eq!(back.mac, dev.mac); // audit-allow: test
+        assert_eq!(back.rssi, Some(-42)); // audit-allow: test
+        assert_eq!(back.fastpair_model_id, Some(0x0582FD)); // audit-allow: test
+        assert!(back.fastpair_service); // audit-allow: test
+        assert!(back.fastpair_pairing_mode); // audit-allow: test
+        assert_eq!(back.manufacturer_data.len(), 1); // audit-allow: test
+        assert_eq!(back.service_data.len(), 1); // audit-allow: test
+    }
 }

@@ -7,7 +7,7 @@
 
 use anyhow::{Context, Result, anyhow};
 use colored::*;
-use std::net::IpAddr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::{Duration, timeout};
 
@@ -43,8 +43,12 @@ struct ProxyHit {
 
 /// Check for HTTP CONNECT proxy.
 async fn check_http_connect(ip: IpAddr, port: u16, dur: Duration) -> Option<ProxyHit> {
-    let addr = format!("{}:{}", ip, port);
-    let mut stream = crate::utils::network::tcp_connect(&addr, dur).await.ok()?;
+    // Already have an `IpAddr` — build the SocketAddr directly. Formatting
+    // `"{ip}:{port}"` round-trips through DNS (and produces an unparseable
+    // address for an IPv6 literal, which has no brackets).
+    let mut stream = crate::utils::network::tcp_connect_addr(SocketAddr::new(ip, port), dur)
+        .await
+        .ok()?;
     let req = format!(
         "CONNECT {}:80 HTTP/1.1\r\nHost: {}\r\n\r\n",
         CONNECT_HOST, CONNECT_HOST
@@ -75,8 +79,9 @@ async fn check_http_connect(ip: IpAddr, port: u16, dur: Duration) -> Option<Prox
 
 /// Check for SOCKS5 proxy (no auth).
 async fn check_socks5(ip: IpAddr, port: u16, dur: Duration) -> Option<ProxyHit> {
-    let addr = format!("{}:{}", ip, port);
-    let mut stream = crate::utils::network::tcp_connect(&addr, dur).await.ok()?;
+    let mut stream = crate::utils::network::tcp_connect_addr(SocketAddr::new(ip, port), dur)
+        .await
+        .ok()?;
     // Greeting: version 5, 2 methods (no-auth + user/pass)
     timeout(dur, stream.write_all(&[0x05, 0x02, 0x00, 0x02]))
         .await
@@ -104,8 +109,9 @@ async fn check_socks5(ip: IpAddr, port: u16, dur: Duration) -> Option<ProxyHit> 
 
 /// Check for SOCKS4 proxy.
 async fn check_socks4(ip: IpAddr, port: u16, dur: Duration) -> Option<ProxyHit> {
-    let addr = format!("{}:{}", ip, port);
-    let mut stream = crate::utils::network::tcp_connect(&addr, dur).await.ok()?;
+    let mut stream = crate::utils::network::tcp_connect_addr(SocketAddr::new(ip, port), dur)
+        .await
+        .ok()?;
     // SOCKS4 CONNECT to httpbin.org:80
     let mut pkt = vec![0x04u8, 0x01, 0x00, 0x50]; // version, connect, port 80
     pkt.extend_from_slice(&CONNECT_IP);
@@ -132,8 +138,9 @@ async fn check_socks4(ip: IpAddr, port: u16, dur: Duration) -> Option<ProxyHit> 
 
 /// Check for HTTP transparent/forward proxy.
 async fn check_http_forward(ip: IpAddr, port: u16, dur: Duration) -> Option<ProxyHit> {
-    let addr = format!("{}:{}", ip, port);
-    let mut stream = crate::utils::network::tcp_connect(&addr, dur).await.ok()?;
+    let mut stream = crate::utils::network::tcp_connect_addr(SocketAddr::new(ip, port), dur)
+        .await
+        .ok()?;
     let req = format!(
         "GET http://{}/ip HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
         CONNECT_HOST, CONNECT_HOST

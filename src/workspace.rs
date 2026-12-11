@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 
+use anyhow::{Result, anyhow};
 use colored::*;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
@@ -184,7 +185,7 @@ impl Workspace {
     /// cannot land their saves out of order. The snapshot is taken under
     /// the read lock *while holding* the save mutex, guaranteeing the
     /// on-disk file always matches a real in-memory state.
-    async fn save(&self) {
+    async fn save(&self) -> Result<()> {
         let _save_guard = self.save_mutex.lock().await;
         // Snapshot name and data while holding BOTH locks (name before data,
         // the same order `load()` acquires its write locks). Reading them under
@@ -198,13 +199,8 @@ impl Workspace {
         };
         let path = self.file_path(&name);
         let tmp = path.with_extension("json.tmp");
-        let json = match serde_json::to_string_pretty(&data_snapshot) {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("[!] Failed to serialize workspace data: {}", e);
-                return;
-            }
-        };
+        let json = serde_json::to_string_pretty(&data_snapshot)
+            .map_err(|e| anyhow::anyhow!("Failed to serialize workspace data: {e}"))?;
         // P1-7: open the temp file atomically with mode 0o600 + O_NOFOLLOW so
         // (a) the file is never visible at world-readable mode (no
         // truncate-then-chmod window), and (b) a symlink raced into place
@@ -218,25 +214,21 @@ impl Workspace {
         {
             opts.custom_flags(libc::O_NOFOLLOW);
         }
-        let mut file = match opts.open(&tmp).await {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("[!] Failed to open workspace tmp file: {}", e);
-                return;
-            }
-        };
-        if let Err(e) = file.write_all(json.as_bytes()).await {
-            eprintln!("[!] Failed to write workspace tmp file: {}", e);
-            return;
-        }
-        if let Err(e) = file.flush().await {
-            eprintln!("[!] Failed to flush workspace tmp file: {}", e);
-            return;
-        }
+        let mut file = opts
+            .open(&tmp)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to open workspace tmp file: {e}"))?;
+        file.write_all(json.as_bytes())
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to write workspace tmp file: {e}"))?;
+        file.flush()
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to flush workspace tmp file: {e}"))?;
         drop(file);
-        if let Err(e) = tokio::fs::rename(&tmp, &path).await {
-            eprintln!("[!] Failed to save workspace: {}", e);
-        }
+        tokio::fs::rename(&tmp, &path)
+            .await
+            .map_err(|e| anyhow::anyhow!("Failed to save workspace: {e}"))?;
+        Ok(())
     }
 
     /// Get current workspace name.
@@ -245,9 +237,10 @@ impl Workspace {
     }
 
     /// Switch to a different workspace.
-    pub async fn switch(&self, name: &str) {
-        self.save().await;
+    pub async fn switch(&self, name: &str) -> Result<()> {
+        self.save().await?;
         self.load(name).await;
+        Ok(())
     }
 
     /// List available workspaces.
@@ -371,8 +364,17 @@ impl Workspace {
                 });
             }
         }
-        self.save().await;
+        // Keep the bool contract ("host accepted"); a *persist* failure is
+        // logged so it is never silently dropped.
+        if let Err(e) = self.save().await {
+            tracing::error!("host accepted in memory but not persisted: {}", e);
+        }
         true
+    }
+
+    /// Is this host tracked? Used to reject orphan service rows.
+    async fn host_exists(&self, host: &str) -> bool {
+        self.data.read().await.hosts.iter().any(|h| h.ip == host)
     }
 
     /// Add a note to a host.
@@ -396,6 +398,9 @@ impl Workspace {
 
     /// Add or update a service. Updates service_name and version if the
     /// host:port/protocol already exists.
+    /// Register a service. Returns Err when the owning host is not tracked or
+    /// the workspace could not be persisted — the shell needs both to avoid
+    /// printing "[+] Service added." over a failed write.
     pub async fn add_service(
         &self,
         host: &str,
@@ -403,9 +408,18 @@ impl Workspace {
         protocol: &str,
         service_name: &str,
         version: Option<&str>,
-    ) {
-        let host = Self::normalize_host_key(host);
-        let host = host.as_str();
+    ) -> Result<()> {
+        let host_key = Self::normalize_host_key(host);
+        // A service without its parent host is an orphan row: `hosts delete`
+        // would never clean it up and `hosts` never lists it.
+        if !self.host_exists(&host_key).await {
+            return Err(anyhow::anyhow!(
+                "host '{}' is not tracked — run 'hosts add {}' first",
+                host_key,
+                host_key
+            ));
+        }
+        let host = host_key.as_str();
         // Scrub the protocol ONCE up front and compare against the scrubbed
         // value: the entry stores the scrubbed protocol, so dedup must match on
         // the scrubbed form too (else a control-char protocol inserts a dup).
@@ -434,7 +448,7 @@ impl Workspace {
                 });
             }
         }
-        self.save().await;
+        self.save().await
     }
 
     /// Delete a host by IP. Returns true if found and removed.
@@ -450,7 +464,11 @@ impl Workspace {
             data.hosts.len() < before
         };
         if removed {
-            self.save().await;
+            // The bool contract stays (found/removed); a *persist* failure is a
+            // separate concern and is logged rather than silently dropped.
+            if let Err(e) = self.save().await {
+                tracing::error!("service deleted in memory but not persisted: {}", e);
+            }
         }
         removed
     }
@@ -482,14 +500,26 @@ impl Workspace {
         removed
     }
 
+    /// Clear the tracked services only, leaving hosts intact.
+    ///
+    /// `clear_hosts` takes services with them, so an operator who wants to
+    /// re-enumerate services without losing the host list needs this.
+    pub async fn clear_services(&self) -> Result<()> {
+        {
+            let mut data = self.data.write().await;
+            data.services.clear();
+        }
+        self.save().await
+    }
+
     /// Clear all hosts and services from the current workspace.
-    pub async fn clear_hosts(&self) {
+    pub async fn clear_hosts(&self) -> Result<()> {
         {
             let mut data = self.data.write().await;
             data.hosts.clear();
             data.services.clear();
         }
-        self.save().await;
+        self.save().await
     }
 
     /// Get all hosts.

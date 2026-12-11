@@ -127,25 +127,168 @@ pub async fn key_source() -> Option<&'static str> {
     None
 }
 
-/// Extract the 24-bit model ID from Fast Pair service data, but only when the
-/// device is **discoverable** (service data is exactly the 3-byte model ID).
-/// When not in pairing mode the advert carries an account-key filter instead
-/// (leading version/flags byte), from which the model ID cannot be recovered.
-pub fn model_id_from_service_data(data: &[u8]) -> Option<u32> {
+/// Field types inside a Fast Pair Account Data / LE Audio Sharing payload.
+///
+/// Every TLV field is introduced by a `0bLLLLTTTT` header octet: the length
+/// of the field body in the **high** nibble, the field type in the **low**
+/// nibble. See the Google Fast Pair provider specification,
+/// "Advertising payload: Fast Pair Account Data" and "LE Audio Sharing
+/// Advertising payload".
+pub mod field_type {
+    /// Account Key Filter, "show UI indication" (type `0b0000`).
+    pub const ACCOUNT_KEY_FILTER: u8 = 0b0000;
+    /// Salt (type `0b0001`), always 2 bytes.
+    pub const SALT: u8 = 0b0001;
+    /// Account Key Filter, "hide UI indication" (type `0b0010`).
+    pub const ACCOUNT_KEY_FILTER_NO_UI: u8 = 0b0010;
+    /// Model ID (type `0b0111`), always 3 bytes.
+    pub const MODEL_ID: u8 = 0b0111;
+    /// FP Capability Map (type `0b1000`).
+    pub const CAPABILITY_MAP: u8 = 0b1000;
+}
+
+/// A parsed Fast Pair `0xFE2C` service-data payload.
+///
+/// The provider advertises one of three shapes:
+///
+/// 1. **Discoverable** — exactly 3 bytes: the 24-bit model ID.
+/// 2. **Discoverable, LE Audio Sharing** — a version/flags octet (`0x00`)
+///    followed by a Model ID field and an optional FP Capability Map field.
+/// 3. **Not discoverable** — a version/flags octet followed by an
+///    Account Key Filter field and a Salt field. This is the
+///    "steady state" form and carries **no** model ID.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FastPairServiceData {
+    /// 24-bit model ID, when the advert carried one.
+    pub model_id: Option<u32>,
+    /// The provider is in pairing mode (discoverable).
+    pub pairing_mode: bool,
+    /// The provider advertises an account-key filter (not in pairing mode).
+    pub steady_state: bool,
+    /// FP Capability Map octet, when the LE Audio Sharing form was used.
+    pub capability_map: Option<u8>,
+    /// Size of the advertised account-key filter, in bytes.
+    pub account_key_filter_len: Option<usize>,
+    /// Size of the advertised salt field, in bytes (`2` per the spec).
+    pub salt_len: Option<usize>,
+}
+
+/// Parse a Fast Pair `0xFE2C` service-data payload.
+///
+/// Returns `None` when the payload matches none of the three shapes the
+/// specification defines — a truncated TLV walk, an unknown version octet or
+/// a field that runs past the end of the payload all fail here rather than
+/// being guessed at.
+pub fn parse_service_data(data: &[u8]) -> Option<FastPairServiceData> {
+    // Shape 1: the bare 24-bit model ID, no version octet.
     if data.len() == 3 {
-        Some(((data[0] as u32) << 16) | ((data[1] as u32) << 8) | (data[2] as u32))
-    } else {
-        None
+        return Some(FastPairServiceData {
+            model_id: Some(model_id_from_bytes(data)),
+            pairing_mode: true,
+            ..Default::default()
+        });
     }
+
+    // Shapes 2 and 3: a version/flags octet followed by TLV fields.
+    //
+    // The leading octet is `version (bits 7-4) | flags (bits 3-0)`. The
+    // previous code demanded the literal `0x00`, which dropped every version-1
+    // payload — including a JBL PartyBox Club 120 seen live at RSSI -93
+    // advertising `10 60 08 42 42 54 43 fe 21 fd a3` (version 1, a 6-byte
+    // account-key filter and a 2-byte salt). That is the steady-state shape
+    // and the prime WhisperPair target, so the operator never saw it.
+    if data.len() < 2 {
+        return None;
+    }
+    let version = data[0] >> 4;
+    if version > 1 {
+        return None;
+    }
+
+    let mut out = FastPairServiceData::default();
+    let mut i = 1usize;
+    while i < data.len() {
+        let header = data[i];
+        let len = usize::from(header >> 4);
+        let ftype = header & 0x0F;
+        i += 1;
+        let body = data.get(i..i + len)?;
+        i += len;
+        match ftype {
+            field_type::MODEL_ID => {
+                if body.len() == 3 {
+                    out.model_id = Some(model_id_from_bytes(body));
+                    out.pairing_mode = true;
+                }
+            }
+            field_type::CAPABILITY_MAP => {
+                if let Some(first) = body.first() {
+                    out.capability_map = Some(*first);
+                }
+            }
+            field_type::ACCOUNT_KEY_FILTER | field_type::ACCOUNT_KEY_FILTER_NO_UI => {
+                out.account_key_filter_len = Some(body.len());
+                out.steady_state = true;
+            }
+            field_type::SALT => {
+                out.salt_len = Some(body.len());
+            }
+            _ => {}
+        }
+    }
+    Some(out)
+}
+
+/// Pack three bytes into the 24-bit Fast Pair model ID.
+fn model_id_from_bytes(bytes: &[u8]) -> u32 {
+    let b0 = bytes.first().copied().unwrap_or(0) as u32;
+    let b1 = bytes.get(1).copied().unwrap_or(0) as u32;
+    let b2 = bytes.get(2).copied().unwrap_or(0) as u32;
+    (b0 << 16) | (b1 << 8) | b2
+}
+
+/// Extract the 24-bit model ID from Fast Pair service data, but only when the
+/// device is **discoverable**. The plain pairing-mode advert carries exactly
+/// the 3-byte model ID; the LE Audio Sharing form carries it inside a TLV
+/// field. When not in pairing mode the advert carries an account-key filter
+/// instead, from which the model ID cannot be recovered.
+pub fn model_id_from_service_data(data: &[u8]) -> Option<u32> {
+    parse_service_data(data)
+        .filter(|p| p.pairing_mode)
+        .and_then(|p| p.model_id)
 }
 
 /// `true` when the service data is an account-key filter (device advertising
 /// but NOT in pairing mode) — the prime WhisperPair "SteadyState" target.
+///
+/// The detection follows the specification's TLV layout rather than a length
+/// heuristic: a version/flags octet, then an Account Key Filter field of type
+/// `0b0000`/`0b0010` carrying at least 4 bytes (the Bloom filter size for a
+/// single account key), and no model ID.
+///
+/// Two things this used to get wrong:
+///
+/// * the salt field was required to be exactly 2 bytes. A real steady-state
+///   advertiser seen live (`44:51:D3:E4:17:1F`, `00 40 90 02 70 01 11 69`)
+///   emits a **1-byte** salt, and the `== Some(2)` test silently dropped the
+///   target from the list.
+/// * the version octet had to be `0x00` (see [`parse_service_data`]).
+///
+/// The filter itself is the signal, so the salt is recorded but optional; a
+/// payload carrying a Model ID field is pairing mode, not steady state, and
+/// is rejected by the `model_id.is_none()` test.
 pub fn is_account_key_filter(data: &[u8]) -> bool {
-    // Non-discoverable Account Key Data: leading version/flags octet (top nibble
-    // is the version, currently 0) followed by the filter. Length != 3 rules out
-    // a bare model ID.
-    data.len() >= 2 && data.len() != 3 && (data[0] >> 4) == 0
+    let Some(parsed) = parse_service_data(data) else {
+        return false;
+    };
+    if !parsed.steady_state {
+        return false;
+    }
+    let Some(filter_len) = parsed.account_key_filter_len else {
+        return false;
+    };
+    // The Bloom filter holds at least one key: s = floor(1.2 * n) + 3 bytes.
+    filter_len >= 4 && parsed.model_id.is_none()
 }
 
 /// Resolve the Anti-Spoofing public key for a target. `model_id` may be `None`
@@ -350,4 +493,131 @@ fn cache_key(model_id: u32, key: &str) {
 
 fn cached_key(model_id: u32) -> Option<String> {
     key_cache().lock().ok()?.get(&model_id).cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bare 3-byte pairing-mode advert.
+    #[test]
+    fn bare_model_id_is_pairing_mode() {
+        let parsed = parse_service_data(&[0x05, 0x82, 0xFD]);
+        assert_eq!(
+            // audit-allow: test
+            parsed,
+            Some(FastPairServiceData {
+                model_id: Some(0x0582FD),
+                pairing_mode: true,
+                ..Default::default()
+            })
+        );
+        assert_eq!(
+            model_id_from_service_data(&[0x05, 0x82, 0xFD]),
+            Some(0x0582FD)
+        ); // audit-allow: test
+        assert!(!is_account_key_filter(&[0x05, 0x82, 0xFD])); // audit-allow: test
+    }
+
+    /// LE Audio Sharing: version octet + Model ID field + capability map.
+    #[test]
+    fn le_audio_sharing_payload_carries_model_id() {
+        // 0x00 | header 0x37 (len 3, type 0b0111 Model ID) | 3 bytes | header
+        // 0x18 (len 1, type 0b1000 capability map) | map byte
+        let data = [0x00, 0x37, 0x05, 0x82, 0xFD, 0x18, 0x01];
+        let parsed = parse_service_data(&data);
+        assert_eq!(parsed.and_then(|p| p.model_id), Some(0x0582FD)); // audit-allow: test
+        assert!(parsed.is_some_and(|p| p.pairing_mode)); // audit-allow: test
+        assert_eq!(parsed.and_then(|p| p.capability_map), Some(0x01)); // audit-allow: test
+        // The LE Audio Sharing payload is NOT an account-key filter — the old
+        // length heuristic mislabelled it as a steady-state target.
+        assert!(!is_account_key_filter(&data)); // audit-allow: test
+    }
+
+    /// Steady state: version octet + filter field (type 0) + 2-byte salt.
+    #[test]
+    fn account_key_filter_is_steady_state() {
+        // s = 4 bytes of Bloom filter (one account key), then header 0x21
+        // (len 2, type 0b0001 salt) and the 2 salt bytes.
+        let data = [0x00, 0x40, 0xAA, 0xBB, 0xCC, 0xDD, 0x21, 0x12, 0x34];
+        let parsed = parse_service_data(&data);
+        assert!(parsed.is_some_and(|p| p.steady_state)); // audit-allow: test
+        assert_eq!(parsed.and_then(|p| p.account_key_filter_len), Some(4)); // audit-allow: test
+        assert_eq!(parsed.and_then(|p| p.salt_len), Some(2)); // audit-allow: test
+        assert!(is_account_key_filter(&data)); // audit-allow: test
+        // No model ID is recoverable from the steady-state form.
+        assert_eq!(model_id_from_service_data(&data), None); // audit-allow: test
+    }
+
+    /// The "hide UI indication" filter type is equally valid.
+    #[test]
+    fn account_key_filter_hide_ui_is_steady_state() {
+        let data = [0x00, 0x42, 0xAA, 0xBB, 0xCC, 0xDD, 0x21, 0x12, 0x34];
+        assert!(is_account_key_filter(&data)); // audit-allow: test
+    }
+
+    /// A payload that never completes its TLV walk is rejected. The salt is
+    /// no longer required to be present — it is not the discriminator — but a
+    /// filter whose body is truncated still fails the walk.
+    #[test]
+    fn truncated_tlv_walks_are_not_account_key_filters() {
+        // Too short.
+        assert!(!is_account_key_filter(&[0x00])); // audit-allow: test
+        // Filter too short (the Bloom filter needs at least 4 bytes).
+        assert!(!is_account_key_filter(&[0x00, 0x30, 1, 2, 3, 0x21, 1, 2])); // audit-allow: test
+        // Salt truncated: the filter itself never completes.
+        assert!(!is_account_key_filter(&[0x00, 0x40, 1, 2, 3, 4, 0x21, 1])); // audit-allow: test
+    }
+
+    /// A version-1 payload is a valid steady-state advert.
+    ///
+    /// Observed live on a **JBL PartyBox Club 120** (`71:D8:2F:7D:18:85`):
+    /// `10 60 08 42 42 54 43 fe 21 fd a3` = version 1, a 6-byte account-key
+    /// filter and a 2-byte salt. The old parser rejected it outright because
+    /// it demanded the literal version octet `0x00`, and the operator never
+    /// saw the device.
+    #[test]
+    fn version_one_steady_state_is_recognised() {
+        let data = [
+            0x10, 0x60, 0x08, 0x42, 0x42, 0x54, 0x43, 0xfe, 0x21, 0xfd, 0xa3,
+        ];
+        let parsed = parse_service_data(&data);
+        assert!(parsed.is_some_and(|p| p.steady_state)); // audit-allow: test
+        assert_eq!(parsed.and_then(|p| p.account_key_filter_len), Some(6)); // audit-allow: test
+        assert_eq!(parsed.and_then(|p| p.salt_len), Some(2)); // audit-allow: test
+        assert_eq!(parsed.and_then(|p| p.model_id), None); // audit-allow: test
+        assert!(is_account_key_filter(&data)); // audit-allow: test
+        // A steady-state advert carries no model ID, so the WhisperPair
+        // "SteadyState" branch is the one that applies.
+        assert_eq!(model_id_from_service_data(&data), None); // audit-allow: test
+    }
+
+    /// A 1-byte salt is still a steady-state advert.
+    ///
+    /// Observed live on `44:51:D3:E4:17:1F` (`00 40 90 02 70 01 11 69`);
+    /// the old `salt_len == Some(2)` test dropped it.
+    #[test]
+    fn one_byte_salt_is_still_steady_state() {
+        let data = [0x00, 0x40, 0x90, 0x02, 0x70, 0x01, 0x11, 0x69];
+        let parsed = parse_service_data(&data);
+        assert!(parsed.is_some_and(|p| p.steady_state)); // audit-allow: test
+        assert_eq!(parsed.and_then(|p| p.account_key_filter_len), Some(4)); // audit-allow: test
+        assert_eq!(parsed.and_then(|p| p.salt_len), Some(1)); // audit-allow: test
+        assert!(is_account_key_filter(&data)); // audit-allow: test
+    }
+
+    /// A payload that carries a Model ID is pairing mode, not steady state.
+    #[test]
+    fn payload_with_a_model_id_is_not_steady_state() {
+        let data = [0x00, 0x37, 0x05, 0x82, 0xFD];
+        assert!(parse_service_data(&data).is_some_and(|p| p.pairing_mode)); // audit-allow: test
+        assert!(!is_account_key_filter(&data)); // audit-allow: test
+    }
+
+    /// An unknown version is rejected rather than guessed at.
+    #[test]
+    fn unknown_versions_are_rejected() {
+        assert_eq!(parse_service_data(&[0x20, 0x40, 1, 2, 3, 4]), None); // audit-allow: test
+        assert!(!is_account_key_filter(&[0x20, 0x40, 1, 2, 3, 4])); // audit-allow: test
+    }
 }

@@ -11,4 +11,6 @@ pub mod crypto;
 #[cfg(feature = "bluetooth")]
 pub mod db;
 #[cfg(feature = "bluetooth")]
+pub mod invalid_curve;
+#[cfg(feature = "bluetooth")]
 pub mod protocol;

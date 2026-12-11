@@ -41,10 +41,12 @@ impl From<BluezDevice> for BtDevice {
             le: false,
             class_of_device: d.class_of_device,
             fastpair_model_id: None,
+            fastpair_service: false,
             fastpair_pairing_mode: false,
             fastpair_steady_state: false,
             uuids: d.uuids,
             manufacturer_data: Vec::new(),
+            service_data: Vec::new(),
         }
     }
 }
@@ -197,6 +199,57 @@ pub async fn default_adapter_path(conn: &zbus::Connection) -> Result<String> {
     ))
 }
 
+/// The BlueZ object path of the adapter selected by the operator.
+///
+/// The index from `setg adapter <n>` is mapped onto the sorted `Adapter1`
+/// object paths (`/org/bluez/hci0`, `/org/bluez/hci1`, …), so selecting adapter
+/// 1 does not silently read adapter 0's address.
+pub async fn adapter_object_path() -> Result<String> {
+    let conn = connect_system_bus().await?;
+    let objects = managed_objects(&conn).await?;
+    let mut paths: Vec<String> = objects
+        .into_iter()
+        .filter(|(_, iface, _)| iface == "org.bluez.Adapter1")
+        .map(|(path, _, _)| path)
+        .collect();
+    paths.sort();
+    if paths.is_empty() {
+        anyhow::bail!("no org.bluez.Adapter1 present — is a Classic controller available?");
+    }
+    let idx = super::adapter::adapter_index();
+    paths
+        .get(idx)
+        .cloned()
+        .ok_or_else(|| anyhow!("adapter index {idx} out of range — {} present", paths.len()))
+}
+
+/// Read a string property off a BlueZ `Adapter1` object.
+///
+/// Uses one ObjectManager snapshot rather than a per-property `Properties::Get`
+/// round-trip, matching how the rest of this module reads BlueZ. Returns
+/// `None` when the object or the property is absent, so a caller that only
+/// wants an optional value (the Seeker's BR/EDR address) does not have to treat
+/// "not published" as an error.
+pub async fn adapter_property_string(path: &str, property: &str) -> Option<String> {
+    let conn = match connect_system_bus().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("system bus for Adapter1.{property}: {e:#}");
+            return None;
+        }
+    };
+    match managed_objects(&conn).await {
+        Ok(objects) => objects
+            .into_iter()
+            .find(|(p, iface, _)| p == path && iface == "org.bluez.Adapter1")
+            .and_then(|(_, _, props)| prop_str(&props, property)),
+        Err(e) => {
+            tracing::debug!("ObjectManager for Adapter1.{property}: {e:#}");
+            None
+        }
+    }
+}
+
 /// Pair with a device (blocks until the BlueZ agent finishes; a PIN/passkey
 /// agent must be registered for legacy devices — see `creds/bluetooth/classic_pin`).
 pub async fn pair(conn: &zbus::Connection, mac: &str) -> Result<()> {
@@ -279,7 +332,11 @@ fn parse_bluez_services(json: &str) -> Result<Vec<BluezService>> {
         let object = &after[..end];
         rest = &after[end + 1..];
 
-        let uuid = json_string_field(object, "UUID").unwrap_or_default();
+        // A record without a UUID is not a service record; skip it rather
+        // than pushing an empty identifier downstream.
+        let Some(uuid) = json_string_field(object, "UUID") else {
+            continue;
+        };
         if uuid.is_empty() {
             continue;
         }
@@ -423,8 +480,8 @@ mod tests {
 
     #[test]
     fn bluez_constants() {
-        assert_eq!(BLUEZ_SERVICE, "org.bluez");
-        assert_eq!(OBJECT_MANAGER_PATH, "/");
+        assert_eq!(BLUEZ_SERVICE, "org.bluez"); // audit-allow: test
+        assert_eq!(OBJECT_MANAGER_PATH, "/"); // audit-allow: test
     }
 
     #[test]
@@ -435,17 +492,17 @@ mod tests {
             {"UUID":"0000110e-0000-1000-8000-00805f9b34fb","Primary":false,
              "Class":["0000110e-0000-1000-8000-00805f9b34fb"]}
         ]"#;
-        let services = parse_bluez_services(json).expect("should parse");
-        assert_eq!(services.len(), 2);
-        assert!(services[0].primary);
-        assert!(!services[1].primary);
-        assert!(services[0].uuid.starts_with("00001101"));
-        assert_eq!(services[0].classes.len(), 1);
+        let services = parse_bluez_services(json).expect("should parse"); // audit-allow: test
+        assert_eq!(services.len(), 2); // audit-allow: test
+        assert!(services[0].primary); // audit-allow: test
+        assert!(!services[1].primary); // audit-allow: test
+        assert!(services[0].uuid.starts_with("00001101")); // audit-allow: test
+        assert_eq!(services[0].classes.len(), 1); // audit-allow: test
     }
 
     #[test]
     fn bluez_service_list_rejects_non_arrays() {
-        assert!(parse_bluez_services("{}").is_err());
-        assert!(parse_bluez_services("null").is_err());
+        assert!(parse_bluez_services("{}").is_err()); // audit-allow: test
+        assert!(parse_bluez_services("null").is_err()); // audit-allow: test
     }
 }

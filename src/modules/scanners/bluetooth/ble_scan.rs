@@ -9,9 +9,9 @@ pub fn info() -> ModuleInfo {
     ModuleInfo {
         name: "BLE Scan & Classifier".to_string(),
         description: "Bluetooth LE reconnaissance: scans the selected adapter, classifies every \
-                      advertisement (Fast Pair 0xFE2C, Apple Find My, iBeacon, Microsoft Swift \
-                      Pair, Mesh Proxy, HID-over-GATT) and persists devices into the engagement \
-                      inventory. The classification feeds the blueforge attack matrix."
+                      advertisement (Fast Pair 0xFE2C/0xFCF1, Apple Find My, iBeacon, Microsoft \
+                      Swift Pair, Mesh Proxy, HID-over-GATT) and persists devices into the \
+                      engagement inventory. The classification feeds the blueforge attack matrix."
             .to_string(),
         authors: vec!["rustsploit contributors".to_string()],
         references: vec![
@@ -61,13 +61,38 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         for tag in &d.uuids {
             crate::mprintln!("      advert: {tag}");
         }
-        if d.fastpair_model_id.is_some() {
+        // The advertised payload is what the attack matrix keys on: the
+        // Fast Pair account data and the Mesh Beacon ride in service data,
+        // the Find My / Swift Pair markers ride in manufacturer data. The
+        // scanner used to drop both on the floor, so the operator could see
+        // that a device was "Fast Pair" without seeing the bytes that made
+        // it so.
+        for (service, data) in &d.service_data {
+            crate::mprintln!(
+                "      service-data: {} ({} bytes) {}",
+                service,
+                data.len(),
+                crate::native::hex::encode(data)
+            );
+        }
+        for (company, data) in &d.manufacturer_data {
+            crate::mprintln!(
+                "      manufacturer: 0x{company:04X} ({} bytes) {}",
+                data.len(),
+                crate::native::hex::encode(data)
+            );
+        }
+        if d.fastpair_service {
+            // The model ID is only recoverable from the canonical `0xFE2C`
+            // payload; a device that only advertises the second Google Fast
+            // service UUID (`0xFCF1`) is known to be a provider, but its model
+            // stays unknown — say so instead of printing nothing.
             let state = if d.fastpair_pairing_mode {
                 "PAIRING MODE"
             } else if d.fastpair_steady_state {
                 "STEADY-STATE (prime WhisperPair target)"
             } else {
-                "advertising"
+                "advertising (model unknown)"
             };
             crate::mprintln!("      Fast Pair model {model} [{state}]");
         }
@@ -86,8 +111,13 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 "rssi": d.rssi,
                 "transport": d.transport(),
                 "classes": d.classes(),
+                "fastpair_service": d.fastpair_service,
                 "fastpair_model_id": d.fastpair_model_id,
+                "fastpair_pairing_mode": d.fastpair_pairing_mode,
+                "fastpair_steady_state": d.fastpair_steady_state,
                 "uuids": d.uuids,
+                "manufacturer_data": d.manufacturer_data,
+                "service_data": d.service_data,
             })),
         });
     }

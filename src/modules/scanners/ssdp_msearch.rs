@@ -70,8 +70,13 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
 
     let target = clean_ipv6_brackets(target);
-    // Validate target format
-    normalize_target(&target, port)
+    // Validate + normalize the target ONCE. The normalized form is the
+    // authoritative `host:port` / `[ipv6]:port` used for the socket address;
+    // the bare `target` stays for HOST headers, findings and file names.
+    // The previous code called normalize_target and threw the result away, so
+    // the unbracketed `format!("{}:{}", target, port)` below could never parse
+    // as a SocketAddr for an IPv6 target.
+    let normalized = normalize_target(&target, port)
         .with_context(|| format!("Failed to normalize target '{}'", target))?;
 
     // Determine search targets
@@ -124,6 +129,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
             match send_ssdp_request(
                 &target,
+                &normalized,
                 port,
                 st,
                 Duration::from_secs(timeout_secs),
@@ -136,7 +142,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     let result = parse_ssdp_response(&response, &target, port, st.st_header());
                     if let Some(r) = result {
                         outcome.findings.push(Finding {
-                            target: format!("{}:{}", target, port),
+                            target: normalized.clone(),
                             kind: FindingKind::Banner,
                             message: format!("SSDP/UPnP device discovered: {}", r),
                             data: Some(serde_json::json!({
@@ -213,7 +219,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 if let Err(e) = writeln!(file, "SSDP M-SEARCH Scan Results") {
                     tracing::debug!("ssdp log write: {e}");
                 }
-                if let Err(e) = writeln!(file, "Target: {}:{}", target, port) {
+                if let Err(e) = writeln!(file, "Target: {}", normalized) {
                     tracing::debug!("ssdp log write: {e}");
                 }
                 if let Err(e) = writeln!(file, "Duration: {:.2}s", elapsed.as_secs_f64()) {
@@ -240,33 +246,35 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
 async fn send_ssdp_request(
     target: &str,
+    normalized: &str,
     port: u16,
     st: &SearchTarget,
     timeout: Duration,
     verbose: bool,
 ) -> Result<Option<String>> {
-    let socket = crate::utils::udp_bind(None)
+    let remote_addr: SocketAddr =
+        crate::utils::network::resolve_host_port_one(target, port).await?;
+
+    // Bind in the target's address family. `udp_bind(None)` binds the IPv4
+    // wildcard (AF_INET), so `connect`/`send` to an IPv6 SSDP target fails with
+    // EAFNOSUPPORT.
+    let socket = crate::utils::udp_bind(Some(remote_addr.ip()))
         .await
         .context("Failed to bind UDP socket")?;
-
-    let remote_addr: SocketAddr = format!("{}:{}", target, port)
-        .parse()
-        .with_context(|| format!("Failed to parse remote address {}:{}", target, port))?;
 
     socket
         .connect(&remote_addr)
         .await
-        .with_context(|| format!("Failed to connect to {}:{}", target, port))?;
+        .with_context(|| format!("Failed to connect to {}", normalized))?;
 
     let request = format!(
         "M-SEARCH * HTTP/1.1\r\n\
-         HOST: {}:{}\r\n\
+         HOST: {}\r\n\
          MAN: \"ssdp:discover\"\r\n\
          MX: {}\r\n\
          ST: {}\r\n\
          USER-AGENT: RustSploit/1.0\r\n\r\n",
-        target,
-        port,
+        normalized,
         timeout.as_secs().max(1),
         st.st_header()
     );

@@ -902,7 +902,7 @@ src/modules/exploits/bluetooth/hidp_classic.rs	A	0
 src/modules/exploits/bluetooth/hidp_classic.rs	B	0
 src/modules/exploits/bluetooth/hidp_classic.rs	C	0
 src/modules/exploits/bluetooth/gatt_att_prober.rs	A	0
-src/modules/exploits/bluetooth/gatt_att_prober.rs	B	3
+src/modules/exploits/bluetooth/gatt_att_prober.rs	B	0
 src/modules/exploits/bluetooth/gatt_att_prober.rs	C	0
 src/modules/exploits/bluetooth/ble_reconn_spoof.rs	A	0
 src/modules/exploits/bluetooth/ble_reconn_spoof.rs	B	0
@@ -926,7 +926,7 @@ src/modules/exploits/bluetooth/invalid_curve.rs	A	0
 src/modules/exploits/bluetooth/invalid_curve.rs	B	0
 src/modules/exploits/bluetooth/invalid_curve.rs	C	0
 src/modules/exploits/bluetooth/wpair/mod.rs	A	0
-src/modules/exploits/bluetooth/wpair/mod.rs	B	1
+src/modules/exploits/bluetooth/wpair/mod.rs	B	0
 src/modules/exploits/bluetooth/wpair/mod.rs	C	0
 src/modules/exploits/bluetooth/fp_rogue_beacon.rs	A	0
 src/modules/exploits/bluetooth/fp_rogue_beacon.rs	B	0
@@ -1837,7 +1837,7 @@ src/bluetooth/inventory.rs	C	0
 src/bluetooth/hci.rs	A	0
 src/bluetooth/hci.rs	B	0
 src/bluetooth/hci.rs	C	0
-src/bluetooth/mod.rs	A	5
+src/bluetooth/mod.rs	A	0
 src/bluetooth/mod.rs	B	0
 src/bluetooth/mod.rs	C	0
 src/bluetooth/obex.rs	A	0
@@ -1846,7 +1846,7 @@ src/bluetooth/obex.rs	C	0
 src/bluetooth/l2cap_ertm.rs	A	0
 src/bluetooth/l2cap_ertm.rs	B	1
 src/bluetooth/l2cap_ertm.rs	C	0
-src/bluetooth/discovery.rs	A	5
+src/bluetooth/discovery.rs	A	0
 src/bluetooth/discovery.rs	B	0
 src/bluetooth/discovery.rs	C	0
 src/bluetooth/adapter.rs	A	0
@@ -1855,10 +1855,10 @@ src/bluetooth/adapter.rs	C	0
 src/bluetooth/gatt_client.rs	A	0
 src/bluetooth/gatt_client.rs	B	0
 src/bluetooth/gatt_client.rs	C	0
-src/bluetooth/avdtp.rs	A	2
+src/bluetooth/avdtp.rs	A	0
 src/bluetooth/avdtp.rs	B	0
 src/bluetooth/avdtp.rs	C	0
-src/bluetooth/lmp.rs	A	9
+src/bluetooth/lmp.rs	A	0
 src/bluetooth/lmp.rs	B	0
 src/bluetooth/lmp.rs	C	0
 src/bluetooth/rfcomm.rs	A	28
@@ -1873,7 +1873,7 @@ src/bluetooth/smp.rs	C	0
 src/bluetooth/hfp.rs	A	7
 src/bluetooth/hfp.rs	B	0
 src/bluetooth/hfp.rs	C	0
-src/bluetooth/fastpair/crypto.rs	A	14
+src/bluetooth/fastpair/crypto.rs	A	0
 src/bluetooth/fastpair/crypto.rs	B	0
 src/bluetooth/fastpair/crypto.rs	C	0
 src/bluetooth/fastpair/protocol.rs	A	0
@@ -1885,13 +1885,13 @@ src/bluetooth/fastpair/mod.rs	C	0
 src/bluetooth/fastpair/db.rs	A	0
 src/bluetooth/fastpair/db.rs	B	0
 src/bluetooth/fastpair/db.rs	C	0
-src/bluetooth/sdp.rs	A	27
+src/bluetooth/sdp.rs	A	0
 src/bluetooth/sdp.rs	B	0
 src/bluetooth/sdp.rs	C	0
 src/bluetooth/btsnoop.rs	A	8
 src/bluetooth/btsnoop.rs	B	0
 src/bluetooth/btsnoop.rs	C	0
-src/bluetooth/classic.rs	A	11
+src/bluetooth/classic.rs	A	0
 src/bluetooth/classic.rs	B	0
 src/bluetooth/classic.rs	C	0
 src/bluetooth/hidp.rs	A	0
@@ -1909,7 +1909,7 @@ src/bluetooth/att.rs	C	0
 src/bluetooth/crypto_extra.rs	A	8
 src/bluetooth/crypto_extra.rs	B	0
 src/bluetooth/crypto_extra.rs	C	0
-src/bluetooth/matrix.rs	A	5
+src/bluetooth/matrix.rs	A	0
 src/bluetooth/matrix.rs	B	0
 src/bluetooth/matrix.rs	C	0
 src/bluetooth/findmy.rs	A	20
@@ -2119,3 +2119,10 @@ src/checkpoint.rs	C	0
 src/global_options.rs	A	0
 src/global_options.rs	B	1
 src/global_options.rs	C	0
+
+src/bluetooth/fingerprint.rs	A	0
+src/bluetooth/fingerprint.rs	B	0
+src/bluetooth/fingerprint.rs	C	0
+src/bluetooth/fastpair/invalid_curve.rs	A	0
+src/bluetooth/fastpair/invalid_curve.rs	B	0
+src/bluetooth/fastpair/invalid_curve.rs	C	0

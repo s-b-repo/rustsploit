@@ -250,6 +250,13 @@ pub fn _meprint_line(text: &str) {
     });
     if buffered.is_err() {
         eprintln!("{}", text);
+        // "all output" means all of it: the spool must capture diagnostics too,
+        // not just stdout. Without this a `spool session.log` transcript was
+        // missing every `[!]` line — including every failure the operator needs
+        // to explain what happened during the run.
+        if let Err(e) = crate::spool::SPOOL.write_line(text) {
+            handle_spool_error(e);
+        }
         // "all output" includes diagnostics: capture stderr in the per-run file too.
         crate::results_sink::write_line(text);
     }
@@ -262,6 +269,9 @@ pub fn _meprint_newline() {
     });
     if buffered.is_err() {
         eprintln!();
+        if let Err(e) = crate::spool::SPOOL.write_line("") {
+            handle_spool_error(e);
+        }
         crate::results_sink::write_line("");
     }
 }
@@ -276,6 +286,12 @@ pub fn _meprint_raw(text: &str) {
         eprint!("{}", text);
         if let Err(e) = std::io::stderr().flush() {
             eprintln!("[!] Flush failed: {}", e);
+        }
+        // write_raw, not write_line: no trailing newline was emitted, so
+        // appending one would split a single console line across two spool
+        // lines. Keeps the spool byte-faithful to what the operator saw.
+        if let Err(e) = crate::spool::SPOOL.write_raw(text) {
+            handle_spool_error(e);
         }
         crate::results_sink::write_raw(text);
     }

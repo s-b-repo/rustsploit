@@ -218,9 +218,10 @@ async fn connect_stream_once(addr: SocketAddr, timeout: Duration) -> io::Result<
             )
         })??;
     let raw_fd = stream.as_raw_fd();
-    // SAFETY: dup(2) creates a new fd referring to the same kernel socket.
+    // SAFETY: F_DUPFD_CLOEXEC creates a new close-on-exec fd referring to the
+    // same kernel socket so child processes never inherit live sockets.
     // The original fd is closed when `stream` drops; the dup survives.
-    let dup_fd = unsafe { libc::dup(raw_fd) };
+    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -271,7 +272,8 @@ pub async fn connect(addr: SocketAddr, timeout: Duration) -> Option<io::Result<S
         return None;
     }
     match reply_rx.await {
-        Ok(result) => Some(result),
+        Ok(Ok(std_stream)) => Some(std_stream.set_nonblocking(true).map(|()| std_stream)),
+        Ok(Err(e)) => Some(Err(e)),
         Err(e) => {
             tracing::debug!(%addr, "io_uring connect reply lost ({e}); falling back to tokio");
             None
@@ -312,7 +314,8 @@ pub fn blocking_connect(addr: SocketAddr, timeout: Duration) -> Option<io::Resul
     // the extra slack covers scheduling and the ring thread waking up.
     let wait = timeout.saturating_add(Duration::from_secs(5));
     match reply_rx.recv_timeout(wait) {
-        Ok(result) => Some(result),
+        Ok(Ok(std_stream)) => Some(std_stream.set_nonblocking(false).map(|()| std_stream)),
+        Ok(Err(e)) => Some(Err(e)),
         Err(std_mpsc::RecvTimeoutError::Timeout) => {
             tracing::debug!(%addr, "io_uring blocking connect reply timed out; falling back");
             None

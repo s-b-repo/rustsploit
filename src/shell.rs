@@ -35,6 +35,10 @@ const MAX_COMPLETION_CANDIDATES: usize = 64;
 
 /// Maximum number of history entries shown by the `history` command.
 const MAX_HISTORY_SHOWN: usize = 200;
+/// Maximum number of in-session commands retained in memory (the disk file
+/// holds the older ones). Bounded so a very long session cannot grow without
+/// limit.
+const MAX_SESSION_HISTORY: usize = 1000;
 
 /// Shell commands available for tab completion.
 const SHELL_COMMANDS: &[&str] = &[
@@ -245,7 +249,7 @@ fn history_path() -> std::path::PathBuf {
         .recursive(true)
         .create(&dir)
     {
-        eprintln!(
+        crate::meprintln!(
             "[!] Failed to create rustsploit config directory {}: {}",
             dir.display(),
             e
@@ -260,6 +264,14 @@ struct ShellContext {
     verbose: bool,
     /// Current resource script nesting depth (prevents infinite recursion).
     resource_depth: usize,
+    /// Commands typed in THIS session, oldest first.
+    ///
+    /// Rustyline only flushes history to disk on exit, so `history` and
+    /// `makerc` used to read a file that had none of today's work: an operator
+    /// typing `history` mid-session saw their previous sessions and none of the
+    /// current one. This is the live half of that view; the on-disk file
+    /// supplies the earlier sessions.
+    session_history: Vec<String>,
 }
 
 impl ShellContext {
@@ -268,7 +280,34 @@ impl ShellContext {
             current_module: None,
             verbose,
             resource_depth: 0,
+            session_history: Vec::new(),
         }
+    }
+
+    /// Record one typed command in the live session history.
+    fn record_command(&mut self, cmd: &str) {
+        if !cmd.trim().is_empty() && self.session_history.len() < MAX_SESSION_HISTORY {
+            self.session_history.push(cmd.trim().to_string());
+        }
+    }
+
+    /// Every known command, newest first: today's session followed by the
+    /// previously persisted history file.
+    async fn full_history(&self) -> Vec<String> {
+        let file_lines: Vec<String> = match tokio::fs::read_to_string(history_path()).await {
+            Ok(contents) => contents
+                .lines()
+                .map(|l| l.to_string())
+                .filter(|l| !l.trim().is_empty())
+                .collect(),
+            Err(e) => {
+                tracing::debug!("no readable history file yet: {e}");
+                Vec::new()
+            }
+        };
+        let mut out: Vec<String> = self.session_history.iter().rev().cloned().collect();
+        out.extend(file_lines.into_iter().rev());
+        out
     }
 }
 
@@ -284,25 +323,25 @@ pub async fn interactive_shell(verbose: bool) -> Result<()> {
 }
 
 async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> Result<()> {
-    println!("Welcome to RustSploit Shell (inspired by RouterSploit)");
-    println!("Type 'help' for a list of commands. Type 'exit' or 'quit' to leave.");
+    crate::mprintln!("Welcome to RustSploit Shell (inspired by RouterSploit)");
+    crate::mprintln!("Type 'help' for a list of commands. Type 'exit' or 'quit' to leave.");
 
     // Show global target if set
     if let Some(target_str) = config::GLOBAL_CONFIG.get_target() {
         if let Some(size) = config::GLOBAL_CONFIG.get_target_size() {
             if size > 1 {
-                println!(
+                crate::mprintln!(
                     "{}",
                     format!("[*] Global target set: {} ({} IPs)", target_str, size).cyan()
                 );
             } else {
-                println!(
+                crate::mprintln!(
                     "{}",
                     format!("[*] Global target set: {}", target_str).cyan()
                 );
             }
         } else {
-            println!(
+            crate::mprintln!(
                 "{}",
                 format!("[*] Global target set: {}", target_str).cyan()
             );
@@ -312,93 +351,93 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
     // Check for third-party plugins
     let n_plugins = crate::commands::plugin_count();
     if n_plugins > 0 {
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "{}",
             "╔══════════════════════════════════════════════════════════════════════════╗".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║                  WARNING: THIRD-PARTY PLUGINS DETECTED                  ║"
                 .red()
                 .bold()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "╠══════════════════════════════════════════════════════════════════════════╣".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  This instance has loaded third-party plugin modules from the           ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  plugins/ directory. These modules are NOT developed, maintained,       ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  reviewed, or endorsed by the RustSploit project.                       ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║                                                                         ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  DISCLAIMER:                                                            ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  - Third-party plugins may contain malicious code, backdoors, or        ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║    vulnerabilities that could compromise your system or network.         ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  - The RustSploit developers are NOT responsible or liable for any      ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║    damage, data loss, unauthorized access, legal consequences, or       ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║    other harm caused by third-party plugins.                            ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  - Use third-party plugins entirely at your own risk.                   ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  - Only install plugins from sources you trust and have audited.        ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║  - Plugins have full access to your system with the same privileges     ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "║    as RustSploit itself.                                                ║".red()
         );
-        println!("{}", format!("║  Loaded plugins: {:<56}║", n_plugins).red());
-        println!(
+        crate::mprintln!("{}", format!("║  Loaded plugins: {:<56}║", n_plugins).red());
+        crate::mprintln!(
             "{}",
             "║  To disable: remove files from src/modules/plugins/ and rebuild.        ║".red()
         );
-        println!(
+        crate::mprintln!(
             "{}",
             "╚══════════════════════════════════════════════════════════════════════════╝".red()
         );
-        println!();
+        crate::mprintln!();
     }
 
     // Show global options count if any are set
     let gopts = crate::global_options::GLOBAL_OPTIONS.all().await;
     if !gopts.is_empty() {
-        println!(
+        crate::mprintln!(
             "{}",
             format!(
                 "[*] {} global option(s) loaded (use 'show options' to view)",
@@ -434,7 +473,7 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
         {
             tracing::debug!("no command history yet at {}", hist.display());
         } else {
-            eprintln!("[!] Failed to load history: {}", e);
+            crate::meprintln!("[!] Failed to load history: {}", e);
         }
     }
 
@@ -444,7 +483,7 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
         .join(".rustsploit")
         .join("startup.rc");
     if startup_rc.exists() {
-        println!(
+        crate::mprintln!(
             "{}",
             format!("[*] Loading startup script: {}", startup_rc.display()).cyan()
         );
@@ -453,7 +492,7 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
 
     // Execute CLI-provided resource file (-r flag)
     if let Some(rc_file) = resource_file {
-        println!(
+        crate::mprintln!(
             "{}",
             format!("[*] Loading resource script: {}", rc_file).cyan()
         );
@@ -477,7 +516,7 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
         };
 
         if raw_input.len() > MAX_INPUT_LENGTH {
-            println!(
+            crate::mprintln!(
                 "{}",
                 format!(
                     "[!] Input length exceeds {} characters and was ignored.",
@@ -509,7 +548,7 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
             .collect();
 
         if truncated {
-            println!(
+            crate::mprintln!(
                 "{}",
                 format!(
                     "[!] Command chain exceeds maximum length of {}. Truncating.",
@@ -530,16 +569,17 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
             // tell which segment is running and tie any error output back
             // to its segment. Single-command lines stay quiet.
             if is_chain {
-                println!(
+                crate::mprintln!(
                     "{}",
                     format!("[chain {}/{}] {}", idx + 1, chain_len, cmd_input).cyan()
                 );
             }
 
+            ctx.record_command(cmd_input);
             let should_break = execute_single_command(&mut ctx, cmd_input).await;
             // Spool the command
             if let Err(e) = crate::spool::SPOOL.write_line(&format!("rsf> {}", cmd_input)) {
-                eprintln!("[!] Spool write error: {}", e);
+                crate::meprintln!("[!] Spool write error: {}", e);
             }
             if should_break {
                 break 'main_loop;
@@ -557,7 +597,7 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
 /// ends in a readline error does not silently lose the operator's history.
 fn persist_history(rl: &mut Editor<RsfCompleter, FileHistory>, hist: &std::path::Path) {
     if let Err(e) = rl.save_history(hist) {
-        eprintln!("[!] Failed to save history: {}", e);
+        crate::meprintln!("[!] Failed to save history: {}", e);
     }
 }
 
@@ -574,7 +614,9 @@ fn set_terminal_title(title: &str) {
     if let Err(e) = io::stdout().write_all(seq.as_bytes()) {
         tracing::debug!("terminal title not set: {e}");
     }
-    let _ = io::stdout().flush();
+    if let Err(e) = io::stdout().flush() {
+        tracing::debug!("stdout flush failed: {e}");
+    }
 }
 
 /// Notify the desktop that a module finished.
@@ -625,13 +667,25 @@ fn build_prompt(ctx: &ShellContext) -> String {
 
 /// Execute a single shell command. Returns true if the shell should exit.
 async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool {
-    // Normalize compound commands: "show options" → "show_options", "show target" → "show_target"
-    let normalized = if cmd_input.starts_with("show ") {
-        cmd_input.replacen("show ", "show_", 1)
-    } else if cmd_input.starts_with("clear ") {
-        cmd_input.replacen("clear ", "clear_", 1)
-    } else {
-        cmd_input.to_string()
+    // Normalize the two compound commands: "show options" → "show_options" and
+    // "show target" → "show_target".
+    //
+    // Match on a whitespace-COLLAPSED, case-folded copy. The old prefix test
+    // had two holes: a habitual double space turned `show  options` into
+    // `show_ options`, which split_command then surfaced as a red
+    // `Unknown command: 'show_ options'` — an underscore leaking into the echo
+    // being the tell that the normaliser, not the operator, was wrong; and
+    // `Show options` / `SHOW TARGET` were rejected outright even though every
+    // command here is documented as case-insensitive. Collapsing also fixes the
+    // same class for `jobs -k  7` and `export  json  x.json`.
+    let normalized = {
+        let collapsed = cmd_input.split_whitespace().collect::<Vec<_>>().join(" ");
+        match collapsed.to_ascii_lowercase().as_str() {
+            "show options" => "show_options".to_string(),
+            "show target" | "show targets" => "show_target".to_string(),
+            "clear target" | "clear targets" => "clear_target".to_string(),
+            _ => collapsed,
+        }
     };
     let cmd_input = normalized.as_str();
 
@@ -640,12 +694,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
             let command_key = resolve_command(&cmd);
             match command_key.as_str() {
                 "exit" => {
-                    println!("Exiting...");
+                    crate::mprintln!("Exiting...");
                     return true;
                 }
                 "back" => {
                     ctx.current_module = None;
-                    println!("{}", "Cleared current module.".green());
+                    crate::mprintln!("{}", "Cleared current module.".green());
                 }
                 "show_target" | "target" => {
                     if let Some(target_str) = config::GLOBAL_CONFIG.get_target() {
@@ -654,7 +708,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         if let Some(size) = config::GLOBAL_CONFIG.get_target_size() {
                             if is_multi {
                                 let count = target_str.split(',').count();
-                                println!(
+                                crate::mprintln!(
                                     "{}",
                                     format!(
                                         "Target (multi): {} ({} entries, ~{} IPs)",
@@ -663,34 +717,34 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     .green()
                                 );
                             } else if size > 1 && is_subnet {
-                                println!(
+                                crate::mprintln!(
                                     "{}",
                                     format!("Target (subnet): {} ({} IPs)", target_str, size)
                                         .green()
                                 );
                             } else {
-                                println!("{}", format!("Target: {}", target_str).green());
+                                crate::mprintln!("{}", format!("Target: {}", target_str).green());
                             }
                         } else {
-                            println!("{}", format!("Target: {}", target_str).green());
+                            crate::mprintln!("{}", format!("Target: {}", target_str).green());
                         }
                     } else {
-                        println!("{}", "No target set.".dimmed());
+                        crate::mprintln!("{}", "No target set.".dimmed());
                     }
                     // Show port settings if set
                     if let Some(port) = crate::global_options::GLOBAL_OPTIONS.get("port").await {
-                        println!("{}", format!("Port:        {}", port).green());
+                        crate::mprintln!("{}", format!("Port:        {}", port).green());
                     }
                     if let Some(sport) = crate::global_options::GLOBAL_OPTIONS
                         .get("source_port")
                         .await
                     {
-                        println!("{}", format!("Source Port: {}", sport).green());
+                        crate::mprintln!("{}", format!("Source Port: {}", sport).green());
                     }
                 }
                 "clear_target" => {
                     config::GLOBAL_CONFIG.clear_target();
-                    println!("{}", "Cleared target.".green());
+                    crate::mprintln!("{}", "Cleared target.".green());
                 }
                 "help" => {
                     if rest.is_empty() {
@@ -701,7 +755,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 }
                 "tommy" => {
                     if let Err(e) = crate::tommy::run_guide() {
-                        println!("{} {}", "tommy:".red(), e);
+                        crate::mprintln!("{} {}", "tommy:".red(), e);
                     }
                 }
                 "modules" => {
@@ -713,7 +767,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 }
                 "find" => {
                     if rest.is_empty() {
-                        println!("{}", "Usage: find <keyword>".yellow());
+                        crate::mprintln!("{}", "Usage: find <keyword>".yellow());
                     } else {
                         utils::find_modules(&rest);
                     }
@@ -721,11 +775,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
 
                 "use" => {
                     if rest.is_empty() {
-                        println!("{}", "Usage: use <module_path>".yellow());
+                        crate::mprintln!("{}", "Usage: use <module_path>".yellow());
                     } else if let Some(safe_path) = sanitize_module_path(&rest) {
                         if utils::module_exists(&safe_path) {
                             ctx.current_module = Some(safe_path.clone());
-                            println!("{}", format!("Module '{}' selected.", safe_path).green());
+                            crate::mprintln!(
+                                "{}",
+                                format!("Module '{}' selected.", safe_path).green()
+                            );
                         } else if let Some(canonical) =
                             crate::commands::resolve_full_path(&safe_path)
                         {
@@ -734,18 +791,24 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             // `info` and `run` already resolve, instead of
                             // requiring the full category/name path.
                             ctx.current_module = Some(canonical.clone());
-                            println!("{}", format!("Module '{}' selected.", canonical).green());
+                            crate::mprintln!(
+                                "{}",
+                                format!("Module '{}' selected.", canonical).green()
+                            );
                         } else {
-                            println!("{}", format!("Module '{}' not found.", rest).red());
+                            crate::mprintln!("{}", format!("Module '{}' not found.", rest).red());
                             // "Did you mean" — the operator almost always has a
                             // typo or a fragment, not a module that does not exist.
                             if let Some(suggestion) = crate::commands::suggest_module(&safe_path) {
-                                println!("{}", format!("  Did you mean: {}?", suggestion).yellow());
-                                println!("{}", "  (use it with: use <path>)".dimmed());
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("  Did you mean: {}?", suggestion).yellow()
+                                );
+                                crate::mprintln!("{}", "  (use it with: use <path>)".dimmed());
                             }
                         }
                     } else {
-                        println!(
+                        crate::mprintln!(
                             "{}",
                             "Module path contains invalid characters or traversal attempts.".red()
                         );
@@ -758,14 +821,50 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
 
                     // Detect "set <key> <value>" for ANY option
                     if let Some((raw_key, raw_val)) = rest_ref.split_once(char::is_whitespace) {
-                        let raw_key = raw_key.trim();
+                        // Fold the key's case. `split_command` lower-cases the
+                        // command WORD, but the key kept its case, so `set TARGET
+                        // 1.2.3.4` and `set PORT 8080` missed every special-case
+                        // below and fell through to the generic branch, which
+                        // stored an orphan global option and printed a green
+                        // success — the same failure mode `set subnet` had.
+                        // Every command here is documented as case-insensitive.
+                        let raw_key = raw_key.trim().to_ascii_lowercase();
+                        let raw_key = raw_key.as_str();
                         let raw_val = raw_val.trim();
 
                         // Route target/rhost/rhosts to the target-setter
                         if raw_key == "target" || raw_key == "t" {
                             handle_set_target(raw_val).await;
+                        } else if raw_key == "source_ip" {
+                            // `set LHOST <ip>` normalises to this key, but no
+                            // code anywhere reads a `source_ip` global option
+                            // (the outbound bind port reads `source_port`).
+                            // Name the real option instead of printing a green
+                            // success for a dead one.
+                            crate::mprintln!(
+                                "{}",
+                                format!(
+                                    "[!] '{}' is not a global option; nothing reads it. \
+                                     To bind outbound connections use 'set source_port <1-65535>'.",
+                                    raw_key
+                                )
+                                .yellow()
+                            );
+                        } else if raw_key == "subnet" || raw_key == "sn" {
+                            // `set subnet` / `set sn` are the documented long forms of
+                            // the `subnet` / `sn` shortcuts, so they must reach the
+                            // CIDR setter. Without this they fell through to the
+                            // generic branch below and stored an orphan global option
+                            // that nothing in this codebase ever reads — the shell
+                            // looked like it succeeded while the target never changed.
+                            // A valueless form falls back to the subnet-specific usage
+                            // text rather than the generic "set <key> <value>" line.
+                            handle_set_subnet(raw_val).await;
                         } else if raw_val.is_empty() {
-                            println!("{}", format!("Usage: set {} <value>", raw_key).yellow());
+                            crate::mprintln!(
+                                "{}",
+                                format!("Usage: set {} <value>", raw_key).yellow()
+                            );
                         } else {
                             match (
                                 crate::utils::sanitize::sanitize_string_input(raw_key),
@@ -779,9 +878,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                                     .set(&skey, &sval)
                                                     .await
                                                 {
-                                                    println!("{} => {}", skey.green(), sval);
+                                                    crate::mprintln!(
+                                                        "{} => {}",
+                                                        skey.green(),
+                                                        sval
+                                                    );
                                                 } else {
-                                                    println!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
+                                                    crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
                                                 }
                                             }
                                             _ if skey == "source_port"
@@ -790,13 +893,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                                 crate::global_options::GLOBAL_OPTIONS
                                                     .unset("source_port")
                                                     .await;
-                                                println!(
+                                                crate::mprintln!(
                                                     "{}",
                                                     "Source port cleared (will use OS-assigned)."
                                                         .green()
                                                 );
                                             }
-                                            _ => println!(
+                                            _ => crate::mprintln!(
                                                 "{}",
                                                 format!("Invalid {}. Must be 1-65535.", skey)
                                                     .yellow()
@@ -806,7 +909,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         .set(&skey, &sval)
                                         .await
                                     {
-                                        println!("{} => {}", skey.green(), sval);
+                                        crate::mprintln!("{} => {}", skey.green(), sval);
                                         if skey == "verbose" {
                                             ctx.verbose = matches!(
                                                 sval.as_str(),
@@ -814,11 +917,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                             );
                                         }
                                     } else {
-                                        println!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
+                                        crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
                                     }
                                 }
                                 (Err(e), _) | (_, Err(e)) => {
-                                    println!("{}", format!("[!] Invalid input: {}", e).red());
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("[!] Invalid input: {}", e).red()
+                                    );
                                 }
                             }
                         }
@@ -826,47 +932,57 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         // Bare "set" or "set <something>" without a value
                         let bare = rest_ref.trim();
                         if bare.is_empty() {
-                            println!("{}", "Usage: set <key> <value>".yellow());
-                            println!("{}", "  set target <ip/cidr/file>  — Set target".dimmed());
-                            println!(
+                            crate::mprintln!("{}", "Usage: set <key> <value>".yellow());
+                            crate::mprintln!(
+                                "{}",
+                                "  set target <ip/cidr/file>  — Set target".dimmed()
+                            );
+                            crate::mprintln!(
                                 "{}",
                                 "  set port <1-65535>         — Set target port".dimmed()
                             );
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "  set source_port <val>      — Set source port (0=clear)".dimmed()
                             );
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "  set concurrency <N>        — Max concurrent tasks".dimmed()
                             );
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "  set timeout <secs>         — Per-module timeout".dimmed()
                             );
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "  set threads <N>            — Alias for concurrency".dimmed()
                             );
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "  set wordlist <path>        — Default wordlist".dimmed()
                             );
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "  set verbose y/n            — Verbose output".dimmed()
                             );
-                            println!();
-                            println!("{}", "Metasploit aliases:".dimmed());
-                            println!("{}", "  RHOST/RHOSTS → target, RPORT → port".dimmed());
-                            println!(
+                            crate::mprintln!();
+                            crate::mprintln!("{}", "Metasploit aliases:".dimmed());
+                            crate::mprintln!(
+                                "{}",
+                                "  RHOST/RHOSTS → target, RPORT → port".dimmed()
+                            );
+                            crate::mprintln!(
                                 "{}",
                                 "  LPORT → source_port, THREADS → concurrency".dimmed()
                             );
                         } else if bare == "target" || bare == "t" {
-                            println!("{}", "Usage: set target <ip/cidr/file>".yellow());
+                            crate::mprintln!("{}", "Usage: set target <ip/cidr/file>".yellow());
+                        } else if bare == "subnet" || bare == "sn" {
+                            // Same routing as the valued form above: the subnet
+                            // usage text, not the generic one.
+                            handle_set_subnet("").await;
                         } else {
-                            println!("{}", format!("Usage: set {} <value>", bare).yellow());
+                            crate::mprintln!("{}", format!("Usage: set {} <value>", bare).yellow());
                         }
                     }
                 }
@@ -874,80 +990,24 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     handle_set_target(&rest).await;
                 }
                 "set_subnet" => {
-                    // Handle shortcuts: "subnet <val>", "sn <val>", "set subnet <val>", "set sn <val>"
+                    // Shortcut forms: "subnet <val>", "sn <val>" arrive here with
+                    // `cmd` already the shortcut; the long forms ("set subnet <val>",
+                    // "set sn <val>") arrive with the key still in `rest`. Both go
+                    // through the shared helper so a documented long form cannot
+                    // diverge from its shortcut.
                     let raw_value = if cmd == "subnet" || cmd == "sn" {
-                        &rest
+                        rest.to_string()
                     } else if let Some(val) = rest.strip_prefix("subnet ") {
-                        val
+                        val.to_string()
+                    } else if let Some(val) = rest.strip_prefix("sn ") {
+                        val.to_string()
                     } else {
-                        rest.strip_prefix("sn ").unwrap_or_default()
+                        // Neither documented spelling — show the usage rather
+                        // than silently treating it as "no value".
+                        handle_set_subnet("").await;
+                        return false;
                     };
-
-                    let raw_value = raw_value.trim();
-
-                    if raw_value.is_empty() {
-                        println!("{}", "Usage: set subnet <CIDR>".yellow());
-                        println!("{}", "  Shortcuts: sn <CIDR>, subnet <CIDR>".dimmed());
-                        println!("{}", "  Examples:".dimmed());
-                        println!("{}", "    sn 192.168.1.0/24".dimmed());
-                        println!("{}", "    set subnet 10.0.0.0/16".dimmed());
-                    } else {
-                        // Validate it's a CIDR subnet, not a plain IP
-                        if !raw_value.contains('/') {
-                            println!(
-                                "{}",
-                                "[!] Not a subnet. Use CIDR notation (e.g. 192.168.1.0/24)."
-                                    .yellow()
-                            );
-                            println!("{}", "    For single IPs, use: set target <IP>".dimmed());
-                        } else {
-                            match sanitize_target(raw_value) {
-                                Ok(valid_target) => {
-                                    // Verify it actually parses as CIDR
-                                    if valid_target.parse::<IpNetwork>().is_err() {
-                                        println!(
-                                            "{}",
-                                            format!("[!] Invalid CIDR notation: {}", valid_target)
-                                                .red()
-                                        );
-                                    } else {
-                                        match config::GLOBAL_CONFIG.set_target(&valid_target) {
-                                            Ok(_) => {
-                                                if let Some(size) =
-                                                    config::GLOBAL_CONFIG.get_target_size()
-                                                {
-                                                    println!(
-                                                        "{}",
-                                                        format!(
-                                                            "Subnet set to: {} ({} IPs)",
-                                                            valid_target, size
-                                                        )
-                                                        .green()
-                                                    );
-                                                } else {
-                                                    println!(
-                                                        "{}",
-                                                        format!("Subnet set to: {}", valid_target)
-                                                            .green()
-                                                    );
-                                                }
-                                            }
-                                            Err(e) => {
-                                                println!(
-                                                    "{}",
-                                                    format!("[!] Failed to set subnet: {}", e)
-                                                        .red()
-                                                );
-                                            }
-                                        }
-                                    }
-                                }
-                                Err(reason) => {
-                                    println!("{}", format!("[!] {}", reason).yellow());
-                                }
-                            }
-                        }
-                    }
+                    handle_set_subnet(&raw_value).await;
                 }
 
                 // ═══════════════════════════════════════════════
@@ -964,14 +1024,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         if let Some(info) = commands::module_info(path) {
                             crate::module_info::display_module_info(path, &info);
                         } else {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("No metadata available for '{}'.", path).dimmed()
                             );
-                            println!("{}", "Modules can provide metadata by adding a pub fn info() -> ModuleInfo function.".dimmed());
+                            crate::mprintln!("{}", "Modules can provide metadata by adding a pub fn info() -> ModuleInfo function.".dimmed());
                         }
                     } else {
-                        println!("{}", "No module selected. Use 'info <module_path>' or select a module first.".yellow());
+                        crate::mprintln!("{}", "No module selected. Use 'info <module_path>' or select a module first.".yellow());
                     }
                 }
 
@@ -981,12 +1041,25 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 "setg" => {
                     let rest_normalized = normalize_option_alias(&rest);
                     if let Some((key, value)) = rest_normalized.split_once(char::is_whitespace) {
-                        let key = key.trim();
+                        // Fold the key's case for the same reason `set` does:
+                        // every command here is documented as case-insensitive,
+                        // and an unfolded key falls through to the generic
+                        // branch and stores an orphan option with a green
+                        // success message.
+                        let key = key.trim().to_ascii_lowercase();
+                        let key = key.as_str();
                         let value = value.trim();
                         if key.is_empty() || value.is_empty() {
-                            println!("{}", "Usage: setg <key> <value>".yellow());
+                            crate::mprintln!("{}", "Usage: setg <key> <value>".yellow());
                         } else if key == "target" {
                             handle_set_target(value).await;
+                        } else if key == "subnet" || key == "sn" {
+                            // `set subnet` and `setg subnet` are documented as
+                            // interchangeable; without this, `setg` fell through
+                            // to the generic branch and stored an orphan option
+                            // while the target never changed — the shell looked
+                            // like it succeeded and the target never changed.
+                            handle_set_subnet(value).await;
                         } else if key.starts_with("__") {
                             // The reserved `__` namespace carries transport
                             // state (the API persists the caller's target under
@@ -995,7 +1068,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             // it, so an operator's stray `setg __target …`
                             // silently overwrote the effective target of later
                             // runs.
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!(
                                     "[!] Option key '{}' is reserved; use 'setg target <value>'",
@@ -1016,9 +1089,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                                     .set(&skey, &sval)
                                                     .await
                                                 {
-                                                    println!("{} => {}", skey.green(), sval);
+                                                    crate::mprintln!(
+                                                        "{} => {}",
+                                                        skey.green(),
+                                                        sval
+                                                    );
                                                 } else {
-                                                    println!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
+                                                    crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
                                                 }
                                             }
                                             // Mirror `set`: source_port 0/empty clears it.
@@ -1028,14 +1105,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                                 crate::global_options::GLOBAL_OPTIONS
                                                     .unset("source_port")
                                                     .await;
-                                                println!(
+                                                crate::mprintln!(
                                                     "{}",
                                                     "Source port cleared (will use OS-assigned)."
                                                         .green()
                                                 );
                                             }
                                             _ => {
-                                                println!(
+                                                crate::mprintln!(
                                                     "{}",
                                                     format!("[!] Invalid port value: {}", sval)
                                                         .red()
@@ -1046,7 +1123,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         .set(&skey, &sval)
                                         .await
                                     {
-                                        println!("{} => {}", skey.green(), sval);
+                                        crate::mprintln!("{} => {}", skey.green(), sval);
                                         // Mirror `set`: keep the live shell verbose flag in sync.
                                         if skey == "verbose" {
                                             ctx.verbose = matches!(
@@ -1055,17 +1132,20 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                             );
                                         }
                                     } else {
-                                        println!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
+                                        crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
                                     }
                                 }
                                 (Err(e), _) | (_, Err(e)) => {
-                                    println!("{}", format!("[!] Invalid input: {}", e).red());
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("[!] Invalid input: {}", e).red()
+                                    );
                                 }
                             }
                         }
                     } else {
-                        println!("{}", "Usage: setg <key> <value>".yellow());
-                        println!("{}", "  Example: setg port 8080".dimmed());
+                        crate::mprintln!("{}", "Usage: setg <key> <value>".yellow());
+                        crate::mprintln!("{}", "  Example: setg port 8080".dimmed());
                     }
                 }
                 "unsetg" => {
@@ -1077,11 +1157,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         _ => key,
                     };
                     if key.is_empty() {
-                        println!("{}", "Usage: unsetg <key>".yellow());
+                        crate::mprintln!("{}", "Usage: unsetg <key>".yellow());
                     } else if crate::global_options::GLOBAL_OPTIONS.unset(key).await {
-                        println!("{}", format!("Unset global option '{}'", key).green());
+                        crate::mprintln!("{}", format!("Unset global option '{}'", key).green());
                     } else {
-                        println!(
+                        crate::mprintln!(
                             "{}",
                             format!("Global option '{}' was not set.", key).dimmed()
                         );
@@ -1108,18 +1188,21 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         )
                         .await
                         {
-                            Ok(()) => println!("{}", "[+] Notification sent.".green()),
+                            Ok(()) => crate::mprintln!("{}", "[+] Notification sent.".green()),
                             Err(e) => {
-                                println!("{}", format!("[!] Notification failed: {}", e).red())
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Notification failed: {}", e).red()
+                                )
                             }
                         }
                     } else {
                         let description = crate::desktop::describe().await;
                         for line in description.lines() {
-                            println!("  {}", line);
+                            crate::mprintln!("  {}", line);
                         }
-                        println!();
-                        println!(
+                        crate::mprintln!();
+                        crate::mprintln!(
                             "{}",
                             "  `desktop notify <message>` sends a test notification.".dimmed()
                         );
@@ -1128,14 +1211,42 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 "load_profile" => {
                     let path = rest.trim();
                     if path.is_empty() {
-                        println!("{}", "Usage: load_profile <path>".yellow());
+                        crate::mprintln!("{}", "Usage: load_profile <path>".yellow());
                     } else {
                         match crate::profiles::apply_profile(std::path::Path::new(path)).await {
-                            Ok(n) => println!(
-                                "{}",
-                                format!("Loaded {} option(s) from '{}'", n, path).green()
-                            ),
-                            Err(e) => println!(
+                            Ok(contents) => {
+                                let n = contents.options.len();
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("Loaded {} option(s) from '{}'", n, path).green()
+                                );
+                                // Restore the target first so a prompt that
+                                // follows sees it, then the module.
+                                if let Some(target) = contents.target.as_deref() {
+                                    handle_set_target(target).await;
+                                }
+                                match contents.module.as_deref() {
+                                    Some(module) => match sanitize_module_path(module) {
+                                        Some(safe) => {
+                                            ctx.current_module = Some(safe.clone());
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!("Module '{}' restored.", safe).green()
+                                            );
+                                        }
+                                        None => crate::mprintln!(
+                                            "{}",
+                                            format!(
+                                                "[!] Profile module '{}' is not a valid module path.",
+                                                module
+                                            )
+                                            .red()
+                                        ),
+                                    },
+                                    None => {}
+                                }
+                            }
+                            Err(e) => crate::mprintln!(
                                 "{}",
                                 format!("[!] Load profile '{}' failed: {}", path, e).red()
                             ),
@@ -1145,11 +1256,33 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 "save_profile" => {
                     let path = rest.trim();
                     if path.is_empty() {
-                        println!("{}", "Usage: save_profile <path>".yellow());
+                        crate::mprintln!("{}", "Usage: save_profile <path>".yellow());
                     } else {
-                        match crate::profiles::save_profile(std::path::Path::new(path)).await {
-                            Ok(_) => println!("{}", format!("Saved options to '{}'", path).green()),
-                            Err(e) => println!(
+                        // The profile records the full session state — the
+                        // selected module and the target as well as the global
+                        // options — because that is what the command palette
+                        // and `help save_profile` promise.
+                        // Bind both to locals so the borrow in `SaveProfileState`
+                        // cannot dangle past the temporaries.
+                        let target_str = config::GLOBAL_CONFIG.get_target();
+                        let state = crate::profiles::SaveProfileState {
+                            module: ctx.current_module.as_deref(),
+                            target: target_str.as_deref(),
+                        };
+                        match crate::profiles::save_profile(std::path::Path::new(path), &state)
+                            .await
+                        {
+                            Ok(_) => {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("Saved profile to '{}'", path).green()
+                                );
+                                crate::mprintln!(
+                                    "{}",
+                                    "    (module, target and all global options)".dimmed()
+                                );
+                            }
+                            Err(e) => crate::mprintln!(
                                 "{}",
                                 format!("[!] Save profile '{}' failed: {}", path, e).red()
                             ),
@@ -1159,11 +1292,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 "db_import" => {
                     let path = rest.trim();
                     if path.is_empty() {
-                        println!("{}", "Usage: db_import <nmap_xml_path>".yellow());
+                        crate::mprintln!("{}", "Usage: db_import <nmap_xml_path>".yellow());
                     } else {
                         match crate::nmap_import::import_nmap_xml(std::path::Path::new(path)).await
                         {
-                            Ok((hosts, services)) => println!(
+                            Ok((hosts, services)) => crate::mprintln!(
                                 "{}",
                                 format!(
                                     "Imported {} hosts and {} services from '{}'",
@@ -1172,7 +1305,10 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 .green()
                             ),
                             Err(e) => {
-                                println!("{}", format!("[!] Import '{}' failed: {}", path, e).red())
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Import '{}' failed: {}", path, e).red()
+                                )
                             }
                         }
                     }
@@ -1203,7 +1339,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         let port: u16 = match port_str.parse() {
                             Ok(p) => p,
                             Err(e) => {
-                                println!(
+                                crate::mprintln!(
                                     "{}",
                                     format!(
                                         "[!] Invalid port '{}' (must be 0-65535): {e}",
@@ -1265,11 +1401,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             })
                             .await
                         {
-                            Some(id) => println!(
+                            Some(id) => crate::mprintln!(
                                 "{}",
                                 format!("[+] Credential stored (ID: {})", id).green()
                             ),
-                            None => println!(
+                            None => crate::mprintln!(
                                 "{}",
                                 "[!] Failed to store credential (validation failure)".red()
                             ),
@@ -1279,12 +1415,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         crate::cred_store::CRED_STORE.display_results(&results);
                     } else if let Some(id) = rest.strip_prefix("delete ") {
                         if crate::cred_store::CRED_STORE.delete(id.trim()).await {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("[+] Credential '{}' deleted.", id.trim()).green()
                             );
                         } else {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("[-] Credential '{}' not found.", id.trim()).red()
                             );
@@ -1294,12 +1430,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             .set_valid(id.trim(), false)
                             .await
                         {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("[+] Credential '{}' marked invalid.", id.trim()).green()
                             );
                         } else {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("[-] Credential '{}' not found.", id.trim()).red()
                             );
@@ -1309,21 +1445,21 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             .set_valid(id.trim(), true)
                             .await
                         {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("[+] Credential '{}' marked valid.", id.trim()).green()
                             );
                         } else {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("[-] Credential '{}' not found.", id.trim()).red()
                             );
                         }
                     } else if rest == "clear" {
                         crate::cred_store::CRED_STORE.clear().await;
-                        println!("{}", "[+] All credentials cleared.".green());
+                        crate::mprintln!("{}", "[+] All credentials cleared.".green());
                     } else {
-                        println!("{}", "Usage: creds [add|search <query>|delete <id>|invalidate <id>|validate <id>|clear]".yellow());
+                        crate::mprintln!("{}", "Usage: creds [add|search <query>|delete <id>|invalidate <id>|validate <id>|clear]".yellow());
                     }
                 }
 
@@ -1335,27 +1471,30 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         crate::spool::display_status();
                     } else if rest == "off" {
                         if let Some(name) = crate::spool::SPOOL.stop() {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("[+] Spool stopped. Output saved to '{}'", name).green()
                             );
                         } else {
-                            println!("{}", "Spool was not active.".dimmed());
+                            crate::mprintln!("{}", "Spool was not active.".dimmed());
                         }
                     } else {
                         match crate::utils::sanitize::validate_safe_file_path(&rest) {
                             Ok(safe_path) => match crate::spool::SPOOL.start(&safe_path, None) {
-                                Ok(()) => println!(
+                                Ok(()) => crate::mprintln!(
                                     "{}",
                                     format!("[+] Spooling output to '{}'", safe_path).green()
                                 ),
-                                Err(e) => println!(
+                                Err(e) => crate::mprintln!(
                                     "{}",
                                     format!("[!] Failed to start spool: {}", e).red()
                                 ),
                             },
                             Err(e) => {
-                                println!("{}", format!("[!] Invalid spool path: {}", e).red())
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Invalid spool path: {}", e).red()
+                                )
                             }
                         }
                     }
@@ -1366,7 +1505,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 // ═══════════════════════════════════════════════
                 "resource" => {
                     if rest.is_empty() {
-                        println!("{}", "Usage: resource <script_file>".yellow());
+                        crate::mprintln!("{}", "Usage: resource <script_file>".yellow());
                     } else {
                         let depth = ctx.resource_depth;
                         ctx.resource_depth += 1;
@@ -1375,66 +1514,83 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     }
                 }
                 "history" => {
-                    // Show the persisted command history. Ctrl-R searches it
-                    // interactively, but there was no way to just LOOK at it.
-                    match tokio::fs::read_to_string(&history_path()).await {
-                        Ok(contents) => {
-                            let lines: Vec<&str> = contents.lines().collect();
-                            let shown = lines.len().min(MAX_HISTORY_SHOWN);
-                            for (idx, line) in lines.iter().rev().take(shown).enumerate() {
-                                println!(
-                                    "{}",
-                                    format!("{:>5}  {}", lines.len() - idx, line).dimmed()
-                                );
-                            }
-                            if lines.len() > shown {
-                                println!(
-                                    "{}",
-                                    format!(
-                                        "  … {} earlier entries (use `makerc` to export)",
-                                        lines.len() - shown
-                                    )
-                                    .dimmed()
-                                );
-                            }
+                    // Show the command history, newest first, and include THIS
+                    // session: rustyline only writes its history file on exit,
+                    // so reading the file alone hid every command typed today.
+                    let all = ctx.full_history().await;
+                    if all.is_empty() {
+                        crate::mprintln!("{}", "No history yet.".dimmed());
+                    } else {
+                        let shown = all.len().min(MAX_HISTORY_SHOWN);
+                        for (idx, line) in all.iter().take(shown).enumerate() {
+                            crate::mprintln!(
+                                "{}",
+                                format!("{:>5}  {}", all.len() - idx, line).dimmed()
+                            );
                         }
-                        Err(e) => {
-                            println!("{}", format!("[!] No history available: {}", e).red())
+                        if all.len() > shown {
+                            crate::mprintln!(
+                                "{}",
+                                format!(
+                                    "  … {} earlier entries (use `makerc` to export)",
+                                    all.len() - shown
+                                )
+                                .dimmed()
+                            );
                         }
                     }
                 }
                 "makerc" => {
                     if rest.is_empty() {
-                        println!("{}", "Usage: makerc <output_file>".yellow());
+                        crate::mprintln!("{}", "Usage: makerc <output_file>".yellow());
                     } else {
                         match crate::utils::sanitize::validate_safe_file_path(&rest) {
                             Ok(safe_path) => {
-                                let hist_path = history_path();
-                                match tokio::fs::read_to_string(&hist_path).await {
-                                    Ok(contents) => {
-                                        match tokio::fs::write(&safe_path, &contents).await {
-                                            Ok(_) => println!(
-                                                "{}",
-                                                format!(
-                                                    "[+] Command history saved to '{}'",
-                                                    safe_path
-                                                )
-                                                .green()
-                                            ),
-                                            Err(e) => println!(
-                                                "{}",
-                                                format!("[!] Failed to write: {}", e).red()
-                                            ),
+                                // Write the LIVE session plus the persisted file,
+                                // and expand `&`/`;` chains into one command per
+                                // line: `resource` replays every line through
+                                // `execute_single_command`, which does NOT re-split
+                                // on the chain separators. A chained history line
+                                // used to replay as ONE bogus command and the rest
+                                // of the chain was silently lost.
+                                let mut script = String::from(
+                                    "# Created by makerc — replay with `resource <this file>`\n",
+                                );
+                                let mut count = 0usize;
+                                for cmd in ctx.full_history().await {
+                                    for seg in cmd.split(['&', ';']) {
+                                        let seg = seg.trim();
+                                        if !seg.is_empty() {
+                                            script.push_str(seg);
+                                            script.push('\n');
+                                            count += 1;
                                         }
                                     }
-                                    Err(e) => println!(
-                                        "{}",
-                                        format!("[!] Failed to read history: {}", e).red()
-                                    ),
+                                }
+                                if count == 0 {
+                                    crate::mprintln!("{}", "[!] No history to write.".yellow());
+                                } else {
+                                    match tokio::fs::write(&safe_path, script.as_bytes()).await {
+                                        Ok(_) => crate::mprintln!(
+                                            "{}",
+                                            format!(
+                                                "[+] {} command(s) saved to '{}'",
+                                                count, safe_path
+                                            )
+                                            .green()
+                                        ),
+                                        Err(e) => crate::mprintln!(
+                                            "{}",
+                                            format!("[!] Failed to write: {}", e).red()
+                                        ),
+                                    }
                                 }
                             }
                             Err(e) => {
-                                println!("{}", format!("[!] Invalid output path: {}", e).red())
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Invalid output path: {}", e).red()
+                                )
                             }
                         }
                     }
@@ -1445,20 +1601,25 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 // ═══════════════════════════════════════════════
                 "hosts" => {
                     if rest.is_empty() {
-                        crate::workspace::WORKSPACE.display_hosts().await;
+                        let stores = crate::tenant::resolve();
+                        stores.workspace().display_hosts().await;
                     } else if let Some(ip) = rest.strip_prefix("add ") {
                         let ip = ip.trim();
                         if ip.is_empty() {
-                            println!("{}", "Usage: hosts add <ip>".yellow());
+                            crate::mprintln!("{}", "Usage: hosts add <ip>".yellow());
                         } else if let Err(e) = sanitize_target(ip) {
-                            println!("{}", format!("[!] Invalid host: {}", e).red());
-                        } else if crate::workspace::WORKSPACE.add_host(ip, None, None).await {
-                            println!(
+                            crate::mprintln!("{}", format!("[!] Invalid host: {}", e).red());
+                        } else if crate::tenant::resolve()
+                            .workspace()
+                            .add_host(ip, None, None)
+                            .await
+                        {
+                            crate::mprintln!(
                                 "{}",
                                 format!("[+] Host '{}' added to workspace.", ip).green()
                             );
                         } else {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("[!] Failed to add '{}': not a valid IP or hostname.", ip)
                                     .red()
@@ -1467,70 +1628,136 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     } else if let Some(ip) = rest.strip_prefix("delete ") {
                         let ip = ip.trim();
                         if ip.is_empty() {
-                            println!("{}", "Usage: hosts delete <ip>".yellow());
-                        } else if crate::workspace::WORKSPACE.delete_host(ip).await {
-                            println!(
+                            crate::mprintln!("{}", "Usage: hosts delete <ip>".yellow());
+                        } else if crate::tenant::resolve().workspace().delete_host(ip).await {
+                            crate::mprintln!(
                                 "{}",
                                 format!("[+] Host '{}' and its services removed.", ip).green()
                             );
                         } else {
-                            println!("{}", format!("[-] Host '{}' not found.", ip).red());
+                            crate::mprintln!("{}", format!("[-] Host '{}' not found.", ip).red());
                         }
                     } else if rest == "clear" {
-                        crate::workspace::WORKSPACE.clear_hosts().await;
-                        println!("{}", "[+] All hosts and services cleared.".green());
+                        if let Err(e) = crate::tenant::resolve().workspace().clear_hosts().await {
+                            crate::mprintln!(
+                                "{}",
+                                format!("[!] Hosts cleared in memory but not saved: {}", e).red()
+                            );
+                        } else {
+                            crate::mprintln!("{}", "[+] All hosts and services cleared.".green());
+                        }
                     } else {
-                        println!("{}", "Usage: hosts [add <ip>|delete <ip>|clear]".yellow());
+                        crate::mprintln!(
+                            "{}",
+                            "Usage: hosts [add <ip>|delete <ip>|clear]".yellow()
+                        );
                     }
                 }
                 "services" => {
                     if rest.is_empty() {
-                        crate::workspace::WORKSPACE.display_services().await;
-                    } else if rest == "add" {
-                        let host = match utils::prompt_required("Host IP").await {
+                        crate::tenant::resolve()
+                            .workspace()
+                            .display_services()
+                            .await;
+                    } else if rest == "add" || rest.starts_with("add ") {
+                        // Both forms reach the same prompts: the documented
+                        // one-shot `services add <host> <port> <service>`
+                        // pre-fills them, a bare `add` asks for each value.
+                        // Positional forms, both reaching the same prompts:
+                        //   services add <host> <port> <service>            (3)
+                        //   services add <host> <port> <proto> <service>     (4)
+                        // A bare `add` supplies none of them and asks for each.
+                        // `services delete` documents <host> <port> [protocol],
+                        // so accept both arities rather than guessing by count.
+                        let pre: Vec<&str> = match rest.strip_prefix("add") {
+                            Some(args) => args.split_whitespace().collect(),
+                            // `rest == "add"` has no separator, so there are no
+                            // arguments at all.
+                            None => Vec::new(),
+                        };
+                        // When any positional argument is supplied the command
+                        // is one-shot: the remaining fields take their defaults
+                        // instead of blocking on prompts, so a scripted
+                        // `services add h p s` never stalls waiting on stdin.
+                        let one_shot = !pre.is_empty();
+                        let (host_pre, port_pre, proto_pre, svc_pre) = match pre.len() {
+                            0 => (None, None, None, None),
+                            1 => (Some(pre[0]), None, None, None),
+                            2 => (Some(pre[0]), Some(pre[1]), None, None),
+                            3 => (Some(pre[0]), Some(pre[1]), None, Some(pre[2])),
+                            _ => (Some(pre[0]), Some(pre[1]), Some(pre[2]), Some(pre[3])),
+                        };
+                        let host = match utils::prompt_required_or("Host IP", host_pre).await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] services add aborted: {}", e).red()
+                                );
                                 return false;
                             }
                         };
                         if let Err(e) = sanitize_target(&host) {
-                            println!("{}", format!("[!] Invalid host: {}", e).red());
+                            crate::mprintln!("{}", format!("[!] Invalid host: {}", e).red());
                             return false;
                         }
-                        let port_str = match utils::prompt_required("Port").await {
+                        let port_str = match utils::prompt_required_or("Port", port_pre).await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] services add aborted: {}", e).red()
+                                );
                                 return false;
                             }
                         };
                         let port: u16 = match port_str.parse() {
                             Ok(p) if p > 0 => p,
                             _ => {
-                                println!("{}", "[!] Invalid port. Must be 1-65535.".yellow());
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Invalid port '{}'. Must be 1-65535.", port_str)
+                                        .yellow()
+                                );
                                 return false;
                             }
                         };
-                        let proto = match utils::prompt_default("Protocol", "tcp").await {
+                        let proto = if one_shot {
+                            proto_pre.unwrap_or("tcp").to_string()
+                        } else {
+                            match utils::prompt_default("Protocol", "tcp").await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("[!] services add aborted: {}", e).red()
+                                    );
+                                    return false;
+                                }
+                            }
+                        };
+                        let svc = match utils::prompt_required_or("Service name", svc_pre).await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] services add aborted: {}", e).red()
+                                );
                                 return false;
                             }
                         };
-                        let svc = match utils::prompt_required("Service name").await {
-                            Ok(v) => v,
-                            Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
-                            }
-                        };
-                        let ver = match utils::prompt_default("Version", "").await {
-                            Ok(v) => v,
-                            Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                        let ver = if one_shot {
+                            String::new()
+                        } else {
+                            match utils::prompt_default("Version", "").await {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("[!] services add aborted: {}", e).red()
+                                    );
+                                    return false;
+                                }
                             }
                         };
                         let version = if ver.is_empty() {
@@ -1538,17 +1765,37 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         } else {
                             Some(ver.as_str())
                         };
-                        crate::workspace::WORKSPACE
+                        if let Err(e) = crate::tenant::resolve()
+                            .workspace()
                             .add_service(&host, port, &proto, &svc, version)
-                            .await;
-                        println!(
-                            "{}",
-                            format!("[+] Service {}:{}/{} added.", host, port, svc).green()
-                        );
+                            .await
+                        {
+                            // `add_service` refuses an untracked host and
+                            // reports a failed persist. Printing green over
+                            // either one is how an operator ends up trusting a
+                            // service that was never saved.
+                            crate::mprintln!("{}", format!("[!] Service not added: {}", e).red());
+                        } else {
+                            crate::mprintln!(
+                                "{}",
+                                format!("[+] Service {}:{}/{} added.", host, port, svc).green()
+                            );
+                        }
+                    } else if rest == "clear" {
+                        if let Err(e) = crate::tenant::resolve().workspace().clear_services().await
+                        {
+                            crate::mprintln!(
+                                "{}",
+                                format!("[!] Services cleared in memory but not saved: {}", e)
+                                    .red()
+                            );
+                        } else {
+                            crate::mprintln!("{}", "[+] All tracked services cleared.".green());
+                        }
                     } else if let Some(args) = rest.strip_prefix("delete ") {
                         let parts: Vec<&str> = args.split_whitespace().collect();
                         if parts.len() < 2 {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "Usage: services delete <host> <port> [protocol]".yellow()
                             );
@@ -1563,24 +1810,24 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         .delete_service(host, port, protocol)
                                         .await
                                     {
-                                        println!(
+                                        crate::mprintln!(
                                             "{}",
                                             format!("[+] Service {}:{} removed.", host, port)
                                                 .green()
                                         );
                                     } else {
-                                        println!(
+                                        crate::mprintln!(
                                             "{}",
                                             format!("[-] Service {}:{} not found.", host, port)
                                                 .red()
                                         );
                                     }
                                 }
-                                _ => println!("{}", "Invalid port number.".yellow()),
+                                _ => crate::mprintln!("{}", "Invalid port number.".yellow()),
                             }
                         }
                     } else {
-                        println!(
+                        crate::mprintln!(
                             "{}",
                             "Usage: services [add|delete <host> <port> [protocol]]".yellow()
                         );
@@ -1591,11 +1838,18 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         let ip = ip.trim();
                         let note = note.trim();
                         if ip.is_empty() || note.is_empty() {
-                            println!("{}", "Usage: notes <ip> <note text>".yellow());
-                        } else if crate::workspace::WORKSPACE.add_note(ip, note).await {
-                            println!("{}", format!("[+] Note added to host '{}'.", ip).green());
+                            crate::mprintln!("{}", "Usage: notes <ip> <note text>".yellow());
+                        } else if crate::tenant::resolve()
+                            .workspace()
+                            .add_note(ip, note)
+                            .await
+                        {
+                            crate::mprintln!(
+                                "{}",
+                                format!("[+] Note added to host '{}'.", ip).green()
+                            );
                         } else {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!(
                                     "[-] Host '{}' not found. Add it first with 'hosts add {}'.",
@@ -1605,17 +1859,39 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             );
                         }
                     } else {
-                        println!("{}", "Usage: notes <ip> <note text>".yellow());
+                        crate::mprintln!("{}", "Usage: notes <ip> <note text>".yellow());
                     }
                 }
                 "sessions" => {
-                    if rest.starts_with("start") {
-                        let port_str = rest.strip_prefix("start").unwrap_or("").trim();
-                        let port: u16 = port_str.parse().unwrap_or(4444);
+                    // Require a word boundary: a bare `starts_with("start")`
+                    // matched `sessions startup` and `sessions starting`, then
+                    // silently bound the default port anyway.
+                    if let Some(port_str) = rest.strip_prefix("start") {
+                        let port_str = port_str.trim();
+                        let port: u16 = match port_str.parse::<u16>() {
+                            Ok(p) if p > 0 => p,
+                            // An empty argument means "use the default" — that is
+                            // the documented `sessions start` form. Anything else
+                            // was a typo, and binding 4444 over it silently is how
+                            // an operator ends up listening on a port they did not
+                            // choose (and the old message named the wrong port).
+                            _ if port_str.is_empty() => 4444,
+                            _ => {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!(
+                                        "[!] Invalid port '{}'. Usage: sessions start <port> (1-65535).",
+                                        port_str
+                                    )
+                                    .red()
+                                );
+                                return false;
+                            }
+                        };
                         match crate::sessions::start_tcp_listener(&format!("0.0.0.0:{}", port))
                             .await
                         {
-                            Ok(p) => println!(
+                            Ok(p) => crate::mprintln!(
                                 "{}",
                                 format!(
                                     "[+] TCP listener started on port {} (actual: {})",
@@ -1624,20 +1900,23 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 .green()
                             ),
                             Err(e) => {
-                                println!("{}", format!("[!] Failed to start listener: {}", e).red())
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Failed to start listener: {}", e).red()
+                                )
                             }
                         }
                     } else {
                         let sessions = crate::sessions::list_sessions().await;
                         if sessions.is_empty() {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "No active sessions. Use 'sessions start <port>' to begin."
                                     .dimmed()
                             );
                         } else {
                             for s in &sessions {
-                                println!(
+                                crate::mprintln!(
                                     "  {}  {}  {}:{}  {}  {} ({})",
                                     s.id,
                                     s.session_type,
@@ -1654,13 +1933,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 "socks" => {
                     let sessions = crate::socks::global_proxy().list().await;
                     if sessions.is_empty() {
-                        println!(
+                        crate::mprintln!(
                             "{}",
                             "No SOCKS sessions registered. Use 'sessions' first.".dimmed()
                         );
                     } else {
                         for s in &sessions {
-                            println!(
+                            crate::mprintln!(
                                 "  {} -> {}:{}",
                                 s.id,
                                 s.target,
@@ -1673,34 +1952,45 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     if rest.is_empty() {
                         let current = crate::workspace::WORKSPACE.current_name().await;
                         let workspaces = crate::workspace::WORKSPACE.list_workspaces().await;
-                        println!();
-                        println!("{}", "Workspaces:".bold().underline());
+                        crate::mprintln!();
+                        crate::mprintln!("{}", "Workspaces:".bold().underline());
                         for ws in &workspaces {
                             if *ws == current {
-                                println!("  {} {}", "*".green().bold(), ws.green().bold());
+                                crate::mprintln!("  {} {}", "*".green().bold(), ws.green().bold());
                             } else {
-                                println!("    {}", ws);
+                                crate::mprintln!("    {}", ws);
                             }
                         }
-                        println!();
+                        crate::mprintln!();
                     } else {
                         let name = rest.trim();
                         if name.is_empty() || name.len() > 64 {
-                            println!("{}", "Workspace name must be 1-64 characters.".red());
+                            crate::mprintln!("{}", "Workspace name must be 1-64 characters.".red());
                         } else if name
                             .chars()
                             .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
                         {
-                            crate::workspace::WORKSPACE.switch(name).await;
-                            println!(
-                                "{}",
-                                format!("[+] Switched to workspace '{}'", name).green()
-                            );
+                            if let Err(e) = crate::workspace::WORKSPACE.switch(name).await {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!(
+                                        "[!] Switched to '{}' but the previous workspace \
+                                         could not be saved: {}",
+                                        name, e
+                                    )
+                                    .red()
+                                );
+                            } else {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[+] Switched to workspace '{}'", name).green()
+                                );
+                            }
                             if ctx.current_module.is_some() || config::GLOBAL_CONFIG.has_target() {
-                                println!("{}", "[*] Note: current module and target are preserved from previous workspace".yellow());
+                                crate::mprintln!("{}", "[*] Note: current module and target are preserved from previous workspace".yellow());
                             }
                         } else {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "Workspace name must be alphanumeric (with _ and -).".red()
                             );
@@ -1713,7 +2003,92 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 // ═══════════════════════════════════════════════
                 "loot" => {
                     if rest.is_empty() {
-                        crate::loot::LOOT_STORE.display().await;
+                        crate::tenant::resolve().loot_store().display().await;
+                    } else if let Some(path) = rest.strip_prefix("add ") {
+                        // `loot add <path>` captures a file that is already on
+                        // disk. The old arm only handled a bare `add`, so this
+                        // documented form printed its usage message instead.
+                        let path = path.trim();
+                        if path.is_empty() {
+                            crate::mprintln!("{}", "Usage: loot add <path>".yellow());
+                            return false;
+                        }
+                        // The one-shot form is scriptable, so the optional
+                        // fields take their defaults rather than blocking on
+                        // prompts the operator never asked for. `Description`
+                        // defaults to the file name, which is what a report
+                        // needs anyway.
+                        // The command arm returns `bool`, so each prompt's
+                        // failure is surfaced here rather than with `?`.
+                        let host = match utils::prompt_default("Host (optional)", "").await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] loot add aborted: {}", e).red()
+                                );
+                                return false;
+                            }
+                        };
+                        let ltype = match utils::prompt_default(
+                            "Type (config/password_file/firmware/hash/other)",
+                            "other",
+                        )
+                        .await
+                        {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] loot add aborted: {}", e).red()
+                                );
+                                return false;
+                            }
+                        };
+                        let file_name = std::path::Path::new(path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| path.to_string());
+                        let desc = match utils::prompt_default("Description", &file_name).await {
+                            Ok(v) => v,
+                            Err(e) => {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] loot add aborted: {}", e).red()
+                                );
+                                return false;
+                            }
+                        };
+                        match tokio::fs::read(path).await {
+                            Ok(bytes) => {
+                                if let Some(id) = crate::tenant::resolve()
+                                    .loot_store()
+                                    .add(&host, &ltype, &desc, &bytes, path)
+                                    .await
+                                {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("[+] Loot stored from '{}' (ID: {})", path, id)
+                                            .green()
+                                    );
+                                } else {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!(
+                                            "[!] Failed to store loot from '{}' (too large, store full, or invalid host)",
+                                            path
+                                        )
+                                        .red()
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Could not read '{}': {}", path, e).red()
+                                );
+                            }
+                        }
                     } else if rest == "add" {
                         let host = match utils::prompt_required("Host").await {
                             Ok(v) => v,
@@ -1748,21 +2123,25 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 return false;
                             }
                         };
-                        if let Some(id) = crate::loot::LOOT_STORE
+                        if let Some(id) = crate::tenant::resolve()
+                            .loot_store()
                             .add_text(&host, &ltype, &desc, &data, "manual")
                             .await
                         {
-                            println!("{}", format!("[+] Loot stored (ID: {})", id).green());
+                            crate::mprintln!("{}", format!("[+] Loot stored (ID: {})", id).green());
                         } else {
-                            println!("{}", "[!] Failed to store loot.".red());
+                            crate::mprintln!("{}", "[!] Failed to store loot.".red());
                         }
                     } else if let Some(query) = rest.strip_prefix("search ") {
-                        let results = crate::loot::LOOT_STORE.search(query.trim()).await;
+                        let results = crate::tenant::resolve()
+                            .loot_store()
+                            .search(query.trim())
+                            .await;
                         if results.is_empty() {
-                            println!("{}", "No matching loot found.".dimmed());
+                            crate::mprintln!("{}", "No matching loot found.".dimmed());
                         } else {
                             for l in &results {
-                                println!(
+                                crate::mprintln!(
                                     "  [{}] {} ({}) from {} - {}",
                                     l.id.yellow(),
                                     l.loot_type,
@@ -1775,17 +2154,17 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     } else if let Some(id) = rest.strip_prefix("delete ") {
                         let id = id.trim();
                         if id.is_empty() {
-                            println!("{}", "Usage: loot delete <id>".yellow());
-                        } else if crate::loot::LOOT_STORE.delete(id).await {
-                            println!("{}", format!("[+] Loot '{}' deleted.", id).green());
+                            crate::mprintln!("{}", "Usage: loot delete <id>".yellow());
+                        } else if crate::tenant::resolve().loot_store().delete(id).await {
+                            crate::mprintln!("{}", format!("[+] Loot '{}' deleted.", id).green());
                         } else {
-                            println!("{}", format!("[-] Loot '{}' not found.", id).red());
+                            crate::mprintln!("{}", format!("[-] Loot '{}' not found.", id).red());
                         }
                     } else if rest == "clear" {
-                        crate::loot::LOOT_STORE.clear().await;
-                        println!("{}", "[+] All loot cleared.".green());
+                        crate::tenant::resolve().loot_store().clear().await;
+                        crate::mprintln!("{}", "[+] All loot cleared.".green());
                     } else {
-                        println!(
+                        crate::mprintln!(
                             "{}",
                             "Usage: loot [add|search <query>|delete <id>|clear]".yellow()
                         );
@@ -1796,35 +2175,71 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 // EXPORT (Feature 9)
                 // ═══════════════════════════════════════════════
                 "export" => {
-                    if let Some((fmt, path)) = rest.split_once(char::is_whitespace) {
-                        let path = path.trim();
-                        if let Err(e) = crate::export::validate_export_path(path) {
-                            println!("{}", format!("[!] {}", e).red());
-                        } else {
-                            match fmt.trim() {
-                                "json" => {
-                                    if let Err(e) = crate::export::export_json(path).await {
-                                        println!("{}", format!("[!] Export failed: {}", e).red());
+                    // Split on whitespace runs and require EXACTLY two tokens.
+                    //
+                    // Two defects fixed here:
+                    //  * the format was matched case-sensitively, so
+                    //    `export JSON recon.json` printed the usage banner after
+                    //    the path had already validated — while every command in
+                    //    this shell is documented as case-insensitive;
+                    //  * `split_once(whitespace)` folded everything after the
+                    //    FIRST space into the filename, so
+                    //    `export json a.json b.json` silently created a file
+                    //    literally named "a.json b.json".
+                    match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
+                        [] => crate::mprintln!(
+                            "{}",
+                            "Usage: export <json|csv|summary> <filename>".yellow()
+                        ),
+                        [fmt, path] => {
+                            let fmt = fmt.trim().to_ascii_lowercase();
+                            let path = path.trim();
+                            if let Err(e) = crate::export::validate_export_path(path) {
+                                crate::mprintln!("{}", format!("[!] {}", e).red());
+                            } else {
+                                // Check the format BEFORE touching the filesystem
+                                // so a bad format never follows a valid-looking
+                                // path validation.
+                                match fmt.as_str() {
+                                    "json" => {
+                                        if let Err(e) = crate::export::export_json(path).await {
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!("[!] Export failed: {}", e).red()
+                                            );
+                                        }
                                     }
-                                }
-                                "csv" => {
-                                    if let Err(e) = crate::export::export_csv(path).await {
-                                        println!("{}", format!("[!] Export failed: {}", e).red());
+                                    "csv" => {
+                                        if let Err(e) = crate::export::export_csv(path).await {
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!("[!] Export failed: {}", e).red()
+                                            );
+                                        }
                                     }
-                                }
-                                "summary" => {
-                                    if let Err(e) = crate::export::export_summary(path).await {
-                                        println!("{}", format!("[!] Export failed: {}", e).red());
+                                    "summary" => {
+                                        if let Err(e) = crate::export::export_summary(path).await {
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!("[!] Export failed: {}", e).red()
+                                            );
+                                        }
                                     }
+                                    _ => crate::mprintln!(
+                                        "{}",
+                                        format!(
+                                            "[!] Unknown export format '{}'. Usage: export <json|csv|summary> <filename>",
+                                            fmt
+                                        ).yellow()
+                                    ),
                                 }
-                                _ => println!(
-                                    "{}",
-                                    "Usage: export <json|csv|summary> <filename>".yellow()
-                                ),
                             }
                         }
-                    } else {
-                        println!("{}", "Usage: export <json|csv|summary> <filename>".yellow());
+                        _ => crate::mprintln!(
+                            "{}",
+                            "Usage: export <json|csv|summary> <filename> (exactly one filename)"
+                                .yellow()
+                        ),
                     }
                 }
 
@@ -1832,23 +2247,44 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 // JOBS (Feature 10)
                 // ═══════════════════════════════════════════════
                 "jobs" => {
+                    // Tenant-scoped, like the other state commands in this
+                    // shell: the process-global JOB_MANAGER is not visible to a
+                    // job spawned inside a tenant scope.
+                    let store = crate::tenant::resolve();
+                    let manager = store.job_manager();
                     if rest.is_empty() {
-                        crate::jobs::JOB_MANAGER.display();
+                        manager.display();
                     } else if let Some(id_str) = rest.strip_prefix("-k ") {
                         if let Ok(id) = id_str.trim().parse::<u32>() {
-                            if crate::jobs::JOB_MANAGER.kill(id) {
-                                println!("{}", format!("[+] Job {} cancelled.", id).green());
+                            // `kill` now refuses an already-finished job, so a
+                            // green line here really means this job was live a
+                            // moment ago.
+                            if manager.kill(id) {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[+] Job {} cancelled.", id).green()
+                                );
                             } else {
-                                println!("{}", format!("[-] Job {} not found.", id).red());
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[-] Job {} not found, or already finished.", id).red()
+                                );
                             }
                         } else {
-                            println!("{}", "Usage: jobs -k <id>".yellow());
+                            crate::mprintln!("{}", "Usage: jobs -k <id>".yellow());
                         }
-                    } else if rest == "clean" {
-                        crate::jobs::JOB_MANAGER.cleanup();
-                        println!("{}", "[+] Finished jobs cleaned up.".green());
+                    } else if rest.trim().eq_ignore_ascii_case("clean") {
+                        let removed = manager.cleanup();
+                        if removed == 0 {
+                            crate::mprintln!("{}", "No finished jobs to clean.".dimmed());
+                        } else {
+                            crate::mprintln!(
+                                "{}",
+                                format!("[+] Removed {} finished job(s).", removed).green()
+                            );
+                        }
                     } else {
-                        println!("{}", "Usage: jobs [-k <id>|clean]".yellow());
+                        crate::mprintln!("{}", "Usage: jobs [-k <id>|clean]".yellow());
                     }
                 }
 
@@ -1875,14 +2311,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         // target — the radio / the local capture file is what
                         // they work on. Only a network module needs a host.
                         if target.is_none() && target_kind.is_network() {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 "No target set. Use 'set target <value>' (or 't <value>') first."
                                     .yellow()
                             );
-                            println!("{}", "  Examples:".dimmed());
-                            println!("{}", "    set target 192.168.1.1".dimmed());
-                            println!("{}", "    set target 192.168.1.0/24".dimmed());
+                            crate::mprintln!("{}", "  Examples:".dimmed());
+                            crate::mprintln!("{}", "    set target 192.168.1.1".dimmed());
+                            crate::mprintln!("{}", "    set target 192.168.1.0/24".dimmed());
                         } else {
                             // An empty target is legitimate for a radio /
                             // local-state module — it means "no target".
@@ -1912,7 +2348,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     }),
                                 ) {
                                     Ok((job_id, _progress)) => {
-                                        println!(
+                                        crate::mprintln!(
                                             "{}",
                                             format!(
                                                 "[*] Job {} started: {} against {}",
@@ -1922,7 +2358,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         );
                                     }
                                     Err(e) => {
-                                        eprintln!(
+                                        crate::meprintln!(
                                             "{}",
                                             format!("[!] Failed to start job: {}", e).red()
                                         );
@@ -1955,7 +2391,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     && target_kind.is_network()
                                     && crate::utils::network::quick_honeypot_check(&t).await
                                 {
-                                    println!("{}", format!(
+                                    crate::mprintln!("{}", format!(
                                             "[!] Target {} appears to be a honeypot (11+ common ports open)",
                                             t
                                         ).red().bold());
@@ -1963,7 +2399,10 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         .await
                                         .unwrap_or(true);
                                     if proceed {
-                                        println!("{}", "[*] Skipping honeypot target.".yellow());
+                                        crate::mprintln!(
+                                            "{}",
+                                            "[*] Skipping honeypot target.".yellow()
+                                        );
                                         skip_target = true;
                                     }
                                 }
@@ -1976,14 +2415,15 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     // it never touched it.
                                     match target_kind {
                                         crate::module::TargetKind::Network => {
-                                            println!(
+                                            crate::mprintln!(
                                                 "Running module '{}' against target '{}'",
-                                                module_path, t
+                                                module_path,
+                                                t
                                             );
                                         }
                                         crate::module::TargetKind::Radio => {
                                             if t.is_empty() {
-                                                println!(
+                                                crate::mprintln!(
                                                     "Running module '{}' on the local Bluetooth radio (all devices in range)",
                                                     module_path
                                                 );
@@ -1993,19 +2433,20 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                                 // say what is really being
                                                 // run, not what the mass
                                                 // target claims.
-                                                println!(
+                                                crate::mprintln!(
                                                     "Running module '{}' on the local Bluetooth radio",
                                                     module_path
                                                 );
                                             } else {
-                                                println!(
+                                                crate::mprintln!(
                                                     "Running module '{}' on the local Bluetooth radio (device {})",
-                                                    module_path, t
+                                                    module_path,
+                                                    t
                                                 );
                                             }
                                         }
                                         crate::module::TargetKind::Local => {
-                                            println!(
+                                            crate::mprintln!(
                                                 "Running module '{}' on local state",
                                                 module_path
                                             );
@@ -2039,21 +2480,21 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         Err(e) => {
                                             set_terminal_title(&format!("rsf: {module_path} ✗"));
                                             notify_desktop_findings(module_path, &t, true).await;
-                                            eprintln!("[!] Module failed: {:?}", e);
+                                            crate::meprintln!("[!] Module failed: {:?}", e);
                                         }
                                     }
                                 }
                             }
                         }
                     } else {
-                        println!(
+                        crate::mprintln!(
                             "{}",
                             "No module selected. Use 'use <module>' first.".yellow()
                         );
                     }
                 }
                 _ => {
-                    println!(
+                    crate::mprintln!(
                         "{}",
                         format!(
                             "Unknown command: '{}'. Type 'help' or '?' for usage.",
@@ -2065,7 +2506,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
             }
         }
         None => {
-            println!(
+            crate::mprintln!(
                 "{}",
                 format!(
                     "Unknown command: '{}'. Type 'help' or '?' for usage.",
@@ -2091,13 +2532,13 @@ fn execute_resource_file_inner<'a>(
 ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
     Box::pin(async move {
         if depth >= MAX_RESOURCE_DEPTH {
-            println!("{}", format!("[!] Resource script nesting too deep (max {}). Aborting to prevent infinite recursion.", MAX_RESOURCE_DEPTH).red());
+            crate::mprintln!("{}", format!("[!] Resource script nesting too deep (max {}). Aborting to prevent infinite recursion.", MAX_RESOURCE_DEPTH).red());
             return;
         }
         let safe_path = match crate::utils::sanitize::validate_safe_file_path(path) {
             Ok(p) => p,
             Err(e) => {
-                println!("{}", format!("[!] Invalid resource file path: {}", e).red());
+                crate::mprintln!("{}", format!("[!] Invalid resource file path: {}", e).red());
                 return;
             }
         };
@@ -2109,20 +2550,20 @@ fn execute_resource_file_inner<'a>(
                     if trimmed.is_empty() || trimmed.starts_with('#') {
                         continue;
                     }
-                    println!("{}", format!("[rc] {}", trimmed).dimmed());
+                    crate::mprintln!("{}", format!("[rc] {}", trimmed).dimmed());
                     let should_exit = execute_single_command(ctx, trimmed).await;
                     count += 1;
                     if should_exit {
                         break;
                     }
                 }
-                println!(
+                crate::mprintln!(
                     "{}",
                     format!("[+] Resource script complete ({} commands executed)", count).green()
                 );
             }
             Err(e) => {
-                println!(
+                crate::mprintln!(
                     "{}",
                     format!("[!] Failed to read resource file '{}': {}", path, e).red()
                 );
@@ -2188,15 +2629,15 @@ pub fn resolve_command(cmd: &str) -> String {
 /// scheduler-relevant defaults. When a module is selected, shows what that
 /// module's prompts will read.
 async fn display_all_options(ctx: &ShellContext) {
-    println!();
-    println!("{}", "═══ Current Configuration ═══".bold().cyan());
-    println!();
+    crate::mprintln!();
+    crate::mprintln!("{}", "═══ Current Configuration ═══".bold().cyan());
+    crate::mprintln!();
 
     // Target
     if let Some(t) = config::GLOBAL_CONFIG.get_target() {
         let size = config::GLOBAL_CONFIG.get_target_size().unwrap_or(1);
         if size > 1 {
-            println!(
+            crate::mprintln!(
                 "  {:<24} {} {} {}",
                 "target".green().bold(),
                 t,
@@ -2204,7 +2645,7 @@ async fn display_all_options(ctx: &ShellContext) {
                 "(RHOST/RHOSTS)".dimmed()
             );
         } else {
-            println!(
+            crate::mprintln!(
                 "  {:<24} {} {}",
                 "target".green().bold(),
                 t,
@@ -2212,7 +2653,7 @@ async fn display_all_options(ctx: &ShellContext) {
             );
         }
     } else {
-        println!("  {:<24} {}", "target".green().bold(), "<not set>".dimmed());
+        crate::mprintln!("  {:<24} {}", "target".green().bold(), "<not set>".dimmed());
     }
 
     // Global options with human-readable descriptions
@@ -2304,7 +2745,12 @@ async fn display_all_options(ctx: &ShellContext) {
 
     let mut displayed = std::collections::HashSet::new();
     for &(key, desc, alias) in known_keys {
-        let val = opts.get(key).cloned().unwrap_or_default();
+        let val: &str = match opts.get(key) {
+            Some(v) => v.as_str(),
+            // An unset option has no value to render; a missing row is not an
+            // error worth swallowing silently.
+            None => "",
+        };
         let mut suffix = String::new();
         if !alias.is_empty() {
             suffix.push_str(&format!(" ({})", alias));
@@ -2313,9 +2759,9 @@ async fn display_all_options(ctx: &ShellContext) {
             suffix.push_str(&format!(" — {}", desc));
         }
         if val.is_empty() {
-            println!("  {:<24} {}", key.green(), suffix.dimmed());
+            crate::mprintln!("  {:<24} {}", key.green(), suffix.dimmed());
         } else {
-            println!("  {:<24} {} {}", key.green(), val, suffix.dimmed());
+            crate::mprintln!("  {:<24} {} {}", key.green(), val, suffix.dimmed());
         }
         displayed.insert(key.to_string());
     }
@@ -2328,32 +2774,32 @@ async fn display_all_options(ctx: &ShellContext) {
     extras.sort();
     for key in extras {
         if let Some(val) = opts.get(key) {
-            println!("  {:<24} {}", key.green(), val);
+            crate::mprintln!("  {:<24} {}", key.green(), val);
         }
     }
 
     // Current module
-    println!();
+    crate::mprintln!();
     if let Some(ref module) = ctx.current_module {
-        println!("  {:<24} {}", "module".cyan().bold(), module);
+        crate::mprintln!("  {:<24} {}", "module".cyan().bold(), module);
     } else {
-        println!(
+        crate::mprintln!(
             "  {:<24} {}",
             "module".cyan().bold(),
             "<none selected>".dimmed()
         );
     }
 
-    println!();
-    println!(
+    crate::mprintln!();
+    crate::mprintln!(
         "{}",
         "  Use 'set <key> <value>' or 'setg <key> <value>' to change.".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "{}",
         "  Use 'unsetg <key>' to remove a global option.".dimmed()
     );
-    println!();
+    crate::mprintln!();
 }
 
 /// Normalize Metasploit-style aliases to rustsploit option keys.
@@ -2383,21 +2829,97 @@ fn normalize_option_alias(input: &str) -> String {
     }
 }
 
+/// Handle the subnet setter. Shared by `set subnet`, `set sn`, `subnet <CIDR>`
+/// and the bare `sn <CIDR>` shortcut so all four documented spellings behave
+/// identically.
+async fn handle_set_subnet(raw_value: &str) {
+    let raw_value = raw_value.trim();
+
+    if raw_value.is_empty() {
+        crate::mprintln!("{}", "Usage: set subnet <CIDR>".yellow());
+        crate::mprintln!("{}", "  Shortcuts: sn <CIDR>, subnet <CIDR>".dimmed());
+        crate::mprintln!("{}", "  Examples:".dimmed());
+        crate::mprintln!("{}", "    sn 192.168.1.0/24".dimmed());
+        crate::mprintln!("{}", "    set subnet 10.0.0.0/16".dimmed());
+    } else if !raw_value.contains('/') {
+        // Validate it's a CIDR subnet, not a plain IP
+        crate::mprintln!(
+            "{}",
+            "[!] Not a subnet. Use CIDR notation (e.g. 192.168.1.0/24).".yellow()
+        );
+        crate::mprintln!("{}", "    For single IPs, use: set target <IP>".dimmed());
+    } else {
+        match sanitize_target(raw_value) {
+            Ok(valid_target) => {
+                // Verify it actually parses as CIDR
+                if valid_target.parse::<IpNetwork>().is_err() {
+                    crate::mprintln!(
+                        "{}",
+                        format!("[!] Invalid CIDR notation: {}", valid_target).red()
+                    );
+                } else {
+                    match config::GLOBAL_CONFIG.set_target(&valid_target) {
+                        Ok(_) => {
+                            if let Some(size) = config::GLOBAL_CONFIG.get_target_size() {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("Subnet set to: {} ({} IPs)", valid_target, size)
+                                        .green()
+                                );
+                            } else {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("Subnet set to: {}", valid_target).green()
+                                );
+                            }
+                        }
+                        Err(e) => {
+                            crate::mprintln!(
+                                "{}",
+                                format!("[!] Failed to set subnet: {}", e).red()
+                            );
+                        }
+                    }
+                }
+            }
+            Err(reason) => {
+                crate::mprintln!("{}", format!("[!] {}", reason).yellow());
+            }
+        }
+    }
+}
+
 /// Handle `set target <value>` (and aliases RHOST, RHOSTS, t).
 async fn handle_set_target(raw_value: &str) {
-    let raw_value = raw_value.trim();
+    let mut raw_value = raw_value.trim().to_string();
     if raw_value.is_empty() {
-        println!("{}", "Usage: set target <ip/cidr/file>".yellow());
+        crate::mprintln!("{}", "Usage: set target <ip/cidr/file>".yellow());
         return;
     }
+    // Accept the documented `file:<path>` prefix as well as the bare path the
+    // resolver honours. Without this the prefix fell through to
+    // `sanitize_target`, which rejects the `/` and reported the input as a
+    // traversal attempt — a documented form that could never work.
+    if let Some(rest) = raw_value.strip_prefix("file:") {
+        if rest.trim().is_empty() {
+            crate::mprintln!("{}", "Usage: set target file:<path>".yellow());
+            return;
+        }
+        crate::mprintln!(
+            "{}",
+            "[*] 'file:' accepted — a bare path works identically.".dimmed()
+        );
+        raw_value = rest.trim().to_string();
+    }
+    let raw_value = raw_value.as_str();
     match sanitize_target(raw_value) {
         Ok(valid_target) => {
             let final_target = if !valid_target.contains(',') && utils::is_domain(&valid_target) {
                 match utils::prompt_domain_target(&valid_target).await {
                     Ok((resolved, _url)) => resolved,
                     Err(e) => {
-                        println!("{}", format!("[!] Domain targeting failed: {}", e).red());
-                        println!("{}", "[*] Falling back to raw target".yellow());
+                        crate::mprintln!("{}", format!("[!] Domain targeting failed: {}", e).red());
+                        crate::mprintln!("{}", "[*] Falling back to raw target".yellow());
                         valid_target.clone()
                     }
                 }
@@ -2410,7 +2932,7 @@ async fn handle_set_target(raw_value: &str) {
                     if final_target.contains(',') {
                         let count = final_target.split(',').count();
                         if let Some(size) = config::GLOBAL_CONFIG.get_target_size() {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!(
                                     "Target set to: {} ({} entries, ~{} IPs)",
@@ -2419,25 +2941,32 @@ async fn handle_set_target(raw_value: &str) {
                                 .green()
                             );
                         } else {
-                            println!(
+                            crate::mprintln!(
                                 "{}",
                                 format!("Target set to: {} ({} entries)", final_target, count)
                                     .green()
                             );
                         }
-                    } else if final_target.contains('/') {
-                        let ip_part = final_target.split('/').next().unwrap_or(&final_target);
-                        let prefix = final_target.split('/').nth(1).unwrap_or("");
-                        println!(
+                    } else if let Ok(net) = final_target.parse::<IpNetwork>() {
+                        // Only report the subnet form when the value actually
+                        // parses as a network. A *file* target also contains a
+                        // '/', and the old `contains('/')` test printed
+                        // "Target set to:  (subnet: /etc)" for it.
+                        crate::mprintln!(
                             "{}",
-                            format!("Target set to: {} (subnet: /{})", ip_part, prefix).green()
+                            format!(
+                                "Target set to: {} (subnet: /{})",
+                                final_target,
+                                net.prefix()
+                            )
+                            .green()
                         );
                     } else {
-                        println!("{}", format!("Target set to: {}", final_target).green());
+                        crate::mprintln!("{}", format!("Target set to: {}", final_target).green());
                     }
                 }
                 Err(e) => {
-                    println!("{}", format!("[!] Failed to set target: {}", e).red());
+                    crate::mprintln!("{}", format!("[!] Failed to set target: {}", e).red());
                 }
             }
             // `0.0.0.0` is an alias for the full-internet sweep `0.0.0.0/0`
@@ -2454,7 +2983,7 @@ async fn handle_set_target(raw_value: &str) {
             // We only do this when `max_random_hosts` is currently UNSET — if
             // the operator already chose a value we leave it alone.
             if matches!(final_target.as_str(), "0.0.0.0" | "0.0.0.0/0" | "random") {
-                println!(
+                crate::mprintln!(
                     "{}",
                     "    ⚠ Full-internet sweep (every public host). You'll be asked to confirm at run time."
                         .yellow()
@@ -2470,7 +2999,7 @@ async fn handle_set_target(raw_value: &str) {
                         .set("max_random_hosts", &total.to_string())
                         .await
                     {
-                        println!(
+                        crate::mprintln!(
                             "{}",
                             format!(
                                 "    [+] max_random_hosts auto-set to {} (every reachable public IPv4 — \
@@ -2481,7 +3010,7 @@ async fn handle_set_target(raw_value: &str) {
                             .green()
                         );
                     } else {
-                        println!(
+                        crate::mprintln!(
                             "{}",
                             format!(
                                 "    [!] could not persist max_random_hosts={} — falling back to scheduler default",
@@ -2491,7 +3020,7 @@ async fn handle_set_target(raw_value: &str) {
                         );
                     }
                 } else {
-                    println!(
+                    crate::mprintln!(
                         "{}",
                         "    [*] max_random_hosts already set — leaving operator value alone."
                             .dimmed()
@@ -2500,7 +3029,7 @@ async fn handle_set_target(raw_value: &str) {
             }
         }
         Err(reason) => {
-            println!("{}", format!("[!] {}", reason).yellow());
+            crate::mprintln!("{}", format!("[!] {}", reason).yellow());
         }
     }
 }
@@ -2559,11 +3088,11 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
             let target = if config::GLOBAL_CONFIG.has_target() {
                 match config::GLOBAL_CONFIG.get_target() {
                     Some(t) => {
-                        println!("{}", format!("[*] Using target: {}", t).cyan());
+                        crate::mprintln!("{}", format!("[*] Using target: {}", t).cyan());
                         Some(t)
                     }
                     None => {
-                        println!("{}", "[!] Error getting target".red());
+                        crate::mprintln!("{}", "[!] Error getting target".red());
                         None
                     }
                 }
@@ -2575,7 +3104,7 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
             if target.is_some() {
                 return target;
             }
-            println!("{}", "[!] Warning: No target set.".yellow());
+            crate::mprintln!("{}", "[!] Warning: No target set.".yellow());
 
             match utils::prompt_yes_no("Do you want to provide a target address?", true).await {
                 Ok(true) => {
@@ -2586,13 +3115,13 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                         Ok(input) => match sanitize_target(&input) {
                             Ok(valid_target) => {
                                 if let Err(e) = config::GLOBAL_CONFIG.set_target(&valid_target) {
-                                    println!(
+                                    crate::mprintln!(
                                         "{}",
                                         format!("[!] Failed to set target: {}", e).red()
                                     );
                                     None
                                 } else {
-                                    println!(
+                                    crate::mprintln!(
                                         "{}",
                                         format!("[*] Target set to '{}'", valid_target).green()
                                     );
@@ -2600,12 +3129,12 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                                 }
                             }
                             Err(e) => {
-                                println!("{}", format!("[!] Invalid target: {}", e).red());
+                                crate::mprintln!("{}", format!("[!] Invalid target: {}", e).red());
                                 None
                             }
                         },
                         Err(e) => {
-                            println!("{}", format!("[!] Error reading input: {}", e).red());
+                            crate::mprintln!("{}", format!("[!] Error reading input: {}", e).red());
                             None
                         }
                     }
@@ -2615,7 +3144,7 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                     {
                         Ok(true) => Some("127.0.0.1".to_string()),
                         _ => {
-                            println!("{}", "[!] Execution aborted.".red());
+                            crate::mprintln!("{}", "[!] Execution aborted.".red());
                             None
                         }
                     }
@@ -2634,7 +3163,7 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                 Some(t) if !t.trim().is_empty() => {
                     let t = t.trim();
                     if utils::is_mac_addr(t) {
-                        println!("{}", format!("[*] Using Bluetooth device: {}", t).cyan());
+                        crate::mprintln!("{}", format!("[*] Using Bluetooth device: {}", t).cyan());
                         return Some(t.to_string());
                     }
                     // A mass target is passed through untouched: the scheduler
@@ -2644,7 +3173,7 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                     if crate::utils::is_mass_scan_target(t) {
                         return Some(t.to_string());
                     }
-                    println!(
+                    crate::mprintln!(
                         "{}",
                         format!(
                             "[!] Global target '{t}' is not a Bluetooth device address — ignoring it."
@@ -2654,7 +3183,7 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                 }
                 _ => {}
             }
-            println!("{}", "[!] Warning: No Bluetooth device set.".yellow());
+            crate::mprintln!("{}", "[!] Warning: No Bluetooth device set.".yellow());
             match utils::prompt_yes_no("Target a specific Bluetooth device?", false).await {
                 Ok(true) => {
                     match prompt_string_default("Device address (AA:BB:CC:DD:EE:FF)", "").await {
@@ -2663,10 +3192,13 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                             if mac.is_empty() {
                                 None
                             } else if utils::is_mac_addr(mac) {
-                                println!("{}", format!("[*] Target set to '{}'", mac).green());
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[*] Target set to '{}'", mac).green()
+                                );
                                 Some(mac.to_string())
                             } else {
-                                println!(
+                                crate::mprintln!(
                                     "{}",
                                     format!("[!] '{}' is not a device address.", mac).red()
                                 );
@@ -2674,7 +3206,7 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                             }
                         }
                         Err(e) => {
-                            println!("{}", format!("[!] Error reading input: {}", e).red());
+                            crate::mprintln!("{}", format!("[!] Error reading input: {}", e).red());
                             None
                         }
                     }
@@ -2688,279 +3220,364 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
 }
 
 fn render_help() {
-    println!();
-    println!(
+    crate::mprintln!();
+    crate::mprintln!(
         "{}",
         "╔══════════════════════════════════════════════════════════════════════════╗".cyan()
     );
-    println!(
+    crate::mprintln!(
         "{}",
         "║                      RustSploit Command Reference                       ║".cyan()
     );
-    println!(
+    crate::mprintln!(
         "{}",
         "╚══════════════════════════════════════════════════════════════════════════╝".cyan()
     );
-    println!();
+    crate::mprintln!();
 
     // --- Navigation & Discovery ---
-    println!("  {}", "Navigation & Discovery".bold().underline());
-    println!();
-    println!(
+    crate::mprintln!("  {}", "Navigation & Discovery".bold().underline());
+    crate::mprintln!();
+    crate::mprintln!(
         "    {:<20} {:<24} Show this screen",
         "help".green(),
         "h | ?".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Friendly walk-through guide (a/d to page)",
         "tommy".green(),
         "guide".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} List all available modules",
         "modules".green(),
         "ls | m".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} List modules in one category",
         "modules <cat>".green(),
         "exploits | scanners".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Search modules by name, description or CVE",
         "find <kw>".green(),
         "f1 <kw>".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Select a module to load",
         "use <path>".green(),
         "u <path>".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Show module metadata (CVE, author, rank)",
         "info [path]".green(),
         "i".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Show the persisted command history",
         "history".green(),
         "hist".dimmed()
     );
-    println!(
+    crate::mprintln!(
+        "    {:<20} {:<24} Show detected desktop env / notification support",
+        "desktop".green(),
+        "de".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Send a test desktop notification",
+        "desktop notify <msg>".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
         "    {:<20} {:<24} Deselect the current module (target preserved)",
         "back".green(),
         "b | clear".dimmed()
     );
-    println!();
+    crate::mprintln!();
 
     // --- Targeting ---
-    println!("  {}", "Targeting".bold().underline());
-    println!();
-    println!(
+    crate::mprintln!("  {}", "Targeting".bold().underline());
+    crate::mprintln!();
+    crate::mprintln!(
         "    {:<20} {:<24} Set global target (IP, domain, CIDR, or comma-separated)",
         "set target".green(),
         "t <val>".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Set target to a CIDR subnet",
         "set subnet".green(),
         "sn <CIDR>".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Set target port for all modules",
         "set port".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Set source port (0 to clear)",
         "set source_port".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Display current targets",
         "show_target".green(),
         "st".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Clear all targets",
         "clear_target".green(),
         "ct".dimmed()
     );
-    println!();
+    crate::mprintln!();
 
     // --- Execution ---
-    println!("  {}", "Execution".bold().underline());
-    println!();
-    println!(
+    crate::mprintln!("  {}", "Execution".bold().underline());
+    crate::mprintln!();
+    crate::mprintln!(
         "    {:<20} {:<24} Execute the selected module",
         "run".green(),
         "go, ra".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Run module as background job",
         "run -j".green(),
         "".dimmed()
     );
-    println!();
+    crate::mprintln!();
 
     // --- Global Options ---
-    println!("  {}", "Global Options".bold().underline());
-    println!();
-    println!(
+    crate::mprintln!("  {}", "Global Options".bold().underline());
+    crate::mprintln!();
+    crate::mprintln!(
         "    {:<20} {:<24} Set a global option (persists across modules)",
         "setg <k> <v>".green(),
         "sg".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Remove a global option",
         "unsetg <key>".green(),
         "ug".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Display all global options",
         "show options".green(),
         "so".dimmed()
     );
-    println!();
+    crate::mprintln!();
 
     // --- Data Management ---
-    println!("  {}", "Data Management".bold().underline());
-    println!();
-    println!(
+    crate::mprintln!("  {}", "Data Management".bold().underline());
+    crate::mprintln!();
+    crate::mprintln!(
         "    {:<20} {:<24} List stored credentials",
         "creds".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Add a credential interactively",
         "creds add".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Search credentials",
         "creds search <q>".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
+        "    {:<20} {:<24} Delete a credential by ID",
+        "creds delete <id>".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Mark a credential invalid / restored",
+        "creds invalidate|validate <id>".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Clear all credentials",
+        "creds clear".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
         "    {:<20} {:<24} List tracked hosts",
         "hosts".green(),
         "".dimmed()
     );
-    println!(
-        "    {:<20} {:<24} Add a host to workspace",
+    crate::mprintln!(
+        "    {:<20} {:<24} Add a host to the workspace",
         "hosts add <ip>".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
+        "    {:<20} {:<24} Remove a tracked host",
+        "hosts delete <ip>".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Clear every tracked host",
+        "hosts clear".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
         "    {:<20} {:<24} List tracked services",
         "services".green(),
         "svcs".dimmed()
     );
-    println!(
+    crate::mprintln!(
+        "    {:<20} {:<24} Add a service interactively",
+        "services add".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Remove a tracked service by host and port",
+        "services delete <host> <port>".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
         "    {:<20} {:<24} Add a note to a host",
         "notes <ip> <text>".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} List collected loot",
         "loot".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
+        "    {:<20} {:<24} Add loot interactively / search loot",
+        "loot add | loot search <q>".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Delete loot / clear the loot store",
+        "loot delete <id> | loot clear".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
         "    {:<20} {:<24} Show/switch workspaces",
         "workspace [name]".green(),
         "ws".dimmed()
     );
-    println!();
+    crate::mprintln!(
+        "    {:<20} {:<24} List active reverse sessions",
+        "sessions".green(),
+        "ss".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Start a reverse-TCP listener",
+        "sessions start <port>".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} List registered SOCKS proxy sessions",
+        "socks".green(),
+        "".dimmed()
+    );
+    crate::mprintln!();
 
     // --- Automation & Export ---
-    println!("  {}", "Automation & Export".bold().underline());
-    println!();
-    println!(
+    crate::mprintln!("  {}", "Automation & Export".bold().underline());
+    crate::mprintln!();
+    crate::mprintln!(
         "    {:<20} {:<24} Execute a resource script",
         "resource <file>".green(),
         "rc".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Save command history to file",
         "makerc <file>".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
+        "    {:<20} {:<24} Import nmap results into the workspace",
+        "db_import <file>".green(),
+        "nmap_import | di".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Save session state to a profile",
+        "save_profile <file>".green(),
+        "sp".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Load a saved session profile",
+        "load_profile <file>".green(),
+        "lp".dimmed()
+    );
+    crate::mprintln!(
         "    {:<20} {:<24} Log console output to file",
         "spool <file>".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Stop console logging",
         "spool off".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Export all data to JSON",
         "export json <f>".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Export all data to CSV",
         "export csv <f>".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Export human-readable report",
         "export summary <f>".green(),
         "".dimmed()
     );
-    println!();
+    crate::mprintln!();
 
     // --- Jobs ---
-    println!("  {}", "Background Jobs".bold().underline());
-    println!();
-    println!(
+    crate::mprintln!("  {}", "Background Jobs".bold().underline());
+    crate::mprintln!();
+    crate::mprintln!(
         "    {:<20} {:<24} List background jobs",
         "jobs".green(),
         "j".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Kill a background job",
         "jobs -k <id>".green(),
         "".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Clean up finished jobs",
         "jobs clean".green(),
         "".dimmed()
     );
-    println!();
+    crate::mprintln!();
 
     // --- Other ---
-    println!(
+    crate::mprintln!(
         "    {:<20} {:<24} Leave the shell",
         "exit".green(),
         "quit | q".dimmed()
     );
-    println!();
+    crate::mprintln!();
 
     // --- Tips ---
-    println!(
+    crate::mprintln!(
         "{}",
         "┌──────────────────────────────────────────────────────────────────────────┐".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "{}",
         "│  Tips                                                                    │".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "{}",
         "├──────────────────────────────────────────────────────────────────────────┤".dimmed()
     );
-    println!(
+    crate::mprintln!(
         "  {} Type {} for a man-style page with examples (e.g. {}).",
         ">>".dimmed(),
         "help <command>".cyan().bold(),
         "help run".cyan()
     );
-    println!(
+    crate::mprintln!(
         "  {} Chain commands with {} or {}: {}",
         ">>".dimmed(),
         "&".cyan().bold(),
@@ -2969,28 +3586,37 @@ fn render_help() {
             .to_string()
             .cyan()
     );
-    println!(
+    crate::mprintln!(
         "  {} Use {} to set options that apply to all modules.",
         ">>".dimmed(),
         "setg".cyan().bold()
     );
-    println!(
+    crate::mprintln!(
         "  {} Use {} to save engagement data.",
         ">>".dimmed(),
         "export json report.json".cyan().bold()
     );
-    println!(
+    crate::mprintln!(
         "  {} Max {} chained commands per line.",
         ">>".dimmed(),
         MAX_COMMAND_CHAIN_LENGTH
     );
-    println!(
+    crate::mprintln!(
         "{}",
         "└──────────────────────────────────────────────────────────────────────────┘".dimmed()
     );
-    println!();
-    println!("  {} {}", "Topics:".bold(), "tommy use info run set setg target mass-scan jobs creds hosts services loot workspace resource spool export".dimmed());
-    println!();
+    crate::mprintln!();
+    crate::mprintln!(
+        "  {} {}",
+        "Topics:".bold(),
+        "tommy use info modules find target subnet show_target clear_target run set setg unsetg show_options mass-scan jobs creds hosts services notes loot workspace resource makerc spool export back exit help".dimmed()
+    );
+    crate::mprintln!();
+    crate::mprintln!(
+        "  {} Any unresolvable topic name prints its own list, so this line can never drift again.",
+        ">>".dimmed()
+    );
+    crate::mprintln!();
 }
 
 /// man-style manual page for a single topic.
@@ -3006,7 +3632,7 @@ fn render_help_topic(topic: &str) {
         "ls" | "list" | "m" => "modules",
         "f" | "f1" | "search" => "find",
         "t" | "target" | "set_target" | "settarget" => "target",
-        "sn" => "subnet",
+        "sn" | "set_subnet" | "setsubnet" | "subnet" => "subnet",
         "st" | "show_target" => "show_target",
         "ct" | "clear_target" => "clear_target",
         "go" | "exec" => "run",
@@ -3314,11 +3940,25 @@ fn render_help_topic(topic: &str) {
         ),
         "services" => man_page(
             "services",
-            "List services (ip, port, proto, banner) tracked in the workspace.",
-            &["services", "svcs"],
-            "Populated by port/service scanners. Filterable by column in interactive tables.",
-            &[("svcs", "List services")],
-            &["hosts", "workspace"],
+            "Track discovered network services.",
+            &[
+                "services                                        # list",
+                "services add                                    # prompt for each field",
+                "services add <host> <port> <service>            # one-shot, tcp",
+                "services add <host> <port> <proto> <service>    # one-shot, explicit protocol",
+                "services delete <host> <port> [protocol]        # delete by host+port",
+                "services clear                                  # drop every service, keep hosts",
+                "svcs                                            # alias",
+            ],
+            "A one-shot `add` never prompts — the remaining fields take their defaults — so it is safe in a resource script. `add` refuses a host that \\
+             `hosts` has not tracked, rather than leaving an orphan row that `hosts delete` could never clean up.",
+            &[
+                ("hosts add 10.0.0.5 & services add 10.0.0.5 22 ssh", "Track the host, then its service"),
+                ("services add 10.0.0.5 80 tcp http", "Explicit protocol"),
+                ("services delete 10.0.0.5 22", "Remove one service"),
+                ("services clear", "Re-enumerate without losing the host list"),
+            ],
+            &["hosts", "notes", "loot"],
         ),
         "notes" => man_page(
             "notes",
@@ -3386,11 +4026,12 @@ fn render_help_topic(topic: &str) {
         "spool" => man_page(
             "spool",
             "Log all console output to a file.",
-            &["spool <file>", "spool off"],
-            "Writes a tee of everything the shell prints until you run `spool off`.",
+            &["spool <file>", "spool off", "spool"],
+            "Writes a tee of everything the shell prints (stdout AND diagnostics) until you run `spool off`. The path is relative to the CWD; absolute paths are rejected. Starting a second spool closes the first one with a `# Spool ended …` trailer and warns you — it never silently abandons a transcript.",
             &[
                 ("spool session.log", "Start spooling"),
-                ("spool off", "Stop"),
+                ("spool", "Show what is currently active"),
+                ("spool off", "Stop and finalise the file"),
             ],
             &["export"],
         ),
@@ -3448,14 +4089,104 @@ fn render_help_topic(topic: &str) {
             &[("tommy", "Start at page 1"), ("guide", "Alias")],
             &["help", "modules", "use", "run"],
         ),
+        // ── Reachable commands that had no manual page ─────────────────────
+        // Each of these was fully wired in the dispatcher and listed in the
+        // command palette, but `help <topic>` answered "No help topic".
+        "sessions" => man_page(
+            "sessions",
+            "Manage reverse sessions and the listener that accepts them.",
+            &[
+                "sessions                    # list active sessions",
+                "sessions start [port]       # start a reverse-TCP listener",
+                "ss                          # alias",
+            ],
+            "`sessions start` binds a TCP listener (default port 4444) and registers it in the \
+             session store; every connection it accepts becomes a session with its own reader task. \
+             Transient `accept()` failures (ECONNABORTED, EMFILE, ENOBUFS) are logged and retried, so a \
+             burst of connections cannot kill the listener. `sessions` lists each session with its id, \
+             peer address, type and last-active time.",
+            &[
+                ("sessions start 4444", "Listen on the default port"),
+                ("sessions start 9001", "Listen on a custom port"),
+                ("sessions", "See who connected"),
+            ],
+            &["socks", "set", "run"],
+        ),
+        "socks" => man_page(
+            "socks",
+            "List the SOCKS proxy manager's live sessions and their socket state.",
+            &["socks"],
+            "Mirrors every active session's socket into the proxy manager when the session is accepted, \
+             and releases it when the session ends. An entry's `stream` is present while the session's \
+             reader still holds it, so a row here is a live socket, not a stale record.",
+            &[("socks", "Show registered sessions")],
+            &["sessions"],
+        ),
+        "desktop" => man_page(
+            "desktop",
+            "Desktop-environment integration: report what was detected and send a test notification.",
+            &["desktop", "desktop notify <message>", "de"],
+            "Detects the running desktop (KDE Plasma and GNOME both implement \
+             org.freedesktop.Notifications) and whether a notification daemon is reachable. \
+             `desktop notify` sends a test notification so the operator can confirm the channel \
+             works before relying on it. On a headless box this degrades to a no-op.",
+            &[
+                ("desktop", "Show the detected environment"),
+                (
+                    "desktop notify engagement started",
+                    "Send a test notification",
+                ),
+            ],
+            &["run", "export"],
+        ),
+        "db_import" => man_page(
+            "db_import",
+            "Import nmap XML results into the workspace.",
+            &["db_import <file>", "nmap_import <file>", "di <file>"],
+            "Reads an nmap XML report and merges every discovered host and service into the tracked \
+             workspace, so a scan taken elsewhere becomes targetable by every rustsploit module \
+             without re-probing. Run nmap with `-oX out.xml` to produce the input. A missing or \
+             malformed file is reported as an error, not silently skipped.",
+            &[
+                ("nmap -oX scan.xml 10.0.0.0/24", "Produce the input first"),
+                ("db_import scan.xml", "Import the report"),
+            ],
+            &["hosts", "services", "target", "run"],
+        ),
+        "save_profile" => man_page(
+            "save_profile",
+            "Save the current session state — module, target and options — to a profile file.",
+            &["save_profile <file>", "sp <file>"],
+            "A profile is a convenient way to restore an engagement's shell state: the selected \
+             module, the target and every global option in force. Pair it with `load_profile` to \
+             resume a session, or with `makerc` to replay the command history instead.",
+            &[(
+                "save_profile client-a.json",
+                "Save before switching workspace",
+            )],
+            &["load_profile", "makerc", "resource", "workspace"],
+        ),
+        "load_profile" => man_page(
+            "load_profile",
+            "Restore a session profile saved with `save_profile`.",
+            &["load_profile <file>", "lp <file>"],
+            "Re-applies the module, target and options the profile recorded. A missing or corrupt \
+             file is reported as an error rather than silently leaving the shell in a half-applied \
+             state.",
+            &[("load_profile client-a.json", "Resume an engagement")],
+            &["save_profile", "workspace", "target"],
+        ),
         _ => {
-            println!();
-            println!("{}", format!("No help topic '{}'.", topic).yellow());
-            println!();
-            println!("{} {}",
+            crate::mprintln!();
+            crate::mprintln!("{}", format!("No help topic '{}'.", topic).yellow());
+            crate::mprintln!();
+            crate::mprintln!(
+                "{} {}",
                 "Available topics:".bold(),
-                "tommy use info modules find target subnet show_target clear_target run setg unsetg show_options mass-scan jobs creds hosts services notes loot workspace resource makerc spool export back exit help".dimmed());
-            println!();
+                "tommy use info modules find target subnet show_target clear_target run set setg unsetg show_options mass-scan jobs creds hosts services notes loot workspace resource makerc spool export back exit help".dimmed()
+            );
+            crate::mprintln!();
+            crate::mprintln!();
         }
     }
 }
@@ -3469,8 +4200,8 @@ fn man_page(
     examples: &[(&str, &str)],
     see_also: &[&str],
 ) {
-    println!();
-    println!(
+    crate::mprintln!();
+    crate::mprintln!(
         "{}",
         format!(
             "{}(1)                                                        RustSploit Manual",
@@ -3478,37 +4209,37 @@ fn man_page(
         )
         .dimmed()
     );
-    println!();
-    println!("{}", "NAME".bold());
-    println!("    {} — {}", name.green().bold(), tagline);
-    println!();
-    println!("{}", "SYNOPSIS".bold());
+    crate::mprintln!();
+    crate::mprintln!("{}", "NAME".bold());
+    crate::mprintln!("    {} — {}", name.green().bold(), tagline);
+    crate::mprintln!();
+    crate::mprintln!("{}", "SYNOPSIS".bold());
     for line in synopsis {
-        println!("    {}", line.cyan());
+        crate::mprintln!("    {}", line.cyan());
     }
-    println!();
-    println!("{}", "DESCRIPTION".bold());
+    crate::mprintln!();
+    crate::mprintln!("{}", "DESCRIPTION".bold());
     for line in wrap_paragraph(description, 74) {
-        println!("    {}", line);
+        crate::mprintln!("    {}", line);
     }
-    println!();
+    crate::mprintln!();
     if !examples.is_empty() {
-        println!("{}", "EXAMPLES".bold());
+        crate::mprintln!("{}", "EXAMPLES".bold());
         for (cmd, note) in examples {
-            println!("    {}", format!("rsf> {}", cmd).cyan().bold());
-            println!("        {}", note.dimmed());
-            println!();
+            crate::mprintln!("    {}", format!("rsf> {}", cmd).cyan().bold());
+            crate::mprintln!("        {}", note.dimmed());
+            crate::mprintln!();
         }
     }
     if !see_also.is_empty() {
-        println!("{}", "SEE ALSO".bold());
+        crate::mprintln!("{}", "SEE ALSO".bold());
         let list = see_also
             .iter()
             .map(|s| format!("help {}", s))
             .collect::<Vec<_>>()
             .join(", ");
-        println!("    {}", list.dimmed());
-        println!();
+        crate::mprintln!("    {}", list.dimmed());
+        crate::mprintln!();
     }
 }
 
@@ -3534,7 +4265,7 @@ fn wrap_paragraph(text: &str, width: usize) -> Vec<String> {
 }
 
 async fn prompt_string_default(message: &str, default: &str) -> io::Result<String> {
-    print!("{} [{}]: ", message, default);
+    crate::mprint!("{} [{}]: ", message, default);
     io::stdout().flush()?;
     let input = tokio::task::spawn_blocking(|| {
         let mut s = String::new();
@@ -3545,7 +4276,7 @@ async fn prompt_string_default(message: &str, default: &str) -> io::Result<Strin
 
     // Length check
     if input.len() > MAX_PROMPT_INPUT_LENGTH {
-        println!(
+        crate::mprintln!(
             "{}",
             format!(
                 "Input too long (max {} characters). Using default.",
@@ -3564,7 +4295,7 @@ async fn prompt_string_default(message: &str, default: &str) -> io::Result<Strin
 
     // Check for control characters
     if trimmed.chars().any(|c| c.is_control()) {
-        println!(
+        crate::mprintln!(
             "{}",
             "Input cannot contain control characters. Using default.".yellow()
         );
@@ -3574,7 +4305,7 @@ async fn prompt_string_default(message: &str, default: &str) -> io::Result<Strin
     // If this looks like a URL, validate it
     if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         if trimmed.len() > MAX_URL_LENGTH {
-            println!(
+            crate::mprintln!(
                 "{}",
                 format!(
                     "URL too long (max {} characters). Using default.",
@@ -3586,7 +4317,7 @@ async fn prompt_string_default(message: &str, default: &str) -> io::Result<Strin
         }
 
         if Url::parse(trimmed).is_err() {
-            println!("{}", "Invalid URL format. Using default.".yellow());
+            crate::mprintln!("{}", "Invalid URL format. Using default.".yellow());
             return Ok(default.to_string());
         }
     }

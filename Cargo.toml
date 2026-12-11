@@ -1,6 +1,6 @@
 [package]
 name = "rustsploit"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 rust-version = "1.85"
 description = "Modular offensive tooling framework for embedded targets"
@@ -146,7 +146,11 @@ hkdf = "0.13"
 sha2 = "0.11"
 # Only the Bluetooth wpair modules use NIST P-256; gate it so builds with
 # `--no-default-features` don't carry an unused dependency.
-p256 = { version = "0.13", features = ["ecdh"], optional = true }
+# `expose-field` unlocks `p256::FieldElement`, which the invalid-curve probe
+# (`bluetooth/fastpair/invalid_curve.rs`) uses to do EC arithmetic on a point
+# that is deliberately NOT on secp256r1 — a validating public key type would
+# refuse to decode it.
+p256 = { version = "0.13", features = ["ecdh", "expose-field"], optional = true }
 hex = "0.4"
 
 rmcp = { version = "1.7.0", features = ["server", "transport-io", "transport-async-rw"] }

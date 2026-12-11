@@ -167,6 +167,14 @@ async fn handle_ws(
     addr: SocketAddr,
     client_name: String,
 ) {
+    struct WsConnGuard;
+    impl Drop for WsConnGuard {
+        fn drop(&mut self) {
+            TOTAL_WS_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+    let _conn_guard = WsConnGuard;
+
     tracing::info!("WS connected: {}", addr);
 
     let session_id_b64 = B64.encode(sub_session.session_id);
@@ -185,7 +193,6 @@ async fn handle_ws(
         .await
     {
         tracing::debug!("WS connection-nonce send failed for {}: {}", addr, e);
-        TOTAL_WS_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
         return;
     }
 
@@ -215,12 +222,9 @@ async fn handle_ws(
         Err(e) => {
             // Fail closed: the connect-time tenant could not be resolved/validated,
             // so we must not fall back to any process-global store. Tear down the
-            // already-spawned writer and release the connection slot we claimed in
-            // ws_upgrade — otherwise every tenant-rejected upgrade permanently
-            // consumes one of MAX_TOTAL_CONNECTIONS, a reachable DoS.
+            // already-spawned writer; _conn_guard releases the slot on return.
             tracing::error!("Tenant rejected for '{}': {}", client_name, e);
             writer_handle.abort();
-            TOTAL_WS_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
             return;
         }
     };
@@ -318,6 +322,7 @@ async fn handle_ws(
         }
     });
 
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
     let heartbeat_tx = outbound_tx.clone();
     let heartbeat_pq = pq.clone();
     let heartbeat_session = parent_session_id;
@@ -328,7 +333,10 @@ async fn handle_ws(
             interval.tick().await;
             let store = heartbeat_pq.sessions.read().await;
             if !store.contains_key(&heartbeat_session) {
-                tracing::info!("WS parent PQ session expired, closing");
+                tracing::info!("WS parent PQ session expired or revoked, closing");
+                if let Err(e) = close_tx.send(true) {
+                    tracing::trace!("WS close signal send failed: {e}");
+                }
                 break;
             }
             drop(store);
@@ -352,14 +360,45 @@ async fn handle_ws(
     let reader_jobs = subscribed_jobs.clone();
 
     loop {
-        let msg = match ws_rx.next().await {
-            Some(Ok(msg)) => msg,
-            Some(Err(e)) => {
-                tracing::debug!("WS recv error from {}: {}", addr, e);
-                break;
+        let msg = tokio::select! {
+            _ = close_rx.changed() => {
+                if *close_rx.borrow() {
+                    break;
+                }
+                continue;
             }
-            None => break,
+            next = ws_rx.next() => match next {
+                Some(Ok(msg)) => msg,
+                Some(Err(e)) => {
+                    tracing::debug!("WS recv error from {}: {}", addr, e);
+                    break;
+                }
+                None => break,
+            }
         };
+
+        // Ensure the parent PQ session is still valid (not revoked/evicted) and
+        // refresh its last_activity timestamp on active WebSocket traffic.
+        {
+            let parent_arc = {
+                let store = pq.sessions.read().await;
+                store.get(&parent_session_id).cloned()
+            };
+            match parent_arc {
+                Some(sess_arc) => {
+                    if let Ok(mut s) = sess_arc.try_lock() {
+                        s.last_activity = std::time::Instant::now();
+                    }
+                }
+                None => {
+                    tracing::info!(
+                        "WS parent PQ session no longer active for {}, closing",
+                        addr
+                    );
+                    break;
+                }
+            }
+        }
 
         let frame_bytes = match msg {
             Message::Binary(b) => b.to_vec(),
@@ -552,7 +591,6 @@ async fn handle_ws(
     event_handle.abort();
     module_event_handle.abort();
     heartbeat_handle.abort();
-    TOTAL_WS_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
     tracing::info!("WS disconnected: {}", addr);
 }
 

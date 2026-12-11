@@ -13,6 +13,7 @@ use crate::utils::{
 };
 use anyhow::{Context, Result};
 use colored::*;
+use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::timeout;
 
@@ -296,21 +297,31 @@ fn parse_nbns_response(data: &[u8], host: &str) -> Option<NbnsResult> {
 /// Send NBNS query and parse response
 async fn query_nbns(
     socket: &tokio::net::UdpSocket,
-    addr: &str,
+    remote: SocketAddr,
     timeout_dur: Duration,
 ) -> Result<Option<NbnsResult>> {
     let packet = build_nbns_query();
 
+    // A connected socket both filters the reply source (so an unrelated host
+    // answering this ephemeral port can't fake an NBNS result) and makes Linux
+    // deliver ICMP Port Unreachable to `recv` — an unconnected socket never
+    // sees it, so every closed port waited out the full timeout.
     socket
-        .send_to(&packet, addr)
+        .connect(remote)
+        .await
+        .context("Failed to connect NBNS socket")?;
+
+    socket
+        .send(&packet)
         .await
         .context("Failed to send NBNS query")?;
 
     let mut buf = [0u8; 4096];
-    match timeout(timeout_dur, socket.recv_from(&mut buf)).await {
-        Ok(Ok((n, _src))) => {
-            let host = addr.split(':').next().unwrap_or(addr);
-            Ok(parse_nbns_response(&buf[..n], host))
+    match timeout(timeout_dur, socket.recv(&mut buf)).await {
+        Ok(Ok(n)) => {
+            // Pass the peer IP as a display string; `parse_nbns_response` only
+            // uses it to fill the result's `host` field.
+            Ok(parse_nbns_response(&buf[..n], &remote.ip().to_string()))
         }
         Ok(Err(e)) => {
             tracing::debug!("NBNS recv error: {e}");
@@ -342,9 +353,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
 
     let timeout_dur = Duration::from_secs(timeout_secs);
-    let addr = format!("{}:{}", target, port);
+    // Resolve once, in the target's address family. A bare IPv6 literal plus
+    // `:port` is not a parseable SocketAddr, and `udp_bind(None)` would bind the
+    // IPv4 wildcard and fail `send_to` on an IPv6 target with EAFNOSUPPORT.
+    let remote = crate::utils::network::resolve_host_port_one(target, port)
+        .await
+        .with_context(|| format!("Failed to resolve target '{}:{}'", target, port))?;
+    let addr = crate::utils::network::format_host_port(target, port);
 
-    let socket = crate::utils::udp_bind(None)
+    let socket = crate::utils::udp_bind(Some(remote.ip()))
         .await
         .context("Failed to bind UDP socket")?;
 
@@ -362,7 +379,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
 
         ctx.rate_limit(target).await;
-        match query_nbns(&socket, &addr, timeout_dur).await {
+        match query_nbns(&socket, remote, timeout_dur).await {
             Ok(Some(r)) => {
                 result = Some(r);
                 break;

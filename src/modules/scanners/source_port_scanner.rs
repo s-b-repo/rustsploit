@@ -125,10 +125,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let timeout_secs = settings.timeout_secs;
         let scan_udp = settings.scan_udp;
         let ip_str = ip_str.clone();
+        // Carry this job's CancellationToken into the spawned task.
+        // `crate::context::is_cancelled()` reads a tokio task-local that
+        // `tokio::spawn` does not inherit, so it is always false here and an
+        // API/WS per-job `kill` never stopped in-flight source-port probes.
+        let cancel = ctx.cancel.clone();
 
         let handle = tokio::spawn(async move {
             let _permit = permit;
-            if crate::context::is_cancelled() {
+            if cancel.is_cancelled() {
                 return;
             }
 
@@ -476,13 +481,22 @@ async fn probe_udp(ip: IpAddr, dest_port: u16, src_port: u16, timeout_secs: u64)
     let dest = SocketAddr::new(ip, dest_port);
     let probe_payload = b"\x00\x00\x10\x10";
 
-    if let Err(e) = sock.send_to(probe_payload, dest).await {
+    // Connect the probe socket to the destination. With an unconnected
+    // socket Linux does not deliver asynchronous ICMP Port Unreachable errors to
+    // `recv_from`, so every filtered source port waited out the full timeout and
+    // a stray datagram from any peer could fake an `Allowed` verdict. A connected
+    // socket filters the source and surfaces the ICMP error as a recv error.
+    if let Err(e) = sock.connect(dest).await {
+        return ProbeResult::Error(format!("connect: {}", e));
+    }
+
+    if let Err(e) = sock.send(probe_payload).await {
         return ProbeResult::Error(e.to_string());
     }
 
     let mut buf = [0u8; 512];
-    match timeout(Duration::from_secs(timeout_secs), sock.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => {
+    match timeout(Duration::from_secs(timeout_secs), sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => {
             let banner = if n > 0 {
                 String::from_utf8_lossy(&buf[..n]).to_string()
             } else {

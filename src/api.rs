@@ -197,7 +197,7 @@ fn check_blocked_hostname(host: &str) -> bool {
 fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V6(v6) => {
-            if v6.is_loopback() {
+            if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return true;
             }
             let segs = v6.segments();
@@ -418,13 +418,20 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
     // string, which always fails DNS and rejects even legitimate lists.
     if target.contains(',') {
         const MAX_SSRF_TARGETS: usize = 16;
-        let mut all = Vec::new();
-        for part in target
+        let parts: Vec<&str> = target
             .split(',')
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .take(MAX_SSRF_TARGETS)
-        {
+            .take(MAX_SSRF_TARGETS + 1)
+            .collect();
+        if parts.len() > MAX_SSRF_TARGETS {
+            return Err(anyhow::anyhow!(
+                "Too many comma-separated targets for SSRF check (max {})",
+                MAX_SSRF_TARGETS
+            ));
+        }
+        let mut all = Vec::new();
+        for part in parts {
             all.extend(Box::pin(resolve_and_check(part)).await?);
         }
         return Ok(all);
@@ -448,20 +455,13 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
     if is_blocked_target(target) {
         return Err(anyhow::anyhow!("target blocked by SSRF filter"));
     }
-    let lower = target.to_lowercase();
-    let host_part = lower
-        .strip_prefix("http://")
-        .or_else(|| lower.strip_prefix("https://"))
-        .unwrap_or(&lower);
-    let host_part = host_part.split('/').next().unwrap_or(host_part);
-    let lookup_addr = if host_part.contains(':') {
-        host_part.to_string()
-    } else {
-        format!("{}:80", host_part)
-    };
+    let host_only = extract_ssrf_candidate(target)
+        .map(|h| h.to_lowercase())
+        .ok_or_else(|| anyhow::anyhow!("Invalid target host for resolution"))?;
+    let lookup_addr = format!("{}:80", host_only);
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
-        tokio::net::lookup_host(&lookup_addr),
+        tokio::net::lookup_host((host_only.as_str(), 80u16)),
     )
     .await
     {
@@ -478,25 +478,8 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
             // this check passes). reqwest clients built via build_http_client_with
             // consult these pins. IP-literal targets are not resolved by reqwest,
             // so pinning them is a harmless no-op.
-            // Strip a trailing numeric :port to get the bare hostname for pinning.
-            // Spelled out with explicit branches (no wildcard arm) so every case
-            // is handled visibly and nothing is folded away.
-            let host_only: &str = if let Some((host, port)) = host_part.rsplit_once(':') {
-                if !host.is_empty() && port.chars().all(|c| c.is_ascii_digit()) {
-                    // "host:port" — pin the hostname, drop the numeric port.
-                    host
-                } else {
-                    // A ':' is present but the suffix is not a numeric port (e.g. an
-                    // IPv6 literal like "::1"); use the whole string. IP literals are
-                    // never resolved by reqwest, so pinning them is simply unused.
-                    host_part
-                }
-            } else {
-                // No ':' present — already a bare hostname.
-                host_part
-            };
             crate::utils::network::pin_resolved_ips(
-                host_only,
+                &host_only,
                 &resolved.iter().map(|s| s.ip()).collect::<Vec<_>>(),
             );
             Ok(resolved)

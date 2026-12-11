@@ -324,13 +324,25 @@ pub async fn run_with_settings(
     if scan_method == ScanMethod::TcpConnect || scan_method == ScanMethod::Both {
         crate::mprintln!("{}", "\n[*] Starting TCP scan...".yellow());
         let consecutive_filtered = Arc::new(std::sync::atomic::AtomicU32::new(0));
-        const FILTERED_BAILOUT: u32 = 50;
+        // Base bailout: this many *opaque-to-filter* results in a row without an
+        // OPEN/CLOSED reset means the host is firewalled and the remaining range
+        // is not worth the timeout budget.
+        const FILTERED_BAILOUT_BASE: u32 = 50;
+        // The counter is process-wide shared across every concurrently spawned
+        // probe, so at concurrency 1000 a blanket filter resolves 50 timeouts
+        // "simultaneously" and trips a bare `MAX` after only 50 ports — even
+        // though not a single *sequential* port pair was filtered. Scale the
+        // threshold by the in-flight fan-out so the heuristic measures
+        // "the whole outstanding wave timed out", which is its actual intent.
+        let filtered_bailout = FILTERED_BAILOUT_BASE
+            .saturating_mul(concurrency as u32)
+            .max(FILTERED_BAILOUT_BASE);
 
         for port in port_range.ports() {
             if ctx.is_cancelled() {
                 break;
             }
-            if consecutive_filtered.load(std::sync::atomic::Ordering::Relaxed) >= FILTERED_BAILOUT {
+            if consecutive_filtered.load(std::sync::atomic::Ordering::Relaxed) >= filtered_bailout {
                 crate::mprintln!(
                     "{}",
                     "[!] {} consecutive filtered ports — host appears firewalled. Aborting scan."
@@ -347,9 +359,15 @@ pub async fn run_with_settings(
             let ip = resolved_ip;
             let ip_str = resolved_ip_str.clone();
             let filtered_counter = consecutive_filtered.clone();
+            // `ctx.cancel` is THIS job/request's CancellationToken. It must be
+            // captured into the spawned task: `tokio::spawn` does not inherit the
+            // task-local `RUN_CONTEXT` that `crate::context::is_cancelled()`
+            // reads, so that helper always returns false inside a spawned probe
+            // and an API/WS per-job `kill` never stopped already-running scans.
+            let cancel = ctx.cancel.clone();
 
             let handle = tokio::spawn(async move {
-                if crate::context::is_cancelled() {
+                if cancel.is_cancelled() {
                     return;
                 }
                 let result = scan_tcp(&ip, port, timeout_secs, ttl, source_port, data_length).await;
@@ -461,9 +479,13 @@ pub async fn run_with_settings(
             let findings_buf = findings_buf.clone();
             let ip = resolved_ip;
             let ip_str = resolved_ip_str.clone();
+            // Same task-local reasoning as the TCP loop: carry the job's
+            // CancellationToken into the spawned probe so a per-job cancel in
+            // API/WS mode actually stops in-flight UDP scans.
+            let cancel = ctx.cancel.clone();
 
             let handle = tokio::spawn(async move {
-                if crate::context::is_cancelled() {
+                if cancel.is_cancelled() {
                     return;
                 }
                 let result = scan_udp(&ip, port, timeout_secs, ttl, source_port, data_length).await;
@@ -722,7 +744,10 @@ async fn scan_tcp(
         crate::meprintln!("[!] Failed to set TCP nodelay: {}", e);
     }
 
-    // Bind to custom source port if configured
+    // Bind to custom source port if configured. SO_REUSEADDR/SO_REUSEPORT let
+    // concurrent probes share one source port; a failed bind is fatal for this
+    // probe, because falling through to connect() would silently emit it from a
+    // random ephemeral port and drop the operator's configured source port.
     if let Some(src_port) = source_port {
         let bind_addr = if addr.is_ipv4() {
             SocketAddr::new(
@@ -735,8 +760,16 @@ async fn scan_tcp(
                 src_port,
             )
         };
+        if let Err(e) = socket.set_reuse_address(true) {
+            crate::meprintln!("[!] Failed to set SO_REUSEADDR: {}", e);
+        }
+        #[cfg(target_os = "linux")]
+        if let Err(e) = socket.set_reuse_port(true) {
+            crate::meprintln!("[!] Failed to set SO_REUSEPORT: {}", e);
+        }
         if let Err(e) = socket.bind(&bind_addr.into()) {
             crate::meprintln!("[!] Failed to bind source port: {}", e);
+            return Some(("ERROR".into(), "".into(), "".into()));
         }
     }
 
@@ -975,7 +1008,10 @@ async fn scan_udp(
             }
         }
     } else {
-        match crate::utils::udp_bind(None).await {
+        // Bind in the target's address family. `udp_bind(None)` binds the IPv4
+        // wildcard (AF_INET), so `send_to`/`connect` to an IPv6 target fails with
+        // EAFNOSUPPORT and every IPv6 UDP probe is reported as bogus.
+        match crate::utils::udp_bind(Some(*ip)).await {
             Ok(s) => s,
             Err(e) => {
                 tracing::debug!("UDP bind failed: {e}");
@@ -993,6 +1029,20 @@ async fn scan_udp(
 
     let target = SocketAddr::new(*ip, port);
 
+    // Connect the probe socket to the target before sending. An unconnected
+    // `send_to`/`recv_from` pair has two problems on Linux: (a) `recv_from`
+    // accepts a datagram from ANY source, so an unrelated host answering this
+    // ephemeral port yields a false OPEN; and (b) asynchronous ICMP Port
+    // Unreachable errors (ECONNREFUSED/ECONNRESET) are only delivered to a
+    // *connected* UDP socket (or with IP_RECVERR), so every closed port waited
+    // out the full `timeout_secs` and was reported FILTERED. Connecting fixes
+    // both: the source filter drops stray replies and the ICMP error surfaces
+    // as a recv error, which the CLOSED arm below already handles.
+    if let Err(e) = sock.connect(target).await {
+        crate::meprintln!("[!] UDP connect to {} failed: {}", target, e);
+        return Some("ERROR".into());
+    }
+
     // Payload generation
     let payload = if let Some(len) = data_length {
         if len > 0 {
@@ -1005,13 +1055,16 @@ async fn scan_udp(
         b"\x00\x00\x10\x10".to_vec()
     };
 
-    if let Err(e) = sock.send_to(&payload, target).await {
+    if let Err(e) = sock.send(&payload).await {
+        // Send already failed — waiting out the full timeout in recv afterwards
+        // would burn the budget for a probe that can never produce an answer.
         crate::meprintln!("[!] UDP send failed: {}", e);
+        return Some("ERROR".into());
     }
 
     let mut buf = [0u8; 1500];
-    match timeout(Duration::from_secs(timeout_secs), sock.recv_from(&mut buf)).await {
-        Ok(Ok((_len, _src))) => Some("OPEN".into()),
+    match timeout(Duration::from_secs(timeout_secs), sock.recv(&mut buf)).await {
+        Ok(Ok(_n)) => Some("OPEN".into()),
         Ok(Err(e)) => {
             let kind = e.kind();
             match kind {
@@ -1041,7 +1094,14 @@ async fn scan_udp(
 /// === Target Resolution ===
 async fn resolve_target(input: &str) -> Result<(String, std::net::IpAddr)> {
     let cleaned = input.trim().trim_start_matches('[').trim_end_matches(']');
-    let lookup = format!("{}:0", cleaned);
+    // A bare IPv6 literal plus ":0" is not a valid SocketAddr — `lookup_host`
+    // rejects it outright. Bracket the literal so both `[2001:db8::1]` and
+    // bare `2001:db8::1` reach the resolver.
+    let lookup = if matches!(cleaned.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_ipv6()) {
+        format!("[{}]:0", cleaned)
+    } else {
+        format!("{}:0", cleaned)
+    };
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&lookup)
         .await
         .with_context(|| format!("Could not resolve target '{}'", input))?

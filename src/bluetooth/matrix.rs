@@ -3,6 +3,13 @@
 //! `blueforge` consults this to drive the per-device attack sequence. Every
 //! entry maps a class tag (see `BtDevice::classes()`) to the module paths
 //! that apply, in recommended order (recon → probes → exploits).
+//!
+//! Only **remote** modules belong here: the matrix is keyed on the class of
+//! a device in range, so a module that attacks the *local* radio
+//! (`hid_gatt_server`, `airoha_rce` — both `TargetKind::Local`) cannot be
+//! selected by it. Those are run directly. Probe *outcomes* (a malformed
+//! L2CAP config response, a successful BNEP open) are reported by the probe
+//! module itself and are not class tags either.
 
 /// One matrix row: class tag + ordered module recommendations.
 #[derive(Debug, Clone)]
@@ -33,14 +40,6 @@ pub const MATRIX: &[MatrixRow] = &[
             "exploits/bluetooth/mode_confusion",
         ],
         rationale: "HID device — unauthenticated-pairing keystroke injection (CVE-2023-45866)",
-    },
-    MatrixRow {
-        class_tag: "hid-auto-pair-attempt",
-        modules: &[
-            "scanners/bluetooth/ble_scan",
-            "exploits/bluetooth/hid_gatt_server",
-        ],
-        rationale: "HID-over-GATT auto-pair attempt — fake keyboard injection",
     },
     MatrixRow {
         class_tag: "a2dp",
@@ -115,13 +114,9 @@ pub const MATRIX: &[MatrixRow] = &[
             "exploits/bluetooth/blueborne_l2cap",
             "exploits/bluetooth/bluefrag",
             "exploits/bluetooth/bleedingtooth",
+            "exploits/bluetooth/bleedingtooth_full",
         ],
         rationale: "Computing device — stack-specific RCE/DoS probes (BlueBorne/BlueFrag/BlueZ)",
-    },
-    MatrixRow {
-        class_tag: "l2cap-config-anomaly",
-        modules: &["exploits/bluetooth/bleedingtooth_full"],
-        rationale: "L2CAP config-response anomaly — BleedingTooth RCE class",
     },
     MatrixRow {
         class_tag: "gatt-server",
@@ -143,11 +138,6 @@ pub const MATRIX: &[MatrixRow] = &[
         class_tag: "findmy-target",
         modules: &["exploits/bluetooth/findmy_clone"],
         rationale: "Apple Find My detected — Find My clone / token replay",
-    },
-    MatrixRow {
-        class_tag: "airoha-detected",
-        modules: &["exploits/bluetooth/airoha_rce"],
-        rationale: "Airoha / MediaTek vendor detected — RCE primitives (CVE-2024-47875/-21743)",
     },
 ];
 
@@ -188,22 +178,22 @@ mod tests {
     #[test]
     fn fastpair_chain_recommended() {
         let (mods, rationale) = recommend(&["fastpair"]);
-        assert!(mods.contains(&"exploits/bluetooth/wpair"));
-        assert_eq!(mods.first(), Some(&"scanners/bluetooth/ble_scan"));
-        assert!(!rationale.is_empty());
+        assert!(mods.contains(&"exploits/bluetooth/wpair")); // audit-allow: test
+        assert_eq!(mods.first(), Some(&"scanners/bluetooth/ble_scan")); // audit-allow: test
+        assert!(!rationale.is_empty()); // audit-allow: test
     }
 
     #[test]
     fn no_duplicate_modules() {
         let mods = all_modules();
         for (i, m) in mods.iter().enumerate() {
-            assert!(!mods[..i].contains(m), "duplicate {m}");
+            assert!(!mods[..i].contains(m), "duplicate {m}"); // audit-allow: test
         }
     }
 
     #[test]
     fn unknown_class_is_empty() {
         let (mods, _) = recommend(&["nonexistent"]);
-        assert!(mods.is_empty());
+        assert!(mods.is_empty()); // audit-allow: test
     }
 }

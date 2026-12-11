@@ -20,12 +20,12 @@ All commands are **case-insensitive** and support aliases:
 | `find <kw>` | `search`, `f`, `f1` | Search modules by path, name, description or CVE id |
 | `use <path>` | `u <path>` | Select a module. Accepts a full path, a short name, or a leaf name (`use ssh_bruteforce`); an unknown name produces a "did you mean" suggestion |
 | `info [path]` | `i` | Show module metadata (CVE, author, rank) |
-| `history` | `hist` | Show the persisted command history, newest first (Ctrl-R searches it live) |
+| `history` | `hist` | Show the command history, newest first — this session included. (Ctrl-R searches the same list live) |
 | `desktop` | `de` | Show the detected desktop environment and whether desktop notifications are available |
 | `desktop notify <msg>` | | Send a test desktop notification (KDE Plasma / GNOME) |
 | `back` | `b`, `clear`, `reset` | Deselect current module and target |
 | `set target <val>` | `t <val>` | Set target (IPv4/IPv6/hostname/CIDR) |
-| `set subnet <CIDR>` | `sn <CIDR>` | Set target to a CIDR subnet |
+| `set subnet <CIDR>` | `sn <CIDR>`, `subnet <CIDR>` | Set target to a CIDR subnet (validates CIDR, then sets it as the target) |
 | `show_target` | `st`, `showtarget` | Display current target |
 | `clear_target` | `ct`, `cleartarget` | Clear target |
 | `run` | `go`, `exec`, `ra` | Execute the selected module |
@@ -37,33 +37,47 @@ All commands are **case-insensitive** and support aliases:
 | `creds add` | | Add a credential interactively |
 | `creds search <q>` | | Search credentials by host/service/user |
 | `creds delete <id>` | | Delete a credential by ID |
+| `creds invalidate <id>` | | Mark a credential invalid (keeps it, flags it as not working) |
+| `creds validate <id>` | | Mark a credential valid again |
 | `creds clear` | | Clear all credentials |
 | `hosts` | | List tracked hosts |
-| `hosts add <ip>` | | Add a host to workspace |
+| `hosts add <ip>` | | Add a host to the workspace |
+| `hosts delete <ip>` | | Remove a tracked host (and its services) |
+| `hosts clear` | | Clear every tracked host |
 | `services` | `svcs` | List tracked services |
-| `services add` | | Add a service interactively |
+| `services add` | | Add a service (prompts for host/port/protocol/service) |
+| `services add <host> <port> <svc>` | | One-shot form — no prompts |
+| `services add <h> <p> <proto> <svc>` | | One-shot form with an explicit protocol |
+| `services clear` | | Clear every tracked service (hosts are kept) |
+| `services delete <host> <port>` | | Remove a tracked service by host and port |
 | `notes <ip> <text>` | | Add a note to a host |
-| `workspace [name]` | `ws` | Show or switch workspaces |
 | `loot` | | List collected loot |
 | `loot add` | | Add loot interactively |
 | `loot search <q>` | | Search loot |
+| `loot add <path>` | | Add a file on disk as loot |
+| `loot delete <id>` | | Delete a loot entry by ID |
+| `loot clear` | | Clear the loot store |
+| `workspace [name]` | `ws` | Show or switch workspaces |
+| `sessions` | `ss` | List active reverse sessions |
+| `sessions start [port]` | | Start a reverse-TCP listener. With no port it uses 4444; a bad port is rejected, not silently defaulted |
+| `socks` | | List the SOCKS proxy manager's live sessions |
 | `resource <file>` | `rc` | Execute a resource script |
-| `makerc <file>` | | Save command history to file |
-| `spool <file>` | | Log console output to file |
+| `makerc <file>` | | Write the command history to a replayable resource script (`&`/`;` chains are expanded, one command per line) |
+| `spool <file>` | | Log the whole console transcript to file. Starting a second spool closes the first (with a `# Spool ended …` trailer) and warns |
 | `spool off` | | Stop console logging |
-| `export json <f>` | | Export all data to JSON |
-| `export csv <f>` | | Export all data to CSV |
-| `export summary <f>` | | Export human-readable report |
+| `export json|csv|summary <f>` | | Export all data. The format is case-insensitive; exactly one filename |
 | `jobs` | `j` | List background jobs |
 | `jobs -k <id>` | | Kill a background job |
-| `jobs clean` | | Clean up finished jobs |
-| `tommy` | `guide` | Interactive guided walkthrough / tutorial |
+| `jobs clean` | | Remove every finished job from the table (reports how many, so a no-op is visible) |
+| `tommy` | `guide`, `walkthrough` | Interactive guided walkthrough / tutorial |
 | `db_import <file>` | `nmap_import`, `di` | Import nmap scan results into the workspace |
-| `save_profile <file>` | `sp` | Save session state (module, target, options) to a profile |
+| `save_profile <file>` | `sp` | Save session state — module, target and every global option — to a profile |
 | `load_profile <file>` | `lp` | Load a saved session profile |
-| `sessions` | `ss` | List active sessions |
-| `socks` | | SOCKS proxy management |
 | `exit` | `quit`, `q` | Leave the shell |
+
+Every command above also has a man-style page: `help <topic>` (e.g.
+`help sessions`, `help creds`, `help mass-scan`). An unknown topic prints the
+full list of available topics.|
 
 ---
 
@@ -89,6 +103,17 @@ rsf> f1 ssh ; u creds/generic/ssh_bruteforce ; set target 192.168.1.1
 ```
 
 Commands are parsed and executed left-to-right. Useful for scripting quick workflows.
+
+Chain details:
+
+- Up to **32** segments per line (`MAX_COMMAND_CHAIN_LENGTH`); a longer line is
+  truncated with a warning rather than silently dropping the tail.
+- Empty segments (a stray `&`) are skipped.
+- A failed segment does **not** abort the chain — every module reports its own
+  errors, so one bad target does not stop a 10-module sweep.
+- `exit` anywhere in a chain leaves the shell immediately.
+- A `#` line in a resource script is a comment; nesting a resource script inside
+  another is capped at `MAX_RESOURCE_DEPTH`.
 
 To run a module against every host in a subnet, just `set target <CIDR>` (or
 `random`) and `run` — the dispatcher fans out automatically; there is no
@@ -176,6 +201,17 @@ rsf> show options
 rsf> unset port
 rsf> unsetg concurrency
 ```
+
+`set` and `setg` route these keys to a dedicated handler rather than storing
+them as options: `target` / `t` (sets the target), `subnet` / `sn` (validates
+CIDR, then sets the target), `port` and `source_port` (validated 1–65535;
+`source_port 0` clears), and `verbose` (also flips the live shell verbosity).
+The **key is matched case-insensitively** — `set TARGET 1.2.3.4` behaves exactly
+like `set target 1.2.3.4`; an option that has no handler is stored verbatim.
+
+`set LHOST <ip>` is deliberately **rejected** with a message naming
+`source_port`: `LHOST` normalises to a `source_ip` key that nothing in the
+framework reads, so storing it would look like a success and bind nothing.
 
 ### Metasploit Aliases
 

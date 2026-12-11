@@ -5,24 +5,65 @@
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
-use btleplug::api::{Central, Characteristic, Peripheral as _, WriteType};
+use btleplug::api::{Central, Characteristic, Peripheral as _, ScanFilter, WriteType};
 use btleplug::platform::{Adapter, Peripheral};
 use futures::StreamExt;
 use uuid::Uuid;
 
+use super::fingerprint::DeviceFingerprint;
+
+/// Marker used by [`connect_once`] to signal "the target is not in the
+/// peripheral list" — the one error worth retrying after a scan.
+const NOT_FOUND_MARKER: &str = "not found among discovered peripherals";
+
+/// True when the error means "the target was never discovered".
+fn is_not_found(e: &anyhow::Error) -> bool {
+    e.to_string().contains(NOT_FOUND_MARKER)
+}
+
 /// Connect to a discovered peripheral by MAC, with retry/backoff and a
 /// per-attempt timeout — BLE links are flaky, so a single attempt is not
-/// production-grade. The caller must have scanned first.
+/// production-grade.
+///
+/// If the target has not been discovered yet, a scan is started on demand
+/// (for `setg scan_secs`) and the attempt is retried. Previously the caller
+/// had to run a scan first, so every GATT module failed with "device not
+/// found among discovered peripherals" when it was the only step run.
 pub async fn connect(central: &Adapter, mac: &str) -> Result<Peripheral> {
     let attempts = retry_count().await;
     let backoff_ms = retry_backoff_ms().await;
     let mut last_err: Option<anyhow::Error> = None;
+    let mut scanned = false;
+    let mut reacquired = false;
     for attempt in 1..=attempts {
         match connect_once(central, mac).await {
             Ok(p) => return Ok(p),
             Err(e) => {
                 tracing::debug!("ble connect attempt {attempt}/{attempts} to {mac}: {e:#}");
+                let undiscovered = is_not_found(&e);
                 last_err = Some(e);
+                // Not discovered yet: run a scan and retry immediately rather
+                // than failing the whole module.
+                if undiscovered && !scanned {
+                    scanned = true;
+                    scan_for(central, mac).await;
+                    // A peer that advertises under a **rotating random
+                    // address** can never appear under the target MAC, so the
+                    // scan above is useless against it. Re-acquire it by the
+                    // stable advertisement fingerprint instead — while the
+                    // peripheral list is still fresh from the scan.
+                    if !reacquired {
+                        reacquired = true;
+                        match reacquire_by_fingerprint(central, mac).await {
+                            Ok(Some(p)) => return Ok(p),
+                            Ok(None) => {}
+                            Err(e) => tracing::debug!(
+                                "fingerprint re-acquisition for {mac} failed: {e:#}"
+                            ),
+                        }
+                    }
+                    continue;
+                }
                 if attempt < attempts {
                     tokio::time::sleep(Duration::from_millis(backoff_ms * attempt as u64)).await;
                 }
@@ -33,6 +74,160 @@ pub async fn connect(central: &Adapter, mac: &str) -> Result<Peripheral> {
         Some(e) => Err(e),
         None => Err(anyhow!("could not connect to {mac}")),
     }
+}
+
+/// `false` when the operator switched fingerprint re-acquisition off.
+async fn reacquire_enabled() -> bool {
+    crate::tenant::resolve()
+        .global_options()
+        .get("ble_fingerprint_reacquire")
+        .await
+        .map(|v| !v.trim().is_empty() && v.trim() != "0" && !v.trim().eq_ignore_ascii_case("false"))
+        .unwrap_or(true)
+}
+
+/// Re-acquire a peer whose BLE address has rotated since it was first scanned.
+///
+/// The engagement inventory is keyed by the MAC the operator recorded and
+/// holds every advertised payload seen under it. That payload set is the
+/// stable identity — the MAC is not. So when a target MAC stops showing up,
+/// the fingerprint it left in the inventory is matched against what the radio
+/// is currently hearing, and the peer is connected under whatever address it
+/// is using now.
+///
+/// Returns `Ok(None)` when there is nothing to match (no inventory entry, no
+/// stored payload) or when no live peripheral matches. The caller reports the
+/// original "device not found" error unchanged.
+async fn reacquire_by_fingerprint(central: &Adapter, mac: &str) -> Result<Option<Peripheral>> {
+    if !reacquire_enabled().await {
+        tracing::debug!("fingerprint re-acquisition disabled by `ble_fingerprint_reacquire`");
+        return Ok(None);
+    }
+    let entries = crate::bluetooth::inventory::load().map_err(|e| {
+        anyhow!("loading the Bluetooth inventory for fingerprint re-acquisition: {e}")
+    })?;
+    let key = mac.to_ascii_uppercase();
+    let wanted = match entries.get(&key) {
+        Some(entry) => DeviceFingerprint::from_entry(entry),
+        None => {
+            tracing::debug!("no inventory entry for {mac} — no fingerprint to match");
+            return Ok(None);
+        }
+    };
+    if wanted.is_empty() {
+        tracing::debug!(
+            "inventory for {mac} carries no stable payload ({}) — cannot re-acquire by fingerprint",
+            wanted.summary()
+        );
+        return Ok(None);
+    }
+
+    let peripherals = central
+        .peripherals()
+        .await
+        .map_err(|e| anyhow!("listing peripherals for fingerprint re-acquisition: {e}"))?;
+
+    // Prefer the strongest match, then the strongest RSSI, so a peer that
+    // advertises service data as well as a manufacturer ID wins over one that
+    // only shares the company ID.
+    let mut best: Option<(u8, i16, Peripheral, String)> = None;
+    for p in peripherals {
+        let props = match p.properties().await {
+            Ok(Some(props)) => props,
+            Ok(None) => continue,
+            Err(e) => {
+                tracing::debug!("reading properties for fingerprint re-acquisition: {e:#}");
+                continue;
+            }
+        };
+        let addr = props.address.to_string();
+        if addr.eq_ignore_ascii_case(mac) {
+            continue;
+        }
+        let live =
+            DeviceFingerprint::from_device(&super::discovery::classify_advert(&addr, &props));
+        let strength = wanted.match_strength(&live);
+        if strength == 0 {
+            continue;
+        }
+        let rssi = props.rssi.unwrap_or(-128);
+        let replace = match &best {
+            Some((s, r, _, _)) => strength > *s || (strength == *s && rssi > *r),
+            None => true,
+        };
+        if replace {
+            best = Some((strength, rssi, p, addr));
+        }
+    }
+
+    match best {
+        Some((strength, _, p, addr)) => {
+            let matched = wanted.summary();
+            crate::mprintln!(
+                "[!] {mac} rotated its address — re-acquired as {addr} by advertisement \
+                 fingerprint (strength {strength}/2; {matched})."
+            );
+            attach(&p, &addr).await?;
+            Ok(Some(p))
+        }
+        None => {
+            tracing::debug!("no live peripheral matched the fingerprint of {mac}");
+            Ok(None)
+        }
+    }
+}
+
+/// Run a bounded scan and wait for `mac` to appear in the peripheral list.
+///
+/// Failures are not fatal: the caller retries anyway, and a scan that could
+/// not be started (e.g. BlueZ already running one) still refreshes the
+/// peripheral list.
+async fn scan_for(central: &Adapter, mac: &str) {
+    let window = crate::bluetooth::adapter::scan_duration().await;
+    tracing::debug!("target {mac} not discovered — starting a {window}s scan");
+    if let Err(e) = central.start_scan(ScanFilter::default()).await {
+        // BlueZ answers "InProgress" when a scan is already running; that is
+        // harmless here because the peripheral list is refreshed either way.
+        tracing::debug!("scan-on-demand start_scan failed: {e:#}");
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(window);
+    loop {
+        if peripheral_present(central, mac).await {
+            tracing::debug!("target {mac} appeared during the scan-on-demand window");
+            break;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            tracing::debug!("target {mac} did not appear during the scan-on-demand window");
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+    if let Err(e) = central.stop_scan().await {
+        tracing::debug!("scan-on-demand stop_scan failed: {e:#}");
+    }
+}
+
+/// True when the peripheral list already contains `mac`.
+async fn peripheral_present(central: &Adapter, mac: &str) -> bool {
+    let peripherals = match central.peripherals().await {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::debug!("listing peripherals during scan-on-demand failed: {e:#}");
+            return false;
+        }
+    };
+    for p in peripherals {
+        match p.properties().await {
+            Ok(Some(props)) => {
+                if props.address.to_string().eq_ignore_ascii_case(mac) {
+                    return true;
+                }
+            }
+            Ok(None) => {}
+            Err(e) => tracing::debug!("reading peripheral properties: {e:#}"),
+        }
+    }
+    false
 }
 
 async fn retry_count() -> u32 {
@@ -51,6 +246,30 @@ async fn retry_backoff_ms() -> u64 {
         .await
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(400)
+}
+
+/// Attach to a peripheral and run service discovery.
+///
+/// `label` is the address the operator (and the console) knows the peer by, so
+/// it is used verbatim in every error message.
+async fn attach(p: &Peripheral, label: &str) -> Result<Peripheral> {
+    let already_connected = match p.is_connected().await {
+        Ok(c) => c,
+        Err(e) => {
+            tracing::debug!("is_connected check on {label} failed, assuming not connected: {e:#}");
+            false
+        }
+    };
+    if !already_connected {
+        tokio::time::timeout(Duration::from_secs(10), p.connect())
+            .await
+            .map_err(|e| anyhow!("connect to {label} timed out after 10s: {e}"))?
+            .map_err(|e| anyhow!("connecting to {label}: {e}"))?;
+    }
+    p.discover_services()
+        .await
+        .map_err(|e| anyhow!("discovering services on {label}: {e}"))?;
+    Ok(p.clone())
 }
 
 /// One connect attempt: locate the peripheral, connect (bounded by a timeout),
@@ -72,28 +291,11 @@ async fn connect_once(central: &Adapter, mac: &str) -> Result<Peripheral> {
         if !addr.eq_ignore_ascii_case(mac) {
             continue;
         }
-        let already_connected = match p.is_connected().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(
-                    "is_connected check on {mac} failed, assuming not connected: {e:#}"
-                );
-                false
-            }
-        };
-        if !already_connected {
-            tokio::time::timeout(Duration::from_secs(10), p.connect())
-                .await
-                .map_err(|e| anyhow!("connect to {mac} timed out after 10s: {e}"))?
-                .map_err(|e| anyhow!("connecting to {mac}: {e}"))?;
-        }
-        p.discover_services()
-            .await
-            .map_err(|e| anyhow!("discovering services on {mac}: {e}"))?;
-        return Ok(p);
+        return attach(&p, mac).await;
     }
     Err(anyhow!(
-        "device {mac} not found among discovered peripherals — run `scan` first"
+        "device {mac} {NOT_FOUND_MARKER} — a scan was run automatically, so the target \
+         may be out of range or not advertising"
     ))
 }
 

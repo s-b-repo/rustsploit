@@ -98,15 +98,84 @@ impl ObexResponse {
     }
 }
 
+/// IrOBEX target UUIDs (IrOBEX 1.2 §3.1.1), as used by BlueZ's `gobex`
+/// client — the reference implementation that interoperates with real
+/// phones.
+pub mod target {
+    /// OBEX File Transfer (FTP).
+    pub static FTP: [u8; 16] = [
+        0xF9, 0xEC, 0x7B, 0xC4, 0x95, 0x3C, 0x11, 0xD2, 0x98, 0x4E, 0x52, 0x54, 0x00, 0xDC, 0x9E,
+        0x09,
+    ];
+    /// Phonebook Access (PBAP).
+    pub static PBAP: [u8; 16] = [
+        0x79, 0x61, 0x35, 0xF0, 0xF0, 0xC5, 0x11, 0xD8, 0x09, 0x66, 0x08, 0x00, 0x20, 0x0C, 0x9A,
+        0x66,
+    ];
+    /// IrMC Synchronisation — a 9-byte ASCII identifier, not a UUID.
+    pub static SYNC: [u8; 9] = *b"IRMC-SYNC";
+}
+
+/// An OBEX profile reachable over RFCOMM, and the Bluetooth service-class
+/// UUID that announces it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Profile {
+    /// OBEX File Transfer (Bluetooth service class `0x1106`).
+    Ftp,
+    /// OBEX Object Push (Bluetooth service class `0x1105`) — the classic
+    /// BlueSnarf target. The reference client announces no Target header for
+    /// it, so neither does this one.
+    Opp,
+    /// IrMC Synchronisation (Bluetooth service class `0x1104`).
+    Sync,
+}
+
+impl Profile {
+    /// Match a Bluetooth service-class UUID to an OBEX profile.
+    pub fn from_service_uuid(uuid: u128) -> Option<Profile> {
+        match uuid {
+            0x1106 => Some(Profile::Ftp),
+            0x1105 => Some(Profile::Opp),
+            0x1104 => Some(Profile::Sync),
+            _ => None,
+        }
+    }
+
+    /// The IrOBEX Target UUID value, if the profile announces one.
+    pub fn target(self) -> Option<&'static [u8]> {
+        match self {
+            Profile::Ftp => Some(target::FTP.as_slice()),
+            Profile::Opp => None,
+            Profile::Sync => Some(target::SYNC.as_slice()),
+        }
+    }
+}
+
+/// Build a CONNECT request.
+///
+/// IrOBEX 1.2 §3.1.1: the CONNECT request body is exactly
+/// `version(1) | flags(1) | max packet length(2)` — four octets — followed by
+/// optional headers. The previous builder appended three more octets
+/// (`0x40, 0x00, 0xFF`), which the peer parsed as a header identifier `0x40`
+/// that is not a defined OBEX header, so the very first exchange was
+/// rejected by strict servers (PBAP in particular).
 pub fn build_connect_req(max_packet: u16) -> Vec<u8> {
-    let mut payload = [0u8; 7];
-    payload[0] = 0x10;
-    payload[1] = 0x00;
-    payload[2] = (max_packet >> 8) as u8;
-    payload[3] = (max_packet & 0xFF) as u8;
-    payload[4] = 0x40;
-    payload[5] = 0x00;
-    payload[6] = 0xFF;
+    build_connect_req_with_target(max_packet, None)
+}
+
+/// Build a CONNECT request that also announces the IrOBEX **Target** header
+/// for the profile being spoken (FTP, PBAP, SYNC, ...).
+///
+/// The Target header identifies the service on the RFCOMM channel; without
+/// it a server has to guess which of the OBEX profiles the channel serves.
+pub fn build_connect_req_with_target(max_packet: u16, target: Option<&[u8]>) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(4 + 19);
+    payload.push(0x10); // OBEX version
+    payload.push(0x00); // flags
+    payload.extend_from_slice(&max_packet.to_be_bytes());
+    if let Some(t) = target {
+        push_header(&mut payload, hid::TARGET, t);
+    }
     pdu(opcode::CONNECT, &payload)
 }
 
@@ -326,6 +395,17 @@ impl ObexClient {
         Self::connect_with_mtu(bdaddr, server_channel, DEFAULT_MAX_PACKET_LEN).await
     }
 
+    /// Connect and announce the IrOBEX target UUID of the profile on the
+    /// channel (FTP, PBAP, SYNC, ...). `None` sends no Target header, which
+    /// is what the reference client does for Object Push.
+    pub async fn connect_for_target(
+        bdaddr: &str,
+        server_channel: u8,
+        target: Option<&[u8]>,
+    ) -> Result<Self> {
+        Self::connect_full(bdaddr, server_channel, target, DEFAULT_MAX_PACKET_LEN).await
+    }
+
     /// Connect and negotiate the maximum OBEX packet length.
     ///
     /// The CONNECT response carries the peer's `MaxPacketSize` as a 2-byte
@@ -339,12 +419,21 @@ impl ObexClient {
         server_channel: u8,
         requested_mtu: u16,
     ) -> Result<Self> {
+        Self::connect_full(bdaddr, server_channel, None, requested_mtu).await
+    }
+
+    async fn connect_full(
+        bdaddr: &str,
+        server_channel: u8,
+        target: Option<&[u8]>,
+        requested_mtu: u16,
+    ) -> Result<Self> {
         let rfcomm = RfcommSession::connect(bdaddr, server_channel).await?;
         let mut me = Self {
             rfcomm: Mutex::new(rfcomm),
             max_packet_len: requested_mtu,
         };
-        let connect_pdu = build_connect_req(requested_mtu);
+        let connect_pdu = build_connect_req_with_target(requested_mtu, target);
         let resp = me.exchange(&connect_pdu).await?;
         // The CONNECT response body is `OBEX version | flags | MaxPacketSize(2
         // BE)`. Only take the size when the response actually carries one.
@@ -512,10 +601,34 @@ mod tests {
         let p = build_connect_req(1024);
         assert_eq!(p[0], opcode::CONNECT); // audit-allow: test
         // IrOBEX 2.1: the packet length INCLUDES the 3-byte opcode+length
-        // header (opcode + 7 payload octets = 10), not just the payload.
-        assert_eq!(u16::from_be_bytes([p[1], p[2]]), 10); // audit-allow: test
+        // header. The CONNECT body is exactly four octets
+        // (version | flags | max packet length), so the total is 7 — the
+        // previous builder appended three stray octets that the peer parsed
+        // as an undefined header.
+        assert_eq!(u16::from_be_bytes([p[1], p[2]]), 7); // audit-allow: test
         assert_eq!(p[3], 0x10); // OBEX version // audit-allow: test
+        assert_eq!(p[4], 0x00); // flags // audit-allow: test
         assert_eq!(u16::from_be_bytes([p[5], p[6]]), 1024); // max-packet sits after the flags byte (p[4]) // audit-allow: test
+        assert_eq!(p.len(), 7); // no trailing octets // audit-allow: test
+    }
+
+    /// The Target header identifies the OBEX profile on the RFCOMM channel.
+    /// Its length field counts its own 3 header bytes (IrOBEX §2.1).
+    #[test]
+    fn connect_pdu_carries_the_target_header() {
+        let p = build_connect_req_with_target(1024, Some(&target::FTP));
+        let pdu_len = u16::from_be_bytes([p[1], p[2]]) as usize;
+        assert_eq!(pdu_len, 7 + 3 + target::FTP.len()); // audit-allow: test
+        let body = p.get(3..pdu_len).expect("CONNECT request truncated"); // audit-allow: test
+        // CONNECT body: version(1) | flags(1) | max packet(2), then headers.
+        assert_eq!(body.get(4), Some(&hid::TARGET)); // audit-allow: test
+        let hlen = u16::from_be_bytes([body[5], body[6]]) as usize; // audit-allow: test
+        assert_eq!(hlen, 3 + target::FTP.len()); // audit-allow: test
+        // The header length is relative to the header itself, so the value
+        // starts at body offset 4 + 3 and runs for `hlen - 3` bytes.
+        let value_start = 4 + 3;
+        let value_end = value_start + (hlen - 3);
+        assert_eq!(body.get(value_start..value_end), Some(&target::FTP[..])); // audit-allow: test
     }
 
     #[test]

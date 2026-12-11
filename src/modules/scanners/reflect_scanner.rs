@@ -264,7 +264,10 @@ async fn probe_single(
     dur: Duration,
     check: impl Fn(&[u8], usize, usize) -> Option<ProbeResult>,
 ) -> Option<ProbeResult> {
-    let sock = match crate::utils::udp_bind(None).await {
+    // Bind in the target's address family. `udp_bind(None)` binds the IPv4
+    // wildcard (AF_INET), so `send_to`/`connect` to an IPv6 reflector fails
+    // with EAFNOSUPPORT.
+    let sock = match crate::utils::udp_bind(Some(ip)).await {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!("UDP bind failed for {}:{} probe: {}", ip, port, e);
@@ -272,14 +275,23 @@ async fn probe_single(
         }
     };
     let addr = SocketAddr::new(ip, port);
-    if let Err(e) = sock.send_to(payload, addr).await {
+    // Connect the probe socket: `recv_from` on an unconnected socket accepts a
+    // datagram from any source (a false amplification "hit"), and on Linux the
+    // asynchronous ICMP port-unreachable error is only delivered to a connected
+    // socket — so an unconnected probe always waits out the full timeout and
+    // misreports a closed port as filtered.
+    if let Err(e) = sock.connect(addr).await {
+        tracing::warn!("UDP probe connect to {} failed: {}", addr, e);
+        return None;
+    }
+    if let Err(e) = sock.send(payload).await {
         tracing::warn!("UDP probe send to {} failed: {}", addr, e);
         return None;
     }
 
     let mut buf = [0u8; 4096];
-    match timeout(dur, sock.recv_from(&mut buf)).await {
-        Ok(Ok((n, _))) => {
+    match timeout(dur, sock.recv(&mut buf)).await {
+        Ok(Ok(n)) => {
             if n == 0 {
                 tracing::debug!("empty datagram from {}:{} (0 bytes)", ip, port);
                 return None;

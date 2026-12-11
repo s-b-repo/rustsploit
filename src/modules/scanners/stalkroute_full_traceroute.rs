@@ -6,14 +6,12 @@ use pnet_packet::ipv4::{self, MutableIpv4Packet};
 use pnet_packet::tcp::{self, MutableTcpPacket, TcpFlags};
 use pnet_packet::udp::{self, MutableUdpPacket};
 use std::io::Read;
-use std::sync::Arc;
 
 use rand::RngExt;
 use rand::distr::Alphanumeric;
 
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 
-use tokio::task;
 use tokio::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
@@ -225,7 +223,131 @@ fn craft_probe_packet(
     Ok((ip_buf, protocol_type, sig))
 }
 
+/// One sender + receiver raw-socket pair, created ONCE per traceroute run.
+///
+/// The old code created and closed a fresh pair inside
+/// `send_and_receive_one`, i.e. two raw sockets per probe (up to
+/// MAX_TTL x PROBE_COUNT = 90 pairs per run) and parked a `spawn_blocking`
+/// thread on a 200 ms socket read timeout for every 10 ms poll iteration.
+/// Reusing a single pair removes that syscall churn, and the receiver is
+/// registered with the tokio reactor via `AsyncFd` so a read parks an
+/// async task on fd readiness instead of burning a blocking worker per poll.
+struct ProbeSockets {
+    sender: Socket,
+    receiver_fd: tokio::io::unix::AsyncFd<Socket>,
+}
+
+impl ProbeSockets {
+    fn new() -> Result<Self> {
+        let sender = Socket::new(
+            Domain::IPV4,
+            Type::RAW,
+            Some(Protocol::from(libc::IPPROTO_RAW)),
+        )
+        .context("Failed to create sender raw socket")?;
+        sender
+            .set_header_included_v4(true)
+            .context("Failed to set IP_HDRINCL on sender socket")?;
+
+        // AsyncFd requires a non-blocking source: the reactor drives readiness
+        // and a deliberately spurious wakeup is handled by the read loop.
+        let receiver = Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))
+            .context("Failed to create receiver raw socket for ICMP")?;
+        receiver
+            .set_nonblocking(true)
+            .context("Failed to set O_NONBLOCK on receiver socket")?;
+
+        let receiver_fd = tokio::io::unix::AsyncFd::new(receiver)
+            .map_err(std::io::Error::other)
+            .context("Failed to register receiver socket with the reactor")?;
+
+        Ok(Self {
+            sender,
+            receiver_fd,
+        })
+    }
+
+    /// Send one probe packet to the target.
+    fn send_probe(&self, dst_ip: Ipv4Addr, packet: &[u8]) -> Result<()> {
+        let dst_addr = SocketAddr::new(IpAddr::V4(dst_ip), 0);
+        self.sender
+            .send_to(packet, &dst_addr.into())
+            .context("Failed to send raw IP packet")?;
+        Ok(())
+    }
+
+    /// Await the next ICMP datagram, up to the overall deadline. Returns
+    /// `None` when the deadline expires, `Some(data)` on a real datagram.
+    async fn recv_until(&self, deadline: Instant) -> Option<Vec<u8>> {
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining = deadline - now;
+            let mut guard = match tokio::time::timeout(remaining, self.receiver_fd.readable()).await
+            {
+                Ok(Ok(guard)) => guard,
+                Ok(Err(e)) => {
+                    tracing::debug!("ICMP receiver readiness failed: {}", e);
+                    return None;
+                }
+                Err(e) => {
+                    // Overall probe budget exhausted.
+                    tracing::trace!("ICMP receiver wait timed out: {}", e);
+                    return None;
+                }
+            };
+            let mut buf = [0u8; 1500];
+            let mut src = self.receiver_fd.get_ref();
+            match Read::read(&mut src, &mut buf) {
+                Ok(len) if len > 0 => return Some(buf[..len].to_vec()),
+                Ok(_len) => {
+                    // A zero-length read or a spurious wakeup: re-wait for the
+                    // next readiness event.
+                    guard.clear_ready();
+                }
+                Err(ref e)
+                    if e.kind() == std::io::ErrorKind::WouldBlock
+                        || e.kind() == std::io::ErrorKind::TimedOut =>
+                {
+                    // Another consumer already drained the socket.
+                    guard.clear_ready();
+                }
+                Err(e) => {
+                    tracing::debug!("ICMP receiver read failed: {}", e);
+                    return None;
+                }
+            }
+        }
+    }
+}
+
+/// Which local source address the kernel would use to reach `dst_ip`.
+///
+/// The decoy UDP/TCP probes used to compute their L4 pseudo-header checksum
+/// with source `0.0.0.0` while `SPOOF_SRC_IP_CONFIG` was `None`. Linux fills in
+/// the real IPv4 source address when `iph.saddr == 0`, but it does NOT recompute
+/// a userspace L4 checksum, so every such probe left with an invalid UDP/TCP
+/// checksum and was dropped by anything that validates it. `connect()` on a UDP
+/// socket performs only a routing-table lookup and sends no packets, so this
+/// is the exact address the kernel would have chosen.
+async fn local_source_for(dst_ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    let probe = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0u16))
+        .await
+        .ok()?;
+    probe
+        .connect(SocketAddr::new(IpAddr::V4(dst_ip), 0))
+        .await
+        .ok()?;
+    match probe.local_addr() {
+        Ok(SocketAddr::V4(a)) => Some(*a.ip()),
+        _ => None,
+    }
+}
+
 async fn send_and_receive_one(
+    sockets: &ProbeSockets,
     target_final_dst_ip: Ipv4Addr,
     probe_packet_bytes: &[u8],
     probe_protocol: ProbeProtocolType,
@@ -234,130 +356,87 @@ async fn send_and_receive_one(
     probe_icmp_echo_seq: u16,
     timeout: Duration,
 ) -> Result<Option<ProbeSingleResponse>> {
-    let sender_socket = Socket::new(
-        Domain::IPV4,
-        Type::RAW,
-        Some(Protocol::from(libc::IPPROTO_RAW)),
-    )
-    .context("Failed to create sender raw socket")?;
-    sender_socket
-        .set_header_included_v4(true)
-        .context("Failed to set IP_HDRINCL on sender socket")?;
-
-    let receiver_socket = Arc::new(
-        Socket::new(Domain::IPV4, Type::RAW, Some(Protocol::ICMPV4))
-            .context("Failed to create receiver raw socket for ICMP")?,
-    );
-    receiver_socket
-        .set_read_timeout(Some(Duration::from_millis(200)))
-        .context("Failed to set read timeout on receiver socket")?;
-
-    let dst_addr = SocketAddr::new(IpAddr::V4(target_final_dst_ip), 0);
-    sender_socket
-        .send_to(probe_packet_bytes, &dst_addr.into())
-        .context("Failed to send raw IP packet")?;
+    sockets.send_probe(target_final_dst_ip, probe_packet_bytes)?;
 
     let start = Instant::now();
-    loop {
-        if start.elapsed() >= timeout {
-            return Ok(None);
-        }
+    let deadline = start + timeout;
 
-        let sock_clone = receiver_socket.try_clone().context("Socket clone failed")?;
-        let recv = task::spawn_blocking(move || -> Result<Option<Vec<u8>>, std::io::Error> {
-            let mut buf = [0u8; 1500];
-            let mut sock = sock_clone;
-            match Read::read(&mut sock, &mut buf) {
-                Ok(len) => Ok(Some(buf[..len].to_vec())),
-                Err(ref e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock
-                        || e.kind() == std::io::ErrorKind::TimedOut =>
-                {
-                    Ok(None)
-                }
-                Err(e) => Err(e),
-            }
-        })
-        .await
-        .context("Blocking task for recv failed")?;
+    while let Some(data) = sockets.recv_until(deadline).await {
+        let rtt = start.elapsed().as_secs_f32() * 1000.0;
+        // Parse source IP from the raw IP header (raw sockets include it)
+        let responder = if data.len() >= 20 {
+            Ipv4Addr::new(data[12], data[13], data[14], data[15])
+        } else {
+            continue;
+        };
 
-        if let Some(data) = recv? {
-            let rtt = start.elapsed().as_secs_f32() * 1000.0;
-            // Parse source IP from the raw IP header (raw sockets include it)
-            let responder = if data.len() >= 20 {
-                Ipv4Addr::new(data[12], data[13], data[14], data[15])
-            } else {
-                continue;
-            };
+        if let Some(ip_pkt) = ipv4::Ipv4Packet::new(&data)
+            && ip_pkt.get_next_level_protocol() == IpNextHeaderProtocols::Icmp
+            && let Some(icmp_pkt) = icmp::IcmpPacket::new(ip_pkt.payload())
+        {
+            let icmp_type = icmp_pkt.get_icmp_type();
+            let icmp_code = icmp_pkt.get_icmp_code();
+            tracing::trace!("ICMP response: type={}, code={}", icmp_type.0, icmp_code.0);
+            let mut matched = false;
 
-            if let Some(ip_pkt) = ipv4::Ipv4Packet::new(&data)
-                && ip_pkt.get_next_level_protocol() == IpNextHeaderProtocols::Icmp
-                && let Some(icmp_pkt) = icmp::IcmpPacket::new(ip_pkt.payload())
+            if icmp_type == IcmpTypes::TimeExceeded
+                || icmp_type == IcmpTypes::DestinationUnreachable
             {
-                let icmp_type = icmp_pkt.get_icmp_type();
-                let icmp_code = icmp_pkt.get_icmp_code();
-                tracing::trace!("ICMP response: type={}, code={}", icmp_type.0, icmp_code.0);
-                let mut matched = false;
-
-                if icmp_type == IcmpTypes::TimeExceeded
-                    || icmp_type == IcmpTypes::DestinationUnreachable
+                if let Some(inner) = ipv4::Ipv4Packet::new(icmp_pkt.payload())
+                    && inner.get_destination() == target_final_dst_ip
+                    && inner.get_identification() == probe_ip_id
                 {
-                    if let Some(inner) = ipv4::Ipv4Packet::new(icmp_pkt.payload())
-                        && inner.get_destination() == target_final_dst_ip
-                        && inner.get_identification() == probe_ip_id
-                    {
-                        let proto = inner.get_next_level_protocol();
-                        match probe_protocol {
-                            ProbeProtocolType::Icmp => {
-                                if proto == IpNextHeaderProtocols::Icmp
-                                    && let Some(echo_req) =
-                                        echo_request::EchoRequestPacket::new(inner.payload())
-                                    && echo_req.get_icmp_type() == IcmpTypes::EchoRequest
-                                    && echo_req.get_identifier() == probe_icmp_echo_id
-                                    && echo_req.get_sequence_number() == probe_icmp_echo_seq
-                                {
-                                    matched = true;
-                                }
+                    let proto = inner.get_next_level_protocol();
+                    match probe_protocol {
+                        ProbeProtocolType::Icmp => {
+                            if proto == IpNextHeaderProtocols::Icmp
+                                && let Some(echo_req) =
+                                    echo_request::EchoRequestPacket::new(inner.payload())
+                                && echo_req.get_icmp_type() == IcmpTypes::EchoRequest
+                                && echo_req.get_identifier() == probe_icmp_echo_id
+                                && echo_req.get_sequence_number() == probe_icmp_echo_seq
+                            {
+                                matched = true;
                             }
-                            ProbeProtocolType::Udp | ProbeProtocolType::Tcp => {
-                                if proto == probe_protocol.to_ip_next_header_protocol() {
-                                    matched = true;
-                                }
+                        }
+                        ProbeProtocolType::Udp | ProbeProtocolType::Tcp => {
+                            if proto == probe_protocol.to_ip_next_header_protocol() {
+                                matched = true;
                             }
                         }
                     }
-                } else if icmp_type == IcmpTypes::EchoReply
-                    && probe_protocol == ProbeProtocolType::Icmp
-                    && let Some(reply) = echo_reply::EchoReplyPacket::new(icmp_pkt.packet())
-                    && reply.get_identifier() == probe_icmp_echo_id
-                    && reply.get_sequence_number() == probe_icmp_echo_seq
-                    && responder == target_final_dst_ip
-                {
-                    matched = true;
                 }
+            } else if icmp_type == IcmpTypes::EchoReply
+                && probe_protocol == ProbeProtocolType::Icmp
+                && let Some(reply) = echo_reply::EchoReplyPacket::new(icmp_pkt.packet())
+                && reply.get_identifier() == probe_icmp_echo_id
+                && reply.get_sequence_number() == probe_icmp_echo_seq
+                && responder == target_final_dst_ip
+            {
+                matched = true;
+            }
 
-                if matched {
-                    let desc = match icmp_type {
-                        IcmpTypes::EchoReply => "echo-reply".to_string(),
-                        IcmpTypes::DestinationUnreachable => "unreachable".to_string(),
-                        IcmpTypes::TimeExceeded => "time-exceeded".to_string(),
-                        _ => format!("type {}", icmp_type.0),
-                    };
-                    return Ok(Some(ProbeSingleResponse {
-                        source_ip: responder,
-                        rtt_ms: rtt,
-                        icmp_info: ReceivedIcmpInfo {
-                            icmp_type: icmp_type.0,
-                            description: desc,
-                        },
-                        probe_protocol_used: probe_protocol.to_string_lc(),
-                    }));
-                }
+            if matched {
+                let desc = match icmp_type {
+                    IcmpTypes::EchoReply => "echo-reply".to_string(),
+                    IcmpTypes::DestinationUnreachable => "unreachable".to_string(),
+                    IcmpTypes::TimeExceeded => "time-exceeded".to_string(),
+                    _ => format!("type {}", icmp_type.0),
+                };
+                return Ok(Some(ProbeSingleResponse {
+                    source_ip: responder,
+                    rtt_ms: rtt,
+                    icmp_info: ReceivedIcmpInfo {
+                        icmp_type: icmp_type.0,
+                        description: desc,
+                    },
+                    probe_protocol_used: probe_protocol.to_string_lc(),
+                }));
             }
         }
-
-        tokio::time::sleep(Duration::from_millis(10)).await;
     }
+
+    Ok(None)
 }
 
 #[derive(Debug, Clone)]
@@ -398,7 +477,41 @@ async fn execute_traceroute(target_name: &str) -> Result<Vec<TracerouteHop>> {
         format!("[*] Resolved {} to {}", target_name, dst_ip).green()
     );
 
-    let src_ip_override_opt: Option<Ipv4Addr> = SPOOF_SRC_IP_CONFIG.and_then(|s| s.parse().ok());
+    let spoof_src: Option<Ipv4Addr> = SPOOF_SRC_IP_CONFIG
+        .map(str::parse)
+        .transpose()
+        .ok()
+        .flatten();
+
+    // Effective probe source for BOTH the IP header and the L4 pseudo-header.
+    // When no spoof is configured this is the address the kernel would actually
+    // use, so the decoy checksums are valid instead of being computed over
+    // 0.0.0.0 (which the kernel fills in but does not re-checksum).
+    let src_ip_override_opt: Option<Ipv4Addr> = match spoof_src {
+        Some(ip) => Some(ip),
+        None => match local_source_for(dst_ip).await {
+            Some(ip) => {
+                crate::mprintln!(
+                    "{}",
+                    format!("[*] Probing from local source address {}", ip).dimmed()
+                );
+                Some(ip)
+            }
+            None => {
+                // No routable source found: probes will go out with 0.0.0.0.
+                // Keep going rather than failing the whole trace.
+                crate::mprintln!(
+                    "{}",
+                    "[!] No local source address for checksums; probes may be dropped".yellow()
+                );
+                None
+            }
+        },
+    };
+
+    // One sender/receiver raw-socket pair for the entire run, instead of a new
+    // pair per probe.
+    let sockets = ProbeSockets::new()?;
 
     let mut hops: Vec<TracerouteHop> = Vec::new();
 
@@ -431,6 +544,7 @@ async fn execute_traceroute(target_name: &str) -> Result<Vec<TracerouteHop>> {
             };
 
             let response = send_and_receive_one(
+                &sockets,
                 dst_ip,
                 &packet_bytes,
                 protocol_used,

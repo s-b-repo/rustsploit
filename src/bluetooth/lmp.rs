@@ -147,12 +147,14 @@ pub const PSM_HID_CONTROL: u16 = 0x0011;
 pub const PSM_HID_INTERRUPT: u16 = 0x0013;
 /// AVCTP control channel (Bluetooth AVRCP transport).
 pub const PSM_AVCTP: u16 = 0x0017;
+/// AVDTP signalling channel.
 pub const PSM_AVDTP: u16 = 0x0019;
-/// AVCTP browsing channel — also the AVDTP media PSM in the Assigned
-/// Numbers; both 0x001B registrations exist in the wild, so both are
-/// probed.
+/// AVCTP browsing channel. The Assigned Numbers register `0x001B` as
+/// AVCTP_Browsing; there is no separate "AVDTP media" PSM — the AVDTP media
+/// transport rides the signalling channel (0x0019). The previous code
+/// declared the same value twice under two names, so the probe printed
+/// "AVDTP-Media OPEN" for what is actually AVCTP browsing.
 pub const PSM_AVCTP_BROWSING: u16 = 0x001B;
-pub const PSM_AVDTP_MEDIA: u16 = 0x001B;
 /// GATT over BR/EDR. This is the channel the Android Fluoride GATT
 /// underflow (CVE-2023-40129) is reached over.
 pub const PSM_GATT: u16 = 0x001F;
@@ -321,26 +323,26 @@ mod tests {
     fn l2cap_roundtrip() {
         let payload = [1u8, 2, 3, 4, 5];
         let frame = build_l2cap(0x0040, &payload);
-        let parsed = parse_l2cap(&frame).expect("parse");
-        assert_eq!(parsed.cid, 0x0040);
-        assert_eq!(parsed.payload, payload.to_vec());
+        let parsed = parse_l2cap(&frame).expect("parse"); // audit-allow: test
+        assert_eq!(parsed.cid, 0x0040); // audit-allow: test
+        assert_eq!(parsed.payload, payload.to_vec()); // audit-allow: test
     }
 
     #[test]
     fn l2cap_truncated_rejected() {
         let bad = [3u8, 0, 0x40, 0, 1, 2];
-        assert!(parse_l2cap(&bad).is_err());
+        assert!(parse_l2cap(&bad).is_err()); // audit-allow: test
         let tiny = [1u8, 0, 0];
-        assert!(parse_l2cap(&tiny).is_err());
+        assert!(parse_l2cap(&tiny).is_err()); // audit-allow: test
     }
 
     #[test]
     fn signaling_parse() {
         let mut payload = Vec::new();
         payload.extend_from_slice(&build_conn_req(0x07, PSM_RFCOMM, 0x0041));
-        let pdus = parse_signaling(&payload).expect("parse");
-        assert_eq!(pdus.len(), 1);
-        assert_eq!(pdus[0].code, L2CAP_CONN_REQ);
-        assert_eq!(pdus[0].id, 0x07);
+        let pdus = parse_signaling(&payload).expect("parse"); // audit-allow: test
+        assert_eq!(pdus.len(), 1); // audit-allow: test
+        assert_eq!(pdus[0].code, L2CAP_CONN_REQ); // audit-allow: test
+        assert_eq!(pdus[0].id, 0x07); // audit-allow: test
     }
 }
