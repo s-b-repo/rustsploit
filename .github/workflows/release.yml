@@ -236,7 +236,7 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Publish
-        uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3
+        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
         with:
           name: Rustsploit ${{ needs.notes.outputs.version }}
           tag_name: ${{ inputs.tag || github.ref_name }}
