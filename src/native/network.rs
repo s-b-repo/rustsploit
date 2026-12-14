@@ -128,11 +128,7 @@ fn getrlimit_native(resource: RlimitResource) -> std::io::Result<(u64, u64)> {
 }
 
 #[cfg(unix)]
-fn setrlimit_native(
-    resource: RlimitResource,
-    soft: u64,
-    hard: u64,
-) -> std::io::Result<()> {
+fn setrlimit_native(resource: RlimitResource, soft: u64, hard: u64) -> std::io::Result<()> {
     let rl = libc::rlimit {
         rlim_cur: soft as libc::rlim_t,
         rlim_max: hard as libc::rlim_t,
