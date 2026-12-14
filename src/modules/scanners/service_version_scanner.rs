@@ -61,7 +61,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
         ctx.rate_limit(target).await;
 
-        let addr_str = format!("{}:{}", target, port);
+        let addr_str = crate::utils::network::format_host_port(target, *port);
         let socket_addr = match tokio::net::lookup_host(&addr_str).await {
             Ok(mut addrs) => match addrs.next() {
                 Some(a) => a,

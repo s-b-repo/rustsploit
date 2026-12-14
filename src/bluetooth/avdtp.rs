@@ -18,6 +18,7 @@
 //! left-to-right MSB-first.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -208,6 +209,25 @@ pub enum AvdtpCapability {
     ReedSolomon,
 }
 
+/// The capability body-length byte: media-type/codec (or cp-type) octets
+/// (`extra`) plus the codec-specific bytes, guarded against u8 wrap.
+fn capability_len_field(extra: usize) -> u8 {
+    let total = match extra.checked_add(2) {
+        Some(t) => t,
+        None => {
+            tracing::error!("AVDTP capability body size overflow");
+            return u8::MAX;
+        }
+    };
+    match u8::try_from(total) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::error!("AVDTP capability body of {total} bytes exceeds u8 length ({e}); clamping");
+            u8::MAX
+        }
+    }
+}
+
 impl AvdtpCapability {
     pub fn encode(&self) -> Vec<u8> {
         match self {
@@ -232,9 +252,13 @@ impl AvdtpCapability {
                 bitrate,
                 mode,
             } => {
+                // Body after category|length is 8 octets (media type +
+                // codec type + 6 codec-specific octets), so the length
+                // byte is 8 — it was 6, which made even this module's own
+                // parser reject its output as truncated (8.31).
                 let mut v = vec![
                     capability::MEDIA_CODEC,
-                    6,
+                    8,
                     media_type::AUDIO << 4,
                     codec::MPEG_1_2_AUDIO,
                     *layer,
@@ -253,7 +277,7 @@ impl AvdtpCapability {
             } => {
                 let mut v = vec![
                     capability::MEDIA_CODEC,
-                    (bytes.len() + 2) as u8,
+                    capability_len_field(bytes.len()),
                     (media_type & 0x0F) << 4,
                     *codec_type,
                 ];
@@ -263,7 +287,7 @@ impl AvdtpCapability {
             AvdtpCapability::ContentProtection { cp_type, bytes } => {
                 let mut v = vec![
                     capability::CONTENT_PROTECTION,
-                    (bytes.len() + 2) as u8,
+                    capability_len_field(bytes.len()),
                     (cp_type >> 8) as u8,
                     (cp_type & 0xFF) as u8,
                 ];
@@ -362,12 +386,20 @@ pub fn parse_capabilities(payload: &[u8]) -> Result<Vec<AvdtpCapability>> {
     let mut out = Vec::new();
     let mut i = 0usize;
     while i < payload.len() {
-        let cap = payload[i];
-        let len = *payload
-            .get(i + 1)
-            .ok_or_else(|| anyhow!("AVDTP cap truncated"))? as usize;
+        let cap = match payload.get(i) {
+            Some(c) => *c,
+            None => return Err(anyhow!("AVDTP cap truncated")),
+        };
+        let len = match payload.get(i + 1) {
+            Some(l) => *l as usize,
+            None => return Err(anyhow!("AVDTP cap truncated")),
+        };
+        let body_start = i.checked_add(2).ok_or_else(|| anyhow!("AVDTP cap offset overflow"))?;
+        let body_end = body_start
+            .checked_add(len)
+            .ok_or_else(|| anyhow!("AVDTP cap length overflow"))?;
         let body = payload
-            .get(i + 2..i + 2 + len)
+            .get(body_start..body_end)
             .ok_or_else(|| anyhow!("AVDTP cap body truncated"))?;
         match cap {
             capability::MEDIA_TRANSPORT => out.push(AvdtpCapability::MediaTransport),
@@ -387,8 +419,14 @@ pub fn parse_capabilities(payload: &[u8]) -> Result<Vec<AvdtpCapability>> {
                         )?));
                     }
                     (media_type::AUDIO, codec::MPEG_1_2_AUDIO) => {
-                        if specific.len() < 6 {
-                            return Err(anyhow!("AVDTP MPEG-1/2 body too short"));
+                        // 6 codec-specific octets after media-type/codec;
+                        // a length byte of 6 (the old builder) truncated
+                        // the body to 4 specific octets (8.31).
+                        if body.len() < 8 || specific.len() < 6 {
+                            return Err(anyhow!(
+                                "AVDTP MPEG-1/2 body too short: {} bytes (expected 8)",
+                                body.len()
+                            ));
                         }
                         let layer = specific[0];
                         let sampling_bitmap = specific[1];
@@ -430,24 +468,225 @@ pub fn parse_capabilities(payload: &[u8]) -> Result<Vec<AvdtpCapability>> {
                 tracing::debug!("AVDTP: unknown capability 0x{other:02X}");
             }
         }
-        i += 2 + len;
+        i = body_end;
     }
     Ok(out)
 }
 
-pub async fn discover(channel: Arc<Mutex<L2capChannel>>) -> Result<Vec<AvdtpEndpoint>> {
-    let req = build_command(1, signal::DISCOVER, &[]);
-    send_signal(channel.clone(), &req).await?;
-    let mut buf = [0u8; 512];
-    let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
-    let sig = parse_signal(&buf[..n])?;
-    if sig.msg != pkt::ACCEPT || sig.signal_id != signal::DISCOVER {
-        anyhow::bail!(
-            "AVDTP Discover: expected Accept+Discover, got msg={} sig=0x{:02X}",
-            sig.msg,
-            sig.signal_id
-        );
+/// Bound on one reassembled signalling message.
+const MAX_ASSEMBLED_SIGNAL: usize = 64 * 1024;
+const AVDTP_SIGNAL_TIMEOUT: Duration = Duration::from_secs(5);
+const AVDTP_RECV_BUF: usize = 4096;
+
+/// Transaction labels cycle 1..=15 (AVDTP 1.3 §8.1). A process-wide atomic
+/// counter gives every transaction a fresh label; the previous code reused
+/// fixed labels (1,2,3,4,5) for every call, so a stale response to an
+/// earlier request was indistinguishable from the current one (8.33).
+static NEXT_TRANSACTION_LABEL: AtomicU32 = AtomicU32::new(1);
+
+fn next_transaction_label() -> u8 {
+    let n = NEXT_TRANSACTION_LABEL.fetch_add(1, Ordering::SeqCst);
+    ((n.wrapping_sub(1) % 15) + 1) as u8
+}
+
+/// Reassembles a fragmented signalling response and validates the
+/// transaction label + signal identifier of every fragment (8.32).
+///
+/// State machine: SINGLE completes immediately (and is an error mid-
+/// fragment); START opens assembly; CONTINUE appends; END appends and
+/// completes. CONTINUE/END without START, a second START, a label/signal
+/// mismatch, a message-type flip mid-assembly, or growth past
+/// `MAX_ASSEMBLED_SIGNAL` are all errors — a fragment is never again
+/// consumed as if it were a complete message.
+struct FragmentAssembler {
+    expected_label: u8,
+    expected_signal: u8,
+    message_type: Option<u8>,
+    payload: Vec<u8>,
+    in_progress: bool,
+}
+
+impl FragmentAssembler {
+    fn new(label: u8, signal: u8) -> Self {
+        Self {
+            expected_label: label,
+            expected_signal: signal,
+            message_type: None,
+            payload: Vec::new(),
+            in_progress: false,
+        }
     }
+
+    fn push(&mut self, sig: &AvdtpSignal) -> Result<Option<AvdtpSignal>> {
+        if sig.label != self.expected_label {
+            return Err(anyhow!(
+                "AVDTP response label {} does not match request label {}",
+                sig.label,
+                self.expected_label
+            ));
+        }
+        if sig.signal_id != self.expected_signal {
+            return Err(anyhow!(
+                "AVDTP response signal 0x{:02X} does not match request signal 0x{:02X}",
+                sig.signal_id,
+                self.expected_signal
+            ));
+        }
+        match sig.pkt {
+            fragment::SINGLE => {
+                if self.in_progress {
+                    return Err(anyhow!(
+                        "AVDTP single-packet response arrived mid-fragment (label {})",
+                        sig.label
+                    ));
+                }
+                Ok(Some(sig.clone()))
+            }
+            fragment::START => {
+                if self.in_progress {
+                    return Err(anyhow!(
+                        "AVDTP START fragment while a fragmented response (label {}) is already in progress",
+                        sig.label
+                    ));
+                }
+                self.in_progress = true;
+                self.message_type = Some(sig.msg);
+                self.append(&sig.payload)?;
+                Ok(None)
+            }
+            fragment::CONTINUE => {
+                self.require_in_progress(sig.pkt)?;
+                self.require_same_message_type(sig)?;
+                self.append(&sig.payload)?;
+                Ok(None)
+            }
+            fragment::END => {
+                self.require_in_progress(sig.pkt)?;
+                self.require_same_message_type(sig)?;
+                self.append(&sig.payload)?;
+                self.in_progress = false;
+                self.message_type = None;
+                Ok(Some(AvdtpSignal {
+                    label: sig.label,
+                    pkt: fragment::SINGLE,
+                    msg: sig.msg,
+                    signal_id: sig.signal_id,
+                    payload: std::mem::take(&mut self.payload),
+                }))
+            }
+            other => Err(anyhow!("AVDTP response has unknown packet type {other}")),
+        }
+    }
+
+    fn require_in_progress(&self, pkt: u8) -> Result<()> {
+        if self.in_progress {
+            Ok(())
+        } else {
+            Err(anyhow!(
+                "AVDTP fragment packet type {pkt} received without a preceding START"
+            ))
+        }
+    }
+
+    fn require_same_message_type(&self, sig: &AvdtpSignal) -> Result<()> {
+        match self.message_type {
+            Some(m) if m == sig.msg => Ok(()),
+            Some(m) => Err(anyhow!(
+                "AVDTP fragment message type {} changed mid-assembly (started as {m})",
+                sig.msg
+            )),
+            None => Err(anyhow!("AVDTP fragment received before START")),
+        }
+    }
+
+    fn append(&mut self, chunk: &[u8]) -> Result<()> {
+        let new_len = self
+            .payload
+            .len()
+            .checked_add(chunk.len())
+            .ok_or_else(|| anyhow!("AVDTP assembled signal size overflow"))?;
+        if new_len > MAX_ASSEMBLED_SIGNAL {
+            return Err(anyhow!(
+                "AVDTP fragmented response exceeds the {MAX_ASSEMBLED_SIGNAL}-byte assembly cap"
+            ));
+        }
+        self.payload.extend_from_slice(chunk);
+        Ok(())
+    }
+}
+
+/// One atomic signalling transaction (8.33): the channel lock is held
+/// across send *and* the whole receive/reassembly loop inside a single
+/// blocking task, so concurrent calls cannot interleave a request with
+/// another call's response. The response is validated (label, signal,
+/// fragment state) before it is returned.
+async fn transact(
+    channel: Arc<Mutex<L2capChannel>>,
+    signal_id: u8,
+    params: &[u8],
+    op: &'static str,
+) -> Result<AvdtpSignal> {
+    let label = next_transaction_label();
+    let frame = build_command(label, signal_id, params);
+    task::spawn_blocking(move || -> Result<AvdtpSignal> {
+        let guard = channel.blocking_lock();
+        let mut ch = guard;
+        let mut off = 0usize;
+        while off < frame.len() {
+            let chunk = match frame.get(off..) {
+                Some(c) => c,
+                None => return Err(anyhow!("AVDTP {op}: send offset {off} beyond frame")),
+            };
+            let n = ch.send(chunk)?;
+            if n == 0 {
+                return Err(anyhow!("AVDTP {op}: L2CAP send returned 0 bytes"));
+            }
+            off = match off.checked_add(n) {
+                Some(v) => v,
+                None => return Err(anyhow!("AVDTP {op}: send offset overflow")),
+            };
+        }
+        let mut assembler = FragmentAssembler::new(label, signal_id);
+        let mut buf = vec![0u8; AVDTP_RECV_BUF];
+        loop {
+            let n = ch.recv(&mut buf, AVDTP_SIGNAL_TIMEOUT)?;
+            if n == 0 {
+                return Err(anyhow!(
+                    "AVDTP {op}: timed out waiting for response to signal 0x{signal_id:02X} (label {label})"
+                ));
+            }
+            let raw = match buf.get(..n) {
+                Some(r) => r,
+                None => return Err(anyhow!("AVDTP {op}: received {n} bytes beyond buffer")),
+            };
+            let sig = parse_signal(raw)?;
+            match assembler.push(&sig)? {
+                Some(done) => return Ok(done),
+                None => continue,
+            }
+        }
+    })
+    .await
+    .map_err(|e| anyhow!("AVDTP {op} transaction task: {e}"))?
+}
+
+/// Require an Accept response, surfacing the peer's error code on Reject.
+fn ensure_accept(sig: &AvdtpSignal, op: &str) -> Result<()> {
+    if sig.msg == pkt::ACCEPT {
+        return Ok(());
+    }
+    match sig.payload.first() {
+        Some(code) => Err(anyhow!(
+            "AVDTP {op}: rejected by peer (msg={}, error=0x{code:02X})",
+            sig.msg
+        )),
+        None => Err(anyhow!("AVDTP {op}: not Accept (msg={})", sig.msg)),
+    }
+}
+
+pub async fn discover(channel: Arc<Mutex<L2capChannel>>) -> Result<Vec<AvdtpEndpoint>> {
+    let sig = transact(channel, signal::DISCOVER, &[], "Discover").await?;
+    ensure_accept(&sig, "Discover")?;
     let endpoints = parse_endpoints(&sig.payload);
     Ok(endpoints)
 }
@@ -488,14 +727,8 @@ pub async fn get_capabilities(
     // previous builder appended a second, redundant octet, so the peer read
     // the SEID from the wrong byte and answered BAD_ACP_SEID.
     let params = vec![seid_byte(seid)];
-    let req = build_command(2, signal::GET_CAPABILITIES, &params);
-    send_signal(channel.clone(), &req).await?;
-    let mut buf = [0u8; 512];
-    let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
-    let sig = parse_signal(&buf[..n])?;
-    if sig.msg != pkt::ACCEPT {
-        anyhow::bail!("AVDTP GetCapabilities: not Accept (msg={})", sig.msg);
-    }
+    let sig = transact(channel, signal::GET_CAPABILITIES, &params, "GetCapabilities").await?;
+    ensure_accept(&sig, "GetCapabilities")?;
     parse_capabilities(&sig.payload)
 }
 
@@ -513,44 +746,22 @@ pub async fn set_configuration(
     for c in caps {
         params.extend_from_slice(&c.encode());
     }
-    let req = build_command(3, signal::SET_CONFIGURATION, &params);
-    send_signal(channel.clone(), &req).await?;
-    let mut buf = [0u8; 256];
-    let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
-    let sig = parse_signal(&buf[..n])?;
-    if sig.msg != pkt::ACCEPT {
-        anyhow::bail!(
-            "AVDTP SetConfiguration: not Accept (msg={}, sig=0x{:02X})",
-            sig.msg,
-            sig.signal_id
-        );
-    }
+    let sig = transact(channel, signal::SET_CONFIGURATION, &params, "SetConfiguration").await?;
+    ensure_accept(&sig, "SetConfiguration")?;
     Ok(())
 }
 
 pub async fn open_stream(channel: Arc<Mutex<L2capChannel>>, acp_seid: u8) -> Result<()> {
     let params = vec![seid_byte(acp_seid)];
-    let req = build_command(4, signal::OPEN, &params);
-    send_signal(channel.clone(), &req).await?;
-    let mut buf = [0u8; 32];
-    let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
-    let sig = parse_signal(&buf[..n])?;
-    if sig.msg != pkt::ACCEPT {
-        anyhow::bail!("AVDTP Open: not Accept (msg={})", sig.msg);
-    }
+    let sig = transact(channel, signal::OPEN, &params, "Open").await?;
+    ensure_accept(&sig, "Open")?;
     Ok(())
 }
 
 pub async fn start_stream(channel: Arc<Mutex<L2capChannel>>, acp_seid: u8) -> Result<()> {
     let params = vec![seid_byte(acp_seid)];
-    let req = build_command(5, signal::START, &params);
-    send_signal(channel.clone(), &req).await?;
-    let mut buf = [0u8; 32];
-    let n = recv_signal_blocking(channel.clone(), &mut buf, Duration::from_secs(5)).await?;
-    let sig = parse_signal(&buf[..n])?;
-    if sig.msg != pkt::ACCEPT {
-        anyhow::bail!("AVDTP Start: not Accept (msg={})", sig.msg);
-    }
+    let sig = transact(channel, signal::START, &params, "Start").await?;
+    ensure_accept(&sig, "Start")?;
     Ok(())
 }
 
@@ -573,44 +784,6 @@ pub async fn get_media_l2cap(bdaddr: &str) -> Result<L2capChannel> {
     })
     .await
     .map_err(|e| anyhow!("AVDTP media L2CAP task: {e}"))?
-}
-
-async fn send_signal(channel: Arc<Mutex<L2capChannel>>, sig: &[u8]) -> Result<()> {
-    let channel = channel.clone();
-    let payload = sig.to_vec();
-    task::spawn_blocking(move || -> Result<()> {
-        let guard = channel.blocking_lock();
-        let mut ch = guard;
-        let mut off = 0usize;
-        while off < payload.len() {
-            let n = ch.send(&payload[off..])?;
-            off += n;
-        }
-        Ok(())
-    })
-    .await
-    .map_err(|e| anyhow!("AVDTP send signal task: {e}"))?
-}
-
-async fn recv_signal_blocking(
-    channel: Arc<Mutex<L2capChannel>>,
-    buf: &mut [u8],
-    timeout: Duration,
-) -> Result<usize> {
-    let channel = channel.clone();
-    let buf_owned: Vec<u8> = buf.to_vec();
-    let (data, n) = task::spawn_blocking(move || -> Result<(Vec<u8>, usize)> {
-        let guard = channel.blocking_lock();
-        let mut ch = guard;
-        let mut tmp = buf_owned;
-        let got = ch.recv(&mut tmp, timeout)?;
-        Ok((tmp[..got].to_vec(), got))
-    })
-    .await
-    .map_err(|e| anyhow!("AVDTP recv signal task: {e}"))??;
-    let copy = n.min(buf.len());
-    buf[..copy].copy_from_slice(&data[..copy]);
-    Ok(copy)
 }
 
 pub async fn connect_signaling(bdaddr: &str) -> Result<Arc<Mutex<L2capChannel>>> {
@@ -742,5 +915,109 @@ mod tests {
         let parsed = parse_capabilities(&enc).expect("parse"); // audit-allow: test
         assert_eq!(parsed.len(), 1); // audit-allow: test
         assert!(matches!(parsed[0], AvdtpCapability::MediaTransport)); // audit-allow: test
+    }
+
+    /// MPEG-1/2 Audio body is 8 octets after category|length (8.31): the
+    /// length byte must be 8, and the builder output must round-trip.
+    #[test]
+    fn media_codec_mpeg12_length_and_roundtrip() {
+        let cap = AvdtpCapability::MediaCodecMpeg12Audio {
+            layer: 0x07,
+            sampling_bitmap: 0x0F,
+            channels_bitmap: 0x03,
+            bitrate: 320,
+            mode: 0x01,
+        };
+        let enc = cap.encode();
+        assert_eq!(enc.len(), 10); // audit-allow: test
+        assert_eq!(enc[0], capability::MEDIA_CODEC); // audit-allow: test
+        assert_eq!(enc[1], 8); // audit-allow: test
+        assert_eq!(enc[2], media_type::AUDIO << 4); // audit-allow: test
+        assert_eq!(enc[3], codec::MPEG_1_2_AUDIO); // audit-allow: test
+        let parsed = parse_capabilities(&enc).expect("parse"); // audit-allow: test
+        assert_eq!(parsed.len(), 1); // audit-allow: test
+        match &parsed[0] {
+            AvdtpCapability::MediaCodecMpeg12Audio {
+                layer,
+                sampling_bitmap,
+                channels_bitmap,
+                bitrate,
+                mode,
+            } => {
+                assert_eq!(*layer, 0x07); // audit-allow: test
+                assert_eq!(*sampling_bitmap, 0x0F); // audit-allow: test
+                assert_eq!(*channels_bitmap, 0x03); // audit-allow: test
+                assert_eq!(*bitrate, 320); // audit-allow: test
+                assert_eq!(*mode, 0x01); // audit-allow: test
+            }
+            other => panic!("unexpected: {other:?}"), // audit-allow: test
+        }
+    }
+
+    fn sig(label: u8, pkt: u8, msg: u8, signal: u8, payload: &[u8]) -> AvdtpSignal {
+        AvdtpSignal {
+            label,
+            pkt,
+            msg,
+            signal_id: signal,
+            payload: payload.to_vec(),
+        }
+    }
+
+    #[test]
+    fn assembler_accepts_single_packet_response() {
+        let mut a = FragmentAssembler::new(3, signal::DISCOVER);
+        let done = a
+            .push(&sig(3, fragment::SINGLE, pkt::ACCEPT, signal::DISCOVER, &[1, 2]))
+            .expect("push") // audit-allow: test
+            .expect("complete"); // audit-allow: test
+        assert_eq!(done.payload, vec![1, 2]); // audit-allow: test
+    }
+
+    #[test]
+    fn assembler_reassembles_fragments_in_order() {
+        let mut a = FragmentAssembler::new(7, signal::GET_CAPABILITIES);
+        assert!(a // audit-allow: test
+            .push(&sig(7, fragment::START, pkt::ACCEPT, signal::GET_CAPABILITIES, &[0xAA]))
+            .expect("start") // audit-allow: test
+            .is_none()); // audit-allow: test
+        assert!(a // audit-allow: test
+            .push(&sig(7, fragment::CONTINUE, pkt::ACCEPT, signal::GET_CAPABILITIES, &[0xBB]))
+            .expect("continue") // audit-allow: test
+            .is_none()); // audit-allow: test
+        let done = a
+            .push(&sig(7, fragment::END, pkt::ACCEPT, signal::GET_CAPABILITIES, &[0xCC]))
+            .expect("end") // audit-allow: test
+            .expect("complete"); // audit-allow: test
+        assert_eq!(done.payload, vec![0xAA, 0xBB, 0xCC]); // audit-allow: test
+        assert_eq!(done.pkt, fragment::SINGLE); // audit-allow: test
+    }
+
+    #[test]
+    fn assembler_rejects_fragments_consumed_as_complete() {
+        // CONTINUE without START.
+        let mut a = FragmentAssembler::new(1, signal::DISCOVER);
+        assert!(a.push(&sig(1, fragment::CONTINUE, pkt::ACCEPT, signal::DISCOVER, &[1])).is_err()); // audit-allow: test
+        // END without START.
+        let mut a = FragmentAssembler::new(1, signal::DISCOVER);
+        assert!(a.push(&sig(1, fragment::END, pkt::ACCEPT, signal::DISCOVER, &[1])).is_err()); // audit-allow: test
+        // SINGLE mid-fragment.
+        let mut a = FragmentAssembler::new(1, signal::DISCOVER);
+        assert!(a.push(&sig(1, fragment::START, pkt::ACCEPT, signal::DISCOVER, &[1])).is_ok()); // audit-allow: test
+        assert!(a.push(&sig(1, fragment::SINGLE, pkt::ACCEPT, signal::DISCOVER, &[2])).is_err()); // audit-allow: test
+        // Wrong label / wrong signal are rejected even for SINGLE.
+        let mut a = FragmentAssembler::new(5, signal::DISCOVER);
+        assert!(a.push(&sig(6, fragment::SINGLE, pkt::ACCEPT, signal::DISCOVER, &[])).is_err()); // audit-allow: test
+        let mut a = FragmentAssembler::new(5, signal::DISCOVER);
+        assert!(a.push(&sig(5, fragment::SINGLE, pkt::ACCEPT, signal::OPEN, &[])).is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn transaction_labels_increment_within_range() {
+        let a = next_transaction_label();
+        let b = next_transaction_label();
+        assert!((1..=15).contains(&a)); // audit-allow: test
+        assert!((1..=15).contains(&b)); // audit-allow: test
+        assert_eq!(b, (a % 15) + 1); // audit-allow: test
     }
 }

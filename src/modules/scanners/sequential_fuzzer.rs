@@ -376,8 +376,15 @@ async fn setup_wizard(initial_target: &str) -> Result<SequentialFuzzerConfig> {
 
     // 5. Config
     let concurrency_str = cfg_prompt_required("concurrency", "Concurrency (Threads)").await?;
-    let concurrency: usize = match concurrency_str.trim().parse() {
-        Ok(v) => v,
+    let concurrency: usize = match concurrency_str.trim().parse::<usize>() {
+        Ok(v) => {
+            // 0 would deadlock the semaphore; huge values panic/truncate.
+            let clamped = v.clamp(1, 256);
+            if clamped != v {
+                crate::meprintln!("[!] concurrency={v} clamped to {clamped} (valid range 1..=256)");
+            }
+            clamped
+        }
         Err(e) => {
             crate::meprintln!(
                 "[!] Invalid concurrency '{}': {} — defaulting to 50",
@@ -474,6 +481,12 @@ async fn execute_fuzz(
     target: &str,
     config: SequentialFuzzerConfig,
 ) -> Result<ModuleOutcome> {
+    // Defence in depth for JSON-loaded configs: never build a 0-permit or
+    // unbounded semaphore.
+    let config = SequentialFuzzerConfig {
+        concurrency: config.concurrency.clamp(1, 256),
+        ..config
+    };
     let mut outcome = ModuleOutcome::ok();
     // 1. Prepare Output Dir
     let timestamp = chrono::Local::now().format("%Y%m%d_%H%M%S").to_string();
@@ -487,11 +500,18 @@ async fn execute_fuzz(
     let (tx, mut rx) = mpsc::channel::<WriterMessage>(1000);
     let writer_dir = out_dir.clone();
     let verbose = config.verbose;
+    let writer_target = target.to_string();
+    // Findings stream out of the writer as hits arrive; results themselves
+    // go straight to the raw files on disk. Nothing buffers the full result
+    // set in memory (a large charset run would otherwise OOM).
+    let streamed_findings: Arc<tokio::sync::Mutex<Vec<Finding>>> =
+        Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let writer_findings = Arc::clone(&streamed_findings);
 
     // We cannot move the JoinHandle out easily if we await it later, but we can spawn it.
     // We need to await it at the end.
     let writer_handle = tokio::spawn(async move {
-        let mut buffer: HashMap<u16, Vec<FuzzResult>> = HashMap::new();
+        let mut status_counts: HashMap<u16, usize> = HashMap::new();
         // We don't keep file handles open to avoid limits, we append-open each time.
 
         while let Some(msg) = rx.recv().await {
@@ -549,13 +569,28 @@ async fn execute_fuzz(
                         );
                     }
 
-                    // 3. Buffer
-                    buffer.entry(res.status).or_default().push(res);
+                    // 3. Count + stream findings (never buffer every result).
+                    *status_counts.entry(status).or_insert(0) += 1;
+                    if status != 403 && status != 404 {
+                        writer_findings.lock().await.push(Finding {
+                            target: writer_target.clone(),
+                            kind: FindingKind::Note,
+                            message: format!(
+                                "Sequential fuzz hit {} -> {} ({} bytes)",
+                                res.path, status, res.size
+                            ),
+                            data: Some(serde_json::json!({
+                                "url": res.path,
+                                "status": status,
+                                "size": res.size,
+                            })),
+                        });
+                    }
                 }
                 WriterMessage::Stop => break,
             }
         }
-        buffer
+        status_counts
     });
 
     // 3. Engine Setup
@@ -609,7 +644,12 @@ async fn execute_fuzz(
     if let Err(e) = tx.send(WriterMessage::Stop).await {
         crate::meprintln!("[!] Channel send failed: {}", e);
     }
-    let final_buffer = writer_handle.await?;
+    let status_counts = writer_handle.await?;
+    // Drain streamed findings into the outcome (writer pushed them as hits arrived).
+    {
+        let mut drained = streamed_findings.lock().await;
+        outcome.findings.append(&mut *drained);
+    }
 
     crate::mprintln!("\n{}", "Scan Complete. Sorting results...".blue());
 
@@ -626,40 +666,41 @@ async fn execute_fuzz(
         );
     }
 
-    // 6. Sort and Final Save
-    let mut total_403 = 0;
-
-    for (status, mut results) in final_buffer {
+    // 6. Sort and Final Save — per status, read back that status's raw file
+    // (results already streamed to disk; only one status is held at a time).
+    let mut total_403 = 0usize;
+    let mut statuses: Vec<u16> = status_counts.keys().copied().collect();
+    statuses.sort_unstable();
+    for status in statuses {
+        let count = status_counts.get(&status).copied().unwrap_or(0);
         if status == 403 {
-            total_403 += results.len();
+            total_403 += count;
         }
-
-        results.sort_by_key(|b| std::cmp::Reverse(b.size)); // Descending size
-
-        // Surface non-403 hits as findings before consuming the vec.
-        if status != 403 && status != 404 {
-            for r in &results {
-                outcome.findings.push(Finding {
-                    target: target.to_string(),
-                    kind: FindingKind::Note,
-                    message: format!(
-                        "Sequential fuzz hit {} -> {} ({} bytes)",
-                        r.path, status, r.size
-                    ),
-                    data: Some(serde_json::json!({
-                        "url": r.path,
-                        "status": status,
-                        "size": r.size,
-                    })),
-                });
+        let raw_path = format!("{}/raw_{}.txt", out_dir, status);
+        let raw_text = match fs::read_to_string(&raw_path).await {
+            Ok(text) => text,
+            Err(e) => {
+                crate::meprintln!("[!] could not read back {} for sorting: {}", raw_path, e);
+                continue;
             }
+        };
+        let mut rows: Vec<(u64, String)> = Vec::with_capacity(count);
+        for line in raw_text.lines() {
+            if line.is_empty() {
+                continue;
+            }
+            let size: u64 = line
+                .strip_prefix("[Size: ")
+                .and_then(|rest| rest.split(']').next())
+                .and_then(|n| n.trim().parse().ok())
+                .unwrap_or(0);
+            rows.push((size, line.to_string()));
         }
-
+        rows.sort_by_key(|(size, _)| std::cmp::Reverse(*size));
         let file_path = format!("{}/sorted_{}.txt", out_dir, status);
         let mut content = String::new();
-        for r in results {
-            // Avoid unwrap on string write (very unlikely to fail on memory, but strictness requested)
-            if let Err(e) = writeln!(content, "[Size: {}] {}", r.size, r.path) {
+        for (_, line) in &rows {
+            if let Err(e) = writeln!(content, "{}", line) {
                 crate::meprintln!("[!] Write failed: {}", e);
             }
         }

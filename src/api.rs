@@ -194,7 +194,7 @@ fn check_blocked_hostname(host: &str) -> bool {
     false
 }
 
-fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+pub(crate) fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V6(v6) => {
             if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
@@ -265,7 +265,27 @@ const PROMPT_DESTINATION_KEYS: &[&str] = &[
     "remote_host",
     "target_url",
     "uri",
+    // Generic callback-style keys modules commonly read their destination
+    // from. Each of these used to be "unlisted", so
+    // `{"callback": "127.0.0.1"}` passed the filter untouched.
+    "callback",
+    "callback_url",
+    "proxy",
+    "proxy_url",
+    "base_url",
+    "api_url",
+    "webhook",
+    "webhook_url",
+    "redirect",
+    "redirect_url",
 ];
+
+/// Keys that must never be set through a prompt map or a global option.
+///
+/// A prompt named `target` would override the request's own `target` (the prompt
+/// map has the highest precedence), so the transports strip it; a *global*
+/// option of the same name would silently retarget every later run.
+const TARGET_LIKE_KEYS: &[&str] = &["target", "__target"];
 
 /// Reduce an attacker-supplied prompt value to a bare host suitable for the
 /// SSRF block-check chain (`is_blocked_target` / `ssrf_gate`), which expect an
@@ -322,10 +342,61 @@ pub(crate) fn extract_ssrf_candidate(raw: &str) -> Option<String> {
     }
 }
 
-/// Heuristic: does this prompt value look like a URL or a host:port pair?
-/// Used so we only apply the SSRF check to non-destination keys when the value
-/// is plausibly a network destination, avoiding false rejection of unrelated
-/// string options.
+/// Heuristic: does this value look like a network destination at all?
+///
+/// Used so the SSRF check is applied to a value under an *unlisted* key only
+/// when the value could plausibly be one, which is what keeps unrelated string
+/// options (`username=admin`, `loot_type=config`) from being rejected.
+///
+/// The old check accepted only URLs and `host:port` pairs, so a bare blocked
+/// destination — `{"callback": "127.0.0.1"}` or
+/// `{"webhook": "169.254.169.254"}` — sailed past the filter: the key was
+/// unknown and the value was neither a URL nor a host:port pair. A bare IP
+/// literal and a bare dotted hostname are destinations too.
+pub(crate) fn looks_like_destination(raw: &str) -> bool {
+    // URLs and host:port pairs were already recognised.
+    if looks_like_url_or_hostport(raw) {
+        return true;
+    }
+    let val = raw.trim();
+    if val.is_empty() {
+        return false;
+    }
+    // A bare IP literal (v4 or v6) is a destination.
+    if val.parse::<std::net::IpAddr>().is_ok() {
+        return true;
+    }
+    // A bracketed IP literal without a port: `[::1]`.
+    if let Some(inner) = val.strip_prefix('[') {
+        let host = inner.split(']').next().unwrap_or(inner);
+        if !host.is_empty() && host.parse::<std::net::IpAddr>().is_ok() {
+            return true;
+        }
+    }
+    // A bare hostname: a single label (`metadata`) is not distinguishable from
+    // an ordinary word, but a dotted name whose last label is alphabetic
+    // (`.internal`, `.com`) is a resolvable destination. Requiring a dot and an
+    // alphabetic TLD rejects `admin`, `v1.2`, `2026-05-01` and file-ish values
+    // while still catching `metadata.google.internal` and `127.0.0.1.nip.io`.
+    if !val.contains(char::is_whitespace)
+        && !val.contains('/')
+        && !val.contains('\\')
+        && val.contains('.')
+        && val
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+    {
+        match val.rsplit_once('.') {
+            Some((_, tld)) if !tld.is_empty() && tld.chars().all(|c| c.is_ascii_alphabetic()) => {
+                return true;
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Does this value look like a URL or a host:port pair?
 pub(crate) fn looks_like_url_or_hostport(raw: &str) -> bool {
     let val = raw.trim();
     if val.is_empty() {
@@ -355,6 +426,11 @@ pub(crate) fn looks_like_url_or_hostport(raw: &str) -> bool {
 /// benign `target` plus `prompts:{"url":"http://169.254.169.254/..."}` reaches
 /// the cloud metadata endpoint.
 ///
+/// The same applies to keys nobody listed: `prompts:{"callback":"127.0.0.1"}`
+/// passed untouched because the value was not a URL and not a host:port pair.
+/// So EVERY value that looks like a destination is now routed through the
+/// block-check chain, not only the values under a known destination key.
+///
 /// This helper is the single implementation used by BOTH the REST/WS RPC path
 /// and the MCP tool path, so the two surfaces cannot drift apart again.
 ///
@@ -368,12 +444,15 @@ pub(crate) async fn validate_prompt_destinations(
         let Some(candidate) = extract_ssrf_candidate(raw) else {
             continue;
         };
-        // Always check explicit destination keys; for other keys only check
-        // values that actually parse as a URL or host:port to avoid false
-        // rejections of unrelated string options.
-        if !is_dest_key && !looks_like_url_or_hostport(raw) {
+        // Always check explicit destination keys; for any other key check the
+        // value when it is plausibly a destination (URL, host:port, bare IP
+        // literal or dotted hostname) to avoid false rejections of unrelated
+        // string options.
+        if !is_dest_key && !looks_like_destination(raw) {
             continue;
         }
+        // Static literal-range block-check first: not subject to DNS rebinding,
+        // and it covers hostnames that never resolve (`metadata.google.internal`).
         if is_blocked_target(&candidate) {
             return Err((
                 "SSRF_BLOCKED",
@@ -381,10 +460,67 @@ pub(crate) async fn validate_prompt_destinations(
             ));
         }
         if let Err((code, msg)) = ssrf_gate(&candidate).await {
+            // An unknown key that merely fails to resolve is not evidence of an
+            // SSRF attempt: `notes: "see example.com"` must not fail the run.
+            // Only a real block (or a KNOWN destination key that cannot be
+            // resolved, where the operator plainly meant a host) is an error.
+            if !is_dest_key && code == "TARGET_ERROR" {
+                tracing::debug!(
+                    "prompt '{}' looks like a destination but does not resolve ({}), allowing",
+                    key,
+                    msg
+                );
+                continue;
+            }
             return Err((code, format!("Prompt '{key}' [{code}]: {msg}")));
         }
     }
     Ok(())
+}
+
+/// Validate a single persisted option value that may carry a destination.
+///
+/// Global options (`setg`) feed `cfg_prompt_*` with a precedence ABOVE the
+/// request target, so a persisted `callback = 169.254.169.254` is a stored
+/// SSRF destination: it survives the per-request prompt checks entirely and
+/// fires on every later run, long after the request that set it.
+///
+/// Shared by the WS `set_option` RPC and the MCP `set_option` tool so a value
+/// that is rejected on one transport cannot be stored through the other.
+pub(crate) async fn validate_option_destination(
+    key: &str,
+    value: &str,
+) -> Result<(), (String, String)> {
+    let mut prompts = std::collections::HashMap::new();
+    prompts.insert(key.to_string(), value.to_string());
+    match validate_prompt_destinations(&prompts).await {
+        Ok(()) => Ok(()),
+        Err((code, msg)) => Err((code.to_string(), format!("Option '{key}': {msg}"))),
+    }
+}
+
+/// Validate the prompt/option key charset and the value's shell metacharacters,
+/// the same contract the WS RPC path applies (an MCP prompt used to be able to
+/// carry `` ` `` / `$(...)` into a module option, which several modules inline
+/// into a shell command line).
+pub(crate) fn validate_prompt_key_and_value(key: &str, value: &str) -> Result<(), String> {
+    // An empty key satisfies `all(..)` vacuously; reject it explicitly.
+    if key.is_empty() || !key.chars().all(|c| c.is_alphanumeric() || c == '_') {
+        return Err(format!("Invalid prompt key: {}", key));
+    }
+    if contains_shell_metacharacters(value) {
+        return Err(format!(
+            "Shell metacharacters in prompt value for key '{}'",
+            key
+        ));
+    }
+    Ok(())
+}
+
+/// Is this key a target-like name that must never be written through a prompt
+/// map or a global option?
+pub(crate) fn is_target_like_key(key: &str) -> bool {
+    TARGET_LIKE_KEYS.contains(&key)
 }
 
 /// SSRF/resolution gate: resolve `target` and verify no resolved IP is blocked.
@@ -502,6 +638,46 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
     }
 }
 
+/// Resolve `target` and return the validated address set, ready to hand to a
+/// dispatcher.
+///
+/// The reqwest path is already covered by address pinning (see
+/// [`resolve_and_check`]), but a module that opens its own socket re-resolves
+/// the name at connect time — the DNS-rebinding window. Callers use the IPs
+/// returned here, or at minimum verify the resolved set themselves, so a
+/// rebinding attacker cannot flip the answer between the gate and the connect.
+///
+/// Each resolved address is re-checked against the block list even though
+/// [`resolve_and_check`] already did: this is the last check before dispatch,
+/// and it must not trust the resolver's answer.
+pub(crate) async fn ssrf_pre_dispatch(
+    target: &str,
+) -> Result<Vec<std::net::IpAddr>, (&'static str, String)> {
+    match resolve_and_check(target).await {
+        Ok(addrs) => {
+            let mut ips = Vec::with_capacity(addrs.len());
+            for addr in &addrs {
+                if is_blocked_ip(addr.ip()) {
+                    return Err((
+                        "SSRF_BLOCKED",
+                        format!("resolved IP {} is blocked", addr.ip()),
+                    ));
+                }
+                ips.push(addr.ip());
+            }
+            Ok(ips)
+        }
+        Err(e) => {
+            let msg = format!("{e}");
+            if msg.contains("blocked") {
+                Err(("SSRF_BLOCKED", msg))
+            } else {
+                Err(("TARGET_ERROR", msg))
+            }
+        }
+    }
+}
+
 pub(crate) fn contains_shell_metacharacters(input: &str) -> bool {
     input.chars().any(|c| {
         matches!(
@@ -534,6 +710,34 @@ async fn health_check() -> Json<serde_json::Value> {
     }))
 }
 
+/// Resolve the ArcticFox-compatible `POST /api/modules/<path>/run|check` route.
+///
+/// Returns `(module_path, rpc_method)`. A module path is itself
+/// `category/name`, so the module name is everything between the leading
+/// `modules` component and the trailing `run`/`check` action — the old matcher
+/// required `segments[2] == "run"`, which only ever matched a single-segment
+/// name and answered `ROUTE_NOT_FOUND` for `scanners/port_scan/run`.
+///
+/// `segments` is the path split on `/` with no leading empty component.
+fn nested_module_route(segments: &[&str]) -> Option<(String, &'static str)> {
+    // `modules`, at least one path component, and the action component.
+    // (`modules/scanners/run` — a single-component name — is the historical
+    // flat-module form and must keep resolving, hence the ≥3 bound.)
+    if segments.len() < 3 || segments[0] != "modules" {
+        return None;
+    }
+    let action = match *segments.last()? {
+        "run" => "run_module",
+        "check" => "check_module",
+        _ => return None,
+    };
+    let module = segments[1..segments.len() - 1].join("/");
+    if module.is_empty() {
+        return None;
+    }
+    Some((module, action))
+}
+
 // ─── HTTP → JSON-RPC Adapter ────────────────────────────────────────
 //
 // Maps the REST surface (GET/POST/PUT/DELETE on `/api/<resource>[/<id>...]`)
@@ -557,6 +761,12 @@ fn rpc_status(code: &str) -> StatusCode {
         "TENANT_REJECTED" => StatusCode::SERVICE_UNAVAILABLE,
         // Genuine capacity/limit conflicts the caller can retry later.
         "JOB_LIMIT" | "OPTION_LIMIT" | "SUB_LIMIT" | "SPOOL_BUSY" => StatusCode::CONFLICT,
+        // A foreground module run that could not start because the run gate is
+        // full: the caller retries (or switches to background), exactly like a
+        // rate limit.
+        "RUN_BUSY" => StatusCode::TOO_MANY_REQUESTS,
+        // A foreground module run that outran its overall deadline.
+        "RUN_TIMEOUT" => StatusCode::GATEWAY_TIMEOUT,
         "RATE_LIMIT" => StatusCode::TOO_MANY_REQUESTS,
         // Module / IO / serialization / persistence failures are server-side
         // runtime failures, not client conflicts. `OPTION_ERROR`/`TARGET_ERROR`/
@@ -654,7 +864,28 @@ async fn api_dispatcher(
         };
     }
 
+    let nested_run_route = nested_module_route(&segments);
     let rpc_method: &str = match (method.as_str(), head, sub, third) {
+        // ── Module run / check with a NESTED module path ────────────
+        //
+        // `/api/modules/scanners/port_scan/run` was a ROUTE_NOT_FOUND before:
+        // the single-segment arm below requires `segments[2] == "run"`, and a
+        // module path is itself `category/name`, so every two-segment module —
+        // most of the registry — was unreachable over the REST surface.
+        ("POST", "modules", Some(_), _) if let Some((ref module_name, _)) = nested_run_route => {
+            body_into_params!(params, body_obj);
+            // The path value is inserted AFTER the body merge: previously the
+            // body keys overwrote it, so `POST /api/modules/scanners/foo/run`
+            // with body `{"module":"exploits/bar"}` ran `exploits/bar` and
+            // attributed the run in the access log to `foo`.
+            params.insert("module".to_string(), Value::String(module_name.clone()));
+            // The action component is re-derived here rather than carried in the
+            // guard binding.
+            match segments[segments.len() - 1] {
+                "run" => "run_module",
+                _ => "check_module",
+            }
+        }
         // ── Health ──────────────────────────────────────────────────
         ("GET", "health", None, _) => "health",
 
@@ -1062,8 +1293,15 @@ pub async fn start_api_server(
     // token. The token is printed at startup, held only in memory, and
     // consumed on first successful registration. Subsequent key changes
     // must use the established PQ session.
+    //
+    // It also EXPIRES: an operator who never bootstraps a client used to leave a
+    // valid enrollment token sitting in the journal/scrollback (and in the
+    // process memory) indefinitely, so anyone who later read the log could
+    // register their own key. The consumption above makes it one-time; this TTL
+    // bounds how long it is usable at all.
     let enrollment_token = crate::pq_channel::generate_enrollment_token();
     let enrollment_token_print = enrollment_token.clone();
+    const ENROLLMENT_TOKEN_TTL_SECS: u64 = 900;
 
     let pq_state = Arc::new(crate::pq_middleware::PqSharedState {
         sessions: pq_sessions,
@@ -1072,6 +1310,31 @@ pub async fn start_api_server(
         authorized_keys_path: authorized_keys_path.to_path_buf(),
         handshake_rate_limiter: crate::pq_middleware::new_handshake_rate_limiter(),
         enrollment_token: tokio::sync::Mutex::new(Some(enrollment_token)),
+    });
+
+    // Expire the enrollment token after the TTL by dropping it from the shared
+    // state: the register-key handler already answers a missing token with
+    // "already used; rotate via the PQ session instead", so clearing it here
+    // needs no change to that path. A re-arm after expiry is intentionally NOT
+    // offered — key rotation must go through an established PQ session.
+    let enrollment_expiry_state = pq_state.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_secs(ENROLLMENT_TOKEN_TTL_SECS)).await;
+        let mut slot = enrollment_expiry_state.enrollment_token.lock().await;
+        if slot.take().is_some() {
+            tracing::info!(
+                "enrollment token expired after {}s and is no longer accepted",
+                ENROLLMENT_TOKEN_TTL_SECS
+            );
+            eprintln!(
+                "{}",
+                format!(
+                    "[!] Enrollment token expired after {}s — register through an established PQ session instead.",
+                    ENROLLMENT_TOKEN_TTL_SECS
+                )
+                .yellow()
+            );
+        }
     });
 
     let cleanup_sessions = pq_state.sessions.clone();
@@ -1084,6 +1347,12 @@ pub async fn start_api_server(
             // last_activity (locking each session's mutex non-blockingly),
             // then take the write lock only to remove the doomed entries.
             // This keeps the map readable during the bulk of the work.
+            //
+            // The removal phase RE-CHECKS `last_activity` under the write lock:
+            // a session can become active (a WebSocket frame, an API call)
+            // between the scan and the removal, and deleting it there killed a
+            // live PQ session — its client lost the channel mid-request with no
+            // way to tell why.
             let doomed: Vec<[u8; 16]> = {
                 let store = cleanup_sessions.read().await;
                 let mut out = Vec::new();
@@ -1100,7 +1369,21 @@ pub async fn start_api_server(
                 let mut store = cleanup_sessions.write().await;
                 let mut n = 0usize;
                 for id in &doomed {
-                    if store.remove(id).is_some() {
+                    let still_idle = match store.get(id) {
+                        Some(sess_arc) => match sess_arc.try_lock() {
+                            Ok(sess) => {
+                                sess.last_activity.elapsed() >= std::time::Duration::from_secs(3600)
+                            }
+                            // Busy means another task is actively working on this
+                            // session right now: it is not idle, so keep it.
+                            Err(e) => {
+                                tracing::debug!("pq session {id:02x?} busy during idle sweep ({e}) — keeping it");
+                                false
+                            }
+                        },
+                        None => false,
+                    };
+                    if still_idle && store.remove(id).is_some() {
                         n += 1;
                     }
                 }
@@ -1180,7 +1463,7 @@ pub async fn start_api_server(
     );
     println!(
         "{} {}",
-        "ENROLLMENT TOKEN (one-time, prints once):".yellow().bold(),
+        "ENROLLMENT TOKEN (one-time, expires in 15m):".yellow().bold(),
         enrollment_token_print.bright_white().bold()
     );
     println!(
@@ -1191,11 +1474,12 @@ pub async fn start_api_server(
     println!("{}", "  { token, name, x25519_pub, mlkem_ek }".dimmed());
     println!(
         "{}",
-        "After first successful registration the token is consumed; further".dimmed()
-    );
-    println!(
-        "{}",
-        "key changes must go through the established PQ session.".dimmed()
+        format!(
+            "Valid for {}s or one successful registration, whichever comes first; \
+             further key changes must use the established PQ session.",
+            ENROLLMENT_TOKEN_TTL_SECS
+        )
+        .dimmed()
     );
     println!(
         "{}",
@@ -1221,6 +1505,195 @@ pub async fn start_api_server(
 mod tests {
     use super::*;
     use std::collections::HashMap;
+
+    /// A bare blocked destination under an UNLISTED prompt key must be rejected.
+    ///
+    /// The old heuristic only checked a value that was a URL or a `host:port`
+    /// pair, so `{"callback": "127.0.0.1"}` — a bare IP under a key nobody
+    /// listed — passed the filter untouched.
+    #[tokio::test]
+    async fn unlisted_key_bare_destination_is_checked() {
+        for (key, value) in [
+            ("callback", "127.0.0.1"),
+            ("webhook", "169.254.169.254"),
+            ("notify", "10.0.0.5"),
+            ("junk", "metadata.google.internal"),
+            ("junk", "192.168.1.1:8080"),
+            ("junk", "http://127.0.0.1/x"),
+            ("junk", "::1"),
+        ] {
+            let mut prompts = HashMap::new();
+            prompts.insert(key.to_string(), value.to_string());
+            let err = validate_prompt_destinations(&prompts)
+                .await
+                .expect_err("a bare blocked destination must be rejected"); // audit-allow: test
+            assert_eq!(err.0, "SSRF_BLOCKED", "key {key} value {value}"); // audit-allow: test
+        }
+    }
+
+    /// Ordinary string options must NOT be treated as destinations — the check
+    /// only applies to values that could plausibly be one.
+    #[tokio::test]
+    async fn ordinary_prompt_values_are_not_destinations() {
+        for (key, value) in [
+            ("username", "admin"),
+            ("loot_type", "config"),
+            ("notes", "see report.v1.txt"),
+            ("mode", "fast"),
+            ("severity", "high"),
+            ("path", "/etc/hosts"),
+            ("ids", "1-100"),
+        ] {
+            let mut prompts = HashMap::new();
+            prompts.insert(key.to_string(), value.to_string());
+            assert!( // audit-allow: test
+                validate_prompt_destinations(&prompts).await.is_ok(),
+                "{key}={value} must not be treated as a destination"
+            ); // audit-allow: test
+        }
+    }
+
+    /// A non-resolving string that merely looks like a hostname under an
+    /// UNLISTED key is allowed through (nothing to connect to), while a value
+    /// under a KNOWN destination key must resolve.
+    #[tokio::test]
+    async fn unresolvable_values_are_distinguished_by_key() {
+        // An 80-character label cannot be a DNS name, so this fails to resolve
+        // on any resolver (including a wildcard one) rather than by luck.
+        let unresolvable = format!("{}.invalid", "a".repeat(80));
+        let mut prompts = HashMap::new();
+        prompts.insert("callback".to_string(), unresolvable.clone());
+        let err = validate_prompt_destinations(&prompts)
+            .await
+            .expect_err("a destination key that will not resolve must fail"); // audit-allow: test
+        assert_eq!(err.0, "TARGET_ERROR"); // audit-allow: test
+
+        let mut prompts = HashMap::new();
+        prompts.insert("notes".to_string(), unresolvable);
+        assert!( // audit-allow: test
+            validate_prompt_destinations(&prompts).await.is_ok(),
+            "an unresolvable value under an unrelated key is not an SSRF attempt"
+        ); // audit-allow: test
+    }
+
+    /// A stored option value that is a destination runs through the same check
+    /// as a request prompt — this is what closes the persisted-option SSRF hole.
+    #[tokio::test]
+    async fn option_destinations_are_validated() {
+        let err = validate_option_destination("callback", "169.254.169.254")
+            .await
+            .expect_err("a blocked stored destination must be rejected"); // audit-allow: test
+        assert_eq!(err.0, "SSRF_BLOCKED"); // audit-allow: test
+        // A benign, non-destination option is untouched.
+        assert!( // audit-allow: test
+            validate_option_destination("timeout", "60")
+                .await
+                .is_ok()
+        ); // audit-allow: test
+    }
+
+    /// The prompt key/value shape contract is shared with the MCP tool path.
+    #[test]
+    fn prompt_key_and_value_shape_contract() {
+        assert!(validate_prompt_key_and_value("port", "8080").is_ok()); // audit-allow: test
+        assert!(validate_prompt_key_and_value("output_file", "results.txt").is_ok()); // audit-allow: test
+        // Non-alphanumeric keys are rejected (parity with the WS RPC path).
+        assert!(validate_prompt_key_and_value("port-x", "8080").is_err()); // audit-allow: test
+        assert!(validate_prompt_key_and_value("port.x", "8080").is_err()); // audit-allow: test
+        assert!(validate_prompt_key_and_value("", "8080").is_err()); // audit-allow: test
+        // Shell metacharacters are rejected.
+        for bad in ["$(id)", "`id`", "a|b", "x;y", "${HOME}", "a\nb"] {
+            assert!( // audit-allow: test
+                validate_prompt_key_and_value("cmd", bad).is_err(),
+                "{bad:?} must be rejected"
+            ); // audit-allow: test
+        }
+    }
+
+    /// The destination heuristic must recognise exactly the shapes that could
+    /// carry a network destination — and nothing else.
+    #[test]
+    fn destination_shapes_are_recognised() {
+        for dest in [
+            "127.0.0.1",
+            "169.254.169.254:80",
+            "http://example.com/x",
+            "https://10.0.0.1",
+            "::1",
+            "[::1]:8080",
+            "metadata.google.internal",
+            "host.example.com",
+        ] {
+            assert!(looks_like_destination(dest), "{dest} must be recognised"); // audit-allow: test
+        }
+        for not_dest in [
+            "admin",
+            "config",
+            "v1.2",
+            "2026-05-01",
+            "/etc/passwd",
+            "see report.v1.txt",
+            "a.b c",
+            "",
+        ] {
+            assert!( // audit-allow: test
+                !looks_like_destination(not_dest),
+                "{not_dest:?} must not be recognised"
+            ); // audit-allow: test
+        }
+    }
+
+    /// The pre-dispatch gate must reject a target whose RESOLVED address is in a
+    /// blocked range, not just one whose name looks blocked.
+    #[tokio::test]
+    async fn pre_dispatch_validates_resolved_addresses() {
+        // Loopback: blocked at the literal check, before any resolution.
+        let err = ssrf_pre_dispatch("127.0.0.1")
+            .await
+            .expect_err("loopback must be blocked"); // audit-allow: test
+        assert_eq!(err.0, "SSRF_BLOCKED"); // audit-allow: test
+        // A mass-scan keyword resolves to nothing and is allowed through (the
+        // module parses it itself).
+        let ips = ssrf_pre_dispatch("random")
+            .await
+            .expect("a mass-scan keyword must pass the gate"); // audit-allow: test
+        assert!(ips.is_empty()); // audit-allow: test
+    }
+
+    /// A NESTED module path must resolve to `run_module` / `check_module` with
+    /// the full `category/name` path, instead of `ROUTE_NOT_FOUND`.
+    #[test]
+    fn nested_module_run_route() {
+        let segs: Vec<&str> = "modules/scanners/port_scan/run".split('/').collect();
+        let (module, method) =
+            nested_module_route(&segs).expect("nested run route must resolve"); // audit-allow: test
+        assert_eq!(module, "scanners/port_scan"); // audit-allow: test
+        assert_eq!(method, "run_module"); // audit-allow: test
+        let segs: Vec<&str> = "modules/exploits/ssh/brute/check".split('/').collect();
+        let (module, method) =
+            nested_module_route(&segs).expect("nested check route must resolve"); // audit-allow: test
+        assert_eq!(module, "exploits/ssh/brute"); // audit-allow: test
+        assert_eq!(method, "check_module"); // audit-allow: test
+        // A single-segment name still resolves (the historical REST form).
+        let segs: Vec<&str> = "modules/scanners/run".split('/').collect();
+        let (module, method) =
+            nested_module_route(&segs).expect("single-segment run route must resolve"); // audit-allow: test
+        assert_eq!(module, "scanners"); // audit-allow: test
+        assert_eq!(method, "run_module"); // audit-allow: test
+        // Non-module routes and unknown actions are not this route.
+        for path in [
+            "modules/scanners/port_scan/reload",
+            "target",
+            "modules",
+            "modules/scanners",
+        ] {
+            let segs: Vec<&str> = path.split('/').collect();
+            assert!( // audit-allow: test
+                nested_module_route(&segs).is_none(),
+                "{path} must not match the module-run route"
+            ); // audit-allow: test
+        }
+    }
 
     /// The `output_file` guard must reject path traversal, path separators,
     /// NULs and leading-dot names.
@@ -1270,7 +1743,7 @@ mod tests {
         );
         let err = validate_prompt_destinations(&prompts)
             .await
-            .expect_err("metadata endpoint must be blocked");
+            .expect_err("metadata endpoint must be blocked"); // audit-allow: test
         assert_eq!(err.0, "SSRF_BLOCKED"); // audit-allow: test
 
         // Loopback is blocked too.

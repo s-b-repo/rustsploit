@@ -239,12 +239,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        let body = crate::utils::network::read_http_body_text_capped(
+                        let body = match crate::utils::network::read_http_body_text_capped(
                             r,
                             crate::utils::safe_io::DEFAULT_BODY_CAP,
                         )
                         .await
-                        .unwrap_or_default();
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                crate::meprintln!("[!] firebase body read failed for {}: {}", full, e);
+                                return (label, full, None);
+                            }
+                        };
                         (label, full, Some((status, ct, body)))
                     }
                     Err(e) => {
@@ -397,12 +403,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     if let Ok(resp) = client.get(&rtdb_url).send().await {
                         let status = resp.status().as_u16();
                         if status < 400 {
-                            let body = crate::utils::network::read_http_body_text_capped(
+                            let body = match crate::utils::network::read_http_body_text_capped(
                                 resp,
                                 crate::utils::safe_io::DEFAULT_BODY_CAP,
                             )
                             .await
-                            .unwrap_or_default();
+                            {
+                                Ok(b) => b,
+                                Err(e) => {
+                                    crate::meprintln!("[!] firebase RTDB body read failed for {}: {}", rtdb_url, e);
+                                    continue;
+                                }
+                            };
                             if let Some(msg) = is_firebase_rtdb(&body) {
                                 let colored_sev = "CRITICAL".red().bold().to_string();
                                 crate::mprintln!(

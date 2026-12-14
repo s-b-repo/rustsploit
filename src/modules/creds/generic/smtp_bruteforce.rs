@@ -277,7 +277,7 @@ fn try_smtp_login(
     password: &str,
     timeout_ms: u64,
 ) -> Result<bool> {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let timeout = Duration::from_millis(timeout_ms);
     let socket = addr
         .to_socket_addrs()?
@@ -451,8 +451,16 @@ fn try_smtp_login(
     ))
 }
 
+/// Pre-flight validation: wordlist/credential-file paths and port values
+/// that are already resolved (globals / API custom_prompts) are checked once,
+/// so a bad option fails the run here instead of once per host.
+async fn smtp_bruteforce_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common(ctx).await
+}
+
 crate::register_native_module!(
     crate::module::Category::Creds,
     "generic/smtp_bruteforce",
-    native
+    native,
+    pre_check = smtp_bruteforce_pre_check
 );

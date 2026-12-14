@@ -154,14 +154,8 @@ pub fn info() -> ModuleInfo {
 }
 
 fn sanitize_host(target: &str) -> String {
-    let t = target.trim();
-    let t = t
-        .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))
-        .unwrap_or(t);
-    let t = t.split('/').next().unwrap_or(t);
-    let t = t.split(':').next().unwrap_or(t);
-    t.to_string()
+    // Bracket-aware (the old split(':') truncated every IPv6 literal/host).
+    crate::utils::sanitize::sanitize_host(target)
 }
 
 async fn dns_lookup(name: &str, rtype: RecordType, resolver: &str) -> Result<Vec<String>> {
@@ -196,6 +190,21 @@ async fn dns_lookup(name: &str, rtype: RecordType, resolver: &str) -> Result<Vec
     };
     bg_handle.abort();
     let (msg, _) = resp.into_parts();
+    // SERVFAIL/REFUSED are transport-level inconclusive outcomes, not
+    // "no record": returning empty here fed the dangling-CNAME verdict.
+    match msg.response_code() {
+        hickory_proto::op::ResponseCode::ServFail
+        | hickory_proto::op::ResponseCode::Refused
+        | hickory_proto::op::ResponseCode::FormErr
+        | hickory_proto::op::ResponseCode::NotImp => {
+            return Err(anyhow::anyhow!(
+                "DNS query for {} returned {} (inconclusive)",
+                name,
+                msg.response_code()
+            ));
+        }
+        _ => {}
+    }
     Ok(msg
         .answers()
         .iter()
@@ -203,7 +212,9 @@ async fn dns_lookup(name: &str, rtype: RecordType, resolver: &str) -> Result<Vec
         .collect())
 }
 
-async fn resolve_cname_chain(host: &str, resolver: &str) -> Vec<String> {
+/// Returns (chain, transport_error). A transport error mid-chain means the
+/// chain is INCOMPLETE — callers must not treat it as authoritative.
+async fn resolve_cname_chain(host: &str, resolver: &str) -> (Vec<String>, Option<String>) {
     let mut chain: Vec<String> = Vec::new();
     let mut current = host.to_string();
     for _ in 0..10 {
@@ -218,23 +229,36 @@ async fn resolve_cname_chain(host: &str, resolver: &str) -> Vec<String> {
                         chain.push(n.clone());
                         current = n;
                     }
-                    None => break,
+                    None => return (chain, None),
                 }
             }
             Err(e) => {
                 tracing::debug!("CNAME lookup failed: {e}");
-                break;
+                return (chain, Some(format!("{e}")));
             }
         }
     }
-    chain
+    (chain, None)
 }
 
-async fn resolves_to_a(host: &str, resolver: &str) -> bool {
-    dns_lookup(host, RecordType::A, resolver)
-        .await
-        .map(|v| !v.is_empty())
-        .unwrap_or(false)
+/// Ok(true) = an A or AAAA answer exists; Ok(false) = authoritatively none;
+/// Err = transport/inconclusive (NEVER collapsed to false).
+async fn resolves_to_address(host: &str, resolver: &str) -> Result<bool> {
+    let mut last_err: Option<anyhow::Error> = None;
+    for rtype in [RecordType::A, RecordType::AAAA] {
+        match dns_lookup(host, rtype, resolver).await {
+            Ok(v) if !v.is_empty() => return Ok(true),
+            Ok(_) => {}
+            Err(e) => last_err = Some(e),
+        }
+    }
+    match last_err {
+        // Both families errored: inconclusive. One family answered empty and
+        // the other errored: still inconclusive (the erroring family might
+        // have held the only answer).
+        Some(e) => Err(e),
+        None => Ok(false),
+    }
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
@@ -253,7 +277,13 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         "{}",
         format!("[*] Resolving CNAME chain for {} via {}...", host, resolver).cyan()
     );
-    let chain = resolve_cname_chain(&host, &resolver).await;
+    let (chain, chain_error) = resolve_cname_chain(&host, &resolver).await;
+    if let Some(err) = &chain_error {
+        crate::meprintln!(
+            "[!] CNAME chain lookup for {} was inconclusive (transport error: {}) — chain may be incomplete",
+            host, err
+        );
+    }
     if chain.is_empty() {
         crate::mprintln!("{}", "[~] No CNAME records.".dimmed());
     } else {
@@ -293,18 +323,40 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
     }
 
-    let resolves = resolves_to_a(&host, &resolver).await;
-    if !resolves && !chain.is_empty() {
-        crate::mprintln!("{}", format!(
-            "[!!] Host has CNAME but does not resolve to an A record — DANGLING (potential takeover for {})",
-            terminal
-        ).red().bold());
-        outcome.findings.push(Finding {
-            target: host.clone(),
-            kind: FindingKind::Vulnerable,
-            message: format!("Dangling CNAME: {host} -> {terminal} (no A record)"),
-            data: None,
-        });
+    // Dangling verdict requires AUTHORITATIVE emptiness: transport errors in
+    // either the chain walk or the address lookup are inconclusive (Note),
+    // never Vulnerable. IPv6-only hosts (AAAA but no A) are not dangling.
+    match (chain_error.as_ref(), resolves_to_address(&host, &resolver).await) {
+        (_, Ok(true)) => {}
+        (Some(err), _) => {
+            outcome.findings.push(Finding {
+                target: host.clone(),
+                kind: FindingKind::Note,
+                message: format!("CNAME chain for {host} inconclusive (transport error: {err}) — dangling status unknown"),
+                data: Some(serde_json::json!({"terminal": terminal, "error": err})),
+            });
+        }
+        (None, Err(e)) => {
+            outcome.findings.push(Finding {
+                target: host.clone(),
+                kind: FindingKind::Note,
+                message: format!("Address lookup for {host} inconclusive ({e}) — dangling CNAME status unknown"),
+                data: Some(serde_json::json!({"terminal": terminal, "error": format!("{e}")})),
+            });
+        }
+        (None, Ok(false)) if !chain.is_empty() => {
+            crate::mprintln!("{}", format!(
+                "[!!] Host has CNAME but does not resolve to any address — DANGLING (potential takeover for {})",
+                terminal
+            ).red().bold());
+            outcome.findings.push(Finding {
+                target: host.clone(),
+                kind: FindingKind::Vulnerable,
+                message: format!("Dangling CNAME: {host} -> {terminal} (no A/AAAA record)"),
+                data: Some(serde_json::json!({"terminal": terminal})),
+            });
+        }
+        _ => {}
     }
 
     // Follow redirects: cloud providers often 302 to a generic error page that
@@ -329,8 +381,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 {
                     Ok(t) => t,
                     Err(e) => {
-                        tracing::warn!("Failed to read response body: {}", e);
-                        String::new()
+                        crate::meprintln!("[!] Failed to read response body from {}: {} — skipping fingerprint check for this scheme", url, e);
+                        continue;
                     }
                 };
                 let snippet: String = body.chars().take(200).collect();

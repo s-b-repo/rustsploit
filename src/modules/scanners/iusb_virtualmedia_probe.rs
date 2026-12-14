@@ -192,7 +192,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
 async fn probe_one_with_timeout(host: &str, port: u16, tls: bool, timeout_ms: u64) -> Result<bool> {
     let timeout = Duration::from_millis(timeout_ms);
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
 
     if tls {
         // TLS path — use the project's vendored dangerous-cert connector

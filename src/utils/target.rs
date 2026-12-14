@@ -2,7 +2,8 @@
 //
 // Target normalization, IPv6/hostname validation, and IP extraction.
 
-use std::net::{Ipv6Addr, ToSocketAddrs};
+use std::net::{Ipv4Addr, Ipv6Addr, ToSocketAddrs};
+use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use colored::*;
@@ -69,10 +70,14 @@ pub fn normalize_target(raw: &str) -> Result<String> {
     // leading `http(s)://` before testing. The `..` check still catches
     // `../etc/passwd`-style traversal in the host or path component.
     {
-        let probe = trimmed
+        // Scheme stripping must be case-insensitive: only lowercase
+        // `http(s)://` used to be stripped, so `HTTPS://host/../x` slipped
+        // through the traversal guard entirely.
+        let lowered = trimmed.to_ascii_lowercase();
+        let probe = lowered
             .strip_prefix("https://")
-            .or_else(|| trimmed.strip_prefix("http://"))
-            .unwrap_or(trimmed);
+            .or_else(|| lowered.strip_prefix("http://"))
+            .unwrap_or(&lowered);
         if probe.contains("..") || probe.contains("//") {
             return Err(anyhow!(
                 "Invalid target format: contains path traversal characters"
@@ -84,11 +89,14 @@ pub fn normalize_target(raw: &str) -> Result<String> {
     match Url::parse(trimmed) {
         Ok(url) => match url.host_str() {
             Some(host) => {
-                let port = url.port().unwrap_or(0);
-                let normalized = if port > 0 {
-                    format!("{}:{}", host, port)
-                } else {
-                    host.to_string()
+                let port = url.port();
+                // Host and port must stay SEPARATE for IPv6: concatenating
+                // `2001:db8::1` with `:8443` unbracketed yielded the
+                // unparseable `2001:db8::1:8443`.
+                let host_field = bracket_ipv6_host(host);
+                let normalized = match port {
+                    Some(p) if p > 0 => format!("{}:{}", host_field, p),
+                    _ => host_field,
                 };
                 return normalize_target(&normalized);
             }
@@ -149,8 +157,19 @@ pub fn normalize_target(raw: &str) -> Result<String> {
             Some(bare) => bare.to_string(),
             None => normalized_network,
         };
-        let is_ipv6 = normalized_network.matches(':').count() >= 2;
-        if is_ipv6 {
+        // A CIDR network must be an IP literal. `normalize_target` happily
+        // normalized hostnames and MACs, so "example.com/24" and
+        // "AA:BB:CC:DD:EE:FF/64" were returned as bogus networks that blew
+        // up later inside the fan-out parser.
+        let is_v6 = normalized_network.parse::<Ipv6Addr>().is_ok();
+        let is_v4 = normalized_network.parse::<Ipv4Addr>().is_ok();
+        if !is_v4 && !is_v6 {
+            return Err(anyhow!(
+                "Invalid CIDR network: '{}' is not an IP address",
+                network
+            ));
+        }
+        if is_v6 {
             if prefix > 128 {
                 return Err(anyhow!("Invalid IPv6 CIDR prefix: {} (max 128)", prefix));
             }
@@ -280,6 +299,38 @@ fn is_valid_ipv6(addr: &str) -> bool {
     addr.parse::<Ipv6Addr>().is_ok()
 }
 
+/// One dotted-decimal IPv4 octet: 1-3 ASCII digits, no leading zero (the
+/// octet "0" itself is fine), value 0-255.
+fn is_valid_ipv4_octet(octet: &str) -> bool {
+    if octet.is_empty() || octet.len() > 3 {
+        return false;
+    }
+    if octet.len() > 1 && octet.starts_with('0') {
+        return false; // leading zeros are ambiguous (decimal vs octal)
+    }
+    match octet.parse::<u8>() {
+        Ok(_) => true,
+        Err(e) => {
+            tracing::debug!("IPv4 octet '{}' is out of range: {e}", octet);
+            false
+        }
+    }
+}
+
+/// Wrap a bare IPv6 literal in `[...]` so it can be concatenated with a
+/// port or embedded in a URL authority unambiguously. Hostnames, IPv4
+/// literals, and already-bracketed hosts pass through unchanged.
+pub fn bracket_ipv6_host(host: &str) -> String {
+    let h = host.trim();
+    if h.starts_with('[') {
+        return h.to_string();
+    }
+    if h.parse::<Ipv6Addr>().is_ok() {
+        return format!("[{}]", h);
+    }
+    h.to_string()
+}
+
 /// Validate hostname or IPv4 address format.
 fn is_valid_hostname_or_ipv4(host: &str) -> bool {
     if host.is_empty() {
@@ -299,11 +350,20 @@ fn is_valid_hostname_or_ipv4(host: &str) -> bool {
     }
     if host.contains('.') {
         let parts: Vec<&str> = host.split('.').collect();
-        if parts.len() == 4 {
-            let is_ipv4 = parts.iter().all(|part| part.parse::<u8>().is_ok());
-            if is_ipv4 {
-                return true;
+        if parts.len() == 4
+            && parts
+                .iter()
+                .all(|part| !part.is_empty() && part.chars().all(|c| c.is_ascii_digit()))
+        {
+            // IPv4-shaped input must be validated AS IPv4. The old check
+            // (`part.parse::<u8>()`) fell through to the hostname validator
+            // on failure, so "999.999.999.999" was accepted as a hostname
+            // — and "010.0.0.1" (leading zeros) as well.
+            let valid = parts.iter().all(|part| is_valid_ipv4_octet(part));
+            if !valid {
+                tracing::debug!("rejecting malformed IPv4-shaped host: {host}");
             }
+            return valid;
         }
     }
     if host.starts_with('.') || host.ends_with('.') {
@@ -327,6 +387,12 @@ fn is_valid_hostname_or_ipv4(host: &str) -> bool {
 // DOMAIN TARGETING
 // ============================================================
 
+/// Wall-clock ceiling for one DNS resolution. `to_socket_addrs`
+/// (getaddrinfo) is blocking, so it must never run on the async executor —
+/// and with no timeout at all, a resolver that accepts a query and never
+/// answers stalled the run forever.
+const DNS_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Resolve a domain name to its first IP address.
 fn resolve_domain(domain: &str) -> Result<String> {
     let lookup = format!("{}:0", domain);
@@ -336,6 +402,34 @@ fn resolve_domain(domain: &str) -> Result<String> {
     match addrs.next() {
         Some(addr) => Ok(addr.ip().to_string()),
         None => Err(anyhow!("Domain '{}' resolved to no addresses", domain)),
+    }
+}
+
+/// Blocking-pool, timeout-bounded wrapper around [`resolve_domain`].
+async fn resolve_domain_async(domain: &str) -> Result<String> {
+    let owned = domain.to_string();
+    let joined = tokio::task::spawn_blocking(move || resolve_domain(&owned));
+    match tokio::time::timeout(DNS_TIMEOUT, joined).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(anyhow!("DNS resolution task for '{domain}' failed: {e}")),
+        Err(e) => Err(anyhow!(
+            "DNS resolution of '{domain}' timed out after {}s: {e}",
+            DNS_TIMEOUT.as_secs()
+        )),
+    }
+}
+
+/// Blocking-pool, timeout-bounded wrapper around [`resolve_domain_all`].
+async fn resolve_domain_all_async(domain: &str) -> Result<Vec<String>> {
+    let owned = domain.to_string();
+    let joined = tokio::task::spawn_blocking(move || resolve_domain_all(&owned));
+    match tokio::time::timeout(DNS_TIMEOUT, joined).await {
+        Ok(Ok(res)) => res,
+        Ok(Err(e)) => Err(anyhow!("DNS resolution task for '{domain}' failed: {e}")),
+        Err(e) => Err(anyhow!(
+            "DNS resolution of '{domain}' timed out after {}s: {e}",
+            DNS_TIMEOUT.as_secs()
+        )),
     }
 }
 
@@ -449,7 +543,7 @@ pub async fn prompt_domain_target(domain: &str) -> Result<(String, String)> {
     );
 
     // Resolve domain
-    match resolve_domain_all(clean_domain) {
+    match resolve_domain_all_async(clean_domain).await {
         Ok(ips) => {
             crate::mprintln!("{}", format!("[+] Resolved to: {}", ips.join(", ")).green());
         }
@@ -484,11 +578,13 @@ pub async fn prompt_domain_target(domain: &str) -> Result<(String, String)> {
             ("http".to_string(), p)
         }
         "5" => {
-            let ip = resolve_domain(clean_domain)?;
+            let ip = resolve_domain_async(clean_domain).await?;
             let use_port = prompt_yes_no("Specify a port?", false).await?;
             if use_port {
                 let p = prompt_port("Port", 80).await?;
-                let target = format!("{}:{}", ip, p);
+                // Bracket an IPv6 result: `2001:db8::1:8443` is not a
+                // host:port pair.
+                let target = format!("{}:{}", bracket_ipv6_host(&ip), p);
                 crate::mprintln!("{}", format!("[*] Target: {}", target).green());
                 return Ok((target.clone(), target));
             }
@@ -505,7 +601,7 @@ pub async fn prompt_domain_target(domain: &str) -> Result<(String, String)> {
     let use_ip = prompt_yes_no("Target the resolved IP instead of domain name?", false).await?;
 
     let host = if use_ip {
-        match resolve_domain(clean_domain) {
+        match resolve_domain_async(clean_domain).await {
             Ok(ip) => ip,
             Err(e) => {
                 crate::mprintln!(
@@ -519,16 +615,20 @@ pub async fn prompt_domain_target(domain: &str) -> Result<(String, String)> {
         clean_domain.to_string()
     };
 
+    // A resolved IPv6 literal must be bracketed wherever it meets a port or
+    // a URL authority: `https://2001:db8::1:8443` is not a URL, and
+    // `2001:db8::1:8443` is not a host:port pair.
+    let host_field = bracket_ipv6_host(&host);
     let full_url = if (scheme == "https" && port == 443) || (scheme == "http" && port == 80) {
-        format!("{}://{}", scheme, host)
+        format!("{}://{}", scheme, host_field)
     } else {
-        format!("{}://{}:{}", scheme, host, port)
+        format!("{}://{}:{}", scheme, host_field, port)
     };
 
     let resolved_target = if port == 443 || port == 80 {
-        host.clone()
+        host_field
     } else {
-        format!("{}:{}", host, port)
+        format!("{}:{}", host_field, port)
     };
 
     crate::mprintln!("{}", format!("[*] Target: {}", resolved_target).green());
@@ -541,39 +641,112 @@ pub async fn prompt_domain_target(domain: &str) -> Result<(String, String)> {
 // IP EXTRACTION
 // ============================================================
 
-/// Extract IP address or hostname from target string.
+/// Extract the host address from a target string.
+///
+/// Understands URLs (any scheme, any case — `Url::parse` also strips
+/// userinfo and resolves IPv6 brackets), bracketed and bare IPv6 literals,
+/// CIDR networks, `host:port` pairs, and Bluetooth device addresses.
+/// Returns `None` when no host can be recovered: the old implementation
+/// always returned `Some`, so a caller could never tell a mangled
+/// extraction ("https:" from "https://example.com/x") from a real address,
+/// and its last-colon split truncated URLs and numeric-ending MACs.
 pub fn extract_ip_from_target(target: &str) -> Option<String> {
     let trimmed = target.trim();
-    if let Some(slash_pos) = trimmed.find('/') {
-        let network_part = &trimmed[..slash_pos];
-        return extract_ip_from_target(network_part);
+    if trimmed.is_empty() {
+        return None;
     }
-    if trimmed.starts_with('[') {
-        if let Some(bracket_end) = trimmed.find(']') {
-            let ipv6_part = &trimmed[1..bracket_end];
-            return Some(ipv6_part.to_string());
-        }
-        return Some(trimmed.trim_start_matches('[').to_string());
+
+    // A Bluetooth device address is not an IP, but it IS a legitimate radio
+    // target: return it whole rather than mangling it (the host:port split
+    // used to eat the final octet of every numeric-ending MAC —
+    // "AA:BB:CC:DD:EE:11" became "AA:BB:CC:DD:EE").
+    if super::mac::is_mac_addr(trimmed) {
+        return Some(trimmed.to_string());
     }
-    // A bare IPv6 literal (e.g. "2001:db8::1") must never be split on its
-    // last colon: that treats the final hextet as a port and returns a
-    // truncated, unparseable address ("2001:db8:"). Only fall through to
-    // host:port splitting when the string is NOT a valid IPv6 address.
+
+    // A bare IPv6 literal must be handled before any scheme or port logic:
+    // "2001:db8::1" has a leading colon pair that looks like a URI scheme
+    // prefix and a final hextet that looks like a port.
     if trimmed.parse::<Ipv6Addr>().is_ok() {
         return Some(trimmed.to_string());
     }
+
+    // Bracketed IPv6 (`[2001:db8::1]` or `[2001:db8::1]:443`) — the
+    // bracketed form is unambiguous.
+    if let Some(after_brk) = trimmed.strip_prefix('[') {
+        let inner = match after_brk.split_once(']') {
+            Some((inner, _rest)) => inner,
+            None => after_brk,
+        };
+        return match inner.is_empty() {
+            true => None,
+            false => Some(inner.to_string()),
+        };
+    }
+
+    // URI form: parse the scheme properly instead of truncating at the
+    // first `/`, which turned "https://example.com/path" into "https:".
+    if looks_like_uri(trimmed) {
+        return match Url::parse(trimmed) {
+            Ok(url) => match url.host_str() {
+                // `host_str` keeps the brackets on a bracketed IPv6 host
+                // (`[2001:db8::1]`); callers want the bare literal.
+                Some(host) if !host.is_empty() => {
+                    Some(host.trim_start_matches('[').trim_end_matches(']').to_string())
+                }
+                _ => None,
+            },
+            Err(e) => {
+                tracing::debug!("extract_ip_from_target: '{trimmed}' is not a parseable URL: {e}");
+                None
+            }
+        };
+    }
+
+    // CIDR: keep the network part, drop the prefix length.
+    if let Some((network, _prefix)) = trimmed.split_once('/') {
+        if network.is_empty() {
+            return None;
+        }
+        return extract_ip_from_target(network);
+    }
+
+    // `host:port` — a single colon with an all-digit suffix is a port, not
+    // part of the address.
     if let Some(colon_pos) = trimmed.rfind(':') {
         let before_colon = &trimmed[..colon_pos];
         let after_colon = &trimmed[colon_pos + 1..];
-        if after_colon.chars().all(|c| c.is_ascii_digit()) && !after_colon.is_empty() {
+        if !before_colon.is_empty()
+            && !after_colon.is_empty()
+            && after_colon.chars().all(|c| c.is_ascii_digit())
+        {
             return Some(before_colon.to_string());
         }
     }
-    let colon_count = trimmed.matches(':').count();
-    if colon_count >= 2 {
+
+    // Anything left: accept it only when it still looks like a host or IP,
+    // so a mangled or hostile string yields `None` instead of a bogus host.
+    if is_valid_hostname_or_ipv4(trimmed) {
         return Some(trimmed.to_string());
     }
-    Some(trimmed.to_string())
+    None
+}
+
+/// True when the string starts with a URI scheme (`http://`, `ftp://`, …).
+/// A scheme is `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"` followed by
+/// `//`; requiring the `//` and at least two leading scheme characters keeps
+/// bare IPv6 literals (`::1`) and `host:port` pairs out of this branch.
+fn looks_like_uri(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    let Some(colon) = lower.find(':') else {
+        return false;
+    };
+    if colon < 2 || !lower[colon..].starts_with("://") {
+        return false;
+    }
+    lower[..colon]
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
 }
 
 #[cfg(test)]
@@ -647,6 +820,97 @@ mod tests {
     fn extract_ip_handles_bracketed_ipv6() {
         let got = extract_ip_from_target("[2001:db8::1]:443");
         assert_eq!(got.as_deref(), Some("2001:db8::1")); // audit-allow: test
+    }
+
+    /// A URL must be parsed scheme-first: truncating at the first `/` turned
+    /// "https://example.com/path" into the bogus host "https".
+    #[test]
+    fn extract_ip_parses_the_url_scheme_instead_of_truncating() {
+        let got = extract_ip_from_target("https://example.com/path");
+        assert_eq!(got.as_deref(), Some("example.com")); // audit-allow: test
+        let got = extract_ip_from_target("HTTP://10.0.0.5:8080/a/b");
+        assert_eq!(got.as_deref(), Some("10.0.0.5")); // audit-allow: test
+        let got = extract_ip_from_target("https://[2001:db8::1]:8443/x");
+        assert_eq!(got.as_deref(), Some("2001:db8::1")); // audit-allow: test
+        let got = extract_ip_from_target("https://user:pass@example.com/");
+        assert_eq!(got.as_deref(), Some("example.com")); // audit-allow: test
+    }
+
+    /// A numeric-ending MAC must survive whole: the host:port split used to
+    /// eat its final octet.
+    #[test]
+    fn extract_ip_keeps_a_numeric_ending_mac_intact() {
+        let got = extract_ip_from_target("AA:BB:CC:DD:EE:11");
+        assert_eq!(got.as_deref(), Some("AA:BB:CC:DD:EE:11")); // audit-allow: test
+        let got = extract_ip_from_target("AA:BB:CC:DD:EE:FF");
+        assert_eq!(got.as_deref(), Some("AA:BB:CC:DD:EE:FF")); // audit-allow: test
+    }
+
+    /// Extraction that yields nothing must say so — the old code always
+    /// returned `Some(...)`, even for empty input.
+    #[test]
+    fn extract_ip_returns_none_when_nothing_can_be_recovered() {
+        assert!(extract_ip_from_target("   ").is_none()); // audit-allow: test
+        assert!(extract_ip_from_target("").is_none()); // audit-allow: test
+        assert!(extract_ip_from_target("/24").is_none()); // audit-allow: test
+        assert!(extract_ip_from_target("[]").is_none()); // audit-allow: test
+        assert!(extract_ip_from_target("https://").is_none()); // audit-allow: test
+        assert!(extract_ip_from_target("not a host!").is_none()); // audit-allow: test
+    }
+
+    /// A URL with an IPv6 host and a port must keep host and port SEPARATE:
+    /// unbracketed concatenation produced `2001:db8::1:8443`.
+    #[test]
+    fn url_with_ipv6_host_and_port_is_bracketed() {
+        let out = normalize_target("https://[2001:db8::1]:8443/path").expect("should normalize"); // audit-allow: test
+        assert_eq!(out, "[2001:db8::1]:8443"); // audit-allow: test
+        let out = normalize_target("http://[::1]:8080/").expect("should normalize"); // audit-allow: test
+        assert_eq!(out, "[::1]:8080"); // audit-allow: test
+        let out = normalize_target("https://[2001:db8::1]/").expect("should normalize"); // audit-allow: test
+        assert_eq!(out, "[2001:db8::1]"); // audit-allow: test
+    }
+
+    /// Octets above 255 and leading zeros must be rejected in the IPv4
+    /// validator — they used to pass as "hostnames".
+    #[test]
+    fn invalid_numeric_ipv4_is_rejected() {
+        assert!(normalize_target("999.999.999.999").is_err()); // audit-allow: test
+        assert!(normalize_target("256.1.1.1").is_err()); // audit-allow: test
+        assert!(normalize_target("010.0.0.1").is_err()); // audit-allow: test
+        assert!(normalize_target("1.2.3.04").is_err()); // audit-allow: test
+        assert!(!is_valid_hostname_or_ipv4("999.999.999.999")); // audit-allow: test
+        assert!(!is_valid_hostname_or_ipv4("010.0.0.1")); // audit-allow: test
+        assert!(is_valid_hostname_or_ipv4("10.0.0.1")); // audit-allow: test
+        assert!(is_valid_hostname_or_ipv4("0.0.0.0")); // audit-allow: test
+        assert!(is_valid_hostname_or_ipv4("example.com")); // audit-allow: test
+        assert!(is_valid_hostname_or_ipv4("1a.2b.example")); // audit-allow: test
+    }
+
+    /// A CIDR network must be an IP literal.
+    #[test]
+    fn cidr_rejects_non_ip_networks() {
+        assert!(normalize_target("example.com/24").is_err()); // audit-allow: test
+        assert!(normalize_target("AA:BB:CC:DD:EE:FF/64").is_err()); // audit-allow: test
+        assert!(normalize_target("10.0.0.0/24").is_ok()); // audit-allow: test
+        assert!(normalize_target("2001:db8::/64").is_ok()); // audit-allow: test
+    }
+
+    /// The traversal guard must strip the scheme case-insensitively.
+    #[test]
+    fn traversal_guard_is_case_insensitive() {
+        assert!(normalize_target("HTTPS://example.com/../secret").is_err()); // audit-allow: test
+        assert!(normalize_target("HTTP://example.com//x").is_err()); // audit-allow: test
+        assert!(normalize_target("HTTPS://example.com/").is_ok()); // audit-allow: test
+    }
+
+    /// IPv6 hosts get bracketed for host:port and URL construction.
+    #[test]
+    fn bracket_ipv6_host_wraps_only_bare_ipv6() {
+        assert_eq!(bracket_ipv6_host("2001:db8::1"), "[2001:db8::1]"); // audit-allow: test
+        assert_eq!(bracket_ipv6_host("::1"), "[::1]"); // audit-allow: test
+        assert_eq!(bracket_ipv6_host("[::1]"), "[::1]"); // audit-allow: test
+        assert_eq!(bracket_ipv6_host("example.com"), "example.com"); // audit-allow: test
+        assert_eq!(bracket_ipv6_host("10.0.0.1"), "10.0.0.1"); // audit-allow: test
     }
 
     #[test]

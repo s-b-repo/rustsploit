@@ -171,7 +171,12 @@ pub(super) async fn enumerate_endpoints(
                     }
                 }
 
-                let url = format!("{}{}", base_url, word);
+                let encoded_word: String = word
+                    .split('/')
+                    .map(crate::utils::url_encode)
+                    .collect::<Vec<_>>()
+                    .join("/");
+                let url = format!("{}{}", base_url, encoded_word);
                 match client.get(&url).send().await {
                     Ok(resp) => {
                         let status = resp.status();

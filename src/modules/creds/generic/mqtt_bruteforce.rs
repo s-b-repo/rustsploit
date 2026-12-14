@@ -59,7 +59,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration) -> LoginResult {
     use tokio::io::AsyncWriteExt;
 
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let mut stream = match crate::utils::creds_helper::connect_with_timeout(&addr, timeout).await {
         Ok(s) => s,
         Err(e) => {
@@ -74,6 +74,15 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     // Variable header: protocol name "MQTT" (2-byte len + bytes), level=4,
     // flags(0xc2 = username+password, clean session), keep-alive=60.
     let client_id = format!("rs-{}", rand::random::<u32>());
+    // MQTT length-prefixed strings cap at 65535 bytes. An oversized
+    // credential must be skipped outright: clamping the length field while
+    // appending all bytes desyncs the CONNECT packet and misreads CONNACK.
+    if user.len() > u16::MAX as usize || pass.len() > u16::MAX as usize || client_id.len() > u16::MAX as usize {
+        return LoginResult::Error {
+            message: "credential exceeds MQTT 65535-byte string limit — skipped".to_string(),
+            retryable: false,
+        };
+    }
     let mut payload = Vec::new();
     push_str(&mut payload, &client_id);
     push_str(&mut payload, user);
@@ -128,18 +137,15 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
 
 fn push_str(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    let len = match u16::try_from(bytes.len()) {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::warn!(
-                "MQTT string too long ({} bytes), truncating length to u16::MAX: {e}",
-                bytes.len()
-            );
-            u16::MAX
-        }
+    // Callers pre-validate length; truncate defensively so the length field
+    // and the bytes appended can never disagree.
+    let (len_bytes, body) = match bytes.get(..u16::MAX as usize) {
+        Some(fitting) => (fitting.len(), fitting),
+        None => (bytes.len(), bytes),
     };
+    let len = u16::try_from(len_bytes).unwrap_or(u16::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
-    buf.extend_from_slice(bytes);
+    buf.extend_from_slice(body);
 }
 
 fn encode_remaining_length(buf: &mut Vec<u8>, mut value: usize) {

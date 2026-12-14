@@ -83,6 +83,53 @@ pub fn module_name_from(path: &Path) -> String {
         .to_lowercase()
 }
 
+/// Sanitize free text for interpolation into a `//!` doc-comment line.
+///
+/// Template metadata is untrusted: a newline (or a `*/` sequence) in a name
+/// or author would let the following lines escape the doc comment and inject
+/// arbitrary code into the generated module. Collapse every line break /
+/// control character to a space before interpolation.
+fn sanitize_doc_comment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for c in raw.chars() {
+        if c == '\n' || c == '\r' || u32::from(c) < 0x20 {
+            out.push(' ');
+        } else {
+            out.push(c);
+        }
+    }
+    // A doc comment cannot be closed early, but strip the block-comment
+    // terminator anyway so the text is inert in every comment context.
+    out.replace("*/", "* /")
+}
+
+/// Validate a category segment destined for `src/modules/<category>/...`.
+///
+/// Rejects empty, absolute, and traversal segments so a hostile manifest
+/// (`"category": "../../x"`) cannot write the generated module outside the
+/// modules tree. Only `[a-z0-9_-]` (starting with a letter) is accepted.
+pub fn validate_category(category: &str) -> Result<String> {
+    let c = category.trim();
+    if c.is_empty()
+        || c.starts_with('/')
+        || c.starts_with('\\')
+        || c.contains('/')
+        || c.contains('\\')
+        || c.contains("..")
+        || !c
+            .chars()
+            .next()
+            .map(|ch| ch.is_ascii_lowercase())
+            .unwrap_or(false)
+        || !c
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_' || ch == '-')
+    {
+        anyhow::bail!("invalid module category '{category}': must be a single lowercase segment");
+    }
+    Ok(c.to_string())
+}
+
 /// Emit the `disclosure_date:` line for a generated `info()`, carrying over the
 /// source template's disclosure date when it states one.
 fn disclosure_date_field(template: &Template) -> String {
@@ -101,7 +148,7 @@ fn disclosure_date_field(template: &Template) -> String {
 /// can re-parse and execute it.
 pub fn generate(template: &Template, category: &str, source: &str) -> String {
     match &template.protocol {
-        Protocol::Http(_) | Protocol::Dns(_) | Protocol::Tcp(_) => {
+        Protocol::Http(_) | Protocol::Dns(_) | Protocol::Tcp(_) | Protocol::Combined { .. } => {
             generate_executable(template, category, source)
         }
         Protocol::None => generate_scaffold(template, category),
@@ -114,23 +161,23 @@ fn generate_executable(template: &Template, category: &str, source: &str) -> Str
 
     out.push_str(&format!(
         "//! {} — translated from a {} template\n",
-        template.name, template.framework
+        sanitize_doc_comment(&template.name), sanitize_doc_comment(&template.framework)
     ));
     out.push_str("//!\n");
     if !template.description.is_empty() {
         out.push_str(&format!(
             "//! {}\n",
-            template.description.replace('\n', "\n//! ")
+            sanitize_doc_comment(&template.description)
         ));
     }
     if !template.authors.is_empty() {
         out.push_str(&format!(
             "//! Original authors: {}\n",
-            template.authors.join(", ")
+            sanitize_doc_comment(&template.authors.join(", "))
         ));
     }
     if !template.tags.is_empty() {
-        out.push_str(&format!("//! Tags: {}\n", template.tags.join(", ")));
+        out.push_str(&format!("//! Tags: {}\n", sanitize_doc_comment(&template.tags.join(", "))));
     }
     out.push_str("//!\n");
     out.push_str(&format!(
@@ -232,15 +279,32 @@ fn generate_executable(template: &Template, category: &str, source: &str) -> Str
     out.push_str("        300,\n");
     out.push_str("    )\n");
     out.push_str("    .await?;\n\n");
-    out.push_str("    let exec = ExecutionCtx {\n");
+    // Thread operator variables through ExecutionCtx: prompt for every
+    // template variable (defaults carried over) so `{{var}}` placeholders
+    // resolve to operator input instead of being sent literally.
+    out.push_str("    let mut variables: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();\n");
+    for opt in &template.options {
+        out.push_str(&format!(
+            "    variables.insert({}.to_string(), crate::utils::cfg_prompt_default(\n",
+            rust_string_literal(&opt.name)
+        ));
+        out.push_str(&format!("        {},\n", rust_string_literal(&opt.name)));
+        out.push_str(&format!(
+            "        {},\n",
+            rust_string_literal(&opt.description)
+        ));
+        out.push_str(&format!("        {},\n", rust_string_literal(&opt.default)));
+        out.push_str("    ).await?);\n");
+    }
+    out.push_str("\n    let exec = ExecutionCtx {\n");
     out.push_str("        host: target,\n");
     out.push_str("        port,\n");
     out.push_str("        scheme: &scheme,\n");
-    out.push_str("        variables: Default::default(),\n");
+    out.push_str("        variables,\n");
     out.push_str("        timeout: std::time::Duration::from_secs(timeout as u64),\n"); // audit-allow: emitted source text; generated timeout is clamped to 1..=300
     out.push_str("        insecure: false,\n");
     out.push_str("    };\n\n");
-    out.push_str("    let results = template.execute(&exec)?;\n\n");
+    out.push_str("    let results = template.execute(&exec).await?;\n\n");
     out.push_str("    let mut outcome = ModuleOutcome::ok();\n");
     out.push_str("    for result in &results {\n");
     out.push_str("        if !result.matched {\n");
@@ -282,23 +346,23 @@ fn generate_scaffold(template: &Template, category: &str) -> String {
 
     out.push_str(&format!(
         "//! {} — translated from a {} template\n",
-        template.name, template.framework
+        sanitize_doc_comment(&template.name), sanitize_doc_comment(&template.framework)
     ));
     out.push_str("//!\n");
     if !template.description.is_empty() {
         out.push_str(&format!(
             "//! {}\n",
-            template.description.replace('\n', "\n//! ")
+            sanitize_doc_comment(&template.description)
         ));
     }
     if !template.authors.is_empty() {
         out.push_str(&format!(
             "//! Original authors: {}\n",
-            template.authors.join(", ")
+            sanitize_doc_comment(&template.authors.join(", "))
         ));
     }
     if !template.tags.is_empty() {
-        out.push_str(&format!("//! Tags: {}\n", template.tags.join(", ")));
+        out.push_str(&format!("//! Tags: {}\n", sanitize_doc_comment(&template.tags.join(", "))));
     }
     out.push_str("//!\n");
     out.push_str(&format!(
@@ -390,9 +454,16 @@ fn generate_scaffold(template: &Template, category: &str) -> String {
     out.push_str("    // ── PROBE ──────────────────────────────────────────────────────\n");
     out.push_str("    // The source framework's exploit body is not reproducible here.\n");
     out.push_str("    // Replace this reachability check with the real exploit logic.\n");
-    out.push_str("    let reachable = tokio::net::TcpStream::connect((target, port))\n");
-    out.push_str("        .await\n");
-    out.push_str("        .is_ok();\n\n");
+    out.push_str("    let reachable_result = tokio::time::timeout(\n");
+    out.push_str("        std::time::Duration::from_secs(5),\n");
+    out.push_str("        tokio::net::TcpStream::connect((target, port)),\n");
+    out.push_str("    )\n");
+    out.push_str("    .await;\n");
+    out.push_str("    let reachable = match reachable_result {\n");
+    out.push_str("        Ok(Ok(_stream)) => true,\n");
+    out.push_str("        Ok(Err(e)) => { crate::meprintln!(\"[!] scaffold probe connect failed: {e}\"); false }\n");
+    out.push_str("        Err(elapsed) => { crate::meprintln!(\"[!] scaffold probe timed out: {elapsed}\"); false }\n");
+    out.push_str("    };\n\n");
     out.push_str("    let mut outcome = ModuleOutcome::ok();\n");
     out.push_str("    outcome.findings.push(Finding {\n");
     out.push_str("        target: target.to_string(),\n");
@@ -534,6 +605,8 @@ pub fn write_module(
     output_dir: &Path,
     category: &str,
 ) -> Result<GeneratedModule> {
+    let category = validate_category(category)?;
+    let category = category.as_str();
     let stem = Path::new(&template.name)
         .file_stem()
         .and_then(|s| s.to_str())
@@ -557,30 +630,52 @@ pub fn write_module(
     })
 }
 
-/// Add `pub mod <name>;` to the category's `mod.rs` (idempotent).
-fn declare_in_parent(output_dir: &Path, module_name: &str) -> bool {
-    // `output_dir` is `src/modules/<category>/<subdir>` in the common case and
-    // `src/modules/<category>` itself in the flat case. The `mod.rs` that owns
-    // the module is the parent of the directory the file was written into.
-    let Some(parent) = output_dir.parent() else {
-        return false;
+/// Add `pub mod <name>;` to the `mod.rs` that owns the generated file.
+///
+/// The file lands in `output_dir` (`src/modules/<category>/translated/`), so
+/// the declaration must live in THAT directory's `mod.rs` — declaring it in
+/// the category root would resolve to `<category>/<name>.rs`, which does not
+/// exist. Creates `translated/mod.rs` when missing and, for the `translated`
+/// subdir, also declares `pub mod translated;` in the category root.
+pub(crate) fn declare_in_parent(output_dir: &Path, module_name: &str) -> bool {
+    let decl_ok = ensure_decl_in_mod_rs(&output_dir.join("mod.rs"), &format!("pub mod {module_name};"));
+    let parent_ok = match output_dir.file_name().and_then(|s| s.to_str()) {
+        Some("translated") => match output_dir.parent() {
+            Some(parent) => {
+                ensure_decl_in_mod_rs(&parent.join("mod.rs"), "pub mod translated;")
+            }
+            None => false,
+        },
+        _ => true,
     };
-    let mod_rs = parent.join("mod.rs");
-    let Ok(existing) = std::fs::read_to_string(&mod_rs) else {
-        return false;
+    decl_ok && parent_ok
+}
+
+/// Idempotently ensure `decl` is present in the `mod.rs` at `mod_rs`,
+/// creating the file when it does not exist. Surfaces write errors.
+fn ensure_decl_in_mod_rs(mod_rs: &Path, decl: &str) -> bool {
+    let existing = match std::fs::read_to_string(mod_rs) {
+        Ok(content) => content,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            crate::meprintln!(
+                "[!] could not read {} to declare '{decl}': {e}",
+                mod_rs.display()
+            );
+            return false;
+        }
     };
-    let decl = format!("pub mod {module_name};");
     if existing.lines().any(|l| l.trim() == decl) {
         return true;
     }
     let mut updated = existing;
-    if !updated.ends_with('\n') {
+    if !updated.is_empty() && !updated.ends_with('\n') {
         updated.push('\n');
     }
-    updated.push_str(&decl);
+    updated.push_str(decl);
     updated.push('\n');
-    let write_result = std::fs::write(&mod_rs, updated); // audit-allow: synchronous generator, not on an async runtime
-    match write_result {
+    match std::fs::write(mod_rs, updated) {
+        // audit-allow: synchronous generator, not on an async runtime
         Ok(()) => true,
         Err(e) => {
             crate::meprintln!(
@@ -594,9 +689,14 @@ fn declare_in_parent(output_dir: &Path, module_name: &str) -> bool {
 
 /// The default output directory for a category.
 pub fn default_output_dir(category: &str) -> PathBuf {
-    PathBuf::from("src/modules")
-        .join(category)
-        .join("translated")
+    let safe = match validate_category(category) {
+        Ok(c) => c,
+        Err(e) => {
+            crate::meprintln!("[!] invalid category '{category}': {e} — defaulting to 'scanners'");
+            "scanners".to_string()
+        }
+    };
+    PathBuf::from("src/modules").join(safe).join("translated")
 }
 
 /// Options of a template rendered as prompt lines (for reporting).
@@ -611,7 +711,7 @@ pub fn describe_options(options: &[TemplateOption]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::frameworks::{Severity, Template};
+    use crate::frameworks::{Severity, Template, TemplateOption};
 
     fn template() -> Template {
         Template {
@@ -679,5 +779,38 @@ mod tests {
         t.tags = vec!["cve".to_string(), "rce".to_string()];
         let code = generate(&t, "scanners", "id: x");
         assert!(code.contains("//! Tags: cve, rce")); // audit-allow: test
+    }
+
+    #[test]
+    fn doc_comment_injection_is_neutralized() {
+        let mut t = template();
+        t.name = "Evil\n//! use std::process::Command; */".to_string();
+        t.description = "line1\r\n//! injected".to_string();
+        let code = generate(&t, "scanners", "id: x");
+        assert!(!code.contains("\n//! use std::process")); // audit-allow: test
+        assert!(sanitize_doc_comment("a\nb\rc*/d").starts_with("a b c")); // audit-allow: test
+        assert!(!sanitize_doc_comment("x*/y").contains("*/")); // audit-allow: test
+    }
+
+    #[test]
+    fn category_traversal_is_rejected() {
+        assert!(validate_category("scanners").is_ok()); // audit-allow: test
+        assert!(validate_category("../../x").is_err()); // audit-allow: test
+        assert!(validate_category("/etc").is_err()); // audit-allow: test
+        assert!(validate_category("a/b").is_err()); // audit-allow: test
+        assert!(validate_category("").is_err()); // audit-allow: test
+        assert!(validate_category("Scanners").is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn executable_generated_code_awaits_and_threads_vars() {
+        let mut t = template();
+        t.protocol = Protocol::Http(Vec::new());
+        t.options = vec![TemplateOption::new("token", "abc", "Token")];
+        let code = generate(&t, "scanners", "id: x");
+        assert!(code.contains("template.execute(&exec).await?")); // audit-allow: test
+        assert!(code.contains("variables.insert")); // audit-allow: test
+        assert!(!code.contains("variables: Default::default()")); // audit-allow: test
+        assert!(!code.contains("{{token}}")); // audit-allow: test
     }
 }

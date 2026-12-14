@@ -41,8 +41,9 @@ pub fn aes_cmac(key: &[u8; 16], msg: &[u8]) -> [u8; 16] {
     }
 
     let mut x = [0u8; 16];
-    for i in 0..n - 1 {
-        let block: [u8; 16] = msg[i * 16..(i + 1) * 16].try_into().unwrap_or([0u8; 16]);
+    for chunk in msg[..last_off].chunks_exact(16) {
+        let mut block = [0u8; 16];
+        block.copy_from_slice(chunk);
         x = cmac_step(&cipher, &block, &x);
     }
     cmac_step(&cipher, &last, &x)
@@ -134,6 +135,11 @@ fn aes_e(key: &[u8; 16], block: &[u8; 16]) -> Result<[u8; 16]> {
 /// AES-CMAC-over-`r||pres||preq||iat||ia||rat||ra` form produced a value no
 /// real device ever computes, so the TK cracker could never confirm a
 /// candidate — a guaranteed false negative.
+///
+/// This is the **only** legacy-pairing confirm path: the Core Spec defines
+/// no distinct `c2` (Vol 3 Part H §2.2.3/§2.3.5.5 — initiator and responder
+/// both compute `c1` with their own nonce), so callers must not invent a
+/// second confirm construction (e.g. over a derived `R'`).
 pub fn smp_c1(
     tk: &[u8; 16],
     r: &[u8; 16],

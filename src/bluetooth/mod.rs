@@ -25,7 +25,7 @@
 //! - [`avdtp`] — AVDTP 1.3 signaling + SBC codec catalog.
 //! - [`hfp`] — Hands-Free Profile AT-command client over RFCOMM.
 //! - [`smp`] — BLE Security Manager PDU codec + LE SC confirmation helpers
-//!   (`smp_c2`, `f6`, `g2`, `h6`, `h7`).
+//!   (`smp_c1`, `f6`, `g2`, `h6`, `h7` — the spec defines no `c2`).
 //! - [`findmy`] — Apple Find My offline-finder advertisement builder.
 //! - [`airoha`] — Airoha / MediaTek vendor HCI command helpers
 //!   (CVE-2024-47875 / CVE-2024-21743 surface).
@@ -47,6 +47,8 @@ pub mod bnep;
 pub mod btsnoop;
 #[cfg(feature = "bluetooth")]
 pub mod classic;
+#[cfg(feature = "bluetooth")]
+pub mod chain;
 #[cfg(feature = "bluetooth")]
 pub mod crypto_extra;
 #[cfg(feature = "bluetooth")]
@@ -424,12 +426,11 @@ mod tests {
     #[test]
     fn uuid_short_normalises_both_forms() {
         assert_eq!(uuid_short("1812"), Some(0x1812)); // audit-allow: test
-        assert_eq!(
-            // audit-allow: test
+        assert_eq!( // audit-allow: test
             uuid_short("00001812-0000-1000-8000-00805f9b34fb"),
             Some(0x1812)
         );
-        assert_eq!(
+        assert_eq!( // audit-allow: test
             uuid_short("0000fe2c-0000-1000-8000-00805f9b34fb"),
             Some(0xFE2C)
         ); // audit-allow: test
@@ -538,7 +539,7 @@ mod tests {
         };
         let classes = dev.classes();
         assert!(classes.contains(&"fastpair"), "classes: {classes:?}"); // audit-allow: test
-        assert!(
+        assert!( // audit-allow: test
             classes.contains(&"le-pairing-mode-observed"),
             "classes: {classes:?}"
         ); // audit-allow: test

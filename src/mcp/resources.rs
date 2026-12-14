@@ -21,7 +21,10 @@ pub fn all_resources() -> Vec<Resource> {
         Resource {
             uri: "rustsploit:///credentials".into(),
             name: "Credentials".into(),
-            description: "Credential list with secrets redacted (first 3 chars + ***)".into(),
+            description:
+                "Credential list with secrets fully masked — no prefix is exposed, and this \
+                 resource has no reveal gate"
+                    .into(),
             mime_type: "application/json".into(),
         },
         Resource {
@@ -54,28 +57,45 @@ pub fn all_resources() -> Vec<Resource> {
 }
 
 /// Read a resource by URI.
-pub async fn read_resource(uri: &str) -> ResourceContent {
-    match uri {
-        "rustsploit:///modules" => read_modules().await,
-        "rustsploit:///workspace" => read_workspace().await,
-        "rustsploit:///credentials" => read_credentials().await,
-        "rustsploit:///loot" => read_loot().await,
-        "rustsploit:///options" => read_options().await,
-        "rustsploit:///target" => read_target(),
-        "rustsploit:///status" => read_status().await,
-        _ => ResourceContent {
-            uri: uri.to_string(),
-            mime_type: "text/plain".into(),
-            text: format!("Unknown resource: {}", uri),
-        },
-    }
+///
+/// Returns `Ok(None)` for a URI this server does not expose, so the caller can
+/// answer with a JSON-RPC `-32002` (resource not found) instead of a successful
+/// payload, and `Err` when the resource exists but could not be produced — a
+/// serialization failure used to be folded into an empty `"[]"`/`"{}"` and
+/// reported as SUCCESS, which is indistinguishable from a store that really is
+/// empty.
+pub async fn read_resource(uri: &str) -> Result<Option<ResourceContent>, String> {
+    let content = match uri {
+        "rustsploit:///modules" => Some(read_modules().await?),
+        "rustsploit:///workspace" => Some(read_workspace().await?),
+        "rustsploit:///credentials" => Some(read_credentials().await?),
+        "rustsploit:///loot" => Some(read_loot().await?),
+        "rustsploit:///options" => Some(read_options().await?),
+        "rustsploit:///target" => Some(read_target()?),
+        "rustsploit:///status" => Some(read_status().await?),
+        _ => None,
+    };
+    Ok(content)
+}
+
+/// Serialize a resource payload, naming the resource on failure.
+///
+/// The previous `unwrap_or_else(|e| { "[]".into() })` conversion reported a
+/// broken payload as a valid, empty one: an MCP client saw `{"data": []}` with
+/// no error and concluded the engagement had no hosts/credentials/modules,
+/// while the true cause (a serialization failure) was only a debug log.
+fn serialize_resource(uri: &str, value: &impl serde::Serialize) -> Result<String, String> {
+    serde_json::to_string_pretty(value).map_err(|e| {
+        tracing::warn!("resource {} serialization failed: {}", uri, e);
+        format!("resource {} could not be serialized: {}", uri, e)
+    })
 }
 
 // ===========================================================================
 // Individual resource readers
 // ===========================================================================
 
-async fn read_modules() -> ResourceContent {
+async fn read_modules() -> Result<ResourceContent, String> {
     let modules = crate::commands::discover_modules();
 
     // Build a catalog entry for each module, including info() metadata when available
@@ -100,62 +120,54 @@ async fn read_modules() -> ResourceContent {
         })
         .collect();
 
-    let text = serde_json::to_string_pretty(&catalog).unwrap_or_else(|e| {
-        tracing::debug!("JSON serialize modules catalog failed: {e}");
-        "[]".into()
-    });
+    let text = serialize_resource("rustsploit:///modules", &catalog)?;
 
-    ResourceContent {
+    Ok(ResourceContent {
         uri: "rustsploit:///modules".into(),
         mime_type: "application/json".into(),
         text,
-    }
+    })
 }
 
-async fn read_workspace() -> ResourceContent {
-    let name = crate::workspace::WORKSPACE.current_name().await;
-    let data = crate::workspace::WORKSPACE.get_data().await;
+async fn read_workspace() -> Result<ResourceContent, String> {
+    let stores = crate::tenant::resolve();
+    let name = stores.workspace().current_name().await;
+    let data = stores.workspace().get_data().await;
 
-    let text = serde_json::to_string_pretty(&json!({
-        "workspace": name,
-        "hosts": data.hosts,
-        "services": data.services,
-    }))
-    .unwrap_or_else(|e| {
-        tracing::debug!("JSON serialize failed: {e}");
-        "{}".into()
-    });
+    let text = serialize_resource(
+        "rustsploit:///workspace",
+        &json!({
+            "workspace": name,
+            "hosts": data.hosts,
+            "services": data.services,
+        }),
+    )?;
 
-    ResourceContent {
+    Ok(ResourceContent {
         uri: "rustsploit:///workspace".into(),
         mime_type: "application/json".into(),
         text,
-    }
+    })
 }
 
-async fn read_credentials() -> ResourceContent {
-    let creds = crate::cred_store::CRED_STORE.list().await;
+async fn read_credentials() -> Result<ResourceContent, String> {
+    let creds = crate::tenant::resolve().cred_store().list().await;
 
-    // Redact secrets: show first 3 characters then ***
+    // Redact secrets exactly like the WS `list_creds` RPC: no prefix at all.
+    // The old "first 3 chars + ***" leaked up to 50% of a short password and
+    // turned this resource into a credential-stuffing oracle; the WS path masks
+    // with a constant and gates the real value behind `reveal=true`, and an MCP
+    // client has no reveal channel at all, so nothing is exposed.
     let redacted: Vec<serde_json::Value> = creds
         .iter()
         .map(|c| {
-            // Take the first 3 chars (not bytes) — slicing at byte 3 in a
-            // multi-byte UTF-8 secret (emoji, CJK) panics with
-            // "byte index N is not a char boundary".
-            let redacted_secret = if c.secret.chars().count() > 3 {
-                let prefix: String = c.secret.chars().take(3).collect();
-                format!("{}***", prefix)
-            } else {
-                "***".into()
-            };
             json!({
                 "id": c.id,
                 "host": c.host,
                 "port": c.port,
                 "service": c.service,
                 "username": c.username,
-                "secret": redacted_secret,
+                "secret": "********",
                 "cred_type": format!("{}", c.cred_type),
                 "source_module": c.source_module,
                 "timestamp": c.timestamp,
@@ -164,20 +176,17 @@ async fn read_credentials() -> ResourceContent {
         })
         .collect();
 
-    let text = serde_json::to_string_pretty(&redacted).unwrap_or_else(|e| {
-        tracing::debug!("JSON serialize failed: {e}");
-        "[]".into()
-    });
+    let text = serialize_resource("rustsploit:///credentials", &redacted)?;
 
-    ResourceContent {
+    Ok(ResourceContent {
         uri: "rustsploit:///credentials".into(),
         mime_type: "application/json".into(),
         text,
-    }
+    })
 }
 
-async fn read_loot() -> ResourceContent {
-    let loot = crate::loot::LOOT_STORE.list().await;
+async fn read_loot() -> Result<ResourceContent, String> {
+    let loot = crate::tenant::resolve().loot_store().list().await;
 
     // Return metadata only (no file content)
     let entries: Vec<serde_json::Value> = loot
@@ -195,83 +204,76 @@ async fn read_loot() -> ResourceContent {
         })
         .collect();
 
-    let text = serde_json::to_string_pretty(&entries).unwrap_or_else(|e| {
-        tracing::debug!("JSON serialize failed: {e}");
-        "[]".into()
-    });
+    let text = serialize_resource("rustsploit:///loot", &entries)?;
 
-    ResourceContent {
+    Ok(ResourceContent {
         uri: "rustsploit:///loot".into(),
         mime_type: "application/json".into(),
         text,
-    }
+    })
 }
 
-async fn read_options() -> ResourceContent {
-    let opts = crate::global_options::GLOBAL_OPTIONS.all().await;
+async fn read_options() -> Result<ResourceContent, String> {
+    let opts = crate::tenant::resolve().global_options().all().await;
 
-    let text = serde_json::to_string_pretty(&opts).unwrap_or_else(|e| {
-        tracing::debug!("JSON serialize failed: {e}");
-        "{}".into()
-    });
+    let text = serialize_resource("rustsploit:///options", &opts)?;
 
-    ResourceContent {
+    Ok(ResourceContent {
         uri: "rustsploit:///options".into(),
         mime_type: "application/json".into(),
         text,
-    }
+    })
 }
 
-fn read_target() -> ResourceContent {
+fn read_target() -> Result<ResourceContent, String> {
     let target = crate::config::GLOBAL_CONFIG.get_target();
     let size = crate::config::GLOBAL_CONFIG.get_target_size();
     let is_subnet = crate::config::GLOBAL_CONFIG.is_subnet();
 
-    let text = serde_json::to_string_pretty(&json!({
-        "target": target,
-        "size": size,
-        "is_subnet": is_subnet,
-    }))
-    .unwrap_or_else(|e| {
-        tracing::debug!("JSON serialize failed: {e}");
-        "{}".into()
-    });
+    let text = serialize_resource(
+        "rustsploit:///target",
+        &json!({
+            "target": target,
+            "size": size,
+            "is_subnet": is_subnet,
+        }),
+    )?;
 
-    ResourceContent {
+    Ok(ResourceContent {
         uri: "rustsploit:///target".into(),
         mime_type: "application/json".into(),
         text,
-    }
+    })
 }
 
-async fn read_status() -> ResourceContent {
+async fn read_status() -> Result<ResourceContent, String> {
     // Use get_data() for a single lock acquisition instead of separate hosts()/services() calls
-    let workspace_name = crate::workspace::WORKSPACE.current_name().await;
-    let ws_data = crate::workspace::WORKSPACE.get_data().await;
-    let cred_count = crate::cred_store::CRED_STORE.list().await.len();
-    let loot_count = crate::loot::LOOT_STORE.list().await.len();
+    let stores = crate::tenant::resolve();
+    let workspace_name = stores.workspace().current_name().await;
+    let ws_data = stores.workspace().get_data().await;
+    let cred_count = stores.cred_store().list().await.len();
+    let loot_count = stores.loot_store().list().await.len();
     let module_count = crate::commands::discover_modules().len();
     let target = crate::config::GLOBAL_CONFIG.get_target();
-    let job_count = crate::jobs::JOB_MANAGER.list().len();
+    let job_count = stores.job_manager().list().len();
 
-    let text = serde_json::to_string_pretty(&json!({
-        "module_count": module_count,
-        "workspace": workspace_name,
-        "host_count": ws_data.hosts.len(),
-        "service_count": ws_data.services.len(),
-        "credential_count": cred_count,
-        "loot_count": loot_count,
-        "active_jobs": job_count,
-        "target": target,
-    }))
-    .unwrap_or_else(|e| {
-        tracing::debug!("JSON serialize failed: {e}");
-        "{}".into()
-    });
+    let text = serialize_resource(
+        "rustsploit:///status",
+        &json!({
+            "module_count": module_count,
+            "workspace": workspace_name,
+            "host_count": ws_data.hosts.len(),
+            "service_count": ws_data.services.len(),
+            "credential_count": cred_count,
+            "loot_count": loot_count,
+            "active_jobs": job_count,
+            "target": target,
+        }),
+    )?;
 
-    ResourceContent {
+    Ok(ResourceContent {
         uri: "rustsploit:///status".into(),
         mime_type: "application/json".into(),
         text,
-    }
+    })
 }

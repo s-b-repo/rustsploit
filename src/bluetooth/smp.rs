@@ -199,9 +199,9 @@ pub fn parse_smp_pdu(data: &[u8]) -> Result<SmpPdu> {
     let p = &data[1..];
     match op {
         opcode::PAIRING_REQUEST | opcode::PAIRING_RESPONSE => {
-            if p.len() < 6 {
+            if p.len() != 6 {
                 return Err(anyhow!(
-                    "SMP: pairing req/resp too short: {} bytes",
+                    "SMP: pairing req/resp must be exactly 6 parameter bytes, have {}",
                     p.len()
                 ));
             }
@@ -269,13 +269,16 @@ pub fn parse_smp_pdu(data: &[u8]) -> Result<SmpPdu> {
 }
 
 fn require_len<'a>(op: u8, p: &'a [u8], want: usize) -> Result<&'a [u8]> {
-    if p.len() < want {
+    // Fixed-length SMP PDUs must match their spec length exactly: accepting
+    // a longer buffer and truncating it would silently swallow trailing
+    // garbage (or a second concatenated PDU) as if it were valid.
+    if p.len() != want {
         return Err(anyhow!(
-            "SMP opcode 0x{op:02X}: want {want} bytes, have {}",
+            "SMP opcode 0x{op:02X}: want exactly {want} bytes, have {}",
             p.len()
         ));
     }
-    Ok(&p[..want])
+    Ok(p)
 }
 
 fn to_array(b: &[u8]) -> [u8; 16] {
@@ -284,41 +287,34 @@ fn to_array(b: &[u8]) -> [u8; 16] {
     out
 }
 
-pub fn smp_c2(
-    tk: &[u8; 16],
-    r: &[u8; 16],
-    preq: &[u8; 7],
-    pres: &[u8; 7],
-    iat: u8,
-    ia: &[u8; 6],
-    rat: u8,
-    ra: &[u8; 6],
-) -> Result<[u8; 16]> {
-    let mut msg = Vec::with_capacity(16 + 7 + 7 + 1 + 6 + 1 + 6);
-    msg.extend_from_slice(r);
-    msg.extend_from_slice(preq);
-    msg.extend_from_slice(pres);
-    if iat > 1 || rat > 1 {
-        return Err(anyhow!("invalid address type (iat/rat must be 0 or 1)"));
-    }
-    msg.push(iat);
-    msg.extend_from_slice(ia);
-    msg.push(rat);
-    msg.extend_from_slice(ra);
-    Ok(aes_cmac(tk, &msg))
-}
+// NOTE: there is deliberately no `smp_c2` here. The Core Spec defines only
+// the legacy-pairing confirm function `c1` (Vol 3 Part H §2.2.3), and both
+// sides use it with their own nonce (`LP_CONFIRM_I = c1(TK, LP_RAND_I, …)`,
+// `LP_CONFIRM_R = c1(TK, LP_RAND_R, …)`, §2.3.5.5) — there is no distinct
+// spec `c2` and no derived `R'` nonce. The previous `smp_c2` here was an
+// invented AES-CMAC(`r || preq || pres || …`) construction no peer computes,
+// so it has been removed in favour of the single spec-correct path,
+// [`super::crypto_extra::smp_c1`].
 
+/// LE Secure Connections check-value function `f6` (Core Spec Vol 3 Part H
+/// §2.2.8):
+///
+/// `f6(W, N1, N2, R, IOcap, A1, A2) = AES-CMAC_W(N1 || N2 || R || IOcap || A1 || A2)`
+///
+/// `W` (the MacKey) is the CMAC key only — it is **not** part of the
+/// message. The message is 65 octets (16+16+16+3+7+7); `IOcap` is the
+/// 24-bit IO/OOB/AuthReq triple, and `A1`/`A2` are the 7-octet
+/// address+type values in most-significant-octet-first order.
 pub fn f6(
     w: &[u8; 16],
     n1: &[u8; 16],
     n2: &[u8; 16],
     r: &[u8; 16],
-    io_cap: &[u8; 7],
+    io_cap: &[u8; 3],
     a1: &[u8; 7],
     a2: &[u8; 7],
 ) -> [u8; 16] {
-    let mut msg = Vec::with_capacity(16 + 16 + 16 + 16 + 7 + 7 + 7);
-    msg.extend_from_slice(w);
+    let mut msg = Vec::with_capacity(16 + 16 + 16 + 3 + 7 + 7);
     msg.extend_from_slice(n1);
     msg.extend_from_slice(n2);
     msg.extend_from_slice(r);
@@ -328,19 +324,30 @@ pub fn f6(
     aes_cmac(w, &msg)
 }
 
-pub fn g2(w: &[u8; 16], n1: &[u8; 16], n2: &[u8; 16]) -> [u8; 16] {
-    let mut msg = Vec::with_capacity(16 * 4 + 1 + 6);
-    msg.extend_from_slice(w);
-    msg.extend_from_slice(n1);
-    msg.extend_from_slice(n2);
-    aes_cmac(w, &msg)
+/// LE Secure Connections numeric-comparison function `g2` (Core Spec Vol 3
+/// Part H §2.2.9):
+///
+/// `g2(U, V, X, Y) = AES-CMAC_X(U || V || Y) mod 2^32`
+///
+/// `U`/`V` are the 32-octet public-key X coordinates (`PKax`/`PKbx`),
+/// `X`/`Y` are the 16-octet nonces (`Na`/`Nb`). The result is the least
+/// significant 32 bits of the CMAC (its last four octets, big-endian);
+/// the six-digit value both devices display and compare is
+/// `g2(U, V, X, Y) mod 10^6`.
+pub fn g2(u: &[u8; 32], v: &[u8; 32], x: &[u8; 16], y: &[u8; 16]) -> u32 {
+    let mut msg = Vec::with_capacity(32 + 32 + 16);
+    msg.extend_from_slice(u);
+    msg.extend_from_slice(v);
+    msg.extend_from_slice(y);
+    let mac = aes_cmac(x, &msg);
+    u32::from_be_bytes([mac[12], mac[13], mac[14], mac[15]])
 }
 
 pub fn h6(w: &[u8; 16], key_id: &[u8; 4]) -> [u8; 16] {
-    let mut msg = Vec::with_capacity(16 + 4);
-    msg.extend_from_slice(w);
-    msg.extend_from_slice(key_id);
-    aes_cmac(w, &msg)
+    // Spec: h6(W, keyID) = AES-CMAC with key W over the 4-octet keyID alone —
+    // W is the CMAC key, not part of the message. (Prepending W here produced
+    // a non-spec digest that no peer would ever reproduce.)
+    aes_cmac(w, key_id)
 }
 
 pub fn h7(salt: &[u8; 16], mac: &[u8; 16]) -> [u8; 16] {
@@ -432,34 +439,82 @@ mod tests {
         assert_eq!(&p[1..], &check);
     }
 
+    /// Legacy pairing has no spec `c2`: both sides use `c1` with their own
+    /// nonce. Pin the single spec path against the Core Spec §2.2.3 sample
+    /// (k = 0, r as below → 1e1e3fef…).
     #[test]
-    fn smp_c2_deterministic() {
+    fn legacy_confirm_is_spec_c1_for_both_sides() {
         let tk = [0u8; 16];
-        let r = [1u8; 16];
-        let preq = [0u8; 7];
-        let pres = [0u8; 7];
-        let ia = [0u8; 6];
-        let ra = [0u8; 6];
-        let a = smp_c2(&tk, &r, &preq, &pres, 0, &ia, 1, &ra).expect("c2");
-        let b = smp_c2(&tk, &r, &preq, &pres, 0, &ia, 1, &ra).expect("c2");
-        assert_eq!(a, b);
+        let r = hex_arr::<16>("5783d52156ad6f0e6388274ec6702ee0");
+        let pres = hex_arr::<7>("05000800000302");
+        let preq = hex_arr::<7>("07071000000101");
+        let ia = hex_arr::<6>("a1a2a3a4a5a6");
+        let ra = hex_arr::<6>("b1b2b3b4b5b6");
+        let got = super::super::crypto_extra::smp_c1(&tk, &r, &pres, &preq, 1, &ia, 0, &ra)
+            .expect("c1"); // audit-allow: test
+        assert_eq!(hex_str(&got), "1e1e3fef878988ead2a74dc5bef13b86"); // audit-allow: test
+    }
+
+    /// Core Spec Vol 3 Part H Appendix D.4/D.5/D.6 sample data.
+    #[test]
+    fn f6_g2_h6_match_spec_vectors() {
+        let n1 = hex_arr::<16>("d5cb8454d177733effffb2ec712baeab");
+        let n2 = hex_arr::<16>("a6e8e7cc25a75f6e216583f7ff3dc4cf");
+        let mackey = hex_arr::<16>("2965f176a1084a02fd3f6a20ce636e20");
+        let r = hex_arr::<16>("12a3343bb453bb5408da42d20c2d0fc8");
+        let io_cap = hex_arr::<3>("010102");
+        let a1 = hex_arr::<7>("0056123737bfce");
+        let a2 = hex_arr::<7>("00a713702dcfc1");
+        // f6 = AES-CMAC_MacKey(N1 || N2 || R || IOcap || A1 || A2) (65 octets).
+        assert_eq!( // audit-allow: test
+            hex_str(&f6(&mackey, &n1, &n2, &r, &io_cap, &a1, &a2)),
+            "e3c473989cd0e8c5d26c0b09da958f61"
+        );
+        // g2 = AES-CMAC_X(U || V || Y) mod 2^32; compare value is that mod 10^6.
+        let u = hex_arr::<32>("20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de6");
+        let v = hex_arr::<32>("55188b3d32f6bb9a900afcfbeed4e72a59cb9ac2f19d7cfb6b4fdd49f47fc5fd");
+        let raw = g2(&u, &v, &n1, &n2);
+        assert_eq!(raw, 0x2f9e_d5ba); // audit-allow: test
+        assert_eq!(raw % 1_000_000, 938_554); // audit-allow: test
+        // h6 = AES-CMAC_W(keyID) — W is the key, keyID (4 octets) the message.
+        let w = hex_arr::<16>("ec0234a357c8ad05341010a60a397d9b");
+        assert_eq!( // audit-allow: test
+            hex_str(&h6(&w, &hex_arr::<4>("6c656272"))),
+            "2d9ae102e76dc91ce8d3a9e280b16399"
+        );
     }
 
     #[test]
-    fn f6_g2_h6_h7_deterministic() {
-        let w = [0u8; 16];
-        let n1 = [0u8; 16];
-        let n2 = [0u8; 16];
-        let r = [0u8; 16];
-        let cap = [0u8; 7];
-        let a1 = [0u8; 7];
-        let a2 = [0u8; 7];
-        assert_eq!(
-            f6(&w, &n1, &n2, &r, &cap, &a1, &a2),
-            f6(&w, &n1, &n2, &r, &cap, &a1, &a2)
-        );
-        assert_eq!(g2(&w, &n1, &n2), g2(&w, &n1, &n2));
-        assert_eq!(h6(&w, &[0, 1, 2, 3]), h6(&w, &[0, 1, 2, 3]));
-        assert_eq!(h7(&w, &n1), h7(&w, &n1));
+    fn fixed_length_pdus_reject_trailing_garbage() {
+        // Pairing Confirm with one trailing octet.
+        let mut confirm = build_pairing_confirm(&[0x42u8; 16]);
+        confirm.push(0xFF);
+        assert!(parse_smp_pdu(&confirm).is_err()); // audit-allow: test
+        // Pairing Request with trailing octet.
+        let mut req = build_pairing_request(io_cap::KEYBOARD_ONLY, 0, auth_req::BONDING, 16, 0, 0);
+        req.push(0xFF);
+        assert!(parse_smp_pdu(&req).is_err()); // audit-allow: test
+        // Security Request with trailing octet, and a truncated Confirm.
+        let mut sec = build_security_request(auth_req::BONDING);
+        sec.push(0xFF);
+        assert!(parse_smp_pdu(&sec).is_err()); // audit-allow: test
+        assert!(parse_smp_pdu(&[opcode::PAIRING_CONFIRM, 0x01, 0x02]).is_err()); // audit-allow: test
+        // Exact-length forms still parse.
+        assert!(parse_smp_pdu(&build_pairing_confirm(&[0x42u8; 16])).is_ok()); // audit-allow: test
+    }
+
+    fn hex_arr<const N: usize>(s: &str) -> [u8; N] {
+        let bytes: Vec<u8> = (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).expect("hex")) // audit-allow: test
+            .collect();
+        assert_eq!(bytes.len(), N); // audit-allow: test
+        let mut out = [0u8; N];
+        out.copy_from_slice(&bytes);
+        out
+    }
+
+    fn hex_str(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
     }
 }

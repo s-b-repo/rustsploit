@@ -96,6 +96,11 @@ impl Target {
         if trimmed.is_empty() {
             anyhow::bail!("Target cannot be empty");
         }
+        // The sweep markers are matched case-insensitively (`random`,
+        // `RANDOM`, `Random` are the same operator intent) — only the
+        // hostname / file / comma-list spellings below keep the exact
+        // original casing the operator typed.
+        let lower = trimmed.to_ascii_lowercase();
         // `Target::Random` is the full-internet random sweep. It is triggered by
         // the markers `random`, `0.0.0.0/0`, and bare `0.0.0.0` (operator opt-in
         // 2026-06-09 — reverses the earlier M45 rule that made `0.0.0.0` a single
@@ -103,12 +108,11 @@ impl Target {
         // console, an explicit confirmation before it actually fans out (see
         // `fanout_random` / `fanout_sequential`). CIDR ranges and file paths are
         // handled below as `Cidr` / `File`.
-        if trimmed == "random" || trimmed == "0.0.0.0/0" || trimmed == "0.0.0.0" {
+        if lower == "random" || lower == "0.0.0.0/0" || lower == "0.0.0.0" {
             return Ok(Target::Random);
         }
         // Sequential full-public-IPv4 sweep: `seq`/`sequential` start at the
         // first public address; `seq:<ip>`/`sequential:<ip>` start at <ip>.
-        let lower = trimmed.to_ascii_lowercase();
         if lower == "seq" || lower == "sequential" {
             return Ok(Target::Sequential(FIRST_PUBLIC_IPV4));
         }
@@ -212,8 +216,13 @@ impl ModuleOptions {
         Self::default()
     }
 
+    /// Read an option. The key is folded through
+    /// [`crate::options::canonical_key`] the same way `set` folds it, so a
+    /// value written as `PORT` is read back as `port` — and `RPORT` and
+    /// `port` are the same option, never two.
     pub fn get(&self, key: &str) -> Option<&str> {
-        self.inner.get(key).map(String::as_str)
+        let key = crate::options::canonical_key(key);
+        self.inner.get(&key).map(String::as_str)
     }
 
     pub fn get_or<T>(&self, key: &str, default: T) -> T
@@ -221,7 +230,8 @@ impl ModuleOptions {
         T: std::str::FromStr,
         T::Err: std::fmt::Display,
     {
-        match self.inner.get(key) {
+        let key = crate::options::canonical_key(key);
+        match self.inner.get(&key) {
             None => default,
             Some(v) => match v.parse() {
                 Ok(parsed) => parsed,
@@ -239,8 +249,14 @@ impl ModuleOptions {
         }
     }
 
+    /// Store an option under its canonical key: case-folded and alias-folded
+    /// (`PORT`/`RPORT` → `port`), so `{"PORT":"8080"}` lands where a module
+    /// reading `port` expects it. This mirrors the `custom_prompts`
+    /// precedence: an explicitly supplied option and the tenant-global value
+    /// collapse onto the same key instead of shadowing each other.
     pub fn set(&mut self, key: impl Into<String>, value: impl Into<String>) -> &mut Self {
-        Arc::make_mut(&mut self.inner).insert(key.into(), value.into());
+        let key = crate::options::canonical_key(&key.into());
+        Arc::make_mut(&mut self.inner).insert(key, value.into());
         self
     }
 
@@ -252,9 +268,16 @@ impl ModuleOptions {
         Arc::unwrap_or_clone(self.inner)
     }
 
+    /// Build from a raw map, folding every key through
+    /// [`crate::options::canonical_key`] so a legacy map carrying `"PORT"`
+    /// is addressed as `port`.
     pub fn from_map(map: HashMap<String, String>) -> Self {
+        let folded: HashMap<String, String> = map
+            .into_iter()
+            .map(|(k, v)| (crate::options::canonical_key(&k), v))
+            .collect();
         Self {
-            inner: Arc::new(map),
+            inner: Arc::new(folded),
         }
     }
 }
@@ -323,13 +346,39 @@ pub struct Capabilities {
 impl Default for Capabilities {
     fn default() -> Self {
         Self {
-            safe_for_high_concurrency: false,
+            // The framework's own default is "mass-scan friendly": every
+            // module that does not say otherwise runs at the scheduler's
+            // concurrency. A module that hammers a fragile service opts out
+            // (`safe_for_high_concurrency: false`) and gets a gentle default
+            // unless the operator sets `setg concurrency` explicitly.
+            safe_for_high_concurrency: true,
             requires_root: false,
             check_only: false,
             network: true,
             interactive: false,
             target_kind: TargetKind::Network,
         }
+    }
+}
+
+impl Capabilities {
+    /// The target kind this module actually acts on. `network: false` means
+    /// the module opens no sockets, so a network target is meaningless for
+    /// it and the framework must not require one. The declared kind is kept
+    /// where it still describes the target: a radio module drives the local
+    /// radio against a device address even though it never opens a socket,
+    /// so it stays `Radio`; everything else works on local state.
+    ///
+    /// Scheduler-facing code MUST use this (not the raw `target_kind`) when
+    /// deciding fan-out and target requirements.
+    pub fn effective_target_kind(&self) -> TargetKind {
+        if !self.network {
+            return match self.target_kind {
+                TargetKind::Radio => TargetKind::Radio,
+                _ => TargetKind::Local,
+            };
+        }
+        self.target_kind
     }
 }
 
@@ -570,6 +619,12 @@ pub fn registered() -> impl Iterator<Item = &'static ModuleEntry> {
 ///  - `"leaf"` (the part after the last `/` in `entry.name` — first match
 ///    wins, matching legacy short-name behaviour).
 pub fn find(path: &str) -> Option<Box<dyn Module>> {
+    // Normalise exactly like `commands::resolve_full_path` does: trim, then
+    // case-fold. Registered paths are lower-case, so an operator typing
+    // `  SCANNERS/PORT_SCANNER  ` means the same module as the canonical
+    // spelling.
+    let path = path.trim().to_ascii_lowercase();
+    let path = path.as_str();
     let (maybe_cat, body) = match path.split_once('/') {
         Some((c, rest)) if Category::parse(c).is_some() => (Some(c), rest),
         _ => (None, path),
@@ -763,6 +818,31 @@ macro_rules! register_native_module {
     ($category:expr, $name:expr, native, local, interactive) => {
         $crate::__register_native_module_impl!(@native $category, $name, true, local);
     };
+    // ── Modules with a pre-flight hook ────────────────────────────────
+    // `pre_check` validates resolved options ONCE before fan-out, so a bad
+    // option fails the run with one error instead of one per host. It never
+    // prompts (see `utils::precheck`); interactive answers are validated by
+    // the module's own `run()`.
+    ($category:expr, $name:expr, native, pre_check = $pre:path) => {
+        $crate::__register_native_module_impl!(
+            @kind_pre $category, $name, false, $crate::module::TargetKind::Network, $pre
+        );
+    };
+    ($category:expr, $name:expr, native, interactive, pre_check = $pre:path) => {
+        $crate::__register_native_module_impl!(
+            @kind_pre $category, $name, true, $crate::module::TargetKind::Network, $pre
+        );
+    };
+    ($category:expr, $name:expr, native, radio, pre_check = $pre:path) => {
+        $crate::__register_native_module_impl!(
+            @kind_pre $category, $name, false, $crate::module::TargetKind::Radio, $pre
+        );
+    };
+    ($category:expr, $name:expr, native, local, pre_check = $pre:path) => {
+        $crate::__register_native_module_impl!(
+            @kind_pre $category, $name, false, $crate::module::TargetKind::Local, $pre
+        );
+    };
 }
 
 /// Internal macro arm — do not call directly; use `register_native_module!`.
@@ -876,4 +956,182 @@ macro_rules! __register_native_module_impl {
             }
         }
     };
+    // Native module with a pre-flight hook. Identical to `@kind` except the
+    // `Module::pre_check` default is replaced by the module's own validator,
+    // so bad options fail ONCE before fan-out instead of once per host.
+    (@kind_pre $category:expr, $name:expr, $interactive:expr, $kind:expr, $pre:path) => {
+        struct __ModuleImpl;
+        impl ::std::default::Default for __ModuleImpl {
+            fn default() -> Self {
+                Self
+            }
+        }
+        #[::async_trait::async_trait]
+        impl $crate::module::Module for __ModuleImpl {
+            fn info(&self) -> $crate::module_info::ModuleInfo {
+                info()
+            }
+            fn capabilities(&self) -> $crate::module::Capabilities {
+                $crate::module::Capabilities {
+                    interactive: $interactive,
+                    target_kind: $kind,
+                    ..::core::default::Default::default()
+                }
+            }
+            async fn pre_check(
+                &self,
+                ctx: &$crate::module::ModuleCtx,
+            ) -> ::anyhow::Result<()> {
+                $pre(ctx).await
+            }
+            async fn run(
+                &self,
+                ctx: &$crate::module::ModuleCtx,
+            ) -> ::anyhow::Result<$crate::module::ModuleOutcome> {
+                let t = ctx.target.as_legacy_str();
+                let rc = ctx.build_run_context(t);
+                let ctx_arc = ::std::sync::Arc::new(rc);
+                let outcome = $crate::context::RUN_CONTEXT
+                    .scope(ctx_arc, async move {
+                        let r = run(ctx).await;
+                        $crate::context::abort_all_spawned().await;
+                        r
+                    })
+                    .await?;
+                ::std::result::Result::Ok(outcome)
+            }
+        }
+        inventory::submit! {
+            $crate::module::ModuleEntry {
+                category: $category,
+                name: $name,
+                factory: || ::std::boxed::Box::new(__ModuleImpl),
+            }
+        }
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_marker_is_case_insensitive() {
+        // `RANDOM` / `Random` / `rAnDoM` are the same full-internet sweep
+        // marker as `random` — they must not fall through and become a
+        // hostname.
+        for input in ["random", "RANDOM", "Random", "rAnDoM", "  RANDOM  "] {
+            let parsed = Target::parse(input);
+            assert!( // audit-allow: test
+                matches!(parsed, Ok(Target::Random)),
+                "'{input}' should parse to Target::Random"
+            );
+        }
+        for input in ["0.0.0.0/0", "0.0.0.0"] {
+            assert!( // audit-allow: test
+                matches!(Target::parse(input), Ok(Target::Random)),
+                "'{input}' should parse to Target::Random"
+            );
+        }
+        // A hostname that merely *contains* the marker stays a host.
+        assert!(matches!( // audit-allow: test
+            Target::parse("randomhost.example.com"),
+            Ok(Target::Single(_))
+        ));
+    }
+
+    #[test]
+    fn sequential_marker_is_case_insensitive() {
+        assert!(matches!( // audit-allow: test
+            Target::parse("SEQ"),
+            Ok(Target::Sequential(FIRST_PUBLIC_IPV4))
+        ));
+        assert!(matches!( // audit-allow: test
+            Target::parse("Sequential:8.8.8.8"),
+            Ok(Target::Sequential(ip)) if ip == u32::from(std::net::Ipv4Addr::new(8, 8, 8, 8))
+        ));
+    }
+
+    #[test]
+    fn module_options_keys_are_canonicalised() {
+        let mut opts = ModuleOptions::new();
+        opts.set("PORT", "8080");
+        // Written under one spelling, readable under every spelling.
+        assert_eq!(opts.get("port"), Some("8080")); // audit-allow: test
+        assert_eq!(opts.get("PORT"), Some("8080")); // audit-allow: test
+        assert_eq!(opts.get_or("Port", 0u16), 8080u16); // audit-allow: test
+        // Alias folding: RPORT lands on the same `port` key.
+        opts.set("RPORT", "9090");
+        assert_eq!(opts.get("port"), Some("9090")); // audit-allow: test
+        assert_eq!(opts.get_or("rport", 0u16), 9090u16); // audit-allow: test
+        // Module-scoped keys keep working (case-folded, no alias folding).
+        opts.set("RTSP_Path", "/live");
+        assert_eq!(opts.get("rtsp_path"), Some("/live")); // audit-allow: test
+        // Plain keys are unaffected.
+        opts.set("threads", "32");
+        assert_eq!(opts.get("threads"), Some("32")); // audit-allow: test
+        // `threads` aliases onto `concurrency`, so reading it under the
+        // canonical spelling sees the same value.
+        assert_eq!(opts.get("concurrency"), Some("32")); // audit-allow: test
+        assert_eq!(opts.get_or("concurrency", 4u16), 32u16); // audit-allow: test
+        // A genuinely missing key still yields the default.
+        assert_eq!(opts.get_or("timeout", 4u16), 4u16); // audit-allow: test
+        // from_map folds legacy maps too.
+        let legacy: HashMap<String, String> = [("THREADS", "64"), ("Foo_Bar", "baz")]
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect();
+        let folded = ModuleOptions::from_map(legacy);
+        assert_eq!(folded.get("concurrency"), Some("64")); // audit-allow: test
+        assert_eq!(folded.get("foo_bar"), Some("baz")); // audit-allow: test
+    }
+
+    #[test]
+    fn network_false_folds_onto_the_effective_kind() {
+        // network:false + Radio keeps Radio (it drives the local radio at a
+        // device address — it just never opens a socket).
+        let radio = Capabilities {
+            network: false,
+            target_kind: TargetKind::Radio,
+            ..Capabilities::default()
+        };
+        assert_eq!(radio.effective_target_kind(), TargetKind::Radio); // audit-allow: test
+        // network:false + Network means local state.
+        let local = Capabilities {
+            network: false,
+            ..Capabilities::default()
+        };
+        assert_eq!(local.effective_target_kind(), TargetKind::Local); // audit-allow: test
+        // Unset capability stays network.
+        let net = Capabilities::default();
+        assert_eq!(net.effective_target_kind(), TargetKind::Network); // audit-allow: test
+        // network:true + Radio stays Radio.
+        let radio_net = Capabilities {
+            target_kind: TargetKind::Radio,
+            ..Capabilities::default()
+        };
+        assert_eq!(radio_net.effective_target_kind(), TargetKind::Radio); // audit-allow: test
+    }
+
+    #[test]
+    fn find_trims_and_case_folds_input() {
+        // Self-consistent against whatever the registry happens to register
+        // first — no hardcoded entry name.
+        let entry = match registered().next() {
+            Some(e) => e,
+            None => return, // empty registry (impossible in the bin target)
+        };
+        let exact = format!("{}/{}", entry.category.as_str(), entry.name);
+        let canonical = find(&exact).map(|m| m.info().name);
+        assert!(canonical.is_some(), "'{exact}' should be findable"); // audit-allow: test
+        // Trimmed + uppercased input resolves to the same module.
+        let messy = format!("  {}  ", exact.to_ascii_uppercase());
+        assert_eq!(find(&messy).map(|m| m.info().name), canonical); // audit-allow: test
+        // A pure leaf lookup still works case-insensitively.
+        let leaf = entry.name.rsplit('/').next().unwrap_or(entry.name);
+        assert!( // audit-allow: test
+            find(&leaf.to_ascii_uppercase()).is_some(),
+            "leaf '{leaf}' should be findable in any case"
+        );
+    }
 }

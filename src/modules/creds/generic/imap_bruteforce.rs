@@ -566,9 +566,17 @@ fn attempt_imap_login(
     use_tls: bool,
     timeout_secs: u64,
 ) -> std::result::Result<bool, ImapError> {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let timeout = Duration::from_secs(timeout_secs);
 
+    // CRLF injection guard: even inside a quoted IMAP string, CR/LF breaks
+    // out of the LOGIN line and injects a new command.
+    if user.contains(['\r', '\n']) || pass.contains(['\r', '\n']) {
+        return Err(ImapError {
+            error_type: ImapErrorType::ProtocolError,
+            message: "credential contains CR/LF — rejected (protocol injection guard)".to_string(),
+        });
+    }
     // IMAP LOGIN command: escape backslashes and quotes per RFC 3501 Section 9
     let escaped_user = user.replace('\\', "\\\\").replace('"', "\\\"");
     let escaped_pass = pass.replace('\\', "\\\\").replace('"', "\\\"");
@@ -749,8 +757,16 @@ fn attempt_imap_login(
     }
 }
 
+/// Pre-flight validation: wordlist/credential-file paths and port values
+/// that are already resolved (globals / API custom_prompts) are checked once,
+/// so a bad option fails the run here instead of once per host.
+async fn imap_bruteforce_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common(ctx).await
+}
+
 crate::register_native_module!(
     crate::module::Category::Creds,
     "generic/imap_bruteforce",
-    native
+    native,
+    pre_check = imap_bruteforce_pre_check
 );

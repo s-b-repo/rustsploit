@@ -302,7 +302,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         pairs
     };
 
-    let host = format!("{}:{}", strip_scheme(&host_input), port);
+    let host = crate::utils::network::format_host_port(&strip_scheme(&host_input), port);
     let client = build_http_client_with(
         Duration::from_secs(timeout_secs),
         HttpClientOpts::permissive_unconditional(),
@@ -357,7 +357,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             LoginResult::Success(token) => {
                 crate::mprintln!(
                     "{}",
-                    format!("[+] HIT: {}:{} -> X-Auth-Token={}", user, pass, token)
+                    format!("[+] HIT: user '{}' (password redacted) -> X-Auth-Token={}", user, token)
                         .green()
                         .bold()
                 );
@@ -384,14 +384,14 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     target: target.to_string(),
                     kind: FindingKind::Credential,
                     message: format!(
-                        "H3C iBMC Redfish session credentials valid {}:{} on {}",
-                        user, pass, host
+                        "H3C iBMC Redfish session credentials valid for user '{}' on {} (password redacted)",
+                        user, host
                     ),
                     data: Some(serde_json::json!({
                         "service": "redfish",
                         "port": port,
                         "username": user,
-                        "password": pass,
+                        "password": "[redacted]",
                         "token": token,
                     })),
                 });
@@ -407,9 +407,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     crate::mprintln!(
                         "{}",
                         format!(
-                            "[-] {}:{} — denied (attempt {}/{})",
+                            "[-] user '{}' (password redacted) — denied (attempt {}/{})",
                             user,
-                            pass,
                             attempt_counts.get(user).unwrap_or(&0),
                             lockout_threshold,
                         )
@@ -430,7 +429,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 if verbose {
                     crate::mprintln!(
                         "{}",
-                        format!("[!] {}:{} — error: {}", user, pass, msg).red()
+                        format!("[!] user '{}' (password redacted) — error: {}", user, msg).red()
                     );
                 }
             }
@@ -549,16 +548,34 @@ async fn read_lines(path: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// Strip scheme/path/userinfo/port from a target, IPv6-aware.
+///
+/// The old `find(':')` truncation cut every IPv6 literal at its first colon
+/// (`2001:db8::1` became `2001`). Bracketed form keeps everything up to
+/// `]`; a bare IPv6 literal (multiple colons) is kept whole; only a
+/// single-colon `host:port` is split.
 fn strip_scheme(host: &str) -> String {
-    let mut t = host.trim().to_string();
-    for prefix in &["https://", "http://"] {
-        if let Some(stripped) = t.strip_prefix(prefix) {
-            t = stripped.to_string();
-            break;
-        }
-    }
+    let trimmed = host.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    let mut t = lowered
+        .strip_prefix("https://")
+        .or_else(|| lowered.strip_prefix("http://"))
+        .unwrap_or(&lowered)
+        .to_string();
     if let Some(slash) = t.find('/') {
         t.truncate(slash);
+    }
+    if let Some(at) = t.rfind('@') {
+        t = t[at + 1..].to_string();
+    }
+    if let Some(bracketed) = t.strip_prefix('[') {
+        if let Some(end) = bracketed.find(']') {
+            return bracketed[..end].to_string();
+        }
+        return bracketed.to_string();
+    }
+    if t.parse::<std::net::Ipv6Addr>().is_ok() {
+        return t;
     }
     if let Some(colon) = t.find(':') {
         t.truncate(colon);

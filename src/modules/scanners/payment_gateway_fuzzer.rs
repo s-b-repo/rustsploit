@@ -245,12 +245,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let (get_status, get_body) = match get_result {
             Ok(resp) => {
                 let s = resp.status().as_u16();
-                let b = crate::utils::network::read_http_body_text_capped(
+                let b = match crate::utils::network::read_http_body_text_capped(
                     resp,
                     crate::utils::safe_io::DEFAULT_BODY_CAP,
                 )
                 .await
-                .unwrap_or_default();
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        crate::meprintln!("  [!] body read failed for {} {}: {}", gateway_name, path, e);
+                        continue;
+                    }
+                };
                 (s, b)
             }
             Err(e) => {
@@ -274,12 +280,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let post_class = match post_result {
             Ok(resp) => {
                 let s = resp.status().as_u16();
-                let b = crate::utils::network::read_http_body_text_capped(
+                let b = match crate::utils::network::read_http_body_text_capped(
                     resp,
                     crate::utils::safe_io::DEFAULT_BODY_CAP,
                 )
                 .await
-                .unwrap_or_default();
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        crate::meprintln!("  [!] POST body read failed for {} {}: {}", gateway_name, path, e);
+                        String::new()
+                    }
+                };
                 classify_response(s, &b)
             }
             Err(e) => {
@@ -390,12 +402,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 match result {
                     Ok(resp) => {
                         let status = resp.status().as_u16();
-                        let body = crate::utils::network::read_http_body_text_capped(
+                        let body = match crate::utils::network::read_http_body_text_capped(
                             resp,
                             crate::utils::safe_io::DEFAULT_BODY_CAP,
                         )
                         .await
-                        .unwrap_or_default();
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                crate::meprintln!("  [!] body read failed for payload {}: {}", payload_name, e);
+                                continue;
+                            }
+                        };
                         if let Some((severity, msg)) = classify_response(status, &body) {
                             let colored_sev = match severity {
                                 "CRITICAL" => severity.red().bold().to_string(),

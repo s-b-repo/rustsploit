@@ -225,6 +225,33 @@ jobs:
         # through the bin target, not a lib target.
         run: cargo test --locked --bin rustsploit -- --test-threads=4
 
+  # ── Worker: end-to-end tests (drive the built binary) ─────────────────
+  # The `tests/` binaries cover the deadlock / hang / fan-out class that unit
+  # tests structurally cannot see (a binary crate has no library surface, so
+  # these drive the real `rustsploit` executable against throwaway HOMEs,
+  # TEST-NET-3 and loopback only — they never need a live target). They used
+  # to be documented but never executed in CI, so regressions in this class
+  # were invisible on main.
+  test-e2e:
+    name: test-e2e
+    runs-on: ${{ vars.RUNNER_HEAVY || 'ubuntu-latest-8-cores' }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - name: Install toolchain
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
+        with:
+          workspaces: . -> target
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev clang lld libdbus-1-dev cmake
+      - name: Run end-to-end suite
+        run: cargo test --locked --tests -- --test-threads=2
+
   # ── Worker: module catalog is up to date ──────────────────────────────
   module-catalog:
     name: module catalog
@@ -443,6 +470,7 @@ jobs:
       - clippy
       - build
       - test
+      - test-e2e
       - module-catalog
       - bad-patterns
       - deadcode
@@ -456,7 +484,7 @@ jobs:
           echo "| worker | result |" >> "$GITHUB_STEP_SUMMARY"
           echo "| --- | --- |" >> "$GITHUB_STEP_SUMMARY"
           failed=0
-          for job in fmt clippy build test module-catalog bad-patterns deadcode docs; do
+          for job in fmt clippy build test test-e2e module-catalog bad-patterns deadcode docs; do
             result=""
             case "$job" in
               fmt) result="${{ needs.fmt.result }}" ;;

@@ -40,10 +40,11 @@ pub fn info() -> crate::module_info::ModuleInfo {
 
 /// DNS ANY query for "google.com" — open resolvers respond with large records.
 /// Amplification factor: ~28-54x (ANY queries on popular domains).
-fn dns_probe() -> Vec<u8> {
+fn dns_probe(txid: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(33);
-    // Transaction ID
-    pkt.extend_from_slice(&[0xAA, 0xBB]);
+    // Transaction ID — random per probe and VERIFIED in the response; a
+    // fixed ID with no check accepts any spoofed/previous datagram as proof.
+    pkt.extend_from_slice(&txid.to_be_bytes());
     // Flags: standard query, recursion desired
     pkt.extend_from_slice(&[0x01, 0x00]);
     // Questions: 1, Answers: 0, Authority: 0, Additional: 0
@@ -97,8 +98,17 @@ struct ProbeResult {
 }
 
 /// Check if a DNS response indicates an open resolver.
-fn check_dns(buf: &[u8], n: usize, probe_len: usize) -> Option<ProbeResult> {
+fn check_dns(buf: &[u8], n: usize, probe_len: usize, expected_txid: u16) -> Option<ProbeResult> {
     if n < 12 {
+        return None;
+    }
+    let response_txid = u16::from_be_bytes([buf[0], buf[1]]);
+    if response_txid != expected_txid {
+        tracing::debug!(
+            "DNS reply TXID {:#06x} != probe {:#06x} — not proof",
+            response_txid,
+            expected_txid
+        );
         return None;
     }
     // Byte 2: QR(1) Opcode(4) AA(1) TC(1) RD(1); byte 3: RA(1) Z(3) RCODE(4).
@@ -220,21 +230,59 @@ fn check_memcached(buf: &[u8], n: usize, probe_len: usize) -> Option<ProbeResult
 // PROBE ENGINE
 // ============================================================================
 
+
+/// Minimum amplification factor counted as a usable reflector, per protocol.
+/// A single small datagram (e.g. a 60-byte DNS reply to a 33-byte probe)
+/// is a responding server, not an amplifier.
+fn meets_threshold(protocol: &str, amplification: f64) -> bool {
+    let min = match protocol {
+        "DNS" => 2.0,
+        "NTP" => 5.0,
+        "SSDP" => 2.0,
+        "Memcached" => 10.0,
+        _ => 2.0,
+    };
+    amplification.is_finite() && amplification >= min
+}
+
 /// Probe a single IP for all selected amplification protocols.
 async fn probe_host(ip: IpAddr, protocols: &ProbeConfig, timeout_ms: u64) -> Vec<ProbeResult> {
     let mut results = Vec::new();
     let dur = Duration::from_millis(timeout_ms);
 
-    if protocols.dns
-        && let Some(r) = probe_single(ip, 53, &dns_probe(), dur, check_dns).await
-    {
-        results.push(r);
+    if protocols.dns {
+        // Two independent TXID-verified samples: a single truncated/unsolicited
+        // datagram must not decide the verdict.
+        let mut dns_ok: Option<ProbeResult> = None;
+        let mut samples_ok = 0usize;
+        for _ in 0..2 {
+            let txid: u16 = rand::random::<u16>();
+            let probe = dns_probe(txid);
+            let probe_len = probe.len();
+            if let Some(r) = probe_single(ip, 53, &probe, dur, move |buf, n, _| {
+                check_dns(buf, n, probe_len, txid)
+            })
+            .await
+            {
+                samples_ok += 1;
+                dns_ok = Some(r);
+            }
+        }
+        if samples_ok >= 2
+            && let Some(r) = dns_ok
+            && meets_threshold(r.protocol, r.amplification)
+        {
+            results.push(r);
+        } else if samples_ok == 1 {
+            tracing::debug!("DNS probe to {}: only 1/2 TXID samples verified — not counted", ip);
+        }
     }
     if protocols.ntp
         && let Some(r) = probe_single(ip, 123, &NTP_MONLIST_PROBE, dur, |buf, n, _| {
             check_ntp(buf, n)
         })
         .await
+        && meets_threshold(r.protocol, r.amplification)
     {
         results.push(r);
     }
@@ -243,12 +291,15 @@ async fn probe_host(ip: IpAddr, protocols: &ProbeConfig, timeout_ms: u64) -> Vec
             check_ssdp(buf, n)
         })
         .await
+        && meets_threshold(r.protocol, r.amplification)
     {
         results.push(r);
     }
     if protocols.memcached {
         let probe = memcached_probe();
-        if let Some(r) = probe_single(ip, 11211, &probe, dur, check_memcached).await {
+        if let Some(r) = probe_single(ip, 11211, &probe, dur, check_memcached).await
+            && meets_threshold(r.protocol, r.amplification)
+        {
             results.push(r);
         }
     }
@@ -289,24 +340,54 @@ async fn probe_single(
         return None;
     }
 
-    let mut buf = [0u8; 4096];
-    match timeout(dur, sock.recv(&mut buf)).await {
-        Ok(Ok(n)) => {
-            if n == 0 {
-                tracing::debug!("empty datagram from {}:{} (0 bytes)", ip, port);
-                return None;
+    // Collect every datagram arriving within the window (amplification
+    // services like memcached stats span many datagrams): the FIRST packet
+    // carries the protocol evidence, the total bytes carry the factor.
+    let deadline = std::time::Instant::now() + dur;
+    let mut first_buf = [0u8; 4096];
+    let mut first_n = 0usize;
+    let mut total: usize = 0;
+    let mut datagrams = 0usize;
+    loop {
+        let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
+            Some(r) if !r.is_zero() => r,
+            _ => break,
+        };
+        let mut buf = [0u8; 4096];
+        match timeout(remaining, sock.recv(&mut buf)).await {
+            Ok(Ok(n)) => {
+                if n == 0 {
+                    break;
+                }
+                datagrams += 1;
+                total = total.saturating_add(n);
+                if datagrams == 1 {
+                    let copy_len = n.min(first_buf.len());
+                    first_buf[..copy_len].copy_from_slice(&buf[..copy_len]);
+                    first_n = n;
+                }
+                if total >= 1024 * 1024 || datagrams >= 64 {
+                    break;
+                }
             }
-            check(&buf, n, payload.len())
-        }
-        Ok(Err(e)) => {
-            tracing::debug!("probe recv error from {}:{}: {}", ip, port, e);
-            None
-        }
-        Err(e) => {
-            tracing::debug!("probe to {}:{} timed out: {}", ip, port, e);
-            None
+            Ok(Err(e)) => {
+                tracing::debug!("probe recv error from {}:{}: {}", ip, port, e);
+                break;
+            }
+            Err(elapsed) => {
+                tracing::debug!("probe window elapsed ({elapsed}) with {} datagram(s) collected", first_n);
+                break;
+            }
         }
     }
+    if first_n == 0 {
+        tracing::debug!("probe to {}:{} produced no datagrams", ip, port);
+        return None;
+    }
+    let mut result = check(&first_buf, first_n, payload.len())?;
+    result.response_size = total;
+    result.amplification = total as f64 / payload.len().max(1) as f64;
+    Some(result)
 }
 
 // ============================================================================
@@ -610,3 +691,35 @@ fn probe_size(protocol: &str) -> usize {
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "reflect_scanner", native);
+
+#[cfg(test)]
+mod tests {
+    use super::{check_dns, meets_threshold};
+
+    fn dns_response(txid: u16) -> Vec<u8> {
+        // QR=1 RD=1 RA=1, NOERROR, 1 answer; padded to a plausible size.
+        let mut v = vec![0u8; 64];
+        v[0..2].copy_from_slice(&txid.to_be_bytes());
+        v[2] = 0x81;
+        v[3] = 0x80;
+        v[6] = 0;
+        v[7] = 1;
+        v
+    }
+
+    #[test]
+    fn dns_txid_is_verified() {
+        let resp = dns_response(0x1234);
+        assert!(check_dns(&resp, resp.len(), 33, 0x1234).is_some()); // audit-allow: test
+        assert!(check_dns(&resp, resp.len(), 33, 0x9999).is_none()); // audit-allow: test
+    }
+
+    #[test]
+    fn amplification_thresholds() {
+        assert!(meets_threshold("DNS", 15.0)); // audit-allow: test
+        assert!(!meets_threshold("DNS", 1.8)); // audit-allow: test
+        assert!(!meets_threshold("NTP", 4.0)); // audit-allow: test
+        assert!(meets_threshold("Memcached", 500.0)); // audit-allow: test
+        assert!(!meets_threshold("Memcached", 5.0)); // audit-allow: test
+    }
+}

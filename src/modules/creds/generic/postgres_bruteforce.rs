@@ -72,7 +72,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration) -> LoginResult {
     use tokio::io::AsyncWriteExt;
 
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let mut stream = match crate::utils::creds_helper::connect_with_timeout(&addr, timeout).await {
         Ok(s) => s,
         Err(e) => {
@@ -110,9 +110,31 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     }
 
     let mut header = [0u8; 5];
+    // Overall deadline for the whole auth exchange: each individual read has
+    // its own timeout, but a server streaming ParameterStatus/notice
+    // messages forever would otherwise keep a single attempt alive forever.
+    // Bound both wall-clock (the attempt timeout) and message count.
+    let deadline = std::time::Instant::now() + timeout;
+    let mut messages_seen = 0usize;
     loop {
+        messages_seen += 1;
+        if messages_seen > 64 {
+            return LoginResult::Error {
+                message: "too many protocol messages during auth".to_string(),
+                retryable: false,
+            };
+        }
+        let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
+            Some(r) if !r.is_zero() => r,
+            _ => {
+                return LoginResult::Error {
+                    message: "overall postgres auth deadline exceeded".to_string(),
+                    retryable: true,
+                };
+            }
+        };
         if let Err(e) =
-            crate::utils::creds_helper::read_exact_with_timeout(&mut stream, &mut header, timeout)
+            crate::utils::creds_helper::read_exact_with_timeout(&mut stream, &mut header, remaining)
                 .await
         {
             return LoginResult::Error {
@@ -130,9 +152,18 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
         }
         let body_len = (msg_len - 4) as usize;
         let mut body = vec![0u8; body_len];
+        let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
+            Some(r) if !r.is_zero() => r,
+            _ => {
+                return LoginResult::Error {
+                    message: "overall postgres auth deadline exceeded".to_string(),
+                    retryable: true,
+                };
+            }
+        };
         if body_len > 0
             && let Err(e) =
-                crate::utils::creds_helper::read_exact_with_timeout(&mut stream, &mut body, timeout)
+                crate::utils::creds_helper::read_exact_with_timeout(&mut stream, &mut body, remaining)
                     .await
         {
             return LoginResult::Error {

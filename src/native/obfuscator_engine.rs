@@ -154,7 +154,10 @@ pub fn growth_factor(method: &Method) -> f64 {
         Method::B32 | Method::B32Hex => 1.60,
         Method::B64 | Method::B64Url => 1.34,
         Method::B85 => 1.25,
-        Method::B91 => 1.23,
+        // basE91 emits 2 chars per 13 bits consumed in the worst case
+        // (13-bit groups when the value exceeds 88): 16/13 ≈ 1.23077…
+        // The previous 1.23 underestimated that bound.
+        Method::B91 => 16.0 / 13.0,
         Method::Utf16Le => 2.00,
         Method::HexSplit => 4.00,
         Method::AnsiEscape => 7.00,
@@ -323,6 +326,12 @@ pub fn random_method_id() -> &'static str {
 fn xor_multi(input: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     if key.is_empty() {
         return Err(anyhow!("xor key cannot be empty"));
+    }
+    // Identity XOR (Xor1(0) / all-zero XorMulti) silently returns the input
+    // unchanged — reject it like Caesar(0), since `instantiate` filtering
+    // can be bypassed by direct enum construction.
+    if key.iter().all(|&b| b == 0) {
+        return Err(anyhow!("xor key cannot be all-zero (identity transform)"));
     }
     let n = key.len();
     Ok(input
@@ -616,6 +625,10 @@ pub fn apply_method(method: &mut Method, input: &[u8]) -> Result<Vec<u8>> {
     // unchanged. These can only arise from direct enum construction —
     // `instantiate` already filters them at creation time.
     match method {
+        Method::Xor1(0) => return Err(anyhow!("xor1 key=0 is identity; reject")),
+        Method::XorMulti(k) if !k.is_empty() && k.iter().all(|&b| b == 0) => {
+            return Err(anyhow!("xor multi key all-zero is identity; reject"));
+        }
         Method::Caesar(0) => return Err(anyhow!("caesar shift=0 is identity; reject")),
         Method::BitRot(s) if *s == 0 || *s > 7 => {
             return Err(anyhow!("bitrot shift must be in 1..=7 (got {})", s));
@@ -1455,5 +1468,44 @@ fn js_inverse(m: &Method) -> String {
         }
         Method::Xor1(b) => format!("DATA = _xor(DATA, Buffer.from([0x{:02x}]));", b),
         _ => format!("// unsupported in JS: {}", m.id()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn identity_xor_is_rejected() {
+        let input = b"payload";
+        assert!(apply_method(&mut Method::Xor1(0), input).is_err()); // audit-allow: test
+        assert!(apply_method(&mut Method::XorMulti(vec![0, 0, 0]), input).is_err()); // audit-allow: test
+        assert!(apply_method(&mut Method::XorMulti(Vec::new()), input).is_err()); // audit-allow: test
+        // Non-zero keys still work and actually transform the bytes.
+        let out = apply_method(&mut Method::Xor1(0x5a), input).expect("non-zero xor1"); // audit-allow: test
+        assert_ne!(out.as_slice(), &input[..]); // audit-allow: test
+        let out = apply_method(&mut Method::XorMulti(vec![1, 0]), input).expect("non-zero xor"); // audit-allow: test
+        assert_ne!(out.as_slice(), &input[..]); // audit-allow: test
+    }
+
+    #[test]
+    fn base91_growth_factor_covers_worst_case() {
+        // Worst case: 2 chars per 13 bits = 16/13 chars per input byte.
+        assert!(growth_factor(&Method::B91) >= 16.0 / 13.0); // audit-allow: test
+        for n in [0usize, 1, 2, 3, 10, 100, 1000, 4096] {
+            let patterns: [Vec<u8>; 3] = [
+                vec![0u8; n],
+                vec![0xFFu8; n],
+                (0..n).map(|i| ((i * 31 + 7) % 251) as u8).collect(),
+            ];
+            for data in &patterns {
+                let encoded_len = base91_encode(data).len();
+                let predicted = predict_output_size(&Method::B91, n);
+                assert!( // audit-allow: test
+                    predicted >= encoded_len,
+                    "predicted {predicted} < actual {encoded_len} for n={n}"
+                );
+            }
+        }
     }
 }

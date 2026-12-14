@@ -104,17 +104,24 @@ fn which_path(bin: &str) -> Option<PathBuf> {
     which::which(bin).ok()
 }
 
-/// Probe the network with the configured prescan tool. Returns the list of
-/// live IPs (as strings — masscan/zmap output IPs in dotted-decimal form).
+/// Probe the network with the configured prescan tool.
+///
+/// Returns a [`CaptureResult`], NOT a bare `Vec<String>`: a completed scan that
+/// found nothing, a scan killed at the wall clock, and a scan whose output was
+/// cut short by the size cap are three DIFFERENT facts, and flattening the
+/// last two into an "empty live-host list" made them indistinguishable from
+/// "no host in the range is live" — which silently skipped the module's
+/// fan-out for a scan that never actually finished (bug 2.63). The caller
+/// decides what a timeout/truncation means.
 ///
 /// Caps:
 ///   - Max output size: 100 MiB. masscan can be misconfigured to spew many
 ///     gigabytes of JSON; the cap keeps memory bounded.
 ///   - Hard wall-clock timeout: 4× (host_count / rate) seconds, plus 30 s
 ///     of slack — so a misconfigured tool can't hang forever.
-pub async fn discover_live(cidr: &IpNetwork, tool: Prescan) -> Result<Vec<String>> {
+pub async fn discover_live(cidr: &IpNetwork, tool: Prescan) -> Result<CaptureResult> {
     if !tool.is_enabled() {
-        return Ok(Vec::new());
+        return Ok(CaptureResult::Completed(Vec::new()));
     }
     let ports = port_spec_from_options();
     let rate = rate_from_options();
@@ -147,25 +154,9 @@ pub async fn discover_live(cidr: &IpNetwork, tool: Prescan) -> Result<Vec<String
     // the future in tokio::time::timeout here would merely drop the future on
     // timeout; even with kill_on_drop that races the orphan-cleanup against
     // network traffic, so we kill explicitly instead.
-    match run_capture_lines(cmd, tool, max_output, wall_timeout).await {
-        Ok(CaptureResult::Completed(ips)) => Ok(ips),
-        Ok(CaptureResult::TimedOut) => {
-            // Distinguishable from a genuine empty result: a timeout means the
-            // scan never finished, so callers should fall back to per-IP
-            // fan-out rather than trust an empty live-host list.
-            crate::meprintln!(
-                "[!] prescan timed out after {}s (child killed) — falling back to per-IP fan-out.",
-                wall_timeout.as_secs()
-            );
-            Ok(Vec::new())
-        }
-        Ok(CaptureResult::Truncated) => {
-            // The output was cut short, so the live-host list we collected is
-            // only a prefix of the range. An empty result makes the caller
-            // fall back to per-IP fan-out over the full range rather than
-            // silently scanning a subset.
-            Ok(Vec::new())
-        }
+    let result = run_capture_lines(cmd, tool, max_output, wall_timeout).await;
+    match result {
+        Ok(capture) => Ok(capture),
         Err(e) => Err(e.context("prescan tool exited with error")),
     }
 }
@@ -176,33 +167,89 @@ pub async fn discover_live(cidr: &IpNetwork, tool: Prescan) -> Result<Vec<String
 /// and found nothing live". Both non-`Completed` states must make the caller
 /// fall back to per-IP fan-out — trusting a partial live-host list would
 /// silently scan only the hosts that happened to appear before the cut.
-enum CaptureResult {
+///
+/// Every address in `Completed` is a parsed, validated `IpAddr` rendered back
+/// to its canonical string form, so a caller that re-parses it cannot be fed
+/// a non-address token (bug 2.66).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CaptureResult {
     Completed(Vec<String>),
     TimedOut,
     Truncated,
 }
 
+/// The prescan port list, with every rejected value named.
+///
+/// The documented form is a comma-separated list of TCP ports (`80,443`).
+/// An operator typo (`prescan_port = 80,https`) used to be silently ignored,
+/// which handed masscan an argument it would reject — or a port list we never
+/// intended to probe — with no diagnostic (bug 2.65).
 fn port_spec_from_options() -> String {
     let scope = crate::tenant::resolve();
     let opts = scope.global_options();
     if let Some(p) = opts.try_get("prescan_port") {
         let trimmed = p.trim();
         if !trimmed.is_empty() {
-            return trimmed.to_string();
+            let (valid, invalid): (Vec<&str>, Vec<&str>) = trimmed
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .partition(|s| s.parse::<u16>().is_ok());
+            if !invalid.is_empty() {
+                crate::meprintln!(
+                    "[!] setg prescan_port: ignoring invalid port{} '{}'. Valid form: '80,443'.",
+                    if invalid.len() == 1 { "" } else { "s" },
+                    invalid.join(", ")
+                );
+            }
+            if !valid.is_empty() {
+                return valid.join(",");
+            }
         }
     }
-    if let Some(p) = opts.try_get("port").and_then(|v| v.parse::<u16>().ok()) {
-        return p.to_string();
+    // Fall back to the module's own `port`, but say so when it is not a
+    // single usable port instead of silently switching to the defaults.
+    if let Some(p) = opts.try_get("port") {
+        let trimmed = p.trim();
+        match trimmed.parse::<u16>() {
+            Ok(port) => return port.to_string(),
+            Err(e) => {
+                crate::meprintln!(
+                    "[!] setg port '{}' is not a valid port ({}) — using default prescan ports {}.",
+                    trimmed,
+                    e,
+                    DEFAULT_PRESCAN_PORTS
+                );
+            }
+        }
     }
     DEFAULT_PRESCAN_PORTS.to_string()
 }
 
+/// The prescan packet rate, with a rejected value reported instead of silently
+/// falling back to the default (bug 2.65).
 fn rate_from_options() -> u32 {
-    crate::tenant::resolve()
-        .global_options()
-        .try_get("prescan_rate")
-        .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(DEFAULT_PRESCAN_RATE)
+    let scope = crate::tenant::resolve();
+    let opts = scope.global_options();
+    let Some(raw) = opts.try_get("prescan_rate") else {
+        return DEFAULT_PRESCAN_RATE;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return DEFAULT_PRESCAN_RATE;
+    }
+    match trimmed.parse::<u32>() {
+        Ok(rate) => rate,
+        Err(e) => {
+            crate::meprintln!(
+                "[!] setg prescan_rate '{}' is not a valid rate ({}) — using {} pps.",
+                trimmed,
+                e,
+                DEFAULT_PRESCAN_RATE
+            );
+            DEFAULT_PRESCAN_RATE
+        }
+    }
 }
 
 fn masscan_cmd(cidr: &IpNetwork, ports: &str, rate: u32) -> Command {
@@ -298,6 +345,13 @@ async fn run_capture_lines(
     });
 
     let mut ips: Vec<String> = Vec::new();
+    // Host tokens the tool emitted that are not IP addresses. masscan's
+    // grepable output is `Host: <addr> (...)`, and a misconfigured range, a
+    // resolved name, or a tool build that echoes something else puts a
+    // non-address token in that field — which then flowed into the scheduler's
+    // fan-out. zmap's lines were already validated; masscan's were not
+    // (bug 2.66). Collected here and reported once, dropped from the result.
+    let mut malformed: Vec<String> = Vec::new();
     let mut bytes_seen = 0usize;
     let mut truncated = false;
     let mut timed_out = false;
@@ -315,7 +369,7 @@ async fn run_capture_lines(
                 truncated = true;
                 break;
             }
-            if let Some(ip) = parse_line(tool, &line) {
+            if let Some(ip) = parse_line(tool, &line, &mut malformed) {
                 ips.push(ip);
             }
         }
@@ -362,6 +416,17 @@ async fn run_capture_lines(
         return Ok(CaptureResult::Truncated);
     }
 
+    // Report every host token that was not a usable address, with a count,
+    // instead of dropping it silently (bug 2.66).
+    if !malformed.is_empty() {
+        crate::meprintln!(
+            "[!] prescan: dropped {} malformed host entr{} (not an IP address): {}.",
+            malformed.len(),
+            if malformed.len() == 1 { "y" } else { "ies" },
+            malformed.join(", ")
+        );
+    }
+
     // Collect stderr captured by the concurrent drain task. The task reads to
     // EOF, so it completes once the child exits (or the pipe closes).
     let stderr_output = match stderr_task {
@@ -379,7 +444,29 @@ async fn run_capture_lines(
         None => String::new(),
     };
 
-    let status = child.wait().await.context("wait for prescan")?;
+    // A tool that closed stdout but never exits (a stalled `--wait`, a wedged
+    // root process) used to hang this wait forever: the whole scan stopped
+    // making progress with no timeout of its own, because the wall clock only
+    // bounded the READ loop, not the reap (bug 2.64). Bound the wait, then
+    // kill and reap so the orphan cannot outlive the scan.
+    const REAP_TIMEOUT: Duration = Duration::from_secs(30);
+    let status = match tokio::time::timeout(REAP_TIMEOUT, child.wait()).await {
+        Ok(res) => res.context("wait for prescan")?,
+        Err(elapsed) => {
+            crate::meprintln!(
+                "[!] prescan child did not exit {}s after closing stdout ({}); killing it.",
+                REAP_TIMEOUT.as_secs(),
+                elapsed
+            );
+            if let Err(e) = child.start_kill() {
+                tracing::debug!("prescan: start_kill on non-exiting child failed: {e}");
+            }
+            child
+                .wait()
+                .await
+                .context("reap killed prescan child")?
+        }
+    };
     if !status.success() {
         let stderr_msg = if stderr_output.trim().is_empty() {
             String::new()
@@ -400,41 +487,60 @@ async fn run_capture_lines(
     Ok(CaptureResult::Completed(ips))
 }
 
-fn parse_line(tool: Prescan, line: &str) -> Option<String> {
+/// Parse one output line into a live-host address.
+///
+/// `malformed` collects host tokens that are not IP addresses so they can be
+/// reported to the operator instead of silently dropped (see bug 2.66).
+fn parse_line(tool: Prescan, line: &str, malformed: &mut Vec<String>) -> Option<String> {
     match tool {
         Prescan::None => None,
-        Prescan::Masscan => parse_masscan_grepable(line),
-        Prescan::Zmap => parse_zmap_line(line),
+        Prescan::Masscan => parse_masscan_grepable(line, malformed),
+        Prescan::Zmap => parse_zmap_line(line, malformed),
     }
 }
 
 /// masscan -oG format: `Host: 1.2.3.4 ()    Ports: 80/open/tcp//http//`
-fn parse_masscan_grepable(line: &str) -> Option<String> {
+///
+/// The address field is validated with `IpAddr` — masscan can be pointed at a
+/// name, a malformed range, or a build that echoes something else, and that
+/// token used to flow straight into the fan-out (bug 2.66).
+fn parse_masscan_grepable(line: &str, malformed: &mut Vec<String>) -> Option<String> {
     let trimmed = line.trim();
     if !trimmed.starts_with("Host:") {
         return None;
     }
-    let rest = &trimmed[5..].trim_start();
+    let rest = trimmed.strip_prefix("Host:")?.trim_start();
     let ip_end = rest
         .find(|c: char| c.is_whitespace() || c == '(')
         .unwrap_or(rest.len());
     let ip = &rest[..ip_end];
     if ip.is_empty() {
-        None
-    } else {
-        Some(ip.to_string())
+        return None;
+    }
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(addr) => Some(addr.to_string()),
+        Err(e) => {
+            tracing::debug!("prescan token '{ip}' is not an IP literal: {e}");
+            malformed.push(ip.to_string());
+            None
+        }
     }
 }
 
 /// zmap `-o -` writes one IP per line (when no `--output-fields` override).
-fn parse_zmap_line(line: &str) -> Option<String> {
+///
+/// Same validation as the masscan path, so both tools behave identically.
+fn parse_zmap_line(line: &str, malformed: &mut Vec<String>) -> Option<String> {
     let trimmed = line.trim();
     if trimmed.is_empty() || trimmed.starts_with('#') {
         return None;
     }
-    if trimmed.parse::<std::net::IpAddr>().is_ok() {
-        Some(trimmed.to_string())
-    } else {
-        None
+    match trimmed.parse::<std::net::IpAddr>() {
+        Ok(addr) => Some(addr.to_string()),
+        Err(e) => {
+            tracing::debug!("prescan token '{trimmed}' is not an IP literal: {e}");
+            malformed.push(trimmed.to_string());
+            None
+        }
     }
 }

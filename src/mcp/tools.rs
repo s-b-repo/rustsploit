@@ -32,7 +32,7 @@ fn build_tool_definitions() -> Vec<Tool> {
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search query" }
+                    "query": { "type": "string", "description": "Search query (non-empty, max 256 chars)" }
                 },
                 "required": ["query"]
             }),
@@ -51,11 +51,12 @@ fn build_tool_definitions() -> Vec<Tool> {
         // ── Target tools ──────────────────────────────────────────────
         Tool {
             name: "set_target".into(),
-            description: "Set the global target (IP, hostname, CIDR subnet, or comma-separated list)".into(),
+            description: "Set the global target: an IP, hostname, CIDR subnet, a comma-separated list, \
+                          or a Bluetooth device address (AA:BB:CC:DD:EE:FF) for a radio module".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "target": { "type": "string", "description": "Target value" }
+                    "target": { "type": "string", "description": "Target value — IP, hostname, CIDR, comma-list, or Bluetooth MAC" }
                 },
                 "required": ["target"]
             }),
@@ -73,14 +74,19 @@ fn build_tool_definitions() -> Vec<Tool> {
         // ── Execution ─────────────────────────────────────────────────
         Tool {
             name: "run_module".into(),
-            description: "Execute a module against a target, returning captured output. For mass scans (CIDR / `random` / comma-separated lists) set background:true to run as a job and return immediately (avoids the tool-call timeout); poll list_jobs and read hosts/loot/creds for results.".into(),
+            description: "Execute a module against a target, returning captured output. The target may be \
+                          an IP, hostname, CIDR, comma-list, 'random' — or a Bluetooth device address \
+                          (AA:BB:CC:DD:EE:FF) for a radio module. For mass scans (CIDR / `random` / \
+                          comma-separated lists) set background:true to run as a job and return \
+                          immediately (avoids the tool-call timeout); poll list_jobs and read \
+                          hosts/loot/creds for results.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "module_path": { "type": "string", "description": "Full module path" },
-                    "target": { "type": "string", "description": "Target IP, hostname, CIDR, comma-list, or 'random'" },
+                    "target": { "type": "string", "description": "IP, hostname, CIDR, comma-list, 'random', or a Bluetooth MAC" },
                     "port": { "type": "integer", "description": "Optional port override" },
-                    "timeout": { "type": "integer", "description": "Per-module timeout in seconds (overrides setg timeout). Default: 60." },
+                    "timeout": { "type": "integer", "description": "Per-call timeout in seconds, 1-86400 (scoped to this run; restored afterwards)" },
                     "verbose": { "type": "boolean", "description": "Enable verbose output" },
                     "background": { "type": "boolean", "description": "Run as a background job and return a job_id immediately (recommended for mass scans)" },
                     "prompts": {
@@ -95,16 +101,20 @@ fn build_tool_definitions() -> Vec<Tool> {
         // ── Credentials ───────────────────────────────────────────────
         Tool {
             name: "list_creds".into(),
-            description: "List all stored credentials".into(),
-            input_schema: json!({ "type": "object", "properties": {} }),
+            description: "List stored credentials. Secrets are masked (\"********\") unless reveal:true is passed.".into(),
+            input_schema: json!({ "type": "object", "properties": {
+                    "limit": { "type": "integer", "description": "Max entries (default 200; 0 = all)" },
+                    "offset": { "type": "integer", "description": "Skip this many entries" },
+                    "reveal": { "type": "boolean", "description": "Return the unredacted secret (default false)" },} }),
         },
         Tool {
             name: "search_creds".into(),
-            description: "Search credentials by host, service, or username".into(),
+            description: "Search credentials by host, service, or username. Secrets are masked (\"********\") unless reveal:true is passed.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search query" }
+                    "query": { "type": "string", "description": "Search query" },
+                    "reveal": { "type": "boolean", "description": "Return the unredacted secret (default false)" }
                 },
                 "required": ["query"]
             }),
@@ -118,11 +128,16 @@ fn build_tool_definitions() -> Vec<Tool> {
                     "host": { "type": "string" },
                     "username": { "type": "string" },
                     "secret": { "type": "string" },
-                    "port": { "type": "integer", "default": 0 },
+                    "port": { "type": "integer", "description": "TCP port 1-65535" },
                     "service": { "type": "string", "default": "unknown" },
                     "cred_type": { "type": "string", "enum": ["password", "hash", "key", "token"], "default": "password" }
                 },
-                "required": ["host", "username", "secret"]
+                // `port` is required: the handler has always refused a missing
+                // (or zero) port, so advertising an optional port with a
+                // default of 0 — a value the handler itself rejects — made a
+                // schema-conformant client think a port-less credential was
+                // accepted.
+                "required": ["host", "username", "secret", "port"]
             }),
         },
         Tool {
@@ -140,7 +155,9 @@ fn build_tool_definitions() -> Vec<Tool> {
         Tool {
             name: "list_hosts".into(),
             description: "List all tracked hosts in the current workspace".into(),
-            input_schema: json!({ "type": "object", "properties": {} }),
+            input_schema: json!({ "type": "object", "properties": {
+                    "limit": { "type": "integer", "description": "Max entries (default 200; 0 = all)" },
+                    "offset": { "type": "integer", "description": "Skip this many entries" },} }),
         },
         Tool {
             name: "add_host".into(),
@@ -169,7 +186,9 @@ fn build_tool_definitions() -> Vec<Tool> {
         Tool {
             name: "list_services".into(),
             description: "List all tracked services in the current workspace".into(),
-            input_schema: json!({ "type": "object", "properties": {} }),
+            input_schema: json!({ "type": "object", "properties": {
+                    "limit": { "type": "integer", "description": "Max entries (default 200; 0 = all)" },
+                    "offset": { "type": "integer", "description": "Skip this many entries" },} }),
         },
         Tool {
             name: "add_service".into(),
@@ -188,12 +207,13 @@ fn build_tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "delete_service".into(),
-            description: "Delete a service by host and port".into(),
+            description: "Delete a service by host and port. Omit 'protocol' to delete every protocol on that port; name one to delete a single row.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "host": { "type": "string" },
-                    "port": { "type": "integer" }
+                    "port": { "type": "integer" },
+                    "protocol": { "type": "string", "description": "Optional protocol (tcp/udp). Omitted = delete every protocol on this port." }
                 },
                 "required": ["host", "port"]
             }),
@@ -202,7 +222,9 @@ fn build_tool_definitions() -> Vec<Tool> {
         Tool {
             name: "list_loot".into(),
             description: "List all stored loot entries".into(),
-            input_schema: json!({ "type": "object", "properties": {} }),
+            input_schema: json!({ "type": "object", "properties": {
+                    "limit": { "type": "integer", "description": "Max entries (default 200; 0 = all)" },
+                    "offset": { "type": "integer", "description": "Skip this many entries" },} }),
         },
         Tool {
             name: "search_loot".into(),
@@ -333,21 +355,21 @@ pub async fn call_tool(name: &str, args: Value) -> ToolResult {
         "run_module" => handle_run_module(&args).await,
 
         // ── Credentials ───────────────────────────────────────────
-        "list_creds" => handle_list_creds().await,
+        "list_creds" => handle_list_creds(&args).await,
         "search_creds" => handle_search_creds(&args).await,
         "add_cred" => handle_add_cred(&args).await,
         "delete_cred" => handle_delete_cred(&args).await,
 
         // ── Workspace hosts & services ────────────────────────────
-        "list_hosts" => handle_list_hosts().await,
+        "list_hosts" => handle_list_hosts(&args).await,
         "add_host" => handle_add_host(&args).await,
         "delete_host" => handle_delete_host(&args).await,
-        "list_services" => handle_list_services().await,
+        "list_services" => handle_list_services(&args).await,
         "add_service" => handle_add_service(&args).await,
         "delete_service" => handle_delete_service(&args).await,
 
         // ── Loot ──────────────────────────────────────────────────
-        "list_loot" => handle_list_loot().await,
+        "list_loot" => handle_list_loot(&args).await,
         "search_loot" => handle_search_loot(&args).await,
         "add_loot" => handle_add_loot(&args).await,
         "delete_loot" => handle_delete_loot(&args).await,
@@ -379,7 +401,7 @@ pub async fn call_tool(name: &str, args: Value) -> ToolResult {
 /// Extract a required string parameter, returning ToolResult::error if missing.
 macro_rules! require_str {
     ($args:expr, $key:expr) => {
-        match str_param($args, $key) {
+        match nonempty_str_param($args, $key) {
             Some(v) => v,
             None => return ToolResult::error(format!("Missing required parameter: {}", $key)),
         }
@@ -389,6 +411,31 @@ macro_rules! require_str {
 fn str_param<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
 }
+
+/// Non-empty string parameter, matching the WebSocket `require_str` contract.
+///
+/// The WS helper rejects an empty value (`ws.rs`); MCP's `str_param` did not,
+/// so `search_modules {"query": ""}` matched every module (`contains("")` is
+/// always true) and returned the whole ~690-entry catalog where the operator
+/// expected an error. Same for `search_creds` / `search_loot`, which dumped
+/// the entire store on an empty query.
+fn nonempty_str_param<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Upper bound for a free-text search term. The WS caps its search query at
+/// 256 characters; MCP did not, so an unbounded string could be matched
+/// against 690 module paths (and every credential row) in one call.
+const MAX_QUERY_LEN: usize = 256;
+
+/// Page size for the list tools. A caps-free `list_creds` builds the whole
+/// store (up to `MAX_CRED_ENTRIES = 100_000` rows) into one JSON string for a
+/// single tool result, so the default page keeps responses bounded. `0`
+/// disables the cap for an operator who really wants everything.
+const DEFAULT_PAGE: usize = 200;
 
 fn u16_param(args: &Value, key: &str) -> Option<u16> {
     // try_from rejects out-of-range — `as u16` would silently wrap, e.g.
@@ -408,6 +455,16 @@ fn bool_param(args: &Value, key: &str) -> Option<bool> {
     args.get(key).and_then(|v| v.as_bool())
 }
 
+/// Page window for a list tool: `(offset, limit)` from `offset`/`limit`
+/// arguments. `limit: 0` (or absent) means "the default page"; the caller
+/// passes it to `take()`, so no slice bound is ever indexed.
+fn page_window(args: &Value) -> (usize, usize) {
+    let offset = usize::try_from(args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0)).unwrap_or(0);
+    // `try_from` rejects a negative or oversized u64 rather than truncating.
+    let limit = usize::try_from(args.get("limit").and_then(|v| v.as_u64()).unwrap_or(0)).unwrap_or(0);
+    (offset, if limit == 0 { DEFAULT_PAGE } else { limit })
+}
+
 fn prompts_param(args: &Value) -> HashMap<String, String> {
     let mut map = HashMap::new();
     if let Some(obj) = args.get("prompts").and_then(|v| v.as_object()) {
@@ -419,6 +476,13 @@ fn prompts_param(args: &Value) -> HashMap<String, String> {
     }
     map
 }
+
+/// Bound on one prompt key / value. The WS RPC path bounds the map only through
+/// the request body limit, so a single prompt is capped here at the same length
+/// the credential fields use; an unbounded value would otherwise be matched
+/// against, or inlined into, a module's options verbatim.
+const MAX_PROMPT_KEY_LEN: usize = 256;
+const MAX_PROMPT_VALUE_LEN: usize = 4096;
 
 // ===========================================================================
 // Individual tool handlers
@@ -439,6 +503,11 @@ fn handle_list_modules(args: &Value) -> ToolResult {
 
 fn handle_search_modules(args: &Value) -> ToolResult {
     let query = require_str!(args, "query");
+    if query.len() > MAX_QUERY_LEN {
+        return ToolResult::error(format!(
+            "query too long (max {MAX_QUERY_LEN} characters)"
+        ));
+    }
     let q_lower = query.to_lowercase();
     let modules = crate::commands::discover_modules();
     let matched: Vec<&String> = modules
@@ -536,6 +605,22 @@ async fn handle_run_module(args: &Value) -> ToolResult {
     // Strip "target" from prompts to prevent SSRF bypass via prompt injection
     prompts.remove("target");
 
+    // Prompt shape guard — the SAME checks the WS RPC path applies (an MCP
+    // prompt used to be able to carry a non-alphanumeric key, or a value with
+    // `` ` `` / `$(...)` that a module inlines into a shell command line).
+    // Shared with the WS handler so the two transports cannot drift apart.
+    for (k, v) in &prompts {
+        if k.len() > MAX_PROMPT_KEY_LEN || v.len() > MAX_PROMPT_VALUE_LEN {
+            return ToolResult::error(format!(
+                "Prompt '{}' exceeds the maximum length ({} key / {} value)",
+                k, MAX_PROMPT_KEY_LEN, MAX_PROMPT_VALUE_LEN
+            ));
+        }
+        if let Err(msg) = crate::api::validate_prompt_key_and_value(k, v) {
+            return ToolResult::error(msg);
+        }
+    }
+
     // SSRF guard: many modules read their actual connection destination from a
     // prompt key other than `target` (e.g. url/host/endpoint/lhost). Run the
     // same block-check chain we applied to `target` over every prompt value that
@@ -574,12 +659,57 @@ async fn handle_run_module(args: &Value) -> ToolResult {
         return ToolResult::error("Invalid 'concurrency': must be 1-4096".into());
     }
 
-    // If caller supplied a per-call 'timeout' (seconds), push it into the
-    // tenant-scoped global options so the scheduler picks it up.
-    if let Some(t) = u32_param(args, "timeout") {
-        let s = crate::tenant::resolve();
-        s.global_options().set("timeout", &t.to_string()).await;
-    }
+    // A per-call `timeout` must be SCOPED to this run, not written into the
+    // persistent `setg` store: `global_options::set` flushes to
+    // `~/.rustsploit/global_options.json` on every call, so
+    // `run_module {"timeout": 43200}` used to permanently change the
+    // operator's default timeout — for every later module, surviving a
+    // restart — and two concurrent calls with different values silently set
+    // each other's module timeout.
+    //
+    // The scheduler reads `timeout` out of global options at run start, so
+    // the value has to be there for the duration of the run and restored
+    // afterwards. Background jobs outlive this call, so their timeout is
+    // applied before spawn and left in place (documented below).
+    let restore_timeout: Option<(bool, String)> = if bool_param(args, "background").unwrap_or(false) {
+        // A background job outlives this call, so its timeout is applied
+        // before spawn and left in place.
+        match u32_param(args, "timeout") {
+            Some(t) if (1..=86_400).contains(&t) => {
+                let s = crate::tenant::resolve();
+                s.global_options().set("timeout", &t.to_string()).await;
+                None
+            }
+            // 0 and out-of-range values are rejected rather than clamped:
+            // `setg timeout 0` made every api-mode run and every mass-scan
+            // host an instant deadline.
+            Some(_) => {
+                return ToolResult::error("Invalid 'timeout': must be 1-86400 seconds".into());
+            }
+            None => None,
+        }
+    } else {
+        // Foreground: apply the per-call value and remember what to restore.
+        match u32_param(args, "timeout") {
+            Some(t) if (1..=86_400).contains(&t) => {
+                let stores = crate::tenant::resolve();
+                let opts = stores.global_options();
+                let previous = opts.try_get("timeout");
+                opts.set("timeout", &t.to_string()).await;
+                // (had a previous value, that value) — spelled out rather than
+                // `unwrap_or_default`, which is a banned pattern.
+                let restore = match previous {
+                    Some(p) => Some((true, p)),
+                    None => Some((false, String::new())),
+                };
+                restore
+            }
+            Some(_) => {
+                return ToolResult::error("Invalid 'timeout': must be 1-86400 seconds".into());
+            }
+            None => None,
+        }
+    };
 
     let module_config = crate::config::ModuleConfig {
         api_mode: true,
@@ -609,18 +739,77 @@ async fn handle_run_module(args: &Value) -> ToolResult {
     let output_buf = crate::output::OutputBuffer::new();
     let buf_clone = output_buf.clone();
 
-    let (result, _ctx) =
-        crate::context::run_with_context_target(module_config, target.clone(), || async {
-            crate::output::OUTPUT_BUFFER
-                .scope(buf_clone, async {
-                    crate::commands::run_module(&module_path, &target, verbose).await
-                })
-                .await
-        })
-        .await;
+    // Bounded foreground execution, the same gate the WS/REST path uses: an MCP
+    // caller had no limit on concurrent runs and no limit on run length, so one
+    // long tool call could starve every other caller of the same server. The
+    // permit is released on drop, including on cancellation, and the deadline
+    // cut a wedged module off instead of holding the tool call open forever.
+    //
+    // Background jobs are exempt: they outlive the call by design, which is why
+    // the tool advertises `background:true` for mass scans.
+    let permit = match crate::rate_limit::acquire_foreground_run().await {
+        Ok(permit) => permit,
+        Err((_code, msg)) => return ToolResult::error(msg),
+    };
+
+    let run = crate::context::run_with_context_target(module_config, target.clone(), || async {
+        crate::output::OUTPUT_BUFFER
+            .scope(buf_clone, async {
+                crate::commands::run_module(&module_path, &target, verbose).await
+            })
+            .await
+    });
+    let deadline = crate::rate_limit::foreground_run_timeout();
+    let (result, _ctx) = match deadline {
+        Some(timeout) => match tokio::time::timeout(timeout, run).await {
+            Ok(pair) => pair,
+            Err(elapsed) => {
+                let mut partial = output_buf.drain_stdout();
+                let stderr_partial = output_buf.drain_stderr();
+                if !stderr_partial.is_empty() {
+                    partial.push_str("\n--- stderr ---\n");
+                    partial.push_str(&stderr_partial);
+                }
+                tracing::warn!(
+                    "MCP run_module '{}' against '{}' exceeded the {}s deadline ({})",
+                    module_path,
+                    target,
+                    timeout.as_secs(),
+                    elapsed
+                );
+                return ToolResult::error(format!(
+                    "Module run exceeded the {}s foreground deadline; rerun with background:true{}",
+                    timeout.as_secs(),
+                    if partial.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n--- partial output ---\n{}", partial)
+                    }
+                ));
+            }
+        },
+        None => run.await,
+    };
 
     let stdout = output_buf.drain_stdout();
     let stderr = output_buf.drain_stderr();
+
+    // Restore the operator's own timeout before answering: the per-call value
+    // was only meant to scope this run. Both the Ok and Err arms above have
+    // already drained the buffers, so this runs for either outcome.
+    if let Some((had_previous, previous)) = restore_timeout {
+        let stores = crate::tenant::resolve();
+        let opts = stores.global_options();
+        if had_previous {
+            opts.set("timeout", &previous).await;
+        } else {
+            opts.unset("timeout").await;
+        }
+    }
+
+    // The foreground slot is held for the whole run above; release it now
+    // that the outcome (and any partial output) is captured.
+    drop(permit);
 
     match result {
         Ok(()) => {
@@ -651,25 +840,83 @@ async fn handle_run_module(args: &Value) -> ToolResult {
 
 // ── Credentials ───────────────────────────────────────────────────────────
 
-async fn handle_list_creds() -> ToolResult {
+/// Credential rows as a tool payload, redacted unless `reveal` is requested.
+///
+/// The WS RPC path redacts by default and gates the plaintext behind an explicit
+/// `reveal=true`. MCP's `list_creds`/`search_creds` serialized the raw store rows
+/// instead, so a plain listing returned every password and hash in the
+/// workspace. The same masking is applied here — no prefix at all, since even a
+/// few leading characters of a short password are a credential-stuffing oracle.
+fn creds_payload(creds: &[crate::cred_store::CredEntry], reveal: bool) -> Vec<Value> {
+    creds
+        .iter()
+        .map(|c| {
+            if reveal {
+                json!({
+                    "id": c.id,
+                    "host": c.host,
+                    "port": c.port,
+                    "service": c.service,
+                    "username": c.username,
+                    "secret": c.secret,
+                    "cred_type": format!("{:?}", c.cred_type),
+                    "valid": c.valid,
+                    "source_module": c.source_module,
+                })
+            } else {
+                json!({
+                    "id": c.id,
+                    "host": c.host,
+                    "port": c.port,
+                    "service": c.service,
+                    "username": c.username,
+                    "secret": "********",
+                    "cred_type": format!("{:?}", c.cred_type),
+                    "valid": c.valid,
+                    "source_module": c.source_module,
+                })
+            }
+        })
+        .collect()
+}
+
+async fn handle_list_creds(args: &Value) -> ToolResult {
     let creds = crate::tenant::resolve().cred_store().list().await;
-    ToolResult::json(&creds)
+    let (offset, limit) = page_window(args);
+    let page: Vec<_> = creds.into_iter().skip(offset).take(limit).collect();
+    let reveal = bool_param(args, "reveal").unwrap_or(false);
+    ToolResult::json(&creds_payload(&page, reveal))
 }
 
 async fn handle_search_creds(args: &Value) -> ToolResult {
     let query = require_str!(args, "query");
+    if query.len() > MAX_QUERY_LEN {
+        return ToolResult::error(format!(
+            "query too long (max {MAX_QUERY_LEN} characters)"
+        ));
+    }
     let results = crate::tenant::resolve().cred_store().search(query).await;
-    ToolResult::json(&results)
+    // Same reveal gate as `list_creds` (and the WS `search_creds` RPC): a search
+    // result used to carry the raw secret, so "find the admin password" handed
+    // it straight back.
+    let reveal = bool_param(args, "reveal").unwrap_or(false);
+    ToolResult::json(&creds_payload(&results, reveal))
 }
 
 async fn handle_add_cred(args: &Value) -> ToolResult {
     let host = require_str!(args, "host");
     let username = require_str!(args, "username");
     let secret = require_str!(args, "secret");
-    let port = match u16_param(args, "port") {
-        Some(0) => return ToolResult::error("Port must be between 1 and 65535".into()),
-        Some(p) => p,
+    // Distinguish "missing" from "out of range": `u16_param` returns None for a
+    // absent *or* malformed *or* out-of-range value, and the old single
+    // message ("Missing required parameter: port") reported a typo'd
+    // `{"port": 99999}` as a missing argument.
+    let port = match args.get("port") {
         None => return ToolResult::error("Missing required parameter: port".into()),
+        Some(_) => match u16_param(args, "port") {
+            Some(p) if p != 0 => p,
+            _ => return ToolResult::error("Invalid 'port': must be an integer 1-65535".into()),
+        },
     };
     let service = str_param(args, "service").unwrap_or("unknown");
     if host.len() > 4096 || host.chars().any(|c| c.is_control()) {
@@ -726,9 +973,11 @@ async fn handle_delete_cred(args: &Value) -> ToolResult {
 
 // ── Workspace hosts & services ────────────────────────────────────────────
 
-async fn handle_list_hosts() -> ToolResult {
+async fn handle_list_hosts(args: &Value) -> ToolResult {
     let hosts = crate::tenant::resolve().workspace().hosts().await;
-    ToolResult::json(&hosts)
+    let (offset, limit) = page_window(args);
+    let page: Vec<_> = hosts.into_iter().skip(offset).take(limit).collect();
+    ToolResult::json(&page)
 }
 
 async fn handle_add_host(args: &Value) -> ToolResult {
@@ -769,6 +1018,14 @@ async fn handle_add_host(args: &Value) -> ToolResult {
 
 async fn handle_delete_host(args: &Value) -> ToolResult {
     let ip = require_str!(args, "ip");
+    // The workspace normalizes internally, so an unbounded/control-char value
+    // used to surface as the misleading "Host … not found" instead of an
+    // input error.
+    if ip.len() > 256 || ip.chars().any(|c| c.is_control()) {
+        return ToolResult::error(
+            "ip too long (max 256) or contains control characters".into(),
+        );
+    }
     if crate::tenant::resolve().workspace().delete_host(ip).await {
         ToolResult::text(format!("Host {} deleted", ip))
     } else {
@@ -776,9 +1033,11 @@ async fn handle_delete_host(args: &Value) -> ToolResult {
     }
 }
 
-async fn handle_list_services() -> ToolResult {
+async fn handle_list_services(args: &Value) -> ToolResult {
     let services = crate::tenant::resolve().workspace().services().await;
-    ToolResult::json(&services)
+    let (offset, limit) = page_window(args);
+    let page: Vec<_> = services.into_iter().skip(offset).take(limit).collect();
+    ToolResult::json(&page)
 }
 
 async fn handle_add_service(args: &Value) -> ToolResult {
@@ -798,24 +1057,65 @@ async fn handle_add_service(args: &Value) -> ToolResult {
             "protocol too long (max 256) or contains control characters".into(),
         );
     }
+    // `service_name` and `version` are bounded and echoed back verbatim in
+    // the success text, so an unbounded value would be reflected into the
+    // JSON-RPC response. Bound them the same way the WS RPC does.
+    if service_name.len() > 256 || service_name.chars().any(|c| c.is_control()) {
+        return ToolResult::error(
+            "service_name too long (max 256) or contains control characters".into(),
+        );
+    }
     let version = str_param(args, "version");
-    crate::tenant::resolve()
+    if let Some(v) = version
+        && (v.len() > 256 || v.chars().any(|c| c.is_control()))
+    {
+        return ToolResult::error(
+            "version too long (max 256) or contains control characters".into(),
+        );
+    }
+    // The workspace rejects a service whose parent host was never tracked
+    // (and a failed persist). Dropping that `Err` reported
+    // "Service host:80 (http) added/updated" for a row that was never
+    // stored — and `list_services` then contradicted the tool's own answer.
+    match crate::tenant::resolve()
         .workspace()
         .add_service(host, port, protocol, service_name, version)
-        .await;
-    ToolResult::text(format!(
-        "Service {}:{} ({}) added/updated",
-        host, port, service_name
-    ))
+        .await
+    {
+        Ok(()) => ToolResult::text(format!(
+            "Service {}:{} ({}) added/updated",
+            host, port, service_name
+        )),
+        Err(e) => ToolResult::error(format!("Failed to add service: {e}")),
+    }
 }
 
 async fn handle_delete_service(args: &Value) -> ToolResult {
     let host = require_str!(args, "host");
+    if host.len() > 256 || host.chars().any(|c| c.is_control()) {
+        return ToolResult::error("host too long (max 256) or contains control characters".into());
+    }
+    // Port 0 was accepted here and rejected in `add_service`, so
+    // `delete_service {"host":…, "port":0}` answered "Service …:0 not found"
+    // for what is really an invalid input.
     let port = match u16_param(args, "port") {
-        Some(v) => v,
-        None => return ToolResult::error("Missing required parameter: port".into()),
+        Some(v) if v != 0 => v,
+        _ => return ToolResult::error("Invalid 'port': must be an integer 1-65535".into()),
     };
-    let protocol = args.get("protocol").and_then(|v| v.as_str());
+    // `protocol` is accepted but was absent from the published schema —
+    // and its semantics differ sharply: `None` deletes every protocol on
+    // that port, `Some("udp")` only one row. Advertise it so a client
+    // following the schema does not mass-delete by accident.
+    let protocol = args
+        .get("protocol")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(p) = protocol
+        && (p.len() > 64 || p.chars().any(|c| c.is_control()))
+    {
+        return ToolResult::error("protocol too long (max 64) or contains control characters".into());
+    }
     if crate::tenant::resolve()
         .workspace()
         .delete_service(host, port, protocol)
@@ -829,13 +1129,20 @@ async fn handle_delete_service(args: &Value) -> ToolResult {
 
 // ── Loot ──────────────────────────────────────────────────────────────────
 
-async fn handle_list_loot() -> ToolResult {
+async fn handle_list_loot(args: &Value) -> ToolResult {
     let loot = crate::tenant::resolve().loot_store().list().await;
-    ToolResult::json(&loot)
+    let (offset, limit) = page_window(args);
+    let page: Vec<_> = loot.into_iter().skip(offset).take(limit).collect();
+    ToolResult::json(&page)
 }
 
 async fn handle_search_loot(args: &Value) -> ToolResult {
     let query = require_str!(args, "query");
+    if query.len() > MAX_QUERY_LEN {
+        return ToolResult::error(format!(
+            "query too long (max {MAX_QUERY_LEN} characters)"
+        ));
+    }
     let results = crate::tenant::resolve().loot_store().search(query).await;
     ToolResult::json(&results)
 }
@@ -899,15 +1206,24 @@ async fn handle_set_option(args: &Value) -> ToolResult {
             "Option keys starting with '__' are reserved for internal state".into(),
         );
     }
-    if !crate::tenant::resolve()
+    // Route through the typed registry: framework keys are validated and
+    // canonicalised here too, so the shell / WS / MCP surfaces cannot drift
+    // apart on spelling or value shape again.
+    //
+    // A persisted option can carry a network destination (`url`, `callback`,
+    // `proxy`, …) that `cfg_prompt_*` prefers over the request target, so it
+    // bypasses every per-request SSRF check and fires on all later runs. Run the
+    // same destination validation request prompts get — shared with the WS
+    // set_option RPC so one transport cannot store what the other rejects.
+    if let Err((code, msg)) = crate::api::validate_option_destination(key, value).await {
+        return ToolResult::error(format!("[{}] {}", code, msg));
+    }
+    if let Err(e) = crate::tenant::resolve()
         .global_options()
-        .set(key, value)
+        .set_checked(key, value)
         .await
     {
-        return ToolResult::error(format!(
-            "Failed to set '{}': key/value too long or entry limit reached",
-            key
-        ));
+        return ToolResult::error(format!("Failed to set '{}': {}", key, e));
     }
     ToolResult::text(format!("{} => {}", key, value))
 }
@@ -954,8 +1270,19 @@ fn handle_kill_job(args: &Value) -> ToolResult {
         None => return ToolResult::error("Missing required parameter: id (integer)".into()),
     };
     // Tenant-scoped (matches spawn + list) so tenant jobs are killable.
-    if crate::tenant::resolve().job_manager().kill(id) {
-        ToolResult::text(format!("Job {} killed", id))
+    //
+    // `JobManager::kill` answers false for BOTH a nonexistent id and one that
+    // exists but has already finished, so the old single reply ("Job 123 not
+    // found") reported a completed job as unknown — with no way for the
+    // operator to tell the two apart. Look the id up first.
+    let stores = crate::tenant::resolve();
+    let manager = stores.job_manager();
+    let exists = manager.list().into_iter().any(|(jid, ..)| jid == id);
+    if manager.kill(id) {
+        return ToolResult::text(format!("Job {} killed", id));
+    }
+    if exists {
+        ToolResult::text(format!("Job {} already finished", id))
     } else {
         ToolResult::error(format!("Job {} not found", id))
     }
@@ -984,8 +1311,14 @@ async fn handle_switch_workspace(args: &Value) -> ToolResult {
             "Workspace name must be 1-64 alphanumeric chars, dashes, or underscores".into(),
         );
     }
-    crate::tenant::resolve().workspace().switch(name).await;
-    ToolResult::text(format!("Switched to workspace: {}", name))
+    // `Workspace::switch` persists the workspace it is leaving first. A failed
+    // save (disk full, EACCES) was dropped in statement position and the tool
+    // still reported "Switched to workspace: X" — the operator then lost the
+    // previous workspace's unsaved hosts with no diagnostic at all.
+    match crate::tenant::resolve().workspace().switch(name).await {
+        Ok(()) => ToolResult::text(format!("Switched to workspace: {}", name)),
+        Err(e) => ToolResult::error(format!("Failed to switch workspace: {e}")),
+    }
 }
 
 // ── Export ─────────────────────────────────────────────────────────────────

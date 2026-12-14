@@ -80,7 +80,7 @@ fn security_type_name(t: u8) -> &'static str {
 
 /// Scan a single VNC target and return findings
 async fn scan_vnc(target: &str, port: u16, timeout_dur: Duration) -> Result<VncResult> {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
 
     let mut stream = crate::utils::network::tcp_connect_str(&addr, timeout_dur)
         .await

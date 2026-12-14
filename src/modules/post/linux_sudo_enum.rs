@@ -1,4 +1,4 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use colored::*;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
@@ -20,10 +20,10 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("requires single-host target")?;
+    // Local checklist: registered `local`, so the scheduler drops any
+    // network target and runs this once on local state (no per-host fan-out).
+    let target = ctx.target.as_single().unwrap_or("");
+    let target = if target.is_empty() { "local" } else { target };
     let mut outcome = ModuleOutcome::ok();
     crate::mprintln!(
         "{}",
@@ -63,4 +63,4 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     Ok(outcome)
 }
-crate::register_native_module!(crate::module::Category::Post, "linux/sudo_enum", native);
+crate::register_native_module!(crate::module::Category::Post, "linux/sudo_enum", native, local);

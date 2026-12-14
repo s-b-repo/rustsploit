@@ -39,7 +39,7 @@ impl FrameworkAdapter for MsfAdapter {
 
     fn sniff(&self, source: &str, _: &Path) -> bool {
         let has_class = source.contains("MetasploitModule") || source.contains("Msf::Exploit");
-        let has_info = source.contains("'Name'") || source.contains("'Description'");
+        let has_info = source.contains("'Name'") || source.contains("'Description'") || source.contains("\"Name\"") || source.contains("\"Description\"");
         has_class && has_info
     }
 
@@ -164,16 +164,107 @@ pub fn extract_msf_meta(source: &str, module_path: &Path) -> MsfMeta {
 }
 
 fn extract_single_quoted(line: &str, key: &str) -> Option<String> {
-    let prefix = format!("'{key}'");
-    if !line.trim().starts_with(&prefix) {
+    // Accept both 'Key' => 'v' and "Key" => "v" (and mixed key/value quotes).
+    let trimmed = line.trim();
+    let key_ok = trimmed.starts_with(&format!("'{key}'")) || trimmed.starts_with(&format!("\"{key}\""));
+    if !key_ok {
         return None;
     }
-    // Find the value between single quotes after =>
-    let after_arrow = line.split("=>").nth(1)?;
-    let start = after_arrow.find('\'')?;
-    let rest = &after_arrow[start + 1..];
-    let end = rest.find('\'')?;
-    Some(rest[..end].to_string())
+    let after_arrow = trimmed.split("=>").nth(1)?;
+    let after_arrow = after_arrow.trim_start();
+    parse_quoted_at_start(after_arrow)
+}
+
+/// Parse the quoted string at the start of `s` (either quote style),
+/// honouring backslash escapes so an escaped quote does not end it.
+fn parse_quoted_at_start(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let quote = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for c in chars {
+        if escaped {
+            match c {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == quote {
+            return Some(out);
+        }
+        out.push(c);
+    }
+    None
+}
+
+/// Extract every quoted string in `s`, respecting quote type and escapes.
+pub(crate) fn parse_quoted_strings(s: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(open) = rest.find(['\'', '"']) {
+        let Some(from_open) = rest.get(open..) else { break };
+        let Some((value, consumed)) = parse_quoted_span(from_open) else {
+            break;
+        };
+        if !value.is_empty() {
+            out.push(value);
+        }
+        // `consumed` counts the raw span (quotes included), so advancing by
+        // open+consumed lands just past the closing quote.
+        let advance = open + consumed;
+        if advance == 0 || advance >= rest.len() {
+            break;
+        }
+        match rest.get(advance..) {
+            Some(next) => rest = next,
+            None => break,
+        }
+    }
+    out
+}
+
+/// Like [`parse_quoted_at_start`] but also reports the raw byte span consumed
+/// (opening quote through closing quote inclusive).
+fn parse_quoted_span(s: &str) -> Option<(String, usize)> {
+    let mut out = String::new();
+    let mut chars = s.char_indices();
+    let (_, quote) = chars.next()?;
+    if quote != '\'' && quote != '"' {
+        return None;
+    }
+    let mut escaped = false;
+    for (idx, c) in chars {
+        if escaped {
+            match c {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == quote {
+            return Some((out, idx + c.len_utf8()));
+        }
+        out.push(c);
+    }
+    None
 }
 
 fn extract_multiline_desc<'a>(
@@ -181,7 +272,7 @@ fn extract_multiline_desc<'a>(
     first_line: &str,
 ) -> Option<String> {
     let trimmed = first_line.trim();
-    if !trimmed.starts_with("'Description'") {
+    if !trimmed.starts_with("'Description'") && !trimmed.starts_with("\"Description\"") {
         return None;
     }
 
@@ -223,22 +314,17 @@ fn extract_multiline_desc<'a>(
 }
 
 fn extract_array_strings(line: &str, key: &str) -> Option<Vec<String>> {
-    let prefix = format!("'{key}'");
-    if !line.trim().starts_with(&prefix) {
+    let trimmed = line.trim();
+    if !trimmed.starts_with(&format!("'{key}'")) && !trimmed.starts_with(&format!("\"{key}\"")) {
         return None;
     }
     let after_bracket = line.find('[')?;
     let content = &line[after_bracket + 1..];
     let end = content.rfind(']')?;
     let inner = content.get(..end)?;
-    let mut authors = Vec::new();
-    for part in inner.split(',') {
-        let cleaned = part.trim().trim_matches('\'').trim_matches('"');
-        if !cleaned.is_empty() {
-            authors.push(cleaned.to_string());
-        }
-    }
-    Some(authors)
+    // Quote-aware extraction: commas inside a quoted author name survive.
+    let authors = parse_quoted_strings(inner);
+    if authors.is_empty() { None } else { Some(authors) }
 }
 
 fn extract_references<'a>(
@@ -246,7 +332,7 @@ fn extract_references<'a>(
     lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
 ) -> Option<Vec<String>> {
     let trimmed = first_line.trim();
-    if !trimmed.starts_with("'References'") {
+    if !trimmed.starts_with("'References'") && !trimmed.starts_with("\"References\"") {
         return None;
     }
 
@@ -260,35 +346,29 @@ fn extract_references<'a>(
         }
     }
 
-    // Collect lines until the outer array is balanced. In the standard MSF
-    // layout the last inner `]` and the outer `]` sit on separate lines, so a
-    // `"]]"` sentinel never appears once the lines are concatenated — count
-    // brackets instead, or extract_references eats the rest of the module.
-    while collector.matches('[').count() > collector.matches(']').count() {
+    // Collect lines until the outer array is balanced (bounded: at most 200
+    // lines, so an unbalanced block cannot consume the rest of the file).
+    let mut consumed = 0usize;
+    while collector.matches('[').count() > collector.matches(']').count() && consumed < 200 {
         match lines.next() {
-            Some(line) => collector.push_str(line),
+            Some(line) => {
+                collector.push_str(line);
+                consumed += 1;
+            }
             None => break,
         }
     }
 
-    // Drop the outer array bracket so the first inner pair isn't glued to it
-    // (otherwise `[   ['CVE', ...` yields ref type "['CVE" instead of "CVE").
-    let body = collector.trim();
-    let body = match body.strip_prefix('[') {
-        Some(inner) => inner,
-        None => body,
-    };
-
-    // Parse [[TYPE, VALUE], ...] pairs
-    for pair in body.split("],") {
-        let clean = pair.trim().trim_start_matches('[').trim_end_matches(']');
-        let parts: Vec<&str> = clean
-            .split(',')
-            .map(|s| s.trim().trim_matches('\'').trim_matches('"'))
-            .collect();
-        let (Some(&ref_raw), Some(&value)) = (parts.first(), parts.get(1)) else {
+    // Bracket-aware pair extraction: find each inner `[...]` group respecting
+    // quotes (so a comma or `]` inside a quoted URL value cannot truncate the
+    // pair), then take the quoted strings inside it as [TYPE, VALUE].
+    for pair_inner in inner_bracket_groups(&collector) {
+        let strings = parse_quoted_strings(&pair_inner);
+        let (Some(ref_raw), Some(value)) = (strings.first(), strings.get(1)) else {
             continue;
         };
+        let ref_raw = ref_raw.as_str();
+        let value = value.as_str();
         let ref_type = ref_raw.to_uppercase();
         match ref_type.as_str() {
             "CVE" => refs.push(format!("CVE-{value}")),
@@ -301,12 +381,79 @@ fn extract_references<'a>(
     if refs.is_empty() { None } else { Some(refs) }
 }
 
+/// Return the contents of every inner (depth-2) `[...]` group in `s`,
+/// respecting quoted strings (brackets inside quotes are ignored). The outer
+/// array brackets are skipped.
+pub(crate) fn inner_bracket_groups(s: &str) -> Vec<String> {
+    let mut groups = Vec::new();
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    let mut current: Option<String> = None;
+    for c in s.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            if let Some(cur) = current.as_mut() {
+                cur.push(c);
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => {
+                quote = Some(c);
+                if let Some(cur) = current.as_mut() {
+                    cur.push(c);
+                }
+            }
+            '[' => {
+                depth += 1;
+                if depth == 2 {
+                    current = Some(String::new());
+                } else if depth > 2 {
+                    if let Some(cur) = current.as_mut() {
+                        cur.push(c);
+                    }
+                }
+            }
+            ']' => {
+                if depth == 2 {
+                    if let Some(cur) = current.take() {
+                        groups.push(cur);
+                    }
+                } else if depth > 2 {
+                    if let Some(cur) = current.as_mut() {
+                        cur.push(c);
+                    }
+                }
+                depth -= 1;
+                if depth < 0 {
+                    depth = 0;
+                }
+            }
+            _ => {
+                if depth >= 2 {
+                    if let Some(cur) = current.as_mut() {
+                        cur.push(c);
+                    }
+                }
+            }
+        }
+    }
+    groups
+}
+
 fn extract_default_port<'a>(
     first_line: &str,
     lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
 ) -> Option<u16> {
     let trimmed = first_line.trim();
-    if !trimmed.starts_with("'DefaultOptions'") {
+    if !trimmed.starts_with("'DefaultOptions'") && !trimmed.starts_with("\"DefaultOptions\"") {
         return None;
     }
 
@@ -498,6 +645,15 @@ end
         let line = "'DefaultOptions' => { 'RPORT' => 8080 },";
         let mut rest = std::iter::empty::<&str>().peekable();
         assert_eq!(extract_default_port(line, &mut rest), Some(8080)); // audit-allow: test
+    }
+
+    #[test]
+    fn double_quoted_metadata_and_comma_refs_parse() {
+        let src = "class MetasploitModule < Msf::Exploit::Remote\n Rank = GoodRanking\n def initialize\n  update_info(\n   \"Name\" => \"Double Quoted\",\n   \"Description\" => \"desc\",\n   \"Author\" => [\"a, b\", \"c\"],\n   \"References\" => [[\"URL\", \"https://e.example/x?a=1,b=2\"]]\n  )\n end\nend\n";
+        let tmpl = MSF.parse(src, Path::new("x.rb")).expect("parse"); // audit-allow: test
+        assert_eq!(tmpl.name, "Double Quoted"); // audit-allow: test
+        assert!(tmpl.authors.iter().any(|a| a == "a, b")); // audit-allow: test
+        assert!(tmpl.references.iter().any(|r| r == "https://e.example/x?a=1,b=2")); // audit-allow: test
     }
 
     #[test]

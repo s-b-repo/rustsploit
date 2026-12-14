@@ -111,22 +111,113 @@ impl FrameworkAdapter for EmpireAdapter {
 
 /// Pull `Key = 'value'` / `Key: 'value'` out of a line. The key may itself be
 /// quoted (`'Key'`) and the value may sit inside a `[ ... ]` list, as in a
-/// Python `self.info` dict — so locate the `:`/`=` separator first, then take
-/// the first quoted string after it.
+/// Python `self.info` dict.
+///
+/// The key must match on a word boundary (so searching for `Author` does not
+/// fire inside `CoAuthorName`) and the value is parsed as a properly quoted
+/// string: the closing quote must match the opening quote, and backslash
+/// escapes are honoured — an apostrophe inside a single-quoted value
+/// (`'don\'t'` / `"don't"`) no longer truncates it.
 fn quoted_value(line: &str, key: &str) -> Option<String> {
-    let idx = line.find(key)?;
-    let rest = line.get(idx + key.len()..)?;
-    let sep = rest.find([':', '='])?;
-    let after_sep = rest.get(sep + 1..)?;
-    let open = after_sep.find(['"', '\''])?;
-    let value = after_sep.get(open + 1..)?;
-    let end = value.find(['"', '\''])?;
-    let v = value.get(..end)?.trim();
-    if v.is_empty() {
-        None
-    } else {
-        Some(v.to_string())
+    let bytes = line.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = line.get(search_from..)?.find(key) {
+        let idx = search_from + rel;
+        let before_ok = idx == 0
+            || matches!(
+                bytes.get(idx - 1),
+                Some(b' ') | Some(b'\t') | Some(b'\'') | Some(b'"') | Some(b'[') | Some(b'{')
+            );
+        let after_key = idx + key.len();
+        let after_ok = matches!(
+            bytes.get(after_key),
+            Some(b'\'') | Some(b'"') | Some(b':') | Some(b'=') | Some(b' ')
+        );
+        if before_ok && after_ok {
+            // Skip an optional closing quote of a quoted key, then the
+            // `:`/`=` separator (whitespace tolerant).
+            let mut pos = after_key;
+            if matches!(bytes.get(pos), Some(b'\'') | Some(b'"')) {
+                pos += 1;
+            }
+            while matches!(bytes.get(pos), Some(b' ') | Some(b'\t')) {
+                pos += 1;
+            }
+            if matches!(bytes.get(pos), Some(b':') | Some(b'=')) {
+                pos += 1;
+            }
+            let rest = line.get(pos..)?;
+            let open_rel = rest.find(['"', '\''])?;
+            let value = parse_quoted_string(rest.get(open_rel..)?)?;
+            let v = value.trim();
+            if v.is_empty() {
+                return None;
+            }
+            return Some(v.to_string());
+        }
+        search_from = idx + key.len();
     }
+    None
+}
+
+/// Parse a quoted string at the start of `s`, honouring backslash escapes.
+/// Returns the decoded contents, or `None` when unterminated.
+fn parse_quoted_string(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let quote = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    // Triple-quoted strings: closing delimiter is three of the same quote.
+    let mut triple = false;
+    {
+        let mut peek = chars.clone();
+        if peek.next() == Some(quote) && peek.next() == Some(quote) {
+            triple = true;
+            chars = peek;
+        }
+    }
+    let mut out = String::new();
+    let mut prev_backslash = false;
+    // For triple strings we must see three consecutive quotes to close;
+    // track the run length instead of returning on the first quote.
+    let mut quote_run = 0usize;
+    for c in chars {
+        if prev_backslash {
+            match c {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            }
+            prev_backslash = false;
+            quote_run = 0;
+            continue;
+        }
+        if c == '\\' {
+            prev_backslash = true;
+            quote_run = 0;
+            continue;
+        }
+        if c == quote {
+            quote_run += 1;
+            if triple {
+                if quote_run >= 3 {
+                    return Some(out);
+                }
+                continue;
+            }
+            return Some(out);
+        }
+        if triple && quote_run > 0 {
+            for _ in 0..quote_run {
+                out.push(quote);
+            }
+            quote_run = 0;
+        }
+        out.push(c);
+    }
+    None
 }
 
 #[cfg(test)]
@@ -153,6 +244,20 @@ class Invoke-Shellcode:
         assert_eq!(tmpl.description, "Launches shellcode from a remote URL."); // audit-allow: test
         assert_eq!(tmpl.authors, vec!["[@darklogin]".to_string()]); // audit-allow: test
         assert_eq!(tmpl.references, vec!["https://example.com".to_string()]); // audit-allow: test
+    }
+
+    #[test]
+    fn apostrophe_inside_value_does_not_truncate() {
+        assert_eq!( // audit-allow: test
+            quoted_value("'Description': \"don't stop\"", "Description").as_deref(),
+            Some("don't stop")
+        ); // audit-allow: test
+        assert_eq!( // audit-allow: test
+            quoted_value(r"'Description': 'don\'t stop'", "Description").as_deref(),
+            Some("don't stop")
+        ); // audit-allow: test
+        // Substring inside a longer word must not match.
+        assert_eq!(quoted_value("'CoAuthorName': 'mallory'", "Author"), None); // audit-allow: test
     }
 
     #[test]

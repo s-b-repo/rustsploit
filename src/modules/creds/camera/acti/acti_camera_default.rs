@@ -255,10 +255,15 @@ pub fn check_telnet_blocking(config: &Config) -> Result<Option<(ServiceType, Str
     );
 
     for (username, password) in &config.credentials {
+        // CRLF injection guard: credentials are written as bare telnet lines.
+        if username.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
+            crate::meprintln!("[!] Skipping credential containing CR/LF (protocol injection guard)");
+            continue;
+        }
         if config.verbosity {
             crate::mprintln!(
                 "{}",
-                format!("[*] Trying Telnet: {}:{}", username, password).dimmed()
+                format!("[*] Trying Telnet user '{}' (password redacted)", username).dimmed()
             );
         }
 
@@ -286,7 +291,7 @@ pub fn check_telnet_blocking(config: &Config) -> Result<Option<(ServiceType, Str
             }
         };
 
-        let socket_addr: std::net::SocketAddr = match format!("{}:{}", host, port).parse() {
+        let socket_addr: std::net::SocketAddr = match crate::utils::network::format_host_port(host, port).parse() {
             Ok(sa) => sa,
             Err(e) => {
                 tracing::debug!(addr = %address, "Telnet target parse failed: {}", e);
@@ -321,32 +326,77 @@ pub fn check_telnet_blocking(config: &Config) -> Result<Option<(ServiceType, Str
                 if response.contains("incorrect") || response.contains("failed") {
                     continue;
                 }
-                // Require a positive indicator of a successful login:
-                // shell prompts ($, #, >, ~) or welcome/session messages.
+                // A prompt character alone is hearsay (login prompts contain
+                // $/> too): corroborate by sending a harmless command and
+                // requiring a session-like response before reporting success.
                 let has_shell_prompt = response.contains('$')
                     || response.contains('#')
                     || response.contains('>')
                     || response.contains('~');
                 let has_welcome = response.contains("Welcome") || response.contains("Last login");
                 if has_shell_prompt || has_welcome {
-                    crate::mprintln!(
-                        "{}",
-                        format!("[+] Telnet credentials valid: {}:{}", username, password)
-                            .green()
-                            .bold()
-                    );
-                    return Ok(Some((
-                        ServiceType::Telnet,
-                        username.to_string(),
-                        password.to_string(),
-                    )));
+                    if let Err(e) = telnet.write(b"help\r\n") {
+                        crate::meprintln!("[!] ACTi corroboration write failed: {}", e);
+                        continue;
+                    }
+                    match telnet.read_timeout(Duration::from_millis(800)) {
+                        Ok(Event::Data(help_buf)) => {
+                            let help_resp = String::from_utf8_lossy(&help_buf).to_lowercase();
+                            let denied = help_resp.contains("incorrect")
+                                || help_resp.contains("failed")
+                                || help_resp.contains("denied");
+                            let session_like = ["help", "show", "system", "exit", "menu", "command", "config"]
+                                .iter()
+                                .any(|kw| help_resp.contains(kw))
+                                || help_resp.contains('$')
+                                || help_resp.contains('#')
+                                || help_resp.contains('>');
+                            if !denied && session_like {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[+] Telnet credentials valid for user '{}' (password redacted)", username)
+                                        .green()
+                                        .bold()
+                                );
+                                return Ok(Some((
+                                    ServiceType::Telnet,
+                                    username.to_string(),
+                                    password.to_string(),
+                                )));
+                            }
+                            crate::meprintln!(
+                                "[!] ACTi telnet login for '{}' not corroborated — inconclusive",
+                                username
+                            );
+                        }
+                        Ok(other) => {
+                            crate::meprintln!(
+                                "[!] ACTi telnet corroboration inconclusive for '{}': {:?}",
+                                username,
+                                other
+                            );
+                        }
+                        Err(e) => {
+                            crate::meprintln!(
+                                "[!] ACTi telnet corroboration read failed for '{}' (inconclusive): {}",
+                                username,
+                                e
+                            );
+                        }
+                    }
+                    continue;
                 }
                 // Otherwise the response is inconclusive (e.g. empty,
-                // connection-closed, re-prompt of "login:") -> treat as failed.
+                // connection-closed, re-prompt of "login:") — not a definitive
+                // rejection, but no success is reported either.
             }
-            // A timeout event is a normal non-data outcome, not an error.
+            // A timeout/no-data event is inconclusive (not a rejection).
             Ok(other) => {
-                tracing::trace!(addr = %socket_addr, "Telnet read produced no data event: {:?}", other);
+                crate::meprintln!(
+                    "[!] ACTi telnet attempt for '{}' inconclusive (no data): {:?}",
+                    username,
+                    other
+                );
             }
             Err(e) => {
                 tracing::trace!(addr = %socket_addr, "Telnet read failed: {}", e);

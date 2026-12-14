@@ -1,4 +1,5 @@
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
+use crate::utils::network::{HONEYPOT_SPECIFIC_PORTS, match_honeypot_banner, read_service_banner};
 use crate::utils::target::extract_ip_from_target;
 use crate::utils::{
     cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_output_file, cfg_prompt_yes_no,
@@ -13,21 +14,53 @@ use std::sync::{
 use std::time::Instant;
 use tokio::sync::Semaphore;
 
-/// Ports to scan for honeypot detection (50 common service ports).
+/// Ports to scan for honeypot detection (common service ports + the
+/// ports that are, in the wild, almost exclusively honeypot appliances —
+/// cowrie's alternate SSH ports and ConPot's industrial-protocol set).
 const HONEYPOT_PORTS: &[u16] = &[
     21, 22, 23, 25, 53, 80, 110, 111, 135, 139, 143, 161, 389, 443, 445, 465, 502, 554, 587, 636,
     993, 995, 1433, 1521, 1723, 1883, 2049, 3306, 3389, 5060, 5432, 5900, 6379, 6667, 8080, 8443,
-    8888, 9090, 9200, 9300, 11211, 27017, 5672, 15672, 2181, 4848, 7001, 8000, 8081, 10000,
+    8888, 9090, 9200, 9300, 11211, 27017, 5672, 15672, 2181, 4848, 7001, 8000, 8081, 10000, 102,
+    2222, 2223, 44818, 47808, 20000,
 ];
 
-/// Scan a single IP for honeypot indicators.
-/// Returns (open_count, open_ports_list).
-async fn scan_ip_ports(ip: &str, timeout_ms: u64) -> (usize, Vec<u16>) {
+/// How many open ports get their connect-time banner read. Bounds the extra
+/// latency a single host costs; reads run in parallel, so this is one wave.
+const MAX_MODULE_BANNER_PROBES: usize = 12;
+
+/// Everything observed about one host. The old scanner only counted open
+/// ports, so a one-port cowrie VM looked clean while a busy web host was
+/// condemned — banners (framework fingerprints) and honeypot-only ports are
+/// now first-class evidence.
+#[derive(Debug, Clone, Default)]
+struct HostEvidence {
+    open_ports: Vec<u16>,
+    /// Subset of `open_ports` that are honeypot-appliance ports.
+    specific_ports: Vec<u16>,
+    /// Banner evidence, formatted as `"ip:port 'signature' — banner"`.
+    signatures: Vec<String>,
+}
+
+/// Per-host result row used by the printer, saver, workspace and findings.
+#[derive(Clone)]
+struct HostResult {
+    ip: String,
+    open_count: usize,
+    status: &'static str,
+    color: &'static str,
+    /// True verdict: this host is a probable honeypot.
+    is_honeypot: bool,
+    evidence: HostEvidence,
+}
+
+/// Probe every configured port, then fingerprint the banners of the open ones
+/// (honeypot-specific ports first). Returns the open-port count and evidence.
+async fn scan_ip_ports(ip: &str, timeout_ms: u64) -> (usize, HostEvidence) {
     let parsed_ip: std::net::IpAddr = match ip.parse() {
         Ok(addr) => addr,
         Err(e) => {
             tracing::debug!("parse IP failed: {e}");
-            return (0, Vec::new());
+            return (0, HostEvidence::default());
         }
     };
 
@@ -41,7 +74,7 @@ async fn scan_ip_ports(ip: &str, timeout_ms: u64) -> (usize, Vec<u16>) {
         let sem = semaphore.clone();
         let count = open_count.clone();
         let ports = open_ports.clone();
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::utils::spawn::spawn_scoped(async move {
             let permit = match sem.acquire().await {
                 Ok(p) => p,
                 Err(e) => {
@@ -75,7 +108,7 @@ async fn scan_ip_ports(ip: &str, timeout_ms: u64) -> (usize, Vec<u16>) {
     }
 
     let count = open_count.load(Ordering::Relaxed);
-    let mut ports = match open_ports.lock() {
+    let mut open = match open_ports.lock() {
         Ok(l) => l.clone(),
         Err(poisoned) => {
             crate::meprintln!(
@@ -84,17 +117,76 @@ async fn scan_ip_ports(ip: &str, timeout_ms: u64) -> (usize, Vec<u16>) {
             poisoned.into_inner().clone()
         }
     };
-    ports.sort();
-    (count, ports)
+    open.sort_unstable();
+
+    let mut evidence = HostEvidence {
+        specific_ports: open
+            .iter()
+            .copied()
+            .filter(|p| HONEYPOT_SPECIFIC_PORTS.contains(p))
+            .collect(),
+        ..HostEvidence::default()
+    };
+
+    // Banner fingerprinting on the open ports: specific ports first, bounded
+    // so a host with 50 listeners still costs one parallel read wave.
+    if !open.is_empty() {
+        let mut order: Vec<u16> = evidence.specific_ports.clone();
+        order.extend(
+            open.iter()
+                .copied()
+                .filter(|p| !HONEYPOT_SPECIFIC_PORTS.contains(p)),
+        );
+        order.truncate(MAX_MODULE_BANNER_PROBES);
+        // A greeting read needs more headroom than a connect probe: allow
+        // twice the port timeout, clamped so one slow service can't stall a
+        // whole host scan.
+        let banner_timeout =
+            std::time::Duration::from_millis(timeout_ms.saturating_mul(2).clamp(200, 1000));
+        let mut banner_tasks = Vec::with_capacity(order.len());
+        for port in order {
+            banner_tasks.push(crate::utils::spawn::spawn_scoped(async move {
+                let banner = read_service_banner(parsed_ip, port, banner_timeout).await?;
+                match_honeypot_banner(&banner).map(|sig| (port, sig.to_string(), banner))
+            }));
+        }
+        for task in banner_tasks {
+            match task.await {
+                Ok(Some((port, sig, banner))) => {
+                    evidence
+                        .signatures
+                        .push(format!("{ip}:{port} '{sig}' — {banner}"));
+                }
+                Ok(None) => {}
+                Err(e) => crate::meprintln!("[!] Banner probe task failed: {e}"),
+            }
+        }
+    }
+
+    evidence.open_ports = open;
+    (count, evidence)
 }
 
-/// Classify honeypot status from open port count.
-fn classify(open_count: usize) -> (&'static str, &'static str) {
+/// Classify honeypot status. ONLY banner signatures and honeypot-only-port
+/// clusters are positive evidence; open-port COUNT bands are weak,
+/// circumstantial signals (busy legitimate hosts open many ports) and are
+/// labelled as such — never "Definite"/"Likely" verdicts.
+fn classify(
+    open_count: usize,
+    specific_ports: &[u16],
+    signatures: &[String],
+) -> (&'static str, &'static str, bool) {
+    if !signatures.is_empty() {
+        return ("Honeypot signature matched", "red_bold", true);
+    }
+    if specific_ports.len() >= 3 {
+        return ("Multiple honeypot-only ports (strong indicator)", "red", true);
+    }
     match open_count {
-        0..=5 => ("Clean", "green"),
-        6..=10 => ("Suspicious", "yellow"),
-        11..=20 => ("Likely Honeypot", "red"),
-        _ => ("Definite Honeypot", "red_bold"),
+        0..=5 => ("Clean", "green", false),
+        6..=10 => ("Suspicious (many open ports)", "yellow", false),
+        11..=20 => ("Unusually many open ports (weak indicator)", "yellow", false),
+        _ => ("Very many open ports (weak indicator)", "yellow", false),
     }
 }
 
@@ -116,7 +208,7 @@ async fn scan_targets(
     timeout_ms: u64,
     concurrency: usize,
     verbose: bool,
-) -> Vec<(String, usize, String, String, Vec<u16>)> {
+) -> Vec<HostResult> {
     let semaphore = Arc::new(Semaphore::new(concurrency));
     let results = Arc::new(std::sync::Mutex::new(Vec::new()));
     let total = ips.len();
@@ -139,13 +231,14 @@ async fn scan_targets(
         let prog = progress.clone();
         ctx.rate_limit(&ip_str).await;
 
-        tasks.push(tokio::spawn(async move {
+        tasks.push(crate::utils::spawn::spawn_scoped(async move {
             if crate::context::is_cancelled() {
                 drop(permit);
                 return;
             }
-            let (open_count, open_ports) = scan_ip_ports(&ip_str, timeout_ms).await;
-            let (status, color) = classify(open_count);
+            let (open_count, evidence) = scan_ip_ports(&ip_str, timeout_ms).await;
+            let (status, color, is_honeypot) =
+                classify(open_count, &evidence.specific_ports, &evidence.signatures);
 
             let mut list = match res.lock() {
                 Ok(l) => l,
@@ -156,13 +249,14 @@ async fn scan_targets(
                     poisoned.into_inner()
                 }
             };
-            list.push((
-                ip_str.clone(),
+            list.push(HostResult {
+                ip: ip_str.clone(),
                 open_count,
-                status.to_string(),
-                color.to_string(),
-                open_ports,
-            ));
+                status,
+                color,
+                is_honeypot,
+                evidence,
+            });
 
             let idx = prog.fetch_add(1, Ordering::Relaxed) + 1;
             // Under mass-scan fan-out this module runs once per host; the
@@ -193,12 +287,12 @@ async fn scan_targets(
             poisoned.into_inner().clone()
         }
     };
-    out.sort_by(|a, b| a.0.cmp(&b.0));
+    out.sort_by(|a, b| a.ip.cmp(&b.ip));
     out
 }
 
 /// Print results table.
-fn print_results(results: &[(String, usize, String, String, Vec<u16>)], verbose: bool) {
+fn print_results(results: &[HostResult], verbose: bool) {
     crate::mprintln!();
     crate::mprintln!("{}", "=== Honeypot Detection Results ===".cyan().bold());
     crate::mprintln!();
@@ -207,42 +301,58 @@ fn print_results(results: &[(String, usize, String, String, Vec<u16>)], verbose:
         "IP".bold(),
         "Open".bold(),
         "Status".bold(),
-        "Ports".bold()
+        "Evidence".bold()
     );
     crate::mprintln!("  {}", "-".repeat(100));
 
-    for (ip, open_count, status, color, ports) in results {
-        let status_str = colored_status(status, color);
-        let ports_str = if verbose || *open_count <= 25 {
-            ports
+    for row in results {
+        let status_str = colored_status(row.status, row.color);
+        let mut evidence_parts: Vec<String> = Vec::new();
+        if !row.evidence.specific_ports.is_empty() {
+            let specific: Vec<String> = row
+                .evidence
+                .specific_ports
                 .iter()
                 .map(|p| p.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
+                .collect();
+            evidence_parts.push(format!("honeypot-ports:{}", specific.join(",")));
+        }
+        for sig in &row.evidence.signatures {
+            evidence_parts.push(sig.clone());
+        }
+        let evidence_str = if evidence_parts.is_empty() {
+            let ports: Vec<String> = row
+                .evidence
+                .open_ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect();
+            if verbose || row.open_count <= 25 {
+                ports.join(",")
+            } else {
+                let shown: Vec<String> = ports.iter().take(15).cloned().collect();
+                format!(
+                    "{}... (+{})",
+                    shown.join(","),
+                    row.open_count.saturating_sub(15)
+                )
+            }
         } else {
-            let shown: Vec<String> = ports.iter().take(15).map(|p| p.to_string()).collect();
-            format!(
-                "{}... (+{})",
-                shown.join(","),
-                open_count.saturating_sub(15)
-            )
+            evidence_parts.join(" | ")
         };
         crate::mprintln!(
             "  {:<40} {:<8} {:<22} {}",
-            ip,
-            open_count,
+            row.ip,
+            row.open_count,
             status_str,
-            ports_str.dimmed()
+            evidence_str.dimmed()
         );
     }
     crate::mprintln!();
 }
 
 /// Save results to a file.
-fn save_results(
-    results: &[(String, usize, String, String, Vec<u16>)],
-    output_file: &str,
-) -> Result<()> {
+fn save_results(results: &[HostResult], output_file: &str) -> Result<()> {
     use std::io::Write;
     let mut file = std::fs::File::create(output_file)?;
     if let Err(e) = crate::utils::set_secure_permissions(output_file, 0o600) {
@@ -260,25 +370,44 @@ fn save_results(
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     )?;
     writeln!(file)?;
-    writeln!(file, "{:<40} {:<8} {:<22} Ports", "IP", "Open", "Status")?;
+    writeln!(file, "{:<40} {:<8} {:<22} Evidence", "IP", "Open", "Status")?;
     writeln!(file, "{}", "-".repeat(100))?;
 
-    for (ip, open_count, status, _color, ports) in results {
-        let ports_str = ports
+    for row in results {
+        let ports: Vec<String> = row
+            .evidence
+            .open_ports
             .iter()
             .map(|p| p.to_string())
-            .collect::<Vec<_>>()
-            .join(",");
+            .collect();
         writeln!(
             file,
             "{:<40} {:<8} {:<22} {}",
-            ip, open_count, status, ports_str
+            row.ip,
+            row.open_count,
+            row.status,
+            ports.join(",")
         )?;
+        for sig in &row.evidence.signatures {
+            writeln!(file, "    banner: {sig}")?;
+        }
+        if !row.evidence.specific_ports.is_empty() {
+            let specific: Vec<String> = row
+                .evidence
+                .specific_ports
+                .iter()
+                .map(|p| p.to_string())
+                .collect();
+            writeln!(file, "    honeypot-ports: {}", specific.join(","))?;
+        }
     }
 
-    let honeypots: Vec<_> = results.iter().filter(|r| r.1 >= 11).collect();
-    let suspicious: Vec<_> = results.iter().filter(|r| r.1 >= 6 && r.1 < 11).collect();
-    let clean: Vec<_> = results.iter().filter(|r| r.1 < 6).collect();
+    let honeypots: Vec<_> = results.iter().filter(|r| r.is_honeypot).collect();
+    let suspicious: Vec<_> = results
+        .iter()
+        .filter(|r| !r.is_honeypot && r.open_count >= 6)
+        .collect();
+    let clean: Vec<_> = results.iter().filter(|r| r.open_count < 6).collect();
     writeln!(file)?;
     writeln!(
         file,
@@ -293,19 +422,34 @@ fn save_results(
 }
 
 /// Store honeypot hosts in the workspace with notes.
-async fn store_to_workspace(results: &[(String, usize, String, String, Vec<u16>)]) {
-    for (ip, open_count, status, _color, _ports) in results {
-        if *open_count >= 6 {
-            crate::workspace::track_host(ip, None, None).await;
-            let note = format!(
+async fn store_to_workspace(results: &[HostResult]) {
+    for row in results {
+        if row.open_count >= 6 || row.is_honeypot {
+            crate::workspace::track_host(&row.ip, None, None).await;
+            let mut note = format!(
                 "Honeypot scan: {} ({}/{} ports open)",
-                status,
-                open_count,
+                row.status,
+                row.open_count,
                 HONEYPOT_PORTS.len()
             );
+            if !row.evidence.signatures.is_empty() {
+                note.push_str(&format!(
+                    " | banners: {}",
+                    row.evidence.signatures.join("; ")
+                ));
+            }
+            if !row.evidence.specific_ports.is_empty() {
+                let specific: Vec<String> = row
+                    .evidence
+                    .specific_ports
+                    .iter()
+                    .map(|p| p.to_string())
+                    .collect();
+                note.push_str(&format!(" | honeypot-ports: {}", specific.join(",")));
+            }
             crate::tenant::resolve()
                 .workspace()
-                .add_note(ip, &note)
+                .add_note(&row.ip, &note)
                 .await;
         }
     }
@@ -399,20 +543,25 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Run scan
     let results = scan_targets(ctx, ips, timeout_ms, concurrency, verbose).await;
 
-    // Capture findings for hosts that look honeypot-y
-    for (ip, open_count, status, _color, open_ports) in &results {
-        if *open_count >= 8 {
+    // Capture findings for hosts that look honeypot-y. The verdict now comes
+    // from banner/port evidence too, so a one-port cowrie VM is reported even
+    // though its open-port count never reaches the old >= 8 bar.
+    for row in &results {
+        if row.is_honeypot || row.open_count >= 8 {
             outcome.findings.push(Finding {
-                target: ip.clone(),
+                target: row.ip.clone(),
                 kind: FindingKind::Note,
                 message: format!(
                     "Honeypot indicator at {} ({} open ports, status={})",
-                    ip, open_count, status
+                    row.ip, row.open_count, row.status
                 ),
                 data: Some(serde_json::json!({
-                    "host": ip,
-                    "open_ports": open_ports,
-                    "status": status,
+                    "host": row.ip,
+                    "open_ports": row.evidence.open_ports,
+                    "honeypot_ports": row.evidence.specific_ports,
+                    "banners": row.evidence.signatures,
+                    "status": row.status,
+                    "verdict": row.is_honeypot,
                 })),
             });
         }
@@ -422,9 +571,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Results table / summary are console reporting only; under fan-out this
     // would print once per host. Batch runs rely on ModuleOutcome.findings.
-    let honeypots: Vec<_> = results.iter().filter(|r| r.1 >= 11).collect();
-    let suspicious: Vec<_> = results.iter().filter(|r| r.1 >= 6 && r.1 < 11).collect();
-    let clean: Vec<_> = results.iter().filter(|r| r.1 < 6).collect();
+    let honeypots: Vec<_> = results.iter().filter(|r| r.is_honeypot).collect();
+    let suspicious: Vec<_> = results
+        .iter()
+        .filter(|r| !r.is_honeypot && r.open_count >= 6)
+        .collect();
+    let clean: Vec<_> = results.iter().filter(|r| r.open_count < 6).collect();
 
     if !crate::utils::is_batch_mode() {
         print_results(&results, verbose);
@@ -467,11 +619,14 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 pub fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Honeypot Detection Scanner".to_string(),
-        description: "Scans targets for honeypot indicators by probing 50 common TCP ports in \
-            parallel. Classifies hosts as Clean (0-5 open), Suspicious (6-10), Likely Honeypot \
-            (11-20), or Definite Honeypot (21+). Supports single IP, CIDR subnets, file-based \
-            target lists, and random/mass scanning. Results are stored to the workspace with \
-            honeypot notes."
+        description: "Scans targets for honeypot indicators. Probes common service ports plus \
+            honeypot-only ports (cowrie alt-SSH, ConPot ICS) and fingerprints connect-time \
+            banners for known honeypot frameworks (cowrie, dionaea, conpot, ...). A framework \
+            banner is strong evidence; open-port counts are only weak indicators \
+            (Clean 0-5, Suspicious 6-10, weak-indicator bands above that) and are \
+            never presented as definitive honeypot verdicts. Supports \
+            single IP, CIDR subnets, file-based target lists, and random/mass scanning. Results \
+            are stored to the workspace with honeypot notes."
             .to_string(),
         authors: vec!["RustSploit Contributors".to_string()],
         references: vec!["https://en.wikipedia.org/wiki/Honeypot_(computing)".to_string()],
@@ -481,8 +636,20 @@ pub fn info() -> crate::module_info::ModuleInfo {
     }
 }
 
+/// Pre-flight: the scanner runs over CIDR/file/mass targets with its own
+/// internal host pool, so its concurrency/timeout options are validated once
+/// (up front) instead of drifting per host.
+async fn honeypot_scanner_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common_with(
+        ctx,
+        &[("concurrency", 1, 1000), ("port_timeout_ms", 50, 5000)],
+    )
+    .await
+}
+
 crate::register_native_module!(
     crate::module::Category::Scanners,
     "honeypot_scanner",
-    native
+    native,
+    pre_check = honeypot_scanner_pre_check
 );

@@ -84,7 +84,7 @@ async fn try_http_connect_auth(
     pass: &str,
     timeout_ms: u64,
 ) -> LoginResult {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let dur = Duration::from_millis(timeout_ms);
 
     let stream = match crate::utils::network::tcp_connect(&addr, dur).await {
@@ -197,7 +197,7 @@ async fn try_socks5_auth(
     pass: &str,
     timeout_ms: u64,
 ) -> LoginResult {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let dur = Duration::from_millis(timeout_ms);
 
     let mut stream = match crate::utils::network::tcp_connect(&addr, dur).await {
@@ -320,7 +320,7 @@ async fn try_http_forward_auth(
     pass: &str,
     timeout_ms: u64,
 ) -> LoginResult {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let dur = Duration::from_millis(timeout_ms);
 
     let mut stream = match crate::utils::network::tcp_connect(&addr, dur).await {
@@ -335,7 +335,7 @@ async fn try_http_forward_auth(
 
     let cred = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
     let req = format!(
-        "GET http://httpbin.org/ip HTTP/1.1\r\nHost: httpbin.org\r\nProxy-Authorization: Basic {} close\r\n\r\n",
+        "GET http://httpbin.org/ip HTTP/1.1\r\nHost: httpbin.org\r\nProxy-Authorization: Basic {}\r\nConnection: close\r\n\r\n",
         cred
     );
 
@@ -666,8 +666,16 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
+/// Pre-flight validation: wordlist/credential-file paths and port values
+/// that are already resolved (globals / API custom_prompts) are checked once,
+/// so a bad option fails the run here instead of once per host.
+async fn proxy_bruteforce_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common(ctx).await
+}
+
 crate::register_native_module!(
     crate::module::Category::Creds,
     "generic/proxy_bruteforce",
-    native
+    native,
+    pre_check = proxy_bruteforce_pre_check
 );

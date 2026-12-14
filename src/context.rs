@@ -60,11 +60,15 @@ impl Drop for BatchGuard {
 /// Nested/concurrent calls are safe — batch stays active until all guards drop.
 /// The cache is cleared lazily on first access in each new batch generation,
 /// so this function is lock-free and safe to call from async code.
+///
+/// The generation advances on EVERY entry, not just the first: the old
+/// `prev == 0` condition left two overlapping batches on the SAME generation,
+/// so the second batch reused (was poisoned by) the first batch's cached
+/// answers — colliding prompt keys across tenants and modules. Each batch
+/// entry now starts a fresh generation whose first cache access clears it.
 pub fn enter_batch_mode() -> BatchGuard {
-    let prev = BATCH_REFCOUNT.fetch_add(1, Ordering::AcqRel);
-    if prev == 0 {
-        BATCH_GEN.fetch_add(1, Ordering::Release);
-    }
+    BATCH_REFCOUNT.fetch_add(1, Ordering::AcqRel);
+    BATCH_GEN.fetch_add(1, Ordering::Release);
     BatchGuard(())
 }
 
@@ -241,13 +245,20 @@ pub fn is_cancelled() -> bool {
 }
 
 pub fn is_batch_active() -> bool {
-    // Task-scoped flag first: this is what the scheduler sets on every
-    // mass-scan per-host context. A concurrent batch in a DIFFERENT task
-    // (background job vs. foreground interactive run) therefore cannot flip
-    // prompt behaviour for this task. The global refcount remains only as a
-    // fallback for code running outside any RunContext scope.
-    let scoped = RUN_CONTEXT.try_with(|ctx| ctx.batch_mode).unwrap_or(false);
-    scoped || BATCH_REFCOUNT.load(Ordering::Acquire) > 0
+    // Task-scoped flag is AUTHORITATIVE when a RunContext is active: this is
+    // what the scheduler sets on every mass-scan per-host context, and a
+    // concurrent batch in a DIFFERENT task (background job vs. foreground
+    // interactive run) must not flip prompt behaviour for this task. OR-ing in
+    // the process-global refcount (the old behaviour) meant every foreground
+    // interactive run silently became a batch run — prompts suppressed,
+    // defaults returned — whenever any other scan happened to be running.
+    match RUN_CONTEXT.try_with(|ctx| ctx.batch_mode) {
+        Ok(scoped) => scoped,
+        // No RunContext in scope: fall back to the process-global refcount so
+        // code outside a run (utilities, prompt helpers driven directly) still
+        // sees batch mode.
+        Err(_) => BATCH_REFCOUNT.load(Ordering::Acquire) > 0,
+    }
 }
 
 /// `true` when the current run is a pre-batch prompt-harvest dry run (the
@@ -268,11 +279,19 @@ pub fn cancellation_token() -> Option<tokio_util::sync::CancellationToken> {
 
 /// Returns the tenant_id for the current run, or `None` if not in a
 /// tenant-scoped context (shell mode / no RunContext).
+///
+/// Falls back to the `CURRENT_TENANT` task-local when the RunContext carries
+/// no tenant (e.g. tasks the API dispatcher re-scoped without a RunContext).
+/// Without that fallback, attribution helpers (`events::emit`, checkpoint
+/// ownership) saw `None` while `tenant::resolve()` saw the real tenant —
+/// splitting one request's findings and checkpoint markers across two stores.
 pub fn current_tenant_id() -> Option<String> {
-    RUN_CONTEXT
-        .try_with(|ctx| ctx.tenant_id.clone())
+    if let Ok(Some(tid)) = RUN_CONTEXT.try_with(|ctx| ctx.tenant_id.clone()) {
+        return Some(tid);
+    }
+    crate::tenant::CURRENT_TENANT
+        .try_with(|t| t.clone())
         .ok()
-        .flatten()
 }
 
 /// Returns the `category/name` path of the module currently running in
@@ -292,21 +311,55 @@ pub fn current_module_path() -> String {
 /// are needed: under contention the caller briefly blocks on an uncontended
 /// short critical section instead of letting tasks escape cancellation
 /// tracking.
+///
+/// The spawned future runs inside a RE-SCOPED copy of the caller's
+/// task-locals: tokio task-locals (`RUN_CONTEXT`, `CURRENT_TENANT`,
+/// `OUTPUT_BUFFER`) do not propagate across `spawn` on their own, and without
+/// this re-scope a tracked task lost the run's context entirely — module
+/// output bypassed the API/job capture buffer, store lookups fell back to the
+/// process-global singletons (cross-tenant leakage), and cancellation was
+/// invisible to the detached code.
 pub fn spawn<F>(future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
+    // Capture the caller's task-local state before spawning. Each `try_with`
+    // yields `None` when that task-local is not set in the caller.
     let attached = RUN_CONTEXT.try_with(|ctx| ctx.clone()).ok();
-    match attached {
+    let tenant = crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()).ok();
+    let out_buf = crate::output::OUTPUT_BUFFER.try_with(|b| b.clone()).ok();
+
+    // Wrap the future so it re-establishes the captured task-locals. Scoping
+    // is layered so each task-local wraps the previous one; the boxed trait
+    // object erases the differing concrete future types.
+    let scoped = async move {
+        let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+            Box::pin(future);
+        if let Some(buf) = out_buf {
+            fut = Box::pin(crate::output::OUTPUT_BUFFER.scope(buf, fut));
+        }
+        if let Some(tid) = tenant {
+            fut = Box::pin(crate::tenant::CURRENT_TENANT.scope(tid, fut));
+        }
+        if let Some(ctx) = attached {
+            fut = Box::pin(RUN_CONTEXT.scope(ctx, fut));
+        }
+        fut.await;
+    };
+
+    match RUN_CONTEXT.try_with(|ctx| ctx.clone()).ok() {
         Some(ctx) => {
             // Poison recovery via into_inner(): JoinSet holds plain task
             // handles, so its state stays valid even if another thread
             // panicked while holding the guard. Tracking must not be lost.
             let mut joinset = ctx.spawned.lock().unwrap_or_else(|e| e.into_inner());
-            joinset.spawn(future);
+            joinset.spawn(scoped);
         }
         None => {
-            tokio::spawn(future);
+            // Outside a RunContext the tracked-set path is unavailable; the
+            // re-scoped wrapper is a no-op then (all captures are None), so a
+            // plain spawn keeps the old behaviour.
+            tokio::spawn(scoped);
         }
     }
 }
@@ -315,18 +368,23 @@ where
 /// the scheduler in `Module::cleanup` and on cancellation paths.
 pub async fn abort_all_spawned() {
     if let Ok(ctx) = RUN_CONTEXT.try_with(|ctx| ctx.clone()) {
-        // Swap the join-set out under the lock so we can await task exits
-        // without holding the sync guard across an await point. Spawns that
-        // race in after the swap land in the fresh set inside `ctx`; the run
-        // is ending at this point, so that window is benign.
-        let mut joinset = {
-            let mut guard = ctx.spawned.lock().unwrap_or_else(|e| e.into_inner());
-            std::mem::take(&mut *guard)
-        };
-        joinset.abort_all();
-        // Drain — abort_all only marks; we want to await so handles drop
-        // before we return.
-        while joinset.join_next().await.is_some() {}
+        // Loop until the tracked set STAYS empty. A single swap-drain pass (the
+        // old behaviour) let a spawn that raced in after the swap land in the
+        // fresh set and survive as an orphan; bounded rounds keep a
+        // spawn-during-abort storm from livelocking the shutdown path.
+        for _ in 0..16 {
+            let mut joinset = {
+                let mut guard = ctx.spawned.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.is_empty() {
+                    break;
+                }
+                std::mem::take(&mut *guard)
+            };
+            joinset.abort_all();
+            // Drain — abort_all only marks; we want to await so handles drop
+            // before we return.
+            while joinset.join_next().await.is_some() {}
+        }
     }
 }
 
@@ -334,9 +392,26 @@ pub async fn abort_all_spawned() {
 // HELPER: Run a future within a RunContext scope
 // ============================================================
 
+/// Inherit the tenant identity for a new `RunContext`: the explicit
+/// `CURRENT_TENANT` task-local wins, otherwise fall back to an OUTER
+/// `RUN_CONTEXT`'s tenant. Without that fallback a nested helper (job spawn,
+/// API dispatch) built a fresh context with `tenant_id: None`, so
+/// `tenant::resolve()` silently rebound the work to the process-global stores
+/// while the outer request still ran under a tenant — splitting one request's
+/// findings, options and checkpoint markers across two stores.
+fn inherit_tenant_id(rc: &mut RunContext) {
+    if rc.tenant_id.is_none() {
+        rc.tenant_id = crate::tenant::CURRENT_TENANT
+            .try_with(|t| t.clone())
+            .ok()
+            .or_else(|| RUN_CONTEXT.try_with(|ctx| ctx.tenant_id.clone()).ok().flatten());
+    }
+}
+
 /// Execute an async closure inside a task-local `RUN_CONTEXT` with a target.
 /// Returns the closure's result plus the `RunContext`.
-/// Automatically inherits the tenant identity from `CURRENT_TENANT` if set.
+/// Automatically inherits the tenant identity from `CURRENT_TENANT` (or an
+/// outer `RUN_CONTEXT`) if set.
 pub async fn run_with_context_target<F, Fut, T>(
     config: crate::config::ModuleConfig,
     target: String,
@@ -347,9 +422,7 @@ where
     Fut: std::future::Future<Output = T>,
 {
     let mut rc = RunContext::with_target(config, target);
-    if let Ok(tid) = crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()) {
-        rc.tenant_id = Some(tid);
-    }
+    inherit_tenant_id(&mut rc);
     let ctx = std::sync::Arc::new(rc);
     let ctx_clone = ctx.clone();
     let result = RUN_CONTEXT.scope(ctx_clone, f()).await;
@@ -371,9 +444,7 @@ where
     Fut: std::future::Future<Output = T>,
 {
     let mut rc = RunContext::with_target(config, target).with_cancellation(cancel);
-    if let Ok(tid) = crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()) {
-        rc.tenant_id = Some(tid);
-    }
+    inherit_tenant_id(&mut rc);
     let ctx = std::sync::Arc::new(rc);
     let ctx_clone = ctx.clone();
     let result = RUN_CONTEXT.scope(ctx_clone, f()).await;

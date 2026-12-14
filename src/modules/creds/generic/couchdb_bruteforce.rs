@@ -63,7 +63,7 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             };
         }
     };
-    let url = format!("http://{}:{}/_session", host, port);
+    let url = format!("{}/_session", crate::utils::sanitize::build_base_url("http", host, port));
     let body = format!(
         "name={}&password={}",
         crate::utils::url_encode(user),

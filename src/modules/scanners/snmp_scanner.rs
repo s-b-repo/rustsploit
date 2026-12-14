@@ -592,7 +592,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
             // Each valid community string is a misconfiguration (default/guessable community)
             outcome.findings.push(Finding {
-                target: format!("{}:{}", target, port),
+                target: crate::utils::network::format_host_port(target, port),
                 kind: FindingKind::Note,
                 message: format!("SNMP community string accepted: {}", vc),
                 data: Some(serde_json::json!({

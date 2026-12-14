@@ -50,9 +50,15 @@ The server reads one JSON-RPC 2.0 request per line from stdin and writes one res
 
 | Tool | Description | Required Params |
 |------|-------------|-----------------|
-| `set_target` | Set the global target (IP, hostname, CIDR, or comma-separated list) | `target` |
+| `set_target` | Set the global target: an IP, hostname, CIDR, a comma-separated list, or a Bluetooth device address (`AA:BB:CC:DD:EE:FF`) | `target` |
 | `get_target` | Get the current global target, size, and subnet status | -- |
 | `clear_target` | Clear the global target | -- |
+
+A Bluetooth device address is a valid target: the SSRF resolver recognises it
+(`api::resolve_and_check` returns early for a MAC), so a radio module is
+reachable from MCP. Note that `set_target` only feeds a run that supplies no
+target — `run_module` requires `target` explicitly, and a radio/local module
+does not inherit the global target anyway.
 
 ### Execution
 
@@ -60,7 +66,14 @@ The server reads one JSON-RPC 2.0 request per line from stdin and writes one res
 |------|-------------|-----------------|
 | `run_module` | Execute a module against a target, returning captured output | `module_path`, `target` |
 
-Optional params for `run_module`: `port` (integer), `verbose` (boolean), `prompts` (object of key-value string overrides).
+Optional params for `run_module`: `port` (integer), `verbose` (boolean),
+`timeout` (integer, 1–86400), `background` (boolean), `prompts` (object of
+key-value string overrides).
+
+`timeout` is **per-call, not persistent**: the value is applied for the run
+and the caller's previous `setg timeout` is restored afterwards (or unset if
+there was none). Passing `timeout` to a `background` job sets it for that job
+and leaves it in place, because a job outlives the tool call.
 
 ### Credential Tools
 
@@ -68,7 +81,7 @@ Credentials are per-workspace -- each workspace maintains its own credential sto
 
 | Tool | Description | Required Params |
 |------|-------------|-----------------|
-| `list_creds` | List all stored credentials in the current workspace | -- |
+| `list_creds` | List stored credentials in the current workspace (paged: `limit`, `offset`) | -- |
 | `search_creds` | Search credentials by host, service, or username in the current workspace | `query` |
 | `add_cred` | Add a credential to the current workspace's store | `host`, `username`, `secret` |
 | `delete_cred` | Delete a credential by its ID from the current workspace | `id` |
@@ -79,10 +92,10 @@ Optional params for `add_cred`: `port` (integer), `service` (string), `cred_type
 
 | Tool | Description | Required Params |
 |------|-------------|-----------------|
-| `list_hosts` | List all tracked hosts in the current workspace | -- |
+| `list_hosts` | List tracked hosts in the current workspace (paged: `limit`, `offset`) | -- |
 | `add_host` | Add or update a host in the workspace | `ip` |
 | `delete_host` | Delete a host (and its services) from the workspace | `ip` |
-| `list_services` | List all tracked services in the current workspace | -- |
+| `list_services` | List tracked services in the current workspace (paged: `limit`, `offset`) | -- |
 | `add_service` | Add or update a service in the workspace | `host`, `port`, `service_name` |
 | `delete_service` | Delete a service by host and port | `host`, `port` |
 
@@ -92,7 +105,7 @@ Optional params for `add_host`: `hostname`, `os_guess`. Optional params for `add
 
 | Tool | Description | Required Params |
 |------|-------------|-----------------|
-| `list_loot` | List all stored loot entries | -- |
+| `list_loot` | List stored loot entries (paged: `limit`, `offset`) | -- |
 | `search_loot` | Search loot by host, type, or description | `query` |
 | `add_loot` | Store a loot entry (text data) | `host`, `loot_type`, `data` |
 | `delete_loot` | Delete a loot entry by ID | `id` |
@@ -115,6 +128,9 @@ Options are per-workspace -- they are scoped to the current workspace and stored
 |------|-------------|-----------------|
 | `list_jobs` | List active background jobs | -- |
 | `kill_job` | Kill a background job by ID | `id` (integer) |
+
+A job that already finished answers *"Job N already finished"* rather than
+*"not found"* — the two cases used to be indistinguishable.
 
 ### Workspace Management Tools
 
@@ -145,6 +161,9 @@ Resources provide read-only access to framework state.
 | `rustsploit:///target` | Current Target | Target value, size, and subnet flag | `application/json` |
 | `rustsploit:///status` | Framework Status | Module count, workspace, host/cred/loot counts | `application/json` |
 
+A URI outside this set answers with the JSON-RPC error `-32002`
+(`resource not found`), not a successful payload.
+
 ---
 
 ## Claude Desktop Configuration
@@ -169,6 +188,7 @@ Replace `/path/to/rustsploit` with the absolute path to your compiled binary (e.
 ## Security
 
 - **Stdio transport only** -- no network listener, no authentication needed (single-user process)
+- **List tools are paged** -- `list_creds` / `list_loot` / `list_hosts` / `list_services` accept `limit` (default 200) and `offset`, so a full store cannot be marshalled into a single tool result in one call
 - **Target injection prevention** -- `run_module` strips any `target` key from the `prompts` object to prevent SSRF via prompt injection
 - **Module validation** -- module paths are verified against the compile-time `inventory` module registry before execution
 - **Credential redaction** -- the `rustsploit:///credentials` resource shows only the first 3 characters of each secret

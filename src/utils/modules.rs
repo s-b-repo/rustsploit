@@ -137,7 +137,7 @@ pub fn find_modules(keyword: &str) {
             continue;
         };
         let info = inst.info();
-        kinds.insert(m.clone(), inst.capabilities().target_kind);
+        kinds.insert(m.clone(), inst.capabilities().effective_target_kind());
         let haystack = format!(
             "{} {} {} {}",
             info.name,
@@ -273,9 +273,14 @@ pub async fn safe_read_to_string_async<P: AsRef<Path>>(
 }
 
 /// Helper to get a safe filename in the current directory.
+///
+/// The fallback used to return the RAW input, so a prompted name of `..`,
+/// `/`, or `foo/` produced a path with no file component — writes then failed
+/// opaquely (or, for `..`, pointed at a directory). Inputs with no usable
+/// file name now fall back to a fixed safe name instead.
 pub fn get_filename_in_current_dir(input: &str) -> std::path::PathBuf {
     Path::new(input)
         .file_name()
         .map(|name_os_str| std::path::PathBuf::from(format!("./{}", name_os_str.to_string_lossy())))
-        .unwrap_or_else(|| std::path::PathBuf::from(input))
+        .unwrap_or_else(|| std::path::PathBuf::from("./found_credentials.txt"))
 }

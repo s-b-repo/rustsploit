@@ -111,8 +111,9 @@ Every Bluetooth module is built on this layer:
 | `ll.rs` | BLE link-layer packet codecs (advert PDUs, LL control) used by the SweynTooth/InjectaBLE engines; offline-testable |
 | `btsnoop.rs` | btsnoop capture parser (Android HCI snoop / `btmon -w`): header + records; also extracts SMP Pairing Confirm/Random PDUs |
 | `crypto_extra.rs` | Shared crypto: AES-CMAC (RFC 4493 over the `aes` crate), `s1`/`ah`, and the SMP `c1` confirm generator for the TK cracker |
-| `inventory.rs` | Persistent device inventory — JSON under `~/.rustsploit/bluetooth_inventory.json`; every record carries the classification hints the attack matrix keys off, plus RSSI, class-of-device, the Fast Pair flags and the manufacturer/service payload maps. Every field carries a serde default, so an inventory written by an older build still loads instead of being discarded |
-| `matrix.rs` | Attack matrix: device class tag → ordered module recommendations (recon → probes → exploits); consumed by `blueforge`. The rows are **remote-device classes only** — a local-radio module (`hid_gatt_server`, `airoha_rce`) or a probe outcome (`l2cap-config-anomaly`) is not a device class and has no row |
+| `inventory.rs` | Persistent device inventory — JSON under `~/.rustsploit/bluetooth_inventory.json`; every record carries the classification hints the attack matrix keys off, plus RSSI, class-of-device, the Fast Pair flags and the manufacturer/service payload maps. Every field carries a serde default, so an inventory written by an older build still loads instead of being discarded. It also stores what **attacks** learned: `observed` (device facts derived from probe findings), `open_psms`, `sdp_channels`, and an `attack_log` (module / timestamp / verdict) — the first two fields were what let the chain resume and the last is how it does |
+| `matrix.rs` | Attack matrix: device class tag → ordered module recommendations (recon → probes → exploits); consumed by `blueforge` and by the attack chain. The rows are **remote-device classes only** — a local-radio module (`hid_gatt_server`, `airoha_rce`) or a probe outcome (`l2cap-config-anomaly`) is not a device class and has no row. `selecting_classes(module)` exposes which class tags select a module: the chain uses it to keep a BR/EDR exploit off a LE-only device, which `TargetKind::Radio` cannot do because both transports share that variant |
+| `chain.rs` | The attack chain engine — the feedback loop that turns `matrix.rs` from a printout into a run. Plans recon → probe → exploit → creds, converts each probe's findings into outcome tags over an outcome row table, gates on the local radio's capability report, persists a verdict per step, and skips steps that already succeeded on resume |
 
 ---
 
@@ -169,7 +170,8 @@ Two details that bite in practice:
 
 | Path | Name | CVE(s) | Summary |
 |------|------|--------|---------|
-| `exploits/bluetooth/blueforge` | Blueforge — Bluetooth Framework Umbrella | — | Interactive umbrella console: unified discovery (BLE + Classic), persistent inventory, classification, and the attack matrix driving every Bluetooth module against each target. REPL commands: `scan`, `list`, `info <mac>`, `select <mac>`, `matrix`, `run <module>`, `clear`, `help`. |
+| `exploits/bluetooth/blueforge` | Blueforge — Bluetooth Framework Umbrella | — | Interactive umbrella console: unified discovery (BLE + Classic), persistent inventory, classification, and the attack matrix driving every Bluetooth module against each target. REPL commands: `scan`, `list`, `info <mac>`, `select <mac>`, `matrix`, `chain`, `run <module>`, `clear`, `help`. |
+| `exploits/bluetooth/attack_chain` | Bluetooth Attack Chain | — | Runs the recommended chain against one device with feedback: recon (SDP browse forced on to fill the class tags) → surface probes → outcome-driven exploit selection → credential recovery. Each step's findings feed the next step's plan, so a probe that observes an open BNEP PSM or a sub-minimum encryption key size actually reaches BlueBorne / CTKD instead of waiting for an operator to read the console. Resumable; destructive payloads opt-in. |
 | `exploits/bluetooth/wpair` | WPair — Fast Pair Exploit (WhisperPair) | CVE-2025-36911 | Interactive Fast Pair pairing-mode-bypass: discovers Fast Pair accessories (0xFE2C), performs the secp256r1 ECDH Key-Based Pairing handshake against the Anti-Spoofing key to force-pair out of pairing mode, with nonce-replay and invalid-curve conformance tests. Commands: `scan`, `info`, `exploit`, `exploitall`, `testall`, `nonce`, `curve`, `pair`, `rename`, `switch`, `harvest`. |
 | `exploits/bluetooth/knob_probe` | KNOB — Key Entropy Probe | CVE-2019-9506 | Completes a Classic ACL connection and reads negotiated link-key entropy via `HCI_Read_Encryption_Key_Size`. Links pairing with key sizes below 7 bytes accept the KNOB LMP entropy downgrade — an active MITM can brute-force the key. Requires Linux + root. |
 | `exploits/bluetooth/bias` | BIAS — Impersonation Analysis | CVE-2020-10135 | Live mode (raw HCI, root): authenticates and classifies the resulting link-key type — unauthenticated keys where authenticated bonds are expected indicate BIAS exposure. Capture mode (`setg bt_capture=…`): parses an HCI snoop log for link-key/encryption downgrades. Detection plane; full MITM needs a second radio. |
@@ -262,7 +264,52 @@ All keys below live in the free-form `setg` store persisted to
 
 ## Quick starts
 
-### 1) Blueforge umbrella session (recommended entry point)
+### 0) Run a whole chain (recommended entry point)
+
+`blueforge` used to only *print* the recommended module order; the operator
+then ran each module by hand. `chain` executes it:
+
+```
+use exploits/bluetooth/blueforge
+run                       # enters the REPL
+scan
+select AA:BB:CC:DD:EE:FF
+chain                     # recon → probes → outcome-driven exploits → creds
+chain AA:BB:CC:DD:EE:FF   # chain one device without selecting it first
+chain all                 # every device the session has seen
+chain --fresh             # ignore attack history and re-run everything
+```
+
+Or drive the same chain from the shell/CLI/API/MCP without a REPL:
+
+```
+use exploits/bluetooth/attack_chain ; run -t AA:BB:CC:DD:EE:FF
+```
+
+#### What a chain does that a run of one module does not
+
+| Gap it closes | How |
+|---|---|
+| Class tags collapse without SDP browsing | Recon forces `sdp_browse 1` for the duration of the chain (then restores your setting), so `uuids` is populated and `obex-paired`/`handsfree`/`classic-bnep-reachable`/`a2dp*` are reachable — otherwise a Classic device is tagged `["classic"]` and only the generic BR/EDR chain applies |
+| Probe outcomes never became tags | A probe's *findings* are converted into device facts: an open BNEP PSM from `l2cap_probe` becomes `bnep-open`, a sub-7-byte key size from `knob_probe` becomes `knob-key-size`, writable GATT characteristics from `gatt_enumerate` become `gatt-writable`. Those facts select the exploit that follows |
+| `controller_info` was never consulted | The chain probes the local radio first and gates the LMP-injection half on it, instead of letting `lmp_injector` discover the limitation by failing |
+| Attack history was never recorded | `inventory::record_attack` had zero callers, so `attacks_attempted` was always empty. A chain now stamps a verdict per module, and a re-run skips steps that already succeeded |
+| Wrong transport | `Capabilities::target_kind` is `Radio` for *both* BR/EDR and LE, so a BNEP frame could be handed to a LE-only device. A chain asks whether the device carries the class tag that selected the module instead |
+
+Every step is an existing registered module dispatched by its canonical path —
+a chain never invents an attack.
+
+Interactive modules (`wpair`) are reported, not dispatched: they own your
+stdin. Destructive payloads (`blueborne_l2cap`, `bluefrag`, `braktooth`,
+`blueborne_full`) require `setg bt_chain_destructive 1`.
+
+| Option | Default | Effect |
+|---|---|---|
+| `bt_chain_resume` | on | Skip steps that already succeeded on this device in a previous run. `0` re-runs everything |
+| `bt_chain_destructive` | off | Enable crash/payload PoC steps |
+| `sdp_browse` | restored | Forced on for a Classic chain, then restored |
+
+### 1) Blueforge umbrella session
 
 ```
 setg adapter 0

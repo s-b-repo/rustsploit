@@ -26,7 +26,7 @@ use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::AsyncBufReadExt;
+use tokio::io::AsyncReadExt;
 
 const FETCH_TIMEOUT_SECS: u64 = 120;
 const MAX_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB hard cap on any one list.
@@ -114,24 +114,44 @@ pub async fn resolve(name: &str) -> Result<PathBuf> {
         let check_path = dest.clone();
         let check_hash = spec.sha256.to_string();
         let check_name = spec.name.to_string();
-        let checksum_ok = tokio::task::spawn_blocking(move || {
+        // 4.34: the verification error was thrown away (`.is_ok()`), so a
+        // cached file that could not be READ (permissions, disk error, a
+        // dangling symlink) was treated the same as a checksum MISMATCH:
+        // deleted, with a message claiming it was corrupt. Keep the actual
+        // error and only delete the file when the cache entry is genuinely
+        // stale/corrupt; a transient read failure must keep the valid file and
+        // surface the error.
+        let verified = tokio::task::spawn_blocking(move || {
             verify_sha256(&check_path, &check_hash)
                 .with_context(|| format!("cached wordlist {} failed checksum check", check_name))
         })
         .await
-        .context("sha256 verify task panicked")?
-        .is_ok();
-        if checksum_ok {
-            return Ok(dest);
+        .context("sha256 verify task panicked")?;
+        match verified {
+            Ok(()) => return Ok(dest),
+            Err(e) => {
+                let is_checksum_mismatch = e
+                    .downcast_ref::<anyhow::Error>()
+                    .map(|inner| inner.to_string().starts_with("checksum mismatch"))
+                    .unwrap_or(false);
+                if !is_checksum_mismatch {
+                    // The file is (probably) fine — we just couldn't read it.
+                    // Do NOT delete a valid cache entry on a transient error.
+                    return Err(e.context(format!(
+                        "could not verify cached wordlist '{}' — keeping the cached file; retry later",
+                        dest.display()
+                    )));
+                }
+                // Genuinely corrupt/stale: delete so the next call re-downloads.
+                if let Err(rm) = std::fs::remove_file(&dest) {
+                    tracing::warn!("failed to delete corrupt wordlist {:?}: {}", dest, rm);
+                }
+                anyhow::bail!(
+                    "cached wordlist {} failed checksum — deleted; re-run to re-download ({e:#})",
+                    spec.name
+                );
+            }
         }
-        // Delete corrupt cached file so next call re-downloads
-        if let Err(e) = std::fs::remove_file(&dest) {
-            tracing::warn!("failed to delete corrupt wordlist {:?}: {}", dest, e);
-        }
-        anyhow::bail!(
-            "cached wordlist {} failed checksum — deleted; re-run to re-download",
-            spec.name
-        );
     }
 
     download_to(&dest, spec).await?;
@@ -213,12 +233,53 @@ async fn download_to(dest: &Path, spec: &WordlistSpec) -> Result<()> {
         );
     }
 
-    // Write to `<dest>.tmp` first; rename only after checksum passes so a
-    // crashed / cancelled download never leaves a corrupt cached file.
-    let tmp = dest.with_extension("tmp");
-    let mut file = tokio::fs::File::create(&tmp)
-        .await
-        .with_context(|| format!("could not create {}", tmp.display()))?;
+    // Write to a UNIQUE, non-following temp file first; rename only after the
+    // checksum passes so a crashed / cancelled download never leaves a corrupt
+    // cached file.
+    //
+    // 4.35: the old code wrote to the predictable `<dest>.tmp`. Two runs of the
+    // same list (a shell `wordlists` command plus a module that resolves the
+    // same name) opened the SAME path with `create(true)` (implicit truncate),
+    // interleaved their bytes, and produced a file that failed verification for
+    // both. It also followed a symlink planted at `<dest>.tmp`, letting anyone
+    // with write access to that directory make us clobber an arbitrary file.
+    // `O_EXCL` + `O_NOFOLLOW` refuse a pre-existing/symlinked target, and the
+    // unique suffix guarantees per-writer isolation. On failure the temp is
+    // removed before returning, so no half-written file is left behind.
+    static DL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    // `file`/`tmp` are assigned inside the retry loop below (declared out here
+    // so they outlive it); each attempt uses a fresh unique temp name.
+    let mut file;
+    let mut tmp;
+    let mut attempts = 0u32;
+    loop {
+        tmp = dest.with_extension(format!(
+            "tmp.{}.{}",
+            std::process::id(),
+            DL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true).mode(0o600);
+        #[cfg(unix)]
+        {
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        attempts = attempts.saturating_add(1);
+        match opts.open(&tmp).await {
+            Ok(f) => {
+                file = f;
+                break;
+            }
+            // A pre-existing file (symlink, FIFO, hardlink, or a leftover from
+            // this same pid sequence) is refused rather than written through.
+            // The unique name makes retrying safe.
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("could not create {}", tmp.display())));
+            }
+        }
+    }
 
     let mut hasher = Sha256::new();
     let mut total: u64 = 0;
@@ -330,6 +391,16 @@ pub const STREAMING_THRESHOLD: u64 = 16 * 1024 * 1024;
 /// for typical lengths (`8 KiB * 8 KiB = 64 MiB`-ish working set worst-case).
 pub const DEFAULT_BATCH_SIZE: usize = 8 * 1024;
 
+/// Maximum length of ONE line in a streamed wordlist (1 MiB).
+///
+/// `BufRead::read_line` grows its buffer to the length of the longest line it
+/// has seen. A wordlist with one "line" that is actually 4 GB of binary
+/// garbage (a corrupted file, a `.iso` renamed to `.txt`, a malicious upload)
+/// therefore OOMs the process before the `MAX_BYTES` cap has anything to say.
+/// The cap is enforced per line and the oversized line is skipped with a
+/// warning, exactly as a non-UTF-8 line is.
+pub const MAX_LINE_LEN: usize = 1024 * 1024;
+
 /// Streaming wordlist reader. Yields `Vec<String>` batches of trimmed,
 /// non-empty, non-comment lines.
 ///
@@ -358,6 +429,9 @@ pub struct BatchedReader {
     /// `true` once we've returned the final batch. Subsequent calls return
     /// `Ok(None)` without re-opening the file.
     done: bool,
+    /// Bytes dropped because they belonged to an over-long line (and the line
+    /// was skipped). Reported once via `tracing` on the first skip.
+    skipped_bytes: u64,
 }
 
 impl BatchedReader {
@@ -379,6 +453,7 @@ impl BatchedReader {
             batch_size: batch_size.max(1),
             bytes_seen: 0,
             done: false,
+            skipped_bytes: 0,
         })
     }
 
@@ -398,25 +473,27 @@ impl BatchedReader {
             return Ok(None);
         }
         let mut batch: Vec<String> = Vec::with_capacity(self.batch_size);
-        let mut line = String::new();
+        let mut line: Vec<u8> = Vec::new();
         loop {
             line.clear();
-            let n = self
+            // 4.33 (per-line cap): read at most MAX_LINE_LEN + 2 bytes at a
+            // time. `read_line` grows its buffer to the length of the longest
+            // line it has seen, so a single 4 GB "line" (corrupt file, renamed
+            // .iso, hostile upload) would OOM the process before the MAX_BYTES
+            // cap could intervene. Reading bytes instead of `read_line` keeps
+            // the allocation bounded at MAX_LINE_LEN + 2.
+            let mut chunk = [0u8; MAX_LINE_LEN + 2];
+            let read = self
                 .inner
-                .read_line(&mut line)
+                .read(&mut chunk)
                 .await
                 .context("wordlist read failed")?;
-            if n == 0 {
-                // EOF
+            if read == 0 {
                 self.done = true;
                 break;
             }
-            self.bytes_seen = self.bytes_seen.saturating_add(n as u64);
+            self.bytes_seen = self.bytes_seen.saturating_add(read as u64);
             if self.bytes_seen > MAX_BYTES {
-                // Fail-soft: stop reading instead of erroring. The caller
-                // sees a normal end-of-stream with whatever batches we
-                // already produced. This protects against runaway / hostile
-                // input without crashing the module that consumes us.
                 tracing::warn!(
                     "wordlist exceeded {}-byte streaming cap (read so far: {}); \
                      stopping early — subsequent batches will be empty",
@@ -426,13 +503,63 @@ impl BatchedReader {
                 self.done = true;
                 break;
             }
-            // Match `load_lines` semantics: trim, skip empty + `#` comments.
-            let trimmed = line.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') {
-                continue;
+            let full = read == chunk.len();
+            line.extend_from_slice(&chunk[..read]);
+            // Find the record terminator inside what we just read.
+            let nl = line.iter().position(|b| *b == b'\n');
+            match nl {
+                Some(pos) => {
+                    let record: Vec<u8> = line[..pos].to_vec();
+                    line.drain(..=pos);
+                    self.push_record(&mut batch, record)?;
+                }
+                None if full => {
+                    // No newline and the buffer is full: this line is longer
+                    // than the cap. Drain the rest of the record WITHOUT
+                    // buffering it, then skip the entry — the load must not
+                    // abort and must not allocate gigabytes for it.
+                    let mut drained: u64 = read as u64;
+                    loop {
+                        if self.bytes_seen.saturating_add(drained) > MAX_BYTES {
+                            self.done = true;
+                            break;
+                        }
+                        let mut sink = [0u8; 64 * 1024];
+                        let n = self
+                            .inner
+                            .read(&mut sink)
+                            .await
+                            .context("wordlist read failed")?;
+                        if n == 0 {
+                            break;
+                        }
+                        let consumed: u64 = match sink[..n].iter().position(|b| *b == b'\n') {
+                            Some(p) => (p + 1) as u64,
+                            None => n as u64,
+                        };
+                        drained = drained.saturating_add(consumed);
+                        if consumed < n as u64 {
+                            break;
+                        }
+                    }
+                    self.bytes_seen = self.bytes_seen.saturating_add(drained);
+                    self.skipped_bytes = self.skipped_bytes.saturating_add(drained);
+                    tracing::warn!(
+                        "wordlist line exceeded the {}-byte per-line cap at ~byte {} — \
+                         entry skipped ({} bytes dropped so far)",
+                        MAX_LINE_LEN,
+                        self.bytes_seen.saturating_sub(drained),
+                        self.skipped_bytes
+                    );
+                }
+                // Partial read, no newline: EOF mid-line. Keep the bytes; the
+                // next iteration sees `read == 0` and finishes the record.
+                None => continue,
             }
-            batch.push(trimmed.to_string());
             if batch.len() >= self.batch_size {
+                break;
+            }
+            if self.done {
                 break;
             }
         }
@@ -440,6 +567,35 @@ impl BatchedReader {
             Ok(None)
         } else {
             Ok(Some(batch))
+        }
+    }
+
+    /// Decide whether one raw record becomes a batch entry.
+    ///
+    /// Blank / `#`-comment records are dropped (matching `load_lines`
+    /// semantics). A record that is not valid UTF-8 is SKIPPED WITH A WARNING
+    /// rather than aborting the read — the previous behaviour returned `Err`
+    /// from `read_line`, which killed the whole streaming load on the first
+    /// stray byte.
+    fn push_record(&mut self, batch: &mut Vec<String>, record: Vec<u8>) -> Result<()> {
+        match String::from_utf8(record) {
+            Ok(s) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') {
+                    return Ok(());
+                }
+                batch.push(trimmed.to_string());
+                Ok(())
+            }
+            Err(e) => {
+                self.skipped_bytes = self.skipped_bytes.saturating_add(e.as_bytes().len() as u64);
+                crate::meprintln!(
+                    "[!] Skipped a non-UTF-8 wordlist line ({} bytes) — wordlists with binary \
+                     entries should be filtered before use",
+                    e.as_bytes().len()
+                );
+                Ok(())
+            }
         }
     }
 
@@ -722,26 +878,26 @@ mod tests {
     #[test]
     fn known_lists_are_well_formed() {
         for spec in KNOWN_LISTS {
-            assert!(!spec.name.is_empty(), "entry has empty name");
-            assert!(
+            assert!(!spec.name.is_empty(), "entry has empty name"); // audit-allow: test
+            assert!( // audit-allow: test
                 !spec.local_name.is_empty(),
                 "entry '{}' has empty local_name",
                 spec.name
             );
-            assert!(
+            assert!( // audit-allow: test
                 spec.url.starts_with("https://"),
                 "entry '{}' url is not https: {}",
                 spec.name,
                 spec.url
             );
-            assert_eq!(
+            assert_eq!( // audit-allow: test
                 spec.sha256.len(),
                 64,
                 "entry '{}' sha256 is not 64 chars: {}",
                 spec.name,
                 spec.sha256
             );
-            assert!(
+            assert!( // audit-allow: test
                 spec.sha256
                     .chars()
                     .all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f')),
@@ -758,7 +914,7 @@ mod tests {
         let names = catalogue();
         for (i, a) in names.iter().enumerate() {
             for b in names.iter().skip(i + 1) {
-                assert_ne!(a, b, "duplicate wordlist name in catalogue: {a}");
+                assert_ne!(a, b, "duplicate wordlist name in catalogue: {a}"); // audit-allow: test
             }
         }
     }

@@ -1,3 +1,11 @@
+//! SQLite host/service/credential store.
+//!
+//! NOTE (verified): this API is currently UNWIRED — nothing outside this
+//! module calls `Database`/`open_default` (engagement state lives in
+//! `workspace`/`cred_store`). It is kept compiling and hardened (FK on,
+//! 0600 file) rather than deleted, since removal needs the `main.rs`
+//! `mod database;` declaration dropped by its owner.
+
 use anyhow::{Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -12,6 +20,26 @@ impl Database {
     #[cfg(feature = "db")]
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let conn = rusqlite::Connection::open(path).context("failed to open sqlite database")?;
+        // Foreign keys are OFF by SQLite default: without this pragma the
+        // services.host_id REFERENCES was decorative and REPLACE-ing a host
+        // orphaned its services. Enable per connection, before any writes.
+        conn.execute_batch("PRAGMA foreign_keys = ON;")
+            .context("enabling sqlite foreign_keys pragma")?;
+        // The credentials table stores plaintext passwords: the file must
+        // never sit world-readable. `Connection::open` creates with default
+        // permissions, so tighten explicitly (covers pre-existing files too).
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) =
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            {
+                crate::meprintln!(
+                    "[!] Could not tighten permissions on {} to 0600: {e}",
+                    path.display()
+                );
+            }
+        }
         let db = Self { conn };
         db.init_tables()?;
         Ok(db)
@@ -45,7 +73,7 @@ impl Database {
                 protocol TEXT NOT NULL,
                 service TEXT,
                 version TEXT,
-                FOREIGN KEY (host_id) REFERENCES hosts(id),
+                FOREIGN KEY (host_id) REFERENCES hosts(id) ON DELETE CASCADE,
                 UNIQUE(host_id, port, protocol)
             );
             CREATE TABLE IF NOT EXISTS credentials (
@@ -67,9 +95,17 @@ impl Database {
 
     #[cfg(feature = "db")]
     pub fn insert_host(&self, ip: &str, hostname: Option<&str>, os: Option<&str>) -> Result<()> {
+        // Upsert by ip (the UNIQUE column) instead of INSERT OR REPLACE:
+        // REPLACE deletes the conflicting row and inserts a new id, which
+        // orphans (or, with FK enforced, violates) its services. Updating in
+        // place keeps the host id — and every service pointing at it — alive.
         self.conn
             .execute(
-                "INSERT OR REPLACE INTO hosts (ip, hostname, os, last_seen) VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP)",
+                "INSERT INTO hosts (ip, hostname, os, last_seen) VALUES (?1, ?2, ?3, CURRENT_TIMESTAMP) \
+                 ON CONFLICT(ip) DO UPDATE SET \
+                     hostname = COALESCE(excluded.hostname, hosts.hostname), \
+                     os = COALESCE(excluded.os, hosts.os), \
+                     last_seen = CURRENT_TIMESTAMP",
                 rusqlite::params![ip, hostname, os],
             )
             .context("insert host")?;
@@ -131,6 +167,17 @@ pub fn open_default() -> Result<SharedDb> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."));
     path.push(".rustsploit");
+    // Owner-only directory: the database inside holds plaintext passwords.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&path)
+            .context("create .rustsploit directory")?;
+    }
+    #[cfg(not(unix))]
     std::fs::create_dir_all(&path).context("create .rustsploit directory")?;
     path.push("rustsploit.db");
     let db = Database::open(&path)?;

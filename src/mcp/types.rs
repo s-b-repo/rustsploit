@@ -1,100 +1,14 @@
-use serde::{Deserialize, Serialize};
+// Internal MCP payload types — the shapes the tool/resource handlers build.
+//
+// The wire codec itself is the `rmcp` SDK (see `server.rs`): these are the
+// descriptors and results the handlers return before `to_rmcp_*` maps them
+// onto the SDK's model types. The hand-rolled JSON-RPC 2.0 request/response
+// layer that lived here before the SDK was adopted is gone — nothing
+// referenced it, and `cargo` does not warn about unused `pub` items in a bin
+// crate, so it sat here unnoticed.
+
+use serde::Serialize;
 use serde_json::Value;
-
-// ---------------------------------------------------------------------------
-// JSON-RPC 2.0 core types
-// ---------------------------------------------------------------------------
-
-/// Incoming JSON-RPC 2.0 request (or notification when `id` is `None`).
-#[derive(Deserialize)]
-pub struct JsonRpcRequest {
-    pub jsonrpc: String,
-    /// `None` means this is a notification (no response expected).
-    pub id: Option<Value>,
-    pub method: String,
-    pub params: Option<Value>,
-}
-
-/// Outgoing JSON-RPC 2.0 response.
-#[derive(Serialize)]
-pub struct JsonRpcResponse {
-    pub jsonrpc: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub id: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub result: Option<Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub error: Option<JsonRpcError>,
-}
-
-/// JSON-RPC 2.0 error object.
-#[derive(Serialize)]
-pub struct JsonRpcError {
-    pub code: i64,
-    pub message: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub data: Option<Value>,
-}
-
-impl JsonRpcResponse {
-    /// Build a successful response carrying `result`.
-    pub fn success(id: Option<Value>, result: Value) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            id,
-            result: Some(result),
-            error: None,
-        }
-    }
-
-    /// Build an error response.
-    pub fn error(id: Option<Value>, code: i64, message: String) -> Self {
-        Self {
-            jsonrpc: "2.0".to_string(),
-            id,
-            result: None,
-            error: Some(JsonRpcError {
-                code,
-                message,
-                data: None,
-            }),
-        }
-    }
-}
-
-// ---------------------------------------------------------------------------
-// MCP capability negotiation
-// ---------------------------------------------------------------------------
-
-/// Returned as the result of the `initialize` method.
-#[derive(Serialize)]
-pub struct InitializeResult {
-    #[serde(rename = "protocolVersion")]
-    pub protocol_version: String,
-    pub capabilities: ServerCapabilities,
-    #[serde(rename = "serverInfo")]
-    pub server_info: ServerInfo,
-}
-
-#[derive(Serialize)]
-pub struct ServerCapabilities {
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tools: Option<ToolsCapability>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub resources: Option<ResourcesCapability>,
-}
-
-#[derive(Serialize)]
-pub struct ToolsCapability {}
-
-#[derive(Serialize)]
-pub struct ResourcesCapability {}
-
-#[derive(Serialize)]
-pub struct ServerInfo {
-    pub name: String,
-    pub version: String,
-}
 
 // ---------------------------------------------------------------------------
 // Tools
@@ -138,15 +52,17 @@ impl ToolResult {
     }
 
     /// Serialize any `Serialize` value into pretty-printed JSON text.
+    ///
+    /// A serialization failure used to be folded into
+    /// `format!("{{\"error\": \"{e}\"}}")` and returned as a *successful*
+    /// result: the client saw `isError` absent over a payload whose text is
+    /// not valid JSON (a `serde_json::Error` Display carries raw quotes and
+    /// newlines, neither escaped). Callers cannot tell a real answer from a
+    /// broken one, so this now reports the failure as an error result.
     pub fn json(v: &impl Serialize) -> Self {
-        let text =
-            serde_json::to_string_pretty(v).unwrap_or_else(|e| format!("{{\"error\": \"{}\"}}", e));
-        Self {
-            content: vec![ToolContent {
-                content_type: "text".to_string(),
-                text,
-            }],
-            is_error: None,
+        match serde_json::to_string_pretty(v) {
+            Ok(text) => Self::text(text),
+            Err(e) => Self::error(format!("Failed to serialize tool result: {e}")),
         }
     }
 

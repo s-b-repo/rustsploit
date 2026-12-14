@@ -76,9 +76,12 @@ pub(super) async fn perform_id_enumeration(
     };
 
     for payload in payloads {
+        // ID payloads are path SEGMENTS: encode so `../`, `/` or `?` in a
+        // fuzz payload cannot escape the substituted segment.
+        let encoded_payload = crate::utils::url_encode(&payload);
         let target_url = if let Some(idx) = numeric_index {
             let mut new_parts = parts.clone();
-            new_parts[idx] = &payload;
+            new_parts[idx] = &encoded_payload;
             new_parts.join("/")
         } else {
             let base = if url.ends_with('/') {
@@ -86,7 +89,7 @@ pub(super) async fn perform_id_enumeration(
             } else {
                 format!("{}/", url)
             };
-            format!("{}{}", base, payload)
+            format!("{}{}", base, encoded_payload)
         };
 
         let label = format!("ID-Enum-{}", payload);

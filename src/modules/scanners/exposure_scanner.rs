@@ -68,6 +68,124 @@ const EXPOSURE_PATHS: &[(&str, &str)] = &[
     ("wp-admin/", "WordPress admin accessible"),
 ];
 
+
+/// Body-evidence predicate: a 200 alone proves nothing on a catch-all host.
+/// Each sensitive path class needs its characteristic content marker.
+fn body_evidence_for(path: &str, body: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    let b = body;
+    let bl = body.to_ascii_lowercase();
+    if p.contains("id_rsa") || p.contains("id_ed25519") || p.contains("authorized_keys") {
+        return b.contains("BEGIN") && (b.contains("PRIVATE KEY") || p.contains("authorized_keys"));
+    }
+    if p.ends_with(".sql") || p.contains("dump") || p.contains("backup") && p.contains("sql") {
+        return bl.contains("insert into") || bl.contains("create table") || bl.contains("mysql dump") || bl.contains("sql dump");
+    }
+    if p.contains(".git/head") {
+        return b.contains("ref:");
+    }
+    if p.contains(".git/config") {
+        return bl.contains("[remote") || bl.contains("[core]") || bl.contains("[branch");
+    }
+    if p.contains("phpinfo") || p.ends_with("info.php") {
+        return b.contains("PHP Version") || bl.contains("phpinfo");
+    }
+    if p.starts_with(".env") || p.contains(".env") {
+        return body.lines().any(|l| {
+            let l = l.trim();
+            l.contains('=') && !l.starts_with('#')
+                && ["KEY", "SECRET", "PASSWORD", "PASS", "TOKEN", "DB_", "DATABASE", "APP_"]
+                    .iter()
+                    .any(|k| l.to_ascii_uppercase().contains(k))
+        });
+    }
+    // Generic fallback: distinctive sensitive-file content tokens.
+    const MARKERS: &[&str] = &[
+        "begin rsa private key", "begin openssh private key", "ref: refs/",
+        "insert into", "create table", "[remote", "php version",
+        "password=", "secret=", "api_key", "aws_secret",
+    ];
+    MARKERS.iter().any(|m| bl.contains(m))
+}
+
+async fn probe_exposure_url(
+    client: &reqwest::Client,
+    url: &str,
+    path: &str,
+    description: &str,
+    target: &str,
+    findings: &Arc<tokio::sync::Mutex<Vec<Finding>>>,
+    exposed: &Arc<std::sync::atomic::AtomicU32>,
+    tested: &Arc<std::sync::atomic::AtomicU32>,
+    timeout_dur: Duration,
+) {
+    let resp = match tokio::time::timeout(timeout_dur, client.get(url).send()).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => {
+            crate::meprintln!("[!] exposure probe {} failed: {}", url, e);
+            return;
+        }
+        Err(e) => {
+            crate::meprintln!("[!] exposure probe {} timed out: {}", url, e);
+            return;
+        }
+    };
+    tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let status = resp.status().as_u16();
+    match status {
+        200 => {
+            let body = match crate::utils::network::read_http_body_text_capped(
+                resp,
+                crate::utils::network::DEFAULT_BODY_CAP,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    crate::meprintln!("[!] exposure body read failed for {}: {}", url, e);
+                    return;
+                }
+            };
+            if body_evidence_for(path, &body) {
+                exposed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::mprintln!(
+                    "{}",
+                    format!("[+] {}: {} (HTTP 200, body evidence, {} bytes)", url, description, body.len()).green()
+                );
+                findings.lock().await.push(Finding {
+                    target: target.to_string(),
+                    kind: FindingKind::Note,
+                    message: format!("{} at {} (HTTP 200 with body evidence)", description, url),
+                    data: Some(serde_json::json!({"url": url, "path": path, "status": 200, "evidence_bytes": body.len()})),
+                });
+            } else {
+                crate::mprintln!(
+                    "[*] {} returned 200 without sensitive-file body evidence — not counted exposed",
+                    url
+                );
+            }
+        }
+        403 => {
+            // 403 proves at most existence-behind-denial; content unconfirmed.
+            crate::mprintln!(
+                "[*] {} returned 403 (may exist but denied — unconfirmed)",
+                url
+            );
+            findings.lock().await.push(Finding {
+                target: target.to_string(),
+                kind: FindingKind::Note,
+                message: format!("{} at {} returned 403 — exists-unconfirmed, content denied", description, url),
+                data: Some(serde_json::json!({"url": url, "path": path, "status": 403, "evidence": "forbidden-only"})),
+            });
+        }
+        301 | 302 | 307 | 308 => {
+            // A redirect alone is never exposure evidence.
+            tracing::debug!("exposure probe {} redirected (HTTP {}) — not counted", url, status);
+        }
+        _ => {}
+    }
+}
+
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
@@ -84,8 +202,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let timeout_dur = Duration::from_secs(timeout_secs);
 
     let client = crate::utils::build_http_client(timeout_dur)?;
-    let base_url = format!("https://{}:{}", target, port);
-    let http_url = format!("http://{}:{}", target, if port == 443 { 80 } else { port });
+    let base_url = crate::utils::sanitize::build_base_url("https", target, port);
+    let http_url = crate::utils::sanitize::build_base_url("http", target, if port == 443 { 80 } else { port });
 
     let mut outcome = ModuleOutcome::ok();
 
@@ -101,7 +219,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let sem = Arc::new(Semaphore::new(20));
     let tested = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let exposed = Arc::new(std::sync::atomic::AtomicU32::new(0));
-    let findings_lock = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let findings_lock = Arc::new(tokio::sync::Mutex::new(Vec::new()));
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     for (path, description) in EXPOSURE_PATHS.iter() {
@@ -130,61 +248,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 }
             };
             let url = format!("{}/{}", base, path);
-            if let Ok(Ok(resp)) = tokio::time::timeout(timeout_dur, client.get(&url).send()).await {
-                tested_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let status = resp.status().as_u16();
-                if status == 200 || status == 301 || status == 302 || status == 403 {
-                    let suffix = if status == 403 {
-                        " (403 Forbidden — file exists)"
-                    } else if status >= 300 {
-                        " (redirected)"
-                    } else {
-                        ""
-                    };
-                    let msg = format!("{}{}", description, suffix);
-                    crate::mprintln!(
-                        "{}",
-                        format!("[+] {}: {} (HTTP {})", url, msg, status).green()
-                    );
-                    exposed_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Ok(mut guard) = findings.lock() {
-                        guard.push(Finding {
-                            target: t.clone(),
-                            kind: FindingKind::Note,
-                            message: format!("{} at {} (status {})", msg, url, status),
-                            data: None,
-                        });
-                    }
-                }
-            }
+            probe_exposure_url(&client, &url, path, description, &t, &findings, &exposed_c, &tested_c, timeout_dur).await;
             let url = format!("{}/{}", http, path);
-            if let Ok(Ok(resp)) = tokio::time::timeout(timeout_dur, client.get(&url).send()).await {
-                tested_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let status = resp.status().as_u16();
-                if status == 200 || status == 301 || status == 302 || status == 403 {
-                    let suffix = if status == 403 {
-                        " (403 Forbidden — file exists)"
-                    } else if status >= 300 {
-                        " (redirected)"
-                    } else {
-                        ""
-                    };
-                    let msg = format!("{}{}", description, suffix);
-                    crate::mprintln!(
-                        "{}",
-                        format!("[+] {}: {} (HTTP {})", url, msg, status).green()
-                    );
-                    exposed_c.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if let Ok(mut guard) = findings.lock() {
-                        guard.push(Finding {
-                            target: t.clone(),
-                            kind: FindingKind::Note,
-                            message: format!("{} at {} (status {})", msg, url, status),
-                            data: None,
-                        });
-                    }
-                }
-            }
+            probe_exposure_url(&client, &url, path, description, &t, &findings, &exposed_c, &tested_c, timeout_dur).await;
         });
         tasks.push(h);
     }
@@ -195,8 +261,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
-    // Drain findings into outcome
-    if let Ok(mut guard) = findings_lock.lock() {
+    // Drain findings into outcome (tokio mutex — no poison to recover from)
+    {
+        let mut guard = findings_lock.lock().await;
         outcome.findings.append(&mut *guard);
     }
 
@@ -234,3 +301,18 @@ crate::register_native_module!(
     "exposure_scanner",
     native
 );
+
+#[cfg(test)]
+mod tests {
+    use super::body_evidence_for;
+
+    #[test]
+    fn evidence_requires_file_content() {
+        assert!(body_evidence_for(".env", "DB_PASSWORD=s3cret\nAPP_KEY=abc")); // audit-allow: test
+        assert!(!body_evidence_for(".env", "<html>not found</html>")); // audit-allow: test
+        assert!(body_evidence_for(".git/HEAD", "ref: refs/heads/main")); // audit-allow: test
+        assert!(!body_evidence_for(".git/HEAD", "welcome to our site")); // audit-allow: test
+        assert!(body_evidence_for("backup.sql", "INSERT INTO users VALUES (1);")); // audit-allow: test
+        assert!(body_evidence_for("id_rsa", "-----BEGIN RSA PRIVATE KEY-----")); // audit-allow: test
+    }
+}

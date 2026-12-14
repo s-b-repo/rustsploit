@@ -75,7 +75,7 @@ async fn probe(
     let host_hp = if host.contains(':') && !host.starts_with('[') {
         format!("[{}]:{}", host, port)
     } else {
-        format!("{}:{}", host, port)
+        crate::utils::network::format_host_port(host, port)
     };
     let socket: SocketAddr = match host_hp.parse() {
         Ok(sa) => sa,

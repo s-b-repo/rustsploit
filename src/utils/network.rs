@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
 use colored::*;
+use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
 use super::target::extract_ip_from_target;
@@ -31,19 +32,61 @@ use super::target::extract_ip_from_target;
 
 const DNS_PIN_TTL: Duration = Duration::from_secs(30);
 
-fn dns_pins()
--> &'static std::sync::Mutex<std::collections::HashMap<String, (Vec<IpAddr>, std::time::Instant)>> {
-    static PINS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, (Vec<IpAddr>, std::time::Instant)>>,
-    > = std::sync::OnceLock::new();
-    PINS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+/// Hard cap on live pins. The 30 s TTL plus this cap keep the map bounded in
+/// both axes: a long-lived API daemon that validates one hostname per request
+/// cannot grow the cache past `MAX_DNS_PINS` entries even if it never idles
+/// long enough for a TTL sweep to reclaim them.
+const MAX_DNS_PINS: usize = 512;
+
+type PinMap = std::collections::HashMap<String, (Vec<IpAddr>, std::time::Instant)>;
+
+fn dns_pins() -> &'static std::sync::Mutex<PinMap> {
+    static PINS: std::sync::OnceLock<std::sync::Mutex<PinMap>> = std::sync::OnceLock::new();
+    PINS.get_or_init(|| std::sync::Mutex::new(PinMap::new()))
 }
 
-/// Record the SSRF-validated IPs for `host` (lowercased hostname, no port) so a
-/// subsequent HTTP connect to that hostname uses exactly these addresses,
+/// Canonical lookup key for a DNS pin.
+///
+/// The SSRF guard pins under whatever host string it extracted from the target
+/// ("Example.COM.", "BÜcher.example"), while reqwest's `Resolve` callback is
+/// handed the host as it appears in the parsed URL — IDNA-encoded punycode,
+/// ASCII-lowercased, no trailing dot. Keying on the raw string therefore
+/// misses: the pin never matches, `PinningResolver` falls back to a fresh
+/// system lookup, and the exact DNS-rebinding TOCTOU this cache exists to
+/// close is back open. Every read and write goes through this function so both
+/// sides agree on one canonical form:
+///
+///   - surrounding brackets (`[::1]` → `::1`) are dropped,
+///   - the DNS root anchor (trailing `.`) is dropped,
+///   - ASCII case is folded,
+///   - anything non-ASCII is IDNA-encoded (via `url`'s host parser — the same
+///     code path reqwest uses), and
+///   - anything the host parser rejects keeps the folded ASCII form.
+pub(crate) fn canonical_pin_key(host: &str) -> String {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    // A DNS root-anchored name and its bare form are the same name, so
+    // `example.com.` and `example.com` must share one cache slot.
+    let unfolded = unbracketed.trim_end_matches('.');
+    let folded = unfolded.to_ascii_lowercase();
+    match url::Host::parse(&folded) {
+        Ok(url::Host::Domain(domain)) => domain,
+        Ok(other) => other.to_string(),
+        // Not a parseable host (e.g. stray `_`, empty label): fall back to the
+        // folded form so the key is still stable across pin and lookup.
+        Err(_) => folded,
+    }
+}
+
+/// Record the SSRF-validated IPs for `host` (canonicalised hostname, no port)
+/// so a subsequent HTTP connect to that hostname uses exactly these addresses,
 /// preventing a DNS-rebinding TOCTOU between the SSRF check and the connect.
 pub fn pin_resolved_ips(host: &str, ips: &[IpAddr]) {
-    if host.is_empty() || ips.is_empty() {
+    let key = canonical_pin_key(host);
+    if key.is_empty() || ips.is_empty() {
         return;
     }
     // Recover from a poisoned lock rather than dropping the pin: the map is still
@@ -60,10 +103,23 @@ pub fn pin_resolved_ips(host: &str, ips: &[IpAddr]) {
         let (_ips, pinned_at) = entry;
         pinned_at.elapsed() < DNS_PIN_TTL
     });
-    m.insert(
-        host.to_ascii_lowercase(),
-        (ips.to_vec(), std::time::Instant::now()),
-    );
+    // Then enforce the hard entry cap. The oldest pin is evicted first — it is
+    // the closest to expiry and therefore the least likely to still be needed.
+    // Each eviction is O(n) over ≤ MAX_DNS_PINS entries and happens only while
+    // the map is full, so the amortised cost per insert is negligible.
+    while m.len() >= MAX_DNS_PINS {
+        let oldest = m
+            .iter()
+            .min_by_key(|(_k, (_ips, pinned_at))| *pinned_at)
+            .map(|(k, _v)| k.clone());
+        match oldest {
+            Some(k) => {
+                m.remove(&k);
+            }
+            None => break,
+        }
+    }
+    m.insert(key, (ips.to_vec(), std::time::Instant::now()));
 }
 
 /// Return the pinned IPs for `host` if the pin is still fresh.
@@ -73,7 +129,7 @@ fn pinned_ips(host: &str) -> Option<Vec<IpAddr>> {
     let m = dns_pins()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let (ips, t) = m.get(&host.to_ascii_lowercase())?;
+    let (ips, t) = m.get(&canonical_pin_key(host))?;
     (t.elapsed() < DNS_PIN_TTL).then(|| ips.clone())
 }
 
@@ -208,11 +264,32 @@ pub fn format_host_port(host: &str, port: u16) -> String {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(trimmed);
-    if bare.parse::<Ipv6Addr>().is_ok() || bare.contains(':') {
+    if is_ipv6_literal(bare) {
         format!("[{}]:{}", bare, port)
     } else {
         format!("{}:{}", bare, port)
     }
+}
+
+/// True only for an address that really is an IPv6 literal.
+///
+/// The old test was `bare.contains(':')`, which also matched a Bluetooth
+/// device address (`AA:BB:CC:DD:EE:FF`) and an already-ported host
+/// (`example.com:8080`), wrapping both in brackets and turning them into a
+/// string `lookup_host` can never parse. Only a genuine IPv6 literal — with or
+/// without a zone index (`fe80::1%eth0`) — is bracketed.
+fn is_ipv6_literal(bare: &str) -> bool {
+    if bare.parse::<Ipv6Addr>().is_ok() {
+        return true;
+    }
+    // A scoped/zoned literal (`fe80::1%eth0`) is not accepted by
+    // `Ipv6Addr::from_str` (it rejects the scope) but still needs brackets or
+    // the port is swallowed into the address part.
+    bare.contains(':')
+        && bare
+            .split_once('%')
+            .map(|(addr, _zone)| !addr.is_empty() && addr.parse::<Ipv6Addr>().is_ok())
+            .unwrap_or(false)
 }
 
 /// Bind a TCP socket to an explicit local `port` (with `SO_REUSEADDR` and, on
@@ -711,7 +788,7 @@ pub fn blocking_udp_bind(target_ip: Option<IpAddr>) -> std::io::Result<std::net:
 
 /// Optional knobs for [`build_http_client_with`]. Use `HttpClientOpts::permissive()`
 /// for the standard pentest client that respects `--strict-tls`.
-#[derive(Default, Clone)]
+#[derive(Clone)]
 pub struct HttpClientOpts {
     /// Enable persistent cookie jar across requests on the same client.
     pub cookie_store: bool,
@@ -722,8 +799,13 @@ pub struct HttpClientOpts {
     pub user_agent: Option<String>,
     /// Default headers applied to every request from this client.
     pub default_headers: Option<reqwest::header::HeaderMap>,
-    /// Disable TLS cert verification (default: true, matching historical
-    /// build_http_client behaviour). Set to false if you want strict TLS.
+    /// Disable TLS cert verification. SECURE DEFAULT: `false` — certificates
+    /// are verified unless a caller explicitly opts out via `permissive()` /
+    /// `permissive_unconditional()` or by setting this field. The doc comment
+    /// used to claim the default was `true`, which made `..Default::default()`
+    /// read as permissive while `#[derive(Default)]` quietly supplied `false`;
+    /// the explicit `Default` impl below pins the secure value so the doc and
+    /// the code cannot drift apart again.
     pub accept_invalid_certs: bool,
     /// Disable TLS hostname verification on top of cert verification —
     /// useful when targets present a cert valid for the wrong hostname
@@ -740,6 +822,24 @@ pub struct HttpClientOpts {
     /// doesn't accumulate idle connections to huge numbers of distinct hosts.
     /// `None` keeps reqwest's default.
     pub pool_idle_timeout: Option<Duration>,
+}
+
+impl Default for HttpClientOpts {
+    /// Secure default: certificate verification stays ON. Callers that need
+    /// permissive TLS must ask for it by name (`permissive()`,
+    /// `permissive_unconditional()`, or the struct literal).
+    fn default() -> Self {
+        Self {
+            cookie_store: false,
+            follow_redirects: false,
+            user_agent: None,
+            default_headers: None,
+            accept_invalid_certs: false,
+            accept_invalid_hostnames: false,
+            pool_max_idle_per_host: None,
+            pool_idle_timeout: None,
+        }
+    }
 }
 
 impl HttpClientOpts {
@@ -944,15 +1044,269 @@ pub fn build_http_client_with(
     builder.build()
 }
 
+// ============================================================
+// Honeypot detection (mass-scan / single-target precheck)
+// ============================================================
+
+/// Banner substrings that positively identify well-known honeypot frameworks.
+/// Matched case-insensitively against the first line a service sends
+/// unprompted on connect (SSH, FTP, SMTP, POP3, IMAP and Telnet all greet
+/// before we speak; request/response protocols like HTTP stay silent, which
+/// is a *weaker* signal — never a negative one).
+///
+/// A single hit is a DEFINITIVE verdict. The connect-only heuristic this
+/// replaces could only count open ports, so a single-service cowrie VM (one
+/// or two ports) looked perfectly clean while a busy public web host with
+/// 11+ listeners was condemned as a honeypot.
+pub const HONEYPOT_BANNER_SIGNATURES: &[&str] = &[
+    "cowrie",
+    "kippo",
+    "dionaea",
+    "honeyd",
+    "glastopf",
+    "conpot",
+    "elastichoney",
+    "amun",
+    "nepenthes",
+    "honeytrap",
+    "mushmush",
+    "t-pot",
+    "honeypy",
+    "beeswarm",
+    "honeypot",
+];
+
+/// TCP ports that are, in the wild, almost exclusively honeypot appliances:
+/// cowrie's alternate SSH ports and ConPot's industrial-protocol set. A host
+/// listening here carries evidence independent of how many "common" service
+/// ports happen to be open.
+pub const HONEYPOT_SPECIFIC_PORTS: &[u16] = &[2222, 2223, 502, 102, 44_818, 47_808, 20_000];
+
+/// Common service ports probed by the mass-scan precheck.
+const HONEYPOT_QUICK_PORTS: &[u16] = &[
+    21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 993, 995, 1433, 1723, 3306, 3389, 5432,
+    5900, 6379, 8080, 8443, 8888, 9090, 11211, 27017, 1521, 161, 389,
+];
+
+/// Cap on how many open ports get a banner read: bounds precheck latency on
+/// hosts that leave many ports open (reads run in parallel and are each
+/// bounded by their own timeout, so this is one extra wave, not N).
+const MAX_BANNER_PROBES: usize = 8;
+
+/// Structured verdict returned by [`honeypot_verdict`]. Carries the *evidence*
+/// so callers (shell, scheduler, WS RPC, scanner module) can explain the
+/// decision instead of the old opaque "11+ ports open".
+#[derive(Debug, Clone, Default)]
+pub struct HoneypotVerdict {
+    /// Final verdict: skip this host as a probable honeypot.
+    pub is_honeypot: bool,
+    /// Common service ports that accepted a connection.
+    pub open_ports: Vec<u16>,
+    /// Subset of `open_ports` that are honeypot-appliance ports.
+    pub specific_ports: Vec<u16>,
+    /// Banner evidence, formatted as `"ip:port 'signature' — banner"`.
+    pub signatures: Vec<String>,
+    /// Why the verdict was reached (empty when clean).
+    pub reason: String,
+}
+
+/// Match a service banner against the known honeypot signatures.
+/// Returns the matched signature so callers can report WHAT was seen.
+pub fn match_honeypot_banner(banner: &str) -> Option<&'static str> {
+    let lowered = banner.to_ascii_lowercase();
+    HONEYPOT_BANNER_SIGNATURES
+        .iter()
+        .copied()
+        .find(|sig| lowered.contains(sig))
+}
+
+/// Connect and read whatever the peer sends unprompted (its greeting), with
+/// the read bounded so a silent service (HTTP, TLS-only ports) costs one
+/// short timeout instead of hanging the precheck. Public so the honeypot
+/// scanner module can fingerprint hosts with the same primitive.
+pub async fn read_service_banner(ip: IpAddr, port: u16, timeout: Duration) -> Option<String> {
+    let mut stream = match tcp_connect_addr(SocketAddr::new(ip, port), timeout).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::trace!("banner probe {ip}:{port} connect failed: {e}");
+            return None;
+        }
+    };
+    let mut buf = [0u8; 512];
+    match tokio::time::timeout(timeout, stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            let text = String::from_utf8_lossy(&buf[..n]);
+            let first_line = text.lines().next().unwrap_or("").trim();
+            (!first_line.is_empty()).then(|| first_line.to_string())
+        }
+        Ok(Ok(_)) => {
+            tracing::trace!("banner probe {ip}:{port}: peer closed without a greeting");
+            None
+        }
+        Ok(Err(e)) => {
+            tracing::trace!("banner probe {ip}:{port} read failed: {e}");
+            None
+        }
+        Err(e) => {
+            tracing::trace!("banner probe {ip}:{port} read timed out: {e}");
+            None
+        }
+    }
+}
+
+/// Full honeypot verdict for one target: port evidence PLUS banner
+/// fingerprinting. This is the detection primitive behind the scheduler's
+/// mass-scan precheck and the shell's pre-run check.
+///
+/// Verdict precedence (strongest evidence first):
+/// 1. a known honeypot framework banner on any open port — definitive;
+/// 2. three or more honeypot-only ports open — definitive;
+/// 3. two or more honeypot-only ports on a host with other open ports;
+/// 4. 11+ common service ports open — the old heuristic, now the last resort.
+pub async fn honeypot_verdict(target: &str) -> HoneypotVerdict {
+    let mut verdict = HoneypotVerdict::default();
+
+    let parsed_ip = match extract_ip_from_target(target) {
+        Some(ip) => ip,
+        None => return verdict,
+    };
+    // Only bare IP literals can be probed: a hostname would make every lookup
+    // a DNS miss, and the scheduler pre-resolves file/CIDR/hostname targets
+    // before this runs.
+    let Ok(ip_addr) = parsed_ip.parse::<IpAddr>() else {
+        return verdict;
+    };
+
+    // Phase 1 — connect probes across common + honeypot-specific ports.
+    let scan_timeout = Duration::from_millis(200);
+    let open_ports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let mut tasks = Vec::with_capacity(HONEYPOT_QUICK_PORTS.len() + HONEYPOT_SPECIFIC_PORTS.len());
+    for &port in HONEYPOT_QUICK_PORTS
+        .iter()
+        .chain(HONEYPOT_SPECIFIC_PORTS.iter())
+    {
+        let ports = open_ports.clone();
+        tasks.push(crate::utils::spawn::spawn_scoped(async move {
+            if tcp_port_open(ip_addr, port, scan_timeout).await {
+                // A poisoned mutex still holds the shared data — recover it
+                // and surface the poisoning instead of dropping the hit.
+                let mut list = match ports.lock() {
+                    Ok(l) => l,
+                    Err(poisoned) => {
+                        crate::meprintln!(
+                            "[!] Honeypot port-list mutex was poisoned (a worker panicked); recovering data"
+                        );
+                        poisoned.into_inner()
+                    }
+                };
+                list.push(port);
+            }
+        }));
+    }
+    for task in tasks {
+        if let Err(e) = task.await {
+            crate::meprintln!("[!] Honeypot probe task failed: {e}");
+        }
+    }
+    {
+        let mut list = match open_ports.lock() {
+            Ok(l) => l,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        list.sort_unstable();
+        verdict.specific_ports = list
+            .iter()
+            .copied()
+            .filter(|p| HONEYPOT_SPECIFIC_PORTS.contains(p))
+            .collect();
+        verdict.open_ports = list.clone();
+    }
+
+    // Phase 2 — banner fingerprinting on the open ports (honeypot-specific
+    // ports first: they carry the strongest evidence), bounded so a host with
+    // 30 listeners still costs at most one extra parallel read wave.
+    //
+    // `setg honeypot_mode ports` downgrades to the old port-count-only
+    // heuristic — cheaper on huge sparse sweeps, at the cost of missing
+    // single-service honeypots (a cowrie on one port looks clean).
+    let banner_mode = crate::tenant::resolve()
+        .global_options()
+        .try_get("honeypot_mode")
+        .map(|v| v.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "full".to_string());
+    if banner_mode != "ports" && !verdict.open_ports.is_empty() {
+        let mut order: Vec<u16> = verdict.specific_ports.clone();
+        order.extend(
+            verdict
+                .open_ports
+                .iter()
+                .copied()
+                .filter(|p| !HONEYPOT_SPECIFIC_PORTS.contains(p)),
+        );
+        order.truncate(MAX_BANNER_PROBES);
+        let mut banner_tasks = Vec::with_capacity(order.len());
+        for port in order {
+            banner_tasks.push(crate::utils::spawn::spawn_scoped(async move {
+                let banner = read_service_banner(ip_addr, port, Duration::from_millis(400)).await?;
+                match_honeypot_banner(&banner).map(|sig| (port, sig.to_string(), banner))
+            }));
+        }
+        for task in banner_tasks {
+            match task.await {
+                Ok(Some((port, sig, banner))) => {
+                    verdict
+                        .signatures
+                        .push(format!("{ip_addr}:{port} '{sig}' — {banner}"));
+                }
+                Ok(None) => {}
+                Err(e) => crate::meprintln!("[!] Honeypot banner probe task failed: {e}"),
+            }
+        }
+    }
+
+    // Phase 3 — verdict, strongest evidence first.
+    if !verdict.signatures.is_empty() {
+        verdict.is_honeypot = true;
+        verdict.reason = format!(
+            "honeypot framework banner: {}",
+            verdict.signatures.join("; ")
+        );
+    } else if verdict.specific_ports.len() >= 3 {
+        verdict.is_honeypot = true;
+        verdict.reason = format!("honeypot-only ports open: {:?}", verdict.specific_ports);
+    } else if verdict.specific_ports.len() >= 2 && verdict.open_ports.len() >= 4 {
+        verdict.is_honeypot = true;
+        verdict.reason = format!(
+            "multiple honeypot-only ports {:?} on a host with {} open ports",
+            verdict.specific_ports,
+            verdict.open_ports.len()
+        );
+    } else if verdict.open_ports.len() >= 11 {
+        verdict.is_honeypot = true;
+        verdict.reason = format!("{} common service ports open", verdict.open_ports.len());
+    }
+    verdict
+}
+
+/// Fast bool honeypot check for a single IP — the mass-scan precheck entry
+/// point. Connects across the common + honeypot-specific port sets and
+/// fingerprints banners; the port-only `open_count >= 11` rule survives as
+/// the last fallback, not the only signal.
+pub async fn quick_honeypot_check(ip: &str) -> bool {
+    honeypot_verdict(ip).await.is_honeypot
+}
+
 /// Pre-check a random IP before dispatching a module in mass-scan mode.
 /// Returns `true` if the IP should be scanned, `false` if it should be skipped.
 ///
 /// Checks performed (in order, fastest to slowest):
 /// 1. **Port pre-check** — if `service_port` is Some, verifies TCP port is open (3s timeout).
 ///    Skips 90%+ of random IPs that don't run the target service.
-/// 2. **Honeypot detection** — if `honeypot_check` is true, checks for 11+ open ports.
+/// 2. **Honeypot detection** — if `honeypot_check` is true, runs [`honeypot_verdict`]
+///    (port evidence + banner fingerprinting) and skips probable honeypots.
 ///
-/// Designed to be called from the framework mass-scan loop in `commands/mod.rs`.
+/// Called from the scheduler fan-outs (`fanout_random`, `fanout_cidr`,
+/// `fanout_file`, `fanout_sequential`).
 pub async fn mass_scan_precheck(
     ip: std::net::IpAddr,
     service_port: Option<u16>,
@@ -970,66 +1324,6 @@ pub async fn mass_scan_precheck(
         }
     }
     true
-}
-
-/// Fast parallel honeypot check for a single IP. Returns true if likely honeypot.
-/// Uses a smaller port set (30 ports) and shorter timeout for speed.
-/// Designed to be called concurrently for many IPs during mass/subnet scans.
-pub async fn quick_honeypot_check(ip: &str) -> bool {
-    let parsed_ip = match extract_ip_from_target(ip) {
-        Some(ip) => ip,
-        None => return false,
-    };
-
-    // Only check bare IP literals (skip hostnames).
-    let Ok(ip_addr) = parsed_ip.parse::<IpAddr>() else {
-        return false;
-    };
-
-    const QUICK_PORTS: &[u16] = &[
-        21, 22, 23, 25, 53, 80, 110, 135, 139, 143, 443, 445, 993, 995, 1433, 1723, 3306, 3389,
-        5432, 5900, 6379, 8080, 8443, 8888, 9090, 11211, 27017, 1521, 161, 389,
-    ];
-
-    let scan_timeout = Duration::from_millis(200);
-    let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(30));
-    let open_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let detected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut tasks = Vec::with_capacity(QUICK_PORTS.len());
-
-    for &port in QUICK_PORTS {
-        if detected.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        let sem = semaphore.clone();
-        let count = open_count.clone();
-        let flag = detected.clone();
-        tasks.push(tokio::spawn(async move {
-            let _permit = match sem.acquire().await {
-                Ok(permit) => permit,
-                Err(e) => {
-                    tracing::warn!("host-alive semaphore closed: {e}");
-                    return;
-                }
-            };
-            if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                return;
-            }
-            if tcp_port_open(ip_addr, port, scan_timeout).await
-                && count.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1 >= 11
-            {
-                flag.store(true, std::sync::atomic::Ordering::Relaxed);
-            }
-        }));
-    }
-
-    for task in tasks {
-        if let Err(e) = task.await {
-            crate::meprintln!("[!] Task join failed: {}", e);
-        }
-    }
-
-    open_count.load(std::sync::atomic::Ordering::Relaxed) >= 11
 }
 
 /// HTTP probe helper used by exploit modules.
@@ -1157,6 +1451,38 @@ pub fn server_name_with_fallback(
 /// file from allocating an unbounded `Vec`.
 pub const MAX_IPV4_LIST_ENTRIES: usize = 65_536;
 
+/// Parse an IP list from a file ONE LINE AT A TIME.
+///
+/// The old implementation did `read_to_string` first and only then counted
+/// entries, so a 10 GB reflector list was fully resident in memory before the
+/// cap rejected it — the cap protected the `Vec`, not the process. Streaming
+/// through a `BufReader` keeps at most one line in memory and enforces the cap
+/// *during* the read, so an over-long list fails fast.
+fn parse_ip_list_from_file<T, F>(path: &str, label: &str, parse: F) -> anyhow::Result<Vec<T>>
+where
+    F: Fn(&str) -> anyhow::Result<T>,
+{
+    use anyhow::{Context, anyhow};
+    let file = std::fs::File::open(path)
+        .with_context(|| format!("Failed to read {label} list file '{path}'"))?;
+    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    let mut out: Vec<T> = Vec::new();
+    for line in std::io::BufRead::lines(reader) {
+        let line = line.with_context(|| format!("Failed to read {label} list file '{path}'"))?;
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if out.len() >= MAX_IPV4_LIST_ENTRIES {
+            return Err(anyhow!(
+                "Too many {label} entries (max {MAX_IPV4_LIST_ENTRIES})"
+            ));
+        }
+        out.push(parse(line)?);
+    }
+    Ok(out)
+}
+
 /// Parse an IPv4 list from either a file path (one IP per line; blank lines and
 /// `#` comments skipped) or a comma-separated string. `label` customises the
 /// error text (e.g. "resolver", "NTP server", "SSDP reflector").
@@ -1165,31 +1491,17 @@ pub const MAX_IPV4_LIST_ENTRIES: usize = 65_536;
 /// — the per-module parsers this replaces capped only the file path, letting a
 /// huge comma list through.
 pub fn parse_ipv4_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv4Addr>> {
-    use anyhow::{Context, anyhow};
+    use anyhow::{anyhow};
     let trimmed = input.trim();
-    let mut addrs: Vec<Ipv4Addr> = Vec::new();
 
     if std::path::Path::new(trimmed).is_file() {
-        let contents = std::fs::read_to_string(trimmed)
-            .with_context(|| format!("Failed to read {label} list file '{trimmed}'"))?;
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if addrs.len() >= MAX_IPV4_LIST_ENTRIES {
-                return Err(anyhow!(
-                    "Too many {label} entries (max {MAX_IPV4_LIST_ENTRIES})"
-                ));
-            }
-            let ip = line
-                .parse::<Ipv4Addr>()
-                .map_err(|e| anyhow!("Invalid {label} IP in file: '{line}': {e}"))?;
-            addrs.push(ip);
-        }
-        return Ok(addrs);
+        return parse_ip_list_from_file(trimmed, label, |line| {
+            line.parse::<Ipv4Addr>()
+                .map_err(|e| anyhow!("Invalid {label} IP in file: '{line}': {e}"))
+        });
     }
 
+    let mut addrs: Vec<Ipv4Addr> = Vec::new();
     for part in trimmed.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -1214,32 +1526,19 @@ pub fn parse_ipv4_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv4Addr>
 /// reflector list when the victim is IPv6, because reflectors on the public
 /// internet rarely respond on both families.
 pub fn parse_ipv6_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv6Addr>> {
-    use anyhow::{Context, anyhow};
+    use anyhow::anyhow;
     let trimmed = input.trim();
-    let mut addrs: Vec<Ipv6Addr> = Vec::new();
 
     if std::path::Path::new(trimmed).is_file() {
-        let contents = std::fs::read_to_string(trimmed)
-            .with_context(|| format!("Failed to read {label} list file '{trimmed}'"))?;
-        for line in contents.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
-                continue;
-            }
-            if addrs.len() >= MAX_IPV4_LIST_ENTRIES {
-                return Err(anyhow!(
-                    "Too many {label} entries (max {MAX_IPV4_LIST_ENTRIES})"
-                ));
-            }
+        return parse_ip_list_from_file(trimmed, label, |line| {
             let stripped = line.trim_start_matches('[').trim_end_matches(']');
-            let ip = stripped
+            stripped
                 .parse::<Ipv6Addr>()
-                .map_err(|e| anyhow!("Invalid {label} IPv6 in file: '{line}': {e}"))?;
-            addrs.push(ip);
-        }
-        return Ok(addrs);
+                .map_err(|e| anyhow!("Invalid {label} IPv6 in file: '{line}': {e}"))
+        });
     }
 
+    let mut addrs: Vec<Ipv6Addr> = Vec::new();
     for part in trimmed.split(',') {
         let part = part.trim();
         if part.is_empty() {
@@ -1350,6 +1649,115 @@ pub async fn http_request_with_bypass(
     );
 
     Ok(outcome.response)
+}
+
+#[cfg(test)]
+mod dns_pin_tests {
+    use super::*;
+    use anyhow::Result;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
+        IpAddr::V4(Ipv4Addr::new(a, b, c, d))
+    }
+
+    /// 4.17: the pin key must be canonical, so every spelling of the same name
+    /// lands in the same cache slot. Without this, `pin_resolved_ips` writes
+    /// under one spelling and reqwest's resolver reads under another, the pin
+    /// misses, and the host is re-resolved at connect time — reopening the
+    /// DNS-rebinding window this cache exists to close.
+    #[test]
+    fn pin_key_folds_case_dot_and_brackets() -> Result<()> {
+        let base = canonical_pin_key("example.com");
+        check_eq_str(&canonical_pin_key("EXAMPLE.com"), &base, "case fold")?;
+        check_eq_str(&canonical_pin_key("Example.COM."), &base, "trailing dot")?;
+        check_eq_str(&canonical_pin_key("  example.com.  "), &base, "whitespace")?;
+        check_eq_str(&canonical_pin_key("example.com..."), &base, "root anchor")?;
+        Ok(())
+    }
+
+    /// 4.17: a Unicode hostname must canonicalise to the IDNA/punycode form
+    /// that reqwest's resolver is handed (it parses the URL host), otherwise
+    /// the pin is written under `BÜcher.example` and read as
+    /// `xn--bcher-kva.example`.
+    #[test]
+    fn pin_key_idna_encodes_unicode() -> Result<()> {
+        let unicode = canonical_pin_key("BÜcher.example");
+        let punycode = canonical_pin_key("xn--bcher-kva.example");
+        check_eq_str(&unicode, &punycode, "IDNA folding")?;
+        check_eq_str(&unicode, &punycode, "IDNA folding (pin side)")?;
+        Ok(())
+    }
+
+    /// 4.17: a pin recorded under one spelling must be readable under every
+    /// other spelling of the same name.
+    #[test]
+    fn pin_is_readable_under_every_spelling() -> Result<()> {
+        let host = "pin-canonicalisation-test.example";
+        pin_resolved_ips(host, &[v4(203, 0, 113, 7)]);
+        for spelling in [
+            "pin-canonicalisation-test.example",
+            "PIN-CANONICALISATION-TEST.EXAMPLE",
+            "pin-canonicalisation-test.example.",
+            "  pin-canonicalisation-test.example.  ",
+        ] {
+            let got = pinned_ips(spelling)
+                .ok_or_else(|| anyhow::anyhow!("pin not found under '{spelling}'"))?;
+            check_eq_str(
+                &format!("{got:?}"),
+                &format!("{:?}", vec![v4(203, 0, 113, 7)]),
+                spelling,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 4.18: the pin cache is capped. Writing far more distinct pins than
+    /// `MAX_DNS_PINS` must leave the map bounded, and the eviction must never
+    /// grow it past the cap.
+    #[test]
+    fn pin_cache_is_bounded() -> Result<()> {
+        for i in 0..(MAX_DNS_PINS + 200) {
+            pin_resolved_ips(&format!("cache-bound-{i}.example"), &[v4(198, 51, 100, 1)]);
+        }
+        let m = dns_pins()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        check_eq_str(&m.len().to_string(), &MAX_DNS_PINS.to_string(), "cap")?;
+        Ok(())
+    }
+
+    /// A pin that expired with its TTL must not be served back (that would be
+    /// a stale-address rebind, not a pin).
+    #[test]
+    fn expired_pin_is_not_served() -> Result<()> {
+        let host = "expired-pin.example";
+        pin_resolved_ips(host, &[v4(203, 0, 113, 9)]);
+        {
+            let mut m = dns_pins()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let key = canonical_pin_key(host);
+            if let Some(entry) = m.get_mut(&key) {
+                entry.1 = std::time::Instant::now() - DNS_PIN_TTL - Duration::from_secs(1);
+            }
+        }
+        let served = pinned_ips(host);
+        check_eq_str(
+            &format!("{served:?}"),
+            "None",
+            "expired pin must be dropped",
+        )?;
+        Ok(())
+    }
+
+    fn check_eq_str(actual: &str, expected: &str, what: &str) -> Result<()> {
+        if actual == expected {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("{what}: expected {expected:?}, got {actual:?}"))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1475,6 +1883,53 @@ mod host_port_format_tests {
             formatted.matches(':').count(),
             1,
             "only the port separator may be a colon",
+        )?;
+        Ok(())
+    }
+
+    /// 4.20: only a genuine IPv6 literal is bracketed. The old
+    /// `bare.contains(':')` also wrapped a Bluetooth device address and an
+    /// already-ported host, producing `[AA:BB:CC:DD:EE:FF]:443` — a string
+    /// `lookup_host` can never parse, so the target failed with an opaque
+    /// "invalid socket address" instead of reaching its own code path.
+    #[test]
+    fn mac_and_ported_hosts_are_not_bracketed() -> Result<()> {
+        check_eq(
+            format_host_port("AA:BB:CC:DD:EE:FF", 443),
+            "AA:BB:CC:DD:EE:FF:443",
+            "bluetooth mac",
+        )?;
+        check_eq(
+            format_host_port("aa:bb:cc:dd:ee:ff", 22),
+            "aa:bb:cc:dd:ee:ff:22",
+            "lowercase mac",
+        )?;
+        check_eq(
+            format_host_port("example.com:8080", 443),
+            "example.com:8080:443",
+            "already-ported host keeps its own colon",
+        )?;
+        Ok(())
+    }
+
+    /// 4.20: a scoped IPv6 literal still gets brackets, because without them
+    /// the port is swallowed into the address part.
+    #[test]
+    fn zoned_ipv6_is_bracketed() -> Result<()> {
+        check_eq(
+            format_host_port("fe80::1%eth0", 53),
+            "[fe80::1%eth0]:53",
+            "zoned link-local v6",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn ipv4_is_still_not_bracketed() -> Result<()> {
+        check_eq(
+            format_host_port("192.0.2.1", 8080),
+            "192.0.2.1:8080",
+            "ipv4 never bracketed",
         )?;
         Ok(())
     }

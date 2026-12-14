@@ -180,9 +180,28 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
-    let first = *stamps.first().unwrap_or(&Instant::now());
-    let spread = concurrency_spread_ms(&stamps, first);
+    // Spread over SUCCESSFUL requests only, measured from the earliest
+    // START time. (Completion-order stamps and failure timestamps made the
+    // spread meaningless: the first joined task is the fastest finisher,
+    // not the first starter.)
+    let success_starts: Vec<Instant> = statuses
+        .iter()
+        .zip(stamps.iter())
+        .filter(|(s, _)| (200..300).contains(*s))
+        .map(|(_, started)| *started)
+        .collect();
+    let first_success_start = success_starts
+        .iter()
+        .min()
+        .copied()
+        .unwrap_or_else(Instant::now);
+    let spread = concurrency_spread_ms(&success_starts, first_success_start);
     let verdict = classify(&statuses, changes_state);
+    // Genuinely concurrent successes land together; successes straggling in
+    // over >1s were serialised by the server and prove nothing about atomicity.
+    const RACE_SPREAD_THRESHOLD_MS: u128 = 1000;
+    let race_proven = matches!(verdict, RaceVerdict::LimitOverrun { .. })
+        && spread <= RACE_SPREAD_THRESHOLD_MS;
 
     let successes = statuses.iter().filter(|s| (200..300).contains(*s)).count();
     let distinct = {
@@ -193,7 +212,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     };
 
     let mut outcome = ModuleOutcome::ok();
-    if let RaceVerdict::LimitOverrun { .. } = verdict {
+    if race_proven {
         let payload = serde_json::json!({
             "host": host, "port": port,
             "path": path,
@@ -228,6 +247,26 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             ),
             data: Some(payload),
         });
+    } else if let RaceVerdict::LimitOverrun { successes } = verdict {
+        // Multiple successes, but spread over >1s: serialised traffic, the
+        // limit may have held by timing. Inconclusive — NOT vulnerable.
+        let msg = format!(
+            "{successes} success(es) spread over {spread}ms (>{RACE_SPREAD_THRESHOLD_MS}ms) — likely serialised, race unconfirmed"
+        );
+        crate::mprintln!("[*] {}", msg);
+        outcome.findings.push(Finding {
+            target: host.clone(),
+            kind: FindingKind::Note,
+            message: format!("Race/TOCTOU inconclusive ({}:{}{}): {}", host, port, path, msg),
+            data: Some(serde_json::json!({
+                "host": host, "port": port, "path": path, "method": method,
+                "requests": count, "successes": successes,
+                "success_spread_ms": spread,
+                "verdict": "inconclusive — successes serialised",
+                "source_module": "scanners/race_condition",
+            })),
+        });
+        eh::report_not_vulnerable(&host, port, &msg);
     } else {
         let reason = match verdict {
             RaceVerdict::LimitHeld { successes } => {

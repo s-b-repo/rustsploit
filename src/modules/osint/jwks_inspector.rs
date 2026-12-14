@@ -50,6 +50,26 @@ fn banner() {
     crate::mprintln!();
 }
 
+
+/// True when the URL's FINAL PATH SEGMENT names a JWKS endpoint
+/// (`jwks`, `jwks.json`, `keys`, `certs`). Substring matching classified
+/// `https://keys.example.com/` (host contains "keys") and `/api/keys-list`
+/// as JWKS URLs — path-segment matching does not.
+fn is_jwks_url(url: &str) -> bool {
+    // Strip scheme + authority, then query/fragment.
+    let after_scheme = match url.split_once("://") {
+        Some((_, rest)) => rest,
+        None => url,
+    };
+    let path = match after_scheme.find('/') {
+        Some(idx) => &after_scheme[idx..],
+        None => "",
+    };
+    let path = path.split(['?', '#']).next().unwrap_or("");
+    let last = path.rsplit('/').next().unwrap_or("");
+    matches!(last, "jwks" | "jwks.json" | "keys" | "certs")
+}
+
 pub fn info() -> ModuleInfo {
     ModuleInfo {
         name: "JWKS Inspector".to_string(),
@@ -182,7 +202,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let client = build_http_client(Duration::from_secs(10))?;
 
     let candidates: Vec<String> =
-        if base.contains("/jwks") || base.contains("/keys") || base.contains("/certs") {
+        if is_jwks_url(&base) {
             vec![base.clone()]
         } else {
             let stripped = base.trim_end_matches('/').to_string();
@@ -224,14 +244,27 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             }
         };
         match serde_json::from_str::<serde_json::Value>(&body) {
-            Ok(v) if v.get("keys").and_then(|k| k.as_array()).is_some() => {
+            // Require a NON-EMPTY keys array: `{"keys": []}` is not a usable
+            // key set and must not count as discovery success.
+            Ok(v)
+                if v.get("keys")
+                    .and_then(|k| k.as_array())
+                    .is_some_and(|a| !a.is_empty()) =>
+            {
                 crate::mprintln!("{}", format!("[+] JWKS at {}", url).green().bold());
                 found_url = Some(url.clone());
                 keyset = v;
                 break;
             }
-            Ok(_) => {
-                tracing::debug!("JWKS at {} parsed but has no 'keys' array", url);
+            Ok(v) => {
+                if v.get("keys").and_then(|k| k.as_array()) == Some(&Vec::new()) {
+                    crate::meprintln!(
+                        "[!] JWKS-shaped response at {} has an empty 'keys' array — not a usable key set, continuing search",
+                        url
+                    );
+                } else {
+                    tracing::debug!("JWKS at {} parsed but has no 'keys' array", url);
+                }
             }
             Err(e) => {
                 tracing::debug!("JWKS JSON parse failed for {}: {}", url, e);
@@ -268,6 +301,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             return Err(anyhow!("JWKS at {} unexpectedly has no 'keys' array", url));
         }
     };
+    if keys.is_empty() {
+        return Err(anyhow!("JWKS at {} has an empty 'keys' array", url));
+    }
     crate::mprintln!("{}", format!("[*] {} keys in JWKS", keys.len()).cyan());
 
     for (i, k) in keys.iter().enumerate() {
@@ -384,3 +420,19 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 crate::register_native_module!(crate::module::Category::Osint, "jwks_inspector", native);
+
+#[cfg(test)]
+mod tests {
+    use super::is_jwks_url;
+
+    #[test]
+    fn jwks_url_classification_is_path_segment_based() {
+        assert!(is_jwks_url("https://auth.example.com/.well-known/jwks.json")); // audit-allow: test
+        assert!(is_jwks_url("https://auth.example.com/oauth2/jwks")); // audit-allow: test
+        assert!(is_jwks_url("https://h/keys")); // audit-allow: test
+        assert!(!is_jwks_url("https://keys.example.com/")); // audit-allow: test
+        assert!(!is_jwks_url("https://keys.example.com/home")); // audit-allow: test
+        assert!(!is_jwks_url("https://h/api/keys-list")); // audit-allow: test
+        assert!(!is_jwks_url("https://h/")); // audit-allow: test
+    }
+}

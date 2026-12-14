@@ -9,58 +9,167 @@
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+use anyhow::{Context, Result, anyhow};
+
 use super::dos_utils::{checksum_16, sum_16};
 
 /// IPv4 header length with no options.
 pub const IPV4_HEADER_LEN: usize = 20;
+
+/// Bounds-checked write of the static IPv4 header fields (see
+/// [`write_ipv4_static`]). Errors when `buf` is shorter than the header,
+/// when `total_len` exceeds the 16-bit IPv4 maximum (65535 — previously
+/// silently truncated with `as u8`), is smaller than the header itself, or
+/// claims more bytes than `buf` holds.
+#[inline]
+pub fn write_ipv4_static_checked(
+    buf: &mut [u8],
+    total_len: usize,
+    ttl: u8,
+    protocol: u8,
+) -> Result<()> {
+    if buf.len() < IPV4_HEADER_LEN {
+        return Err(anyhow!(
+            "ipv4 header buffer too short: {} bytes, need >= {}",
+            buf.len(),
+            IPV4_HEADER_LEN
+        ));
+    }
+    if total_len > u16::MAX as usize {
+        return Err(anyhow!(
+            "ipv4 total length {total_len} exceeds 65535 maximum"
+        ));
+    }
+    if total_len < IPV4_HEADER_LEN {
+        return Err(anyhow!(
+            "ipv4 total length {total_len} smaller than header ({IPV4_HEADER_LEN})"
+        ));
+    }
+    if total_len > buf.len() {
+        return Err(anyhow!(
+            "ipv4 total length {total_len} exceeds buffer length {}",
+            buf.len()
+        ));
+    }
+    let total_u16 = u16::try_from(total_len).context("ipv4 total length out of range")?;
+    let header = buf
+        .get_mut(..IPV4_HEADER_LEN)
+        .context("ipv4 buffer shorter than header")?;
+    let set = |idx: usize, value: u8, header: &mut [u8]| -> Result<()> {
+        match header.get_mut(idx) {
+            Some(slot) => {
+                *slot = value;
+                Ok(())
+            }
+            None => Err(anyhow!("ipv4 header index {idx} out of range")),
+        }
+    };
+    set(0, 0x45, header)?; // Version = 4, IHL = 5 (no options)
+    set(1, 0, header)?; // DSCP / ECN
+    set(2, (total_u16 >> 8) as u8, header)?;
+    set(3, total_u16 as u8, header)?;
+    set(6, 0, header)?; // Flags / fragment offset
+    set(7, 0, header)?;
+    set(8, ttl, header)?;
+    set(9, protocol, header)?;
+    Ok(())
+}
 
 /// Write the static IPv4 header fields into `buf[..20]`: version/IHL (`0x45`),
 /// DSCP/ECN = 0, total length, flags/frag = 0, TTL, protocol. The ID, source,
 /// destination, and checksum are written separately because they vary per
 /// packet in the spoofing/reflection senders.
 ///
-/// `buf` must be at least [`IPV4_HEADER_LEN`] bytes — callers size it from
-/// `total_len`; a shorter slice is a programming error.
+/// Compatibility wrapper over [`write_ipv4_static_checked`]: `buf` must be at
+/// least [`IPV4_HEADER_LEN`] bytes and `total_len` must fit the IPv4 header;
+/// violations are reported on stderr instead of panicking or truncating.
 #[inline]
 pub fn write_ipv4_static(buf: &mut [u8], total_len: usize, ttl: u8, protocol: u8) {
-    buf[0] = 0x45; // Version = 4, IHL = 5 (no options)
-    buf[1] = 0; // DSCP / ECN
-    buf[2] = (total_len >> 8) as u8; // Total length hi
-    buf[3] = total_len as u8; // Total length lo
-    buf[6] = 0; // Flags / fragment offset
-    buf[7] = 0;
-    buf[8] = ttl;
-    buf[9] = protocol;
+    if let Err(e) = write_ipv4_static_checked(buf, total_len, ttl, protocol) {
+        crate::meprintln!("[!] ip_packet write_ipv4_static: {e}");
+    }
 }
 
-/// Write the IPv4 source address (offset 12).
+/// Bounds-checked IPv4 source-address write (offset 12, 4 bytes).
+#[inline]
+pub fn set_src_checked(buf: &mut [u8], ip: Ipv4Addr) -> Result<()> {
+    let dst = buf
+        .get_mut(12..16)
+        .context("ipv4 buffer too short for source address (need >= 16 bytes)")?;
+    dst.copy_from_slice(&ip.octets());
+    Ok(())
+}
+
+/// Write the IPv4 source address (offset 12). See [`set_src_checked`].
 #[inline]
 pub fn set_src(buf: &mut [u8], ip: Ipv4Addr) {
-    buf[12..16].copy_from_slice(&ip.octets());
+    if let Err(e) = set_src_checked(buf, ip) {
+        crate::meprintln!("[!] ip_packet set_src: {e}");
+    }
 }
 
-/// Write the IPv4 destination address (offset 16).
+/// Bounds-checked IPv4 destination-address write (offset 16, 4 bytes).
+#[inline]
+pub fn set_dst_checked(buf: &mut [u8], ip: Ipv4Addr) -> Result<()> {
+    let dst = buf
+        .get_mut(16..20)
+        .context("ipv4 buffer too short for destination address (need >= 20 bytes)")?;
+    dst.copy_from_slice(&ip.octets());
+    Ok(())
+}
+
+/// Write the IPv4 destination address (offset 16). See [`set_dst_checked`].
 #[inline]
 pub fn set_dst(buf: &mut [u8], ip: Ipv4Addr) {
-    buf[16..20].copy_from_slice(&ip.octets());
+    if let Err(e) = set_dst_checked(buf, ip) {
+        crate::meprintln!("[!] ip_packet set_dst: {e}");
+    }
 }
 
-/// Write the IPv4 identification field (offset 4).
+/// Bounds-checked IPv4 identification write (offset 4, 2 bytes).
+#[inline]
+pub fn set_id_checked(buf: &mut [u8], id: u16) -> Result<()> {
+    let dst = buf
+        .get_mut(4..6)
+        .context("ipv4 buffer too short for identification field (need >= 6 bytes)")?;
+    dst.copy_from_slice(&id.to_be_bytes());
+    Ok(())
+}
+
+/// Write the IPv4 identification field (offset 4). See [`set_id_checked`].
 #[inline]
 pub fn set_id(buf: &mut [u8], id: u16) {
-    buf[4] = (id >> 8) as u8;
-    buf[5] = id as u8;
+    if let Err(e) = set_id_checked(buf, id) {
+        crate::meprintln!("[!] ip_packet set_id: {e}");
+    }
+}
+
+/// Bounds-checked checksum finalization (see [`finalize_checksum`]).
+#[inline]
+pub fn finalize_checksum_checked(buf: &mut [u8]) -> Result<()> {
+    let header = buf
+        .get_mut(..IPV4_HEADER_LEN)
+        .context("ipv4 buffer too short for checksum (need >= 20 bytes)")?;
+    let zero = header
+        .get_mut(10..12)
+        .context("ipv4 checksum field out of range")?;
+    zero.copy_from_slice(&[0, 0]);
+    let cksum = checksum_16(header);
+    let field = header
+        .get_mut(10..12)
+        .context("ipv4 checksum field out of range")?;
+    field.copy_from_slice(&cksum.to_be_bytes());
+    Ok(())
 }
 
 /// Zero then compute and write the IPv4 header checksum (offset 10) over
-/// `buf[..20]`. Call after every other header field is set.
+/// `buf[..20]`. Call after every other header field is set. See
+/// [`finalize_checksum_checked`].
 #[inline]
 pub fn finalize_checksum(buf: &mut [u8]) {
-    buf[10] = 0;
-    buf[11] = 0;
-    let cksum = checksum_16(&buf[..IPV4_HEADER_LEN]);
-    buf[10] = (cksum >> 8) as u8;
-    buf[11] = cksum as u8;
+    if let Err(e) = finalize_checksum_checked(buf) {
+        crate::meprintln!("[!] ip_packet finalize_checksum: {e}");
+    }
 }
 
 // ============================================================================
@@ -70,33 +179,92 @@ pub fn finalize_checksum(buf: &mut [u8]) {
 /// IPv6 fixed header length.
 pub const IPV6_HEADER_LEN: usize = 40;
 
+/// Bounds-checked write of the static IPv6 header fields (see
+/// [`write_ipv6_static`]); errors on a buffer shorter than the 40-byte header.
+#[inline]
+pub fn write_ipv6_static_checked(
+    buf: &mut [u8],
+    payload_len: u16,
+    hop_limit: u8,
+    next_header: u8,
+) -> Result<()> {
+    if buf.len() < IPV6_HEADER_LEN {
+        return Err(anyhow!(
+            "ipv6 header buffer too short: {} bytes, need >= {}",
+            buf.len(),
+            IPV6_HEADER_LEN
+        ));
+    }
+    let header = buf
+        .get_mut(..IPV6_HEADER_LEN)
+        .context("ipv6 buffer shorter than header")?;
+    let fields: [(usize, u8); 8] = [
+        (0, 0x60), // Version = 6, traffic class hi nibble = 0
+        (1, 0),   // traffic class lo / flow label hi
+        (2, 0),   // flow label
+        (3, 0),   // flow label
+        (4, (payload_len >> 8) as u8),
+        (5, payload_len as u8),
+        (6, next_header),
+        (7, hop_limit),
+    ];
+    for (idx, value) in fields {
+        match header.get_mut(idx) {
+            Some(slot) => *slot = value,
+            None => return Err(anyhow!("ipv6 header index {idx} out of range")),
+        }
+    }
+    Ok(())
+}
+
 /// Write the static IPv6 header fields into `buf[..40]`: version (6), zero
 /// traffic-class/flow-label, payload length, next header, hop limit. Source and
 /// destination addresses are written separately. IPv6 has no header checksum.
 ///
-/// `buf` must be at least [`IPV6_HEADER_LEN`] bytes.
+/// `buf` must be at least [`IPV6_HEADER_LEN`] bytes. See
+/// [`write_ipv6_static_checked`].
 #[inline]
 pub fn write_ipv6_static(buf: &mut [u8], payload_len: u16, hop_limit: u8, next_header: u8) {
-    buf[0] = 0x60; // Version = 6, traffic class hi nibble = 0
-    buf[1] = 0; // traffic class lo / flow label hi
-    buf[2] = 0; // flow label
-    buf[3] = 0; // flow label
-    buf[4] = (payload_len >> 8) as u8;
-    buf[5] = payload_len as u8;
-    buf[6] = next_header;
-    buf[7] = hop_limit;
+    if let Err(e) = write_ipv6_static_checked(buf, payload_len, hop_limit, next_header) {
+        crate::meprintln!("[!] ip_packet write_ipv6_static: {e}");
+    }
 }
 
-/// Write the IPv6 source address (offset 8, 16 bytes).
+/// Bounds-checked IPv6 source-address write (offset 8, 16 bytes).
+#[inline]
+pub fn set_src_v6_checked(buf: &mut [u8], ip: Ipv6Addr) -> Result<()> {
+    let dst = buf
+        .get_mut(8..24)
+        .context("ipv6 buffer too short for source address (need >= 24 bytes)")?;
+    dst.copy_from_slice(&ip.octets());
+    Ok(())
+}
+
+/// Write the IPv6 source address (offset 8, 16 bytes). See [`set_src_v6_checked`].
 #[inline]
 pub fn set_src_v6(buf: &mut [u8], ip: Ipv6Addr) {
-    buf[8..24].copy_from_slice(&ip.octets());
+    if let Err(e) = set_src_v6_checked(buf, ip) {
+        crate::meprintln!("[!] ip_packet set_src_v6: {e}");
+    }
+}
+
+/// Bounds-checked IPv6 destination-address write (offset 24, 16 bytes).
+#[inline]
+pub fn set_dst_v6_checked(buf: &mut [u8], ip: Ipv6Addr) -> Result<()> {
+    let dst = buf
+        .get_mut(24..40)
+        .context("ipv6 buffer too short for destination address (need >= 40 bytes)")?;
+    dst.copy_from_slice(&ip.octets());
+    Ok(())
 }
 
 /// Write the IPv6 destination address (offset 24, 16 bytes).
+/// See [`set_dst_v6_checked`].
 #[inline]
 pub fn set_dst_v6(buf: &mut [u8], ip: Ipv6Addr) {
-    buf[24..40].copy_from_slice(&ip.octets());
+    if let Err(e) = set_dst_v6_checked(buf, ip) {
+        crate::meprintln!("[!] ip_packet set_dst_v6: {e}");
+    }
 }
 
 /// Compute the upper-layer (UDP/TCP/ICMPv6) checksum over the IPv6 pseudo-header
@@ -204,5 +372,35 @@ mod tests {
         assert_eq!(&buf[24..40], &dst.octets()[..]); // audit-allow: test
         // Re-summing incl. the checksum field folds to 0 for a valid packet.
         assert_eq!(ipv6_upper_checksum(src, dst, 17, &buf[u..]), 0); // audit-allow: test
+    }
+
+    #[test]
+    fn checked_ipv4_helpers_reject_short_buffers_and_oversize_total() {
+        let mut short = vec![0u8; 10];
+        assert!(write_ipv4_static_checked(&mut short, 10, 64, 17).is_err()); // audit-allow: test
+        assert!(set_dst_checked(&mut short, Ipv4Addr::new(1, 2, 3, 4)).is_err()); // audit-allow: test
+        assert!(set_src_checked(&mut short, Ipv4Addr::new(1, 2, 3, 4)).is_err()); // audit-allow: test
+        assert!(finalize_checksum_checked(&mut short).is_err()); // audit-allow: test
+        // Legacy wrappers must not panic on the same short buffer.
+        write_ipv4_static(&mut short, 10, 64, 17);
+        set_dst(&mut short, Ipv4Addr::new(1, 2, 3, 4));
+        finalize_checksum(&mut short);
+
+        let mut buf = vec![0u8; 64];
+        assert!(write_ipv4_static_checked(&mut buf, 65536, 64, 17).is_err()); // audit-allow: test
+        assert!(write_ipv4_static_checked(&mut buf, 19, 64, 17).is_err()); // audit-allow: test
+        assert!(write_ipv4_static_checked(&mut buf, 65, 64, 17).is_err()); // audit-allow: test
+        assert!(write_ipv4_static_checked(&mut buf, 64, 64, 17).is_ok()); // audit-allow: test
+    }
+
+    #[test]
+    fn checked_ipv6_helpers_reject_short_buffers() {
+        let mut short = vec![0u8; 39];
+        let ip = Ipv6Addr::LOCALHOST;
+        assert!(write_ipv6_static_checked(&mut short, 8, 64, 17).is_err()); // audit-allow: test
+        assert!(set_dst_v6_checked(&mut short, ip).is_err()); // audit-allow: test
+        assert!(set_src_v6_checked(&mut short, ip).is_ok()); // audit-allow: test
+        write_ipv6_static(&mut short, 8, 64, 17);
+        set_dst_v6(&mut short, ip);
     }
 }

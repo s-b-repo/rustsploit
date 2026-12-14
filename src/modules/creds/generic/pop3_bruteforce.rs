@@ -421,6 +421,14 @@ fn pop3_authenticate(
     user: &str,
     pass: &str,
 ) -> std::result::Result<bool, Pop3Error> {
+    // CRLF injection guard: USER/PASS are interpolated into protocol lines,
+    // so a credential containing CR/LF would inject extra POP3 commands.
+    if user.contains(['\r', '\n']) || pass.contains(['\r', '\n']) {
+        return Err(Pop3Error {
+            error_type: Pop3ErrorType::Unknown,
+            message: "credential contains CR/LF — rejected (protocol injection guard)".to_string(),
+        });
+    }
     // Read the server greeting. A greeting that is not `+OK ...` (e.g. `-ERR`
     // or garbage) means the endpoint is not speaking POP3 correctly — that is
     // a connection/protocol problem, not a credential rejection.
@@ -481,7 +489,7 @@ fn attempt_pop3_login(
     use_ssl: bool,
     timeout_secs: u64,
 ) -> std::result::Result<bool, Pop3Error> {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let timeout = Duration::from_secs(timeout_secs);
 
     let socket_addr = std::net::ToSocketAddrs::to_socket_addrs(&addr)
@@ -519,8 +527,16 @@ fn attempt_pop3_login(
     }
 }
 
+/// Pre-flight validation: wordlist/credential-file paths and port values
+/// that are already resolved (globals / API custom_prompts) are checked once,
+/// so a bad option fails the run here instead of once per host.
+async fn pop3_bruteforce_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common(ctx).await
+}
+
 crate::register_native_module!(
     crate::module::Category::Creds,
     "generic/pop3_bruteforce",
-    native
+    native,
+    pre_check = pop3_bruteforce_pre_check
 );

@@ -260,10 +260,23 @@ pub fn build_read_multiple_variable_overflow_request(
     };
     let mut out = vec![ATT_READ_MULTIPLE_VARIABLE_REQ];
     let mut cycle = 0usize;
-    while out.len() < target_len {
+    // Build EXACTLY `target_len` octets. The frame is `opcode(1) | handles(2
+    // each)`, so appending while `out.len() < target_len` overshot even target
+    // lengths by one octet: the peer's count (`length / 2`) then saw the
+    // handle list plus a stray half-handle shifted by a byte. Only odd target
+    // lengths are representable (1 + 2N); an even one stops one octet short
+    // rather than writing a partial handle past the requested length.
+    while out.len() + 2 <= target_len {
         let h = pattern[cycle % pattern.len()];
         out.extend_from_slice(&h.to_le_bytes());
         cycle += 1;
+    }
+    if out.len() + 1 == target_len {
+        tracing::warn!(
+            "Read Multiple Variable length {target_len} is not representable \
+             (opcode + whole 2-octet handles); sending {} octets",
+            out.len()
+        );
     }
     out
 }
@@ -275,6 +288,13 @@ pub struct AttAttribute {
     pub end_group_handle: u16,
     pub value: Vec<u8>,
 }
+
+/// The smallest entry a `Read By Group Type` response can carry:
+/// `Attribute_Handle(2) | End_Group_Handle(2) | Attribute_Value(>=2)`.
+const GROUP_ENTRY_MIN_LEN: usize = 6;
+/// The smallest entry a `Read By Type` response can carry:
+/// `Attribute_Handle(2) | Attribute_Value(>=2)`.
+const TYPE_ENTRY_MIN_LEN: usize = 4;
 
 /// Parse a `Read By Group Type Response` into attribute entries.
 pub fn parse_read_by_group_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>> {
@@ -309,11 +329,22 @@ pub fn parse_read_by_group_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>
     let body = &pdu[2..];
     let mut out = Vec::new();
     let mut offset = 0usize;
+    if length < GROUP_ENTRY_MIN_LEN {
+        return Err(anyhow!(
+            "Read By Group Type Response entry length {length} is too short: a group entry \
+             is handle(2) | end group handle(2) | value (>= {GROUP_ENTRY_MIN_LEN} octets)"
+        ));
+    }
+    if body.len() % length != 0 {
+        return Err(anyhow!(
+            "Read By Group Type Response truncated: {} body octets is not a multiple of \
+             the {} octet entry length",
+            body.len(),
+            length
+        ));
+    }
     while offset + length <= body.len() {
         let entry = &body[offset..offset + length];
-        if entry.len() < 4 {
-            break;
-        }
         out.push(AttAttribute {
             handle: u16::from_le_bytes([entry[0], entry[1]]),
             end_group_handle: u16::from_le_bytes([entry[2], entry[3]]),
@@ -351,11 +382,22 @@ pub fn parse_read_by_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>> {
     let body = &pdu[2..];
     let mut out = Vec::new();
     let mut offset = 0usize;
+    if length < TYPE_ENTRY_MIN_LEN {
+        return Err(anyhow!(
+            "Read By Type Response entry length {length} is too short: an entry is \
+             handle(2) | value (>= {TYPE_ENTRY_MIN_LEN} octets)"
+        ));
+    }
+    if body.len() % length != 0 {
+        return Err(anyhow!(
+            "Read By Type Response truncated: {} body octets is not a multiple of the \
+             {} octet entry length",
+            body.len(),
+            length
+        ));
+    }
     while offset + length <= body.len() {
         let entry = &body[offset..offset + length];
-        if entry.len() < 2 {
-            break;
-        }
         out.push(AttAttribute {
             handle: u16::from_le_bytes([entry[0], entry[1]]),
             end_group_handle: 0,
@@ -494,5 +536,50 @@ mod tests {
         assert_eq!(attrs[0].end_group_handle, 5); // audit-allow: test
         assert_eq!(attrs[1].handle, 0x000A); // audit-allow: test
         assert_eq!(attrs[1].end_group_handle, 0x0010); // audit-allow: test
+    }
+
+    /// A per-entry length that cannot hold `handle(2) | end group(2) | value`
+    /// is refused instead of silently producing a truncated entry list.
+    #[test]
+    fn read_by_group_type_rejects_short_entries_and_truncation() {
+        // Entry length 4: no room for the end-group handle.
+        let pdu = vec![ATT_READ_BY_GROUP_TYPE_RSP, 0x04, 0x01, 0x00, 0x02, 0x03, 0x04];
+        assert!(parse_read_by_group_type_response(&pdu).is_err()); // audit-allow: test
+        // A body that is not a whole number of entries is a truncated
+        // response, not a partial success.
+        let pdu = vec![ATT_READ_BY_GROUP_TYPE_RSP, 0x07, 0x01, 0x00, 0x02, 0x00];
+        assert!(parse_read_by_group_type_response(&pdu).is_err()); // audit-allow: test
+    }
+
+    /// The Read By Type parser applies the same two checks: a minimum entry
+    /// length and a body that is a whole number of entries.
+    #[test]
+    fn read_by_type_rejects_short_entries_and_truncation() {
+        // Entry length 3 leaves a 1-octet value.
+        let pdu = vec![ATT_READ_BY_TYPE_RSP, 0x03, 0x01, 0x00, 0x05];
+        assert!(parse_read_by_type_response(&pdu).is_err()); // audit-allow: test
+        let pdu = vec![ATT_READ_BY_TYPE_RSP, 0x04, 0x01, 0x00, 0x02];
+        assert!(parse_read_by_type_response(&pdu).is_err()); // audit-allow: test
+        // A well-formed 4-octet entry still parses (handle=1, value=[06 00]).
+        let pdu = vec![ATT_READ_BY_TYPE_RSP, 0x04, 0x01, 0x00, 0x06, 0x00];
+        let attrs = parse_read_by_type_response(&pdu).expect("should parse"); // audit-allow: test
+        assert_eq!(attrs.len(), 1); // audit-allow: test
+        assert_eq!(attrs[0].handle, 1); // audit-allow: test
+    }
+
+    /// The overflow builder must produce EXACTLY the requested length: the
+    /// old `while out.len() < target_len` loop overshot an even target by one
+    /// octet, and the receiver's `length / 2` handle count then saw the extra
+    /// half-handle shifted by a byte.
+    #[test]
+    fn overflow_request_builds_exactly_the_target_length() {
+        let pdu = build_read_multiple_variable_overflow_request(&[], 517);
+        assert_eq!(pdu.len(), 517); // audit-allow: test
+        // An even target length is one octet short, never one over.
+        let pdu = build_read_multiple_variable_overflow_request(&[], 24);
+        assert_eq!(pdu.len(), 23); // audit-allow: test
+        assert_eq!(pdu[0], ATT_READ_MULTIPLE_VARIABLE_REQ); // audit-allow: test
+        // Every handle after the opcode is whole: (len - 1) is a multiple of 2.
+        assert_eq!((pdu.len() - 1) % 2, 0); // audit-allow: test
     }
 }

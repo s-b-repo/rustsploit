@@ -41,6 +41,14 @@ pub const L2CAP_SIGNALLING_MTU: u16 = 1024;
 pub const ERTM_MIN_MTU: u16 = 64;
 /// The FCR header is 2 bytes on every fragment.
 pub const FCR_HEADER_LEN: usize = 2;
+/// The TxSeq/ReqSeq fields are 6 bits, so sequence numbers cycle modulo 64
+/// and a single retransmission window can hold at most 64 fragments.
+pub const ERTM_TXSEQ_MODULO: u16 = 64;
+/// The largest SDU the reassembler will accumulate. L2CAP delimits SDUs by a
+/// 16-bit length field, so 0xFFFF is the protocol's own ceiling; a peer that
+/// streams continuation fragments without ever finishing one is refused
+/// instead of growing the buffer without bound.
+pub const ERTM_MAX_SDU: usize = 0xFFFF;
 
 /// Segmentation-and-reassembly values (Vol 3, Part A, Table 11.2).
 ///
@@ -120,8 +128,9 @@ pub fn build_ertm_config_request(src_cid: u16, mtu: u16) -> Vec<u8> {
     // len = SCID(2) + flags(2). The option list is bounded by the signalling
     // MTU, so this saturating conversion is exact in practice; a narrowing
     // cast is avoided to keep the audit matrix clean.
+    // LENGTH counts every octet AFTER itself: src_cid(2) + flags(2) + options.
     sig.extend_from_slice(
-        &u16::try_from(2 + options.len())
+        &u16::try_from(4 + options.len())
             .unwrap_or(u16::MAX)
             .to_le_bytes(),
     );
@@ -146,8 +155,12 @@ pub fn parse_config_response(pdu: &[u8]) -> Result<ErtmConfig> {
             pdu[0]
         ));
     }
-    // Skip: code(1) id(1) src_cid(2) flags(2) → options start at 6.
-    let options = pdu.get(6..).unwrap_or(&[]);
+    // The signalling command header is `code(1) | id(1) | LENGTH(2) | data`
+    // and the Config Request/Response data is `src_cid(2) | flags(2)`, so the
+    // option list starts at offset 8 (Core Spec Vol 3 Part A). Starting the
+    // option walk at offset 6 skipped the length field's high octet and read
+    // the first option's type/length bytes as part of the header.
+    let options = pdu.get(8..).unwrap_or(&[]);
     let mut offset = 0usize;
     while offset + 2 <= options.len() {
         let opt_type = options[offset];
@@ -184,7 +197,44 @@ pub fn parse_config_response(pdu: &[u8]) -> Result<ErtmConfig> {
         }
         offset += 2 + opt_len;
     }
+    validate_ertm_config(&mut cfg)?;
     Ok(cfg)
+}
+
+/// The next TxSeq in the peer's sequence cycle. The field is 6 bits, so it
+/// holds 0..=63 and wraps to 0 after 63 (`txseq + 1` cannot overflow a `u8`).
+fn next_txseq(txseq: u8) -> u8 {
+    (txseq + 1) % 64
+}
+
+/// Validate the negotiated ERTM parameters against the protocol's limits.
+///
+/// The peer's `receive_mtu` drives the size of every fragment WE send, and
+/// the transmit window bounds how many fragments may be outstanding, so a peer
+/// that answers with an MTU too small to carry the FCR header, a zero or
+/// oversized transmit window, or a zero maximum-transmit count cannot be
+/// talked to at all. Refusing it beats segmenting against impossible numbers
+/// (which the old code did, thanks to `saturating_sub(2).max(1)`).
+fn validate_ertm_config(cfg: &mut ErtmConfig) -> Result<()> {
+    if usize::from(cfg.receive_mtu) <= FCR_HEADER_LEN {
+        return Err(anyhow!(
+            "peer offered MTU {}, which cannot carry the {FCR_HEADER_LEN}-byte FCR header",
+            cfg.receive_mtu
+        ));
+    }
+    if cfg.tx_window == 0 || cfg.tx_window >= ERTM_TXSEQ_MODULO {
+        return Err(anyhow!(
+            "peer offered transmit window {}: the 6-bit window field permits 1..={}",
+            cfg.tx_window,
+            ERTM_TXSEQ_MODULO - 1
+        ));
+    }
+    if cfg.max_transmit == 0 {
+        return Err(anyhow!(
+            "peer offered max-transmit 0: no retransmission would ever be attempted"
+        ));
+    }
+    Ok(())
 }
 
 /// Build the 2-byte FCR header that prefixes every ERTM fragment.
@@ -234,7 +284,18 @@ pub fn segment_sdu(sdu: &[u8], receive_mtu: u16) -> Result<Vec<Vec<u8>>> {
 /// Segment with an explicit `reqseq` to acknowledge the peer's last TxSeq.
 /// Without this the peer's retransmission window never advances.
 pub fn segment_sdu_ack(sdu: &[u8], receive_mtu: u16, reqseq: u8) -> Result<Vec<Vec<u8>>> {
-    let payload_max = (receive_mtu as usize).saturating_sub(FCR_HEADER_LEN).max(1);
+    // The fragment size is driven by the PEER's negotiated MTU and must leave
+    // room for the FCR header. `saturating_sub(FCR_HEADER_LEN).max(1)` quietly
+    // turned a peer MTU of 0..=2 into 1-byte fragments (thousands of them)
+    // instead of an error; a checked subtraction names the problem.
+    let payload_max = usize::from(receive_mtu)
+        .checked_sub(FCR_HEADER_LEN)
+        .filter(|&p| p > 0)
+        .ok_or_else(|| {
+            anyhow!(
+                "peer receive MTU {receive_mtu} cannot carry the {FCR_HEADER_LEN}-byte FCR header"
+            )
+        })?;
     if sdu.is_empty() {
         return Err(anyhow!("cannot segment an empty SDU"));
     }
@@ -259,16 +320,19 @@ pub fn segment_sdu_ack(sdu: &[u8], receive_mtu: u16, reqseq: u8) -> Result<Vec<V
     let last = chunks.len() - 1;
     let mut fragments = Vec::with_capacity(chunks.len());
     for (idx, chunk) in chunks.iter().enumerate() {
-        // TxSeq is 6 bits, so at most 63 fragments carry a distinct sequence
-        // number. A channel that needs more cannot be expressed legally, and
-        // silently wrapping (as this did) desynchronises the peer — it would
-        // reassemble fragments out of order.
-        let txseq = u8::try_from(idx).map_err(|_| {
-            anyhow!(
-                "SDU needs {} fragments; ERTM TxSeq is 6 bits so only 64 fit",
+        // TxSeq is a 6-bit field (0..=63, cycling modulo 64), so at most 64
+        // fragments fit in one sequence window. The old guard only errored
+        // once `idx` exceeded 255 — fragments 64..=255 were all sent with a
+        // wrapped, colliding TxSeq, desynchronising the peer's reassembly.
+        let txseq = u8::try_from(idx)
+            .map_err(|e| anyhow!("SDU needs {} fragments: an unrepresentable count ({e})", idx + 1))?;
+        if u16::from(txseq) >= ERTM_TXSEQ_MODULO {
+            anyhow::bail!(
+                "SDU needs {} fragments; the 6-bit TxSeq field permits at most \
+                 {ERTM_TXSEQ_MODULO} in one window",
                 idx + 1
-            )
-        })?;
+            );
+        }
         let sar = if idx == 0 {
             SAR_FIRST
         } else if idx == last {
@@ -290,16 +354,46 @@ pub fn segment_sdu_ack(sdu: &[u8], receive_mtu: u16, reqseq: u8) -> Result<Vec<V
 }
 
 /// A reassembly buffer for received ERTM fragments.
-#[derive(Debug, Default)]
+///
+/// The reassembler tracks the SAR state machine AND the peer's TxSeq, so a
+/// fragment that arrives out of order, a duplicate, or a mid-stream final
+/// fragment is refused instead of silently corrupting the SDU. The buffer is
+/// bounded by [`ERTM_MAX_SDU`] — the old implementation grew `buffer`
+/// without limit and accepted orphans.
+#[derive(Debug)]
 pub struct Reassembler {
     buffer: Vec<u8>,
     active: bool,
+    /// The TxSeq the next fragment of the SDU in flight must carry.
+    expected_txseq: u8,
+    /// The bound on `buffer`, so a peer cannot grow it without limit.
+    max_len: usize,
+}
+
+impl Default for Reassembler {
+    fn default() -> Self {
+        Self {
+            buffer: Vec::new(),
+            active: false,
+            expected_txseq: 0,
+            max_len: ERTM_MAX_SDU,
+        }
+    }
 }
 
 impl Reassembler {
     /// A fresh reassembler.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// A fresh reassembler with an explicit SDU bound (used by tests and by
+    /// callers that negotiated a known MTU ceiling).
+    pub fn with_max_len(max_len: usize) -> Self {
+        Self {
+            max_len,
+            ..Self::default()
+        }
     }
 
     /// Feed one received fragment.
@@ -311,13 +405,32 @@ impl Reassembler {
             return Err(anyhow!("ERTM fragment shorter than the FCR header"));
         }
         let header = [fragment[0], fragment[1]];
-        let (sar, _reqseq, _txseq) = parse_fcr_header(header);
+        let (sar, _reqseq, txseq) = parse_fcr_header(header);
         let payload = &fragment[FCR_HEADER_LEN..];
+        // Bound the reassembly buffer BEFORE appending: a peer that streams
+        // continuation fragments without a final one must not grow it for
+        // ever. 0xFFFF is the protocol's own SDU ceiling.
+        let projected = self.buffer.len().saturating_add(payload.len());
+        if projected > self.max_len {
+            return Err(anyhow!(
+                "ERTM reassembly would exceed the {}-byte SDU bound (have {}, adding {})",
+                self.max_len,
+                self.buffer.len(),
+                payload.len()
+            ));
+        }
         match sar {
             SAR_COMPLETE => {
-                // The final fragment carries the tail of the SDU. It must be
-                // APPENDED to what came before, not replace it — returning
-                // only the last chunk would silently truncate the SDU.
+                // SAR_END closes the SDU in flight, so it must be APPENDED
+                // to what came before — returning only the last chunk would
+                // silently truncate the SDU. With no SDU in flight it is an
+                // orphan, which the old code accepted as a complete SDU.
+                if !self.active {
+                    return Err(anyhow!(
+                        "ERTM final fragment with no SDU in flight (TxSeq {txseq})"
+                    ));
+                }
+                self.check_txseq(txseq)?;
                 self.buffer.extend_from_slice(payload);
                 self.active = false;
                 let out = std::mem::take(&mut self.buffer);
@@ -333,9 +446,17 @@ impl Reassembler {
                 return Ok(Some(out));
             }
             SAR_FIRST => {
+                // A new SDU cannot start while one is in flight; the old code
+                // silently discarded the bytes already reassembled for it.
+                if self.active {
+                    return Err(anyhow!(
+                        "ERTM first fragment while an SDU is already in flight"
+                    ));
+                }
                 self.buffer.clear();
                 self.buffer.extend_from_slice(payload);
                 self.active = true;
+                self.expected_txseq = next_txseq(txseq);
                 Ok(None)
             }
             SAR_CONTINUATION => {
@@ -344,11 +465,26 @@ impl Reassembler {
                         "ERTM continuation fragment with no preceding first fragment"
                     ));
                 }
+                self.check_txseq(txseq)?;
                 self.buffer.extend_from_slice(payload);
+                self.expected_txseq = next_txseq(txseq);
                 Ok(None)
             }
             other => Err(anyhow!("unknown ERTM SAR value {other}")),
         }
+    }
+
+    /// A fragment must carry the TxSeq the peer's sequence number promises;
+    /// anything else means the stream was reordered, duplicated or forged.
+    fn check_txseq(&self, txseq: u8) -> Result<()> {
+        if txseq != self.expected_txseq {
+            return Err(anyhow!(
+                "ERTM fragment TxSeq {txseq}, expected {} — the sequence stream is \
+                 out of order or a fragment is missing",
+                self.expected_txseq
+            ));
+        }
+        Ok(())
     }
 
     /// Is a partially reassembled SDU in flight?
@@ -366,6 +502,12 @@ impl Reassembler {
 mod tests {
     use super::*;
 
+    /// The signalling command header is `code(1) | id(1) | LENGTH(2) |
+    /// src_cid(2) | flags(2)` — 8 octets — so the option list starts at 8.
+    fn config_rsp_pdu() -> Vec<u8> {
+        vec![L2CAP_CONFIG_RSP, 0x11, 0x12, 0x00, 0x40, 0x00, 0x00, 0x00]
+    }
+
     #[test]
     fn config_request_carries_the_ertm_option() {
         let pdu = build_ertm_config_request(0x0040, 1024);
@@ -373,12 +515,18 @@ mod tests {
         // The ERTM option (type 0x07) must be present.
         let text = pdu.windows(1).any(|w| w == [L2CAP_OPT_ERTM]);
         assert!(text, "ERTM option missing from the config request"); // audit-allow: test
+        // The 8-octet header leaves room for src_cid and flags, and LENGTH counts
+        // everything after itself (src_cid(2) + flags(2) + 22 octets of
+        // options) — 26, not `2 + options.len()`.
+        assert_eq!(u16::from_le_bytes([pdu[2], pdu[3]]), 26); // audit-allow: test
     }
 
+    /// The option list starts at offset 8 (after the length field). The old
+    /// parser walked from offset 6, so it read the length field's high octet
+    /// as the first option's length and every option was misplaced.
     #[test]
     fn config_response_reports_ertm_and_the_mtu() {
-        // code(1)=0x05 id(1) src_cid(2) flags(2) then options.
-        let mut pdu = vec![L2CAP_CONFIG_RSP, 0x11, 0x40, 0x00, 0x00, 0x00];
+        let mut pdu = config_rsp_pdu();
         pdu.extend(option(L2CAP_OPT_MTU, &1024u16.to_le_bytes()));
         pdu.extend(option(L2CAP_OPT_ERTM, &[0x01]));
         pdu.extend(option(L2CAP_OPT_TX_WINDOW, &8u16.to_le_bytes()));
@@ -392,10 +540,45 @@ mod tests {
 
     #[test]
     fn config_response_without_ertm_is_reported() {
-        let mut pdu = vec![L2CAP_CONFIG_RSP, 0x11, 0x40, 0x00, 0x00, 0x00];
+        let mut pdu = config_rsp_pdu();
         pdu.extend(option(L2CAP_OPT_MTU, &1024u16.to_le_bytes()));
         let cfg = parse_config_response(&pdu).expect("should parse"); // audit-allow: test
         assert!(!cfg.ertm_enabled); // audit-allow: test
+    }
+
+    /// A peer cannot be negotiated with parameters the protocol cannot
+    /// express: an MTU smaller than the FCR header, a zero/oversized transmit
+    /// window, or a zero maximum-transmit count are refused.
+    #[test]
+    fn impossible_ertm_parameters_are_refused() {
+        let mut mtu0 = config_rsp_pdu();
+        mtu0.extend(option(L2CAP_OPT_MTU, &0u16.to_le_bytes()));
+        assert!(parse_config_response(&mtu0).is_err()); // audit-allow: test
+
+        let mut window0 = config_rsp_pdu();
+        window0.extend(option(L2CAP_OPT_TX_WINDOW, &0u16.to_le_bytes()));
+        assert!(parse_config_response(&window0).is_err()); // audit-allow: test
+
+        let mut window_big = config_rsp_pdu();
+        window_big.extend(option(L2CAP_OPT_TX_WINDOW, &64u16.to_le_bytes()));
+        assert!(parse_config_response(&window_big).is_err()); // audit-allow: test
+
+        let mut max_tx0 = config_rsp_pdu();
+        max_tx0.extend(option(L2CAP_OPT_MAX_TRANSMIT, &[0]));
+        assert!(parse_config_response(&max_tx0).is_err()); // audit-allow: test
+    }
+
+    /// The peer's MTU drives the fragment size, so a peer MTU that cannot
+    /// carry the FCR header is an error rather than a 1-byte-fragment spray.
+    #[test]
+    fn segmenting_against_a_too_small_mtu_is_an_error() {
+        assert!(segment_sdu(b"hello", 2).is_err()); // audit-allow: test
+        assert!(segment_sdu(b"hello", 0).is_err()); // audit-allow: test
+        // One byte more than the header is the floor and works: 1 payload byte
+        // per fragment, so "hello" becomes 5 fragments of header+1.
+        let frags = segment_sdu(b"hello", 3).expect("segment"); // audit-allow: test
+        assert_eq!(frags.len(), 5); // audit-allow: test
+        assert_eq!(frags[0].len(), 2 + 1); // audit-allow: test
     }
 
     #[test]
@@ -511,5 +694,81 @@ mod tests {
         let mut reasm = Reassembler::new();
         let frag = [fcr_header(SAR_CONTINUATION, 0, 1).as_slice(), &[0xAA]].concat();
         assert!(reasm.push(&frag).is_err()); // audit-allow: test
+    }
+
+    /// TxSeq is a 6-bit field, so 64 fragments is the legal maximum. The old
+    /// guard only errored past 256 fragments: fragments 64..=255 were all sent
+    /// with a wrapped, colliding TxSeq and the peer reassembled them out of
+    /// order.
+    #[test]
+    fn txseq_is_six_bits_so_65_fragments_are_refused() {
+        // MTU 64 → 62-byte payloads; 64 fragments carry 3968 bytes.
+        let exact = vec![0xAAu8; 64 * 62];
+        let frags = segment_sdu(&exact, 64).expect("64 fragments fit"); // audit-allow: test
+        assert_eq!(frags.len(), 64); // audit-allow: test
+        assert_eq!(parse_fcr_header([frags[63][0], frags[63][1]]).2, 63); // audit-allow: test
+        // One byte more needs a 65th fragment: TxSeq 64 does not exist.
+        let one_too_many = vec![0xAAu8; 64 * 62 + 1];
+        assert!(segment_sdu(&one_too_many, 64).is_err()); // audit-allow: test
+    }
+
+    /// A final fragment (SAR_END) with no SDU in flight is an orphan; the old
+    /// reassembler accepted it as a complete one-fragment SDU.
+    #[test]
+    fn a_final_fragment_with_no_sdu_in_flight_is_an_error() {
+        let mut reasm = Reassembler::new();
+        let frag = [fcr_header(SAR_COMPLETE, 0, 0).as_slice(), &[0xAA]].concat();
+        assert!(reasm.push(&frag).is_err()); // audit-allow: test
+        assert!(!reasm.in_progress()); // audit-allow: test
+        assert_eq!(reasm.pending_len(), 0); // audit-allow: test
+    }
+
+    /// TxSeq continuity is enforced: a fragment that arrives out of order is
+    /// refused instead of being silently appended in the wrong place.
+    #[test]
+    fn out_of_order_txseq_is_an_error() {
+        let sdu = vec![0xAAu8; 200];
+        let frags = segment_sdu(&sdu, 64).expect("segmented"); // audit-allow: test
+        let mut reasm = Reassembler::new();
+        assert!(reasm.push(&frags[0]).expect("first").is_none()); // audit-allow: test
+        // Fragment 1 must carry TxSeq 1; replay fragment 0 instead.
+        assert!(reasm.push(&frags[0]).is_err()); // audit-allow: test
+    }
+
+    /// A second SAR_FIRST while an SDU is in flight is refused rather than
+    /// silently discarding the bytes already reassembled.
+    #[test]
+    fn a_second_first_fragment_is_an_error() {
+        let sdu = vec![0xAAu8; 200];
+        let frags = segment_sdu(&sdu, 64).expect("segmented"); // audit-allow: test
+        let mut reasm = Reassembler::new();
+        assert!(reasm.push(&frags[0]).expect("first").is_none()); // audit-allow: test
+        assert!(reasm.push(&frags[0]).is_err()); // audit-allow: test
+    }
+
+    /// The reassembly buffer is bounded: a peer streaming continuation
+    /// fragments without ever finishing one cannot grow it without limit.
+    #[test]
+    fn the_reassembly_buffer_is_bounded() {
+        let mut reasm = Reassembler::with_max_len(8);
+        let first = [fcr_header(SAR_FIRST, 0, 0).as_slice(), &[0xAA; 8]].concat();
+        assert!(reasm.push(&first).expect("first").is_none()); // audit-allow: test
+        let cont = [fcr_header(SAR_CONTINUATION, 0, 1).as_slice(), &[0xBB; 4]].concat();
+        assert!(reasm.push(&cont).is_err()); // audit-allow: test
+    }
+
+    /// The happy path: an in-order fragment stream reassembles into the SDU.
+    #[test]
+    fn an_in_order_stream_reassembles() {
+        let sdu: Vec<u8> = (0..200u32).map(|i| i as u8).collect();
+        let frags = segment_sdu(&sdu, 64).expect("segmented"); // audit-allow: test
+        let mut reasm = Reassembler::new();
+        let mut out = None;
+        for f in &frags {
+            if let Some(done) = reasm.push(f).expect("push") { // audit-allow: test
+                out = Some(done);
+            }
+        }
+        assert_eq!(out, Some(sdu)); // audit-allow: test
     }
 }

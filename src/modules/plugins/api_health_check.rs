@@ -6,7 +6,7 @@
 //!
 //! Reports:
 //!   - Total registered module count
-//!   - Module counts per category (exploits, scanners, creds, osint, plugins)
+//!   - Module counts per category (exploits, scanners, creds, osint, plugins, post)
 //!   - Build info and feature flags
 //!   - API server reachability (if running)
 //!   - Module path listing
@@ -44,6 +44,7 @@ fn count_by_category() -> Vec<(String, usize)> {
         ("creds".to_string(), 0),
         ("osint".to_string(), 0),
         ("plugins".to_string(), 0),
+        ("post".to_string(), 0),
     ];
 
     for entry in crate::module::registered() {
@@ -153,6 +154,17 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Per-category counts
     crate::mprintln!("{} Module counts by category:", "[*]".cyan());
     let cat_counts = count_by_category();
+    // Every registered category is enumerated above, so the per-category
+    // counts must sum to the registry total; surface any drift explicitly.
+    let category_sum: usize = cat_counts.iter().map(|(_, c)| *c).sum();
+    let counts_match_total = category_sum == total;
+    if !counts_match_total {
+        crate::meprintln!(
+            "[!] category counts sum to {} but registry total is {}",
+            category_sum,
+            total
+        );
+    }
     for (cat, count) in &cat_counts {
         crate::mprintln!(
             "  {} {}: {}",
@@ -168,6 +180,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 "metric": "category_count",
                 "category": cat,
                 "count": count,
+                "category_sum": category_sum,
+                "counts_match_total": counts_match_total,
             })),
         });
     }

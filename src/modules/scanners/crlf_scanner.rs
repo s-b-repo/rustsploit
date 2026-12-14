@@ -21,6 +21,46 @@ const CRLF_HEADER_PAYLOADS: &[(&str, &str)] = &[
     ("Referer", "https://google.com%0d%0aInjected:%20crlf-ref"),
 ];
 
+
+/// Response header as text (empty when absent/non-utf8 — logged by caller sites).
+fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> String {
+    match headers.get(name) {
+        Some(v) => match v.to_str() {
+            Ok(s) => s.to_string(),
+            Err(e) => {
+                crate::meprintln!("[!] CRLF scanner: non-utf8 '{}' response header: {}", name, e);
+                String::new()
+            }
+        },
+        None => String::new(),
+    }
+}
+
+/// Per-payload injected-header evidence in a response.
+///
+/// Each payload carries a DISTINCT marker: the generic `Injected:` substring
+/// check used for all of them matched the wrong payloads and missed
+/// Set-Cookie/Location splitting entirely. `baseline_location` guards the
+/// Location check against a redirect the target always sends.
+fn injected_header_evidence(
+    headers: &reqwest::header::HeaderMap,
+    payload_name: &str,
+    baseline_location: &str,
+) -> bool {
+    match payload_name {
+        "crlf_test" => headers.contains_key("injected-header"),
+        "crlf_setcookie" => headers
+            .get_all(reqwest::header::SET_COOKIE)
+            .iter()
+            .any(|v| v.to_str().map(|s| s.contains("crlf=1")).unwrap_or(false)),
+        "crlf_location" => {
+            let loc = header_text(headers, "location");
+            !loc.is_empty() && loc != baseline_location && loc.contains("evil.com")
+        }
+        _ => false,
+    }
+}
+
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
@@ -36,11 +76,23 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let timeout_secs = ctx.options.get_or("timeout", 10u64).clamp(1, 60);
 
     let client = crate::utils::build_http_client(Duration::from_secs(timeout_secs))?;
-    let base_url = format!("https://{}:{}", target, port);
+    let base_url = format!(
+        "https://{}",
+        crate::utils::network::format_host_port(target, port)
+    );
 
     let mut outcome = ModuleOutcome::ok();
     let mut tested = 0u32;
     let mut vulnerable = 0u32;
+
+    // Baseline response headers (for Location/Set-Cookie diffing).
+    let baseline_location = match client.get(&base_url).send().await {
+        Ok(resp) => header_text(resp.headers(), "location"),
+        Err(e) => {
+            crate::meprintln!("[-] CRLF baseline request failed: {:#}", e);
+            String::new()
+        }
+    };
 
     // Phase 1: Query-parameter injection
     crate::mprintln!("{}", "[*] Phase 1: Query-parameter CRLF injection".dimmed());
@@ -49,11 +101,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         match client.get(&url).send().await {
             Ok(resp) => {
                 tested += 1;
-                // Check for reflected CRLF in response headers
-                let header_text = format!("{:?}", resp.headers());
-                if header_text.contains("Injected:") || header_text.contains("crlf-vuln") {
+                // Per-payload injected-header evidence in the RESPONSE headers
+                // (a real injected header is response splitting; reflection
+                // in the body is not).
+                if injected_header_evidence(resp.headers(), param_name, &baseline_location) {
                     let msg = format!(
-                        "CRLF header injection via query param '{}': reflected 'Injected:' in response headers",
+                        "CRLF header injection via query param '{}': injected response header observed (response splitting)",
                         param_name
                     );
                     crate::mprintln!("{}", format!("[+] {}", msg).green());
@@ -61,12 +114,17 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         target: target.to_string(),
                         kind: FindingKind::Vulnerable,
                         message: msg,
-                        data: None,
+                        data: Some(serde_json::json!({"param": param_name, "payload": payload})),
                     });
                     vulnerable += 1;
                 }
-                // Check for reflected payload in response body
-                let body = match resp.text().await {
+                // Body reflection is NOT splitting — report as Note only.
+                let body = match crate::utils::network::read_http_body_text_capped(
+                    resp,
+                    crate::utils::network::DEFAULT_BODY_CAP,
+                )
+                .await
+                {
                     Ok(b) => b,
                     Err(e) => {
                         crate::meprintln!(
@@ -79,17 +137,16 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 };
                 if body.contains("Injected:") || body.contains("<script>alert(1)</script>") {
                     let msg = format!(
-                        "CRLF body injection via query param '{}': payload reflected in response body",
+                        "CRLF payload reflected in response body via query param '{}' (reflection only — header splitting not confirmed)",
                         param_name
                     );
-                    crate::mprintln!("{}", format!("[+] {}", msg).green());
+                    crate::mprintln!("{}", format!("[*] {}", msg).yellow());
                     outcome.findings.push(Finding {
                         target: target.to_string(),
-                        kind: FindingKind::Vulnerable,
+                        kind: FindingKind::Note,
                         message: msg,
-                        data: None,
+                        data: Some(serde_json::json!({"param": param_name, "payload": payload})),
                     });
-                    vulnerable += 1;
                 }
             }
             Err(e) => {
@@ -114,18 +171,29 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             }
         };
         tested += 1;
-        let header_text = format!("{:?}", req.headers());
-        if header_text.contains("Injected:") || header_text.contains("crlf-") {
+        // reqwest rejects literal CR/LF in header values, so these payloads
+        // travel %-encoded and only a server that decodes then re-emits them
+        // into response headers can split. Evidence = an actual injected
+        // response header (name from the payload tail), not a substring in a
+        // debug dump of unrelated headers.
+        let injected_name = payload
+            .rsplit("%0d%0a")
+            .next()
+            .and_then(|tail| tail.split(['%', ':']).next())
+            .unwrap_or("");
+        let header_split_observed = !injected_name.is_empty()
+            && req.headers().keys().any(|k| k.as_str().eq_ignore_ascii_case(injected_name));
+        if header_split_observed {
             let msg = format!(
-                "CRLF header injection via '{}' header: 'Injected:' reflected in response",
-                header_name
+                "CRLF header injection via '{}' header: injected '{}' response header observed",
+                header_name, injected_name
             );
             crate::mprintln!("{}", format!("[+] {}", msg).green());
             outcome.findings.push(Finding {
                 target: target.to_string(),
                 kind: FindingKind::Vulnerable,
                 message: msg,
-                data: None,
+                data: Some(serde_json::json!({"header": header_name, "injected_header": injected_name})),
             });
             vulnerable += 1;
         }

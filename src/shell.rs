@@ -107,6 +107,8 @@ const SHELL_COMMANDS: &[&str] = &[
     "jobs",
     "jobs -k",
     "jobs clean",
+    "sweeps",
+    "sweeps clean",
 ];
 
 /// Tab-completion helper for the interactive shell.
@@ -271,7 +273,13 @@ struct ShellContext {
     /// typing `history` mid-session saw their previous sessions and none of the
     /// current one. This is the live half of that view; the on-disk file
     /// supplies the earlier sessions.
-    session_history: Vec<String>,
+    ///
+    /// It is a bounded ring buffer: the cap used to be a `len() < MAX` guard on
+    /// `push`, so once a session passed MAX_SESSION_HISTORY commands every
+    /// later command was silently dropped from the live view — `history`
+    /// stopped listing today's work and `makerc` omitted the most recent (and
+    /// usually most relevant) commands. Evict the oldest entry instead.
+    session_history: std::collections::VecDeque<String>,
 }
 
 impl ShellContext {
@@ -280,15 +288,20 @@ impl ShellContext {
             current_module: None,
             verbose,
             resource_depth: 0,
-            session_history: Vec::new(),
+            session_history: std::collections::VecDeque::new(),
         }
     }
 
     /// Record one typed command in the live session history.
     fn record_command(&mut self, cmd: &str) {
-        if !cmd.trim().is_empty() && self.session_history.len() < MAX_SESSION_HISTORY {
-            self.session_history.push(cmd.trim().to_string());
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return;
         }
+        if self.session_history.len() >= MAX_SESSION_HISTORY {
+            self.session_history.pop_front();
+        }
+        self.session_history.push_back(trimmed.to_string());
     }
 
     /// Every known command, newest first: today's session followed by the
@@ -462,10 +475,35 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
         // not dump hundreds of paths into the terminal.
         .completion_prompt_limit(MAX_COMPLETION_CANDIDATES)
         .build();
-    let mut rl = Editor::with_config(rl_config)?;
-    rl.set_helper(Some(RsfCompleter::new()));
+    let mut rl: Option<Editor<RsfCompleter, FileHistory>> =
+        Some(Editor::with_config(rl_config)?);
+    if let Some(editor) = rl.as_mut() {
+        editor.set_helper(Some(RsfCompleter::new()));
+    }
     let hist = history_path();
-    if let Err(e) = rl.load_history(&hist) {
+    // Pre-create the history file with restrictive permissions: rustyline
+    // creates it with the process umask (normally 0644), and the file records
+    // every command ever typed — including any password or token passed as an
+    // argument (`set wordlist`, loot descriptions, notes). Opening it once
+    // here with mode 0600 fixes the permissions for the whole session.
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        if let Err(e) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .open(&hist)
+        {
+            crate::meprintln!(
+                "[!] Failed to prepare history file {} (mode 0600): {}",
+                hist.display(),
+                e
+            );
+        }
+    }
+    if let Some(editor) = rl.as_mut()
+            && let Err(e) = editor.load_history(&hist)
+        {
         // A missing history file is normal on first run (or after a clean
         // ~/.rustsploit) — don't alarm the operator. Only surface real failures
         // (permissions, corruption) loudly.
@@ -487,7 +525,24 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
             "{}",
             format!("[*] Loading startup script: {}", startup_rc.display()).cyan()
         );
-        execute_resource_file_inner(&mut ctx, &startup_rc.to_string_lossy(), 0).await;
+        match execute_resource_file_inner(&mut ctx, &startup_rc.to_string_lossy(), 0).await {
+            Ok(ScriptOutcome::Completed) => {}
+            Ok(ScriptOutcome::Quit) => {
+                // An `exit` in the startup script leaves the shell.
+                persist_history(&mut rl, &hist);
+                shutdown_shell_state();
+                return Ok(());
+            }
+            Err(e) => {
+                // A script that could not run at all is a failed run, not a
+                // warning: report it through the exit code so a scripted
+                // invocation knows the startup script never applied.
+                crate::meprintln!("[!] Startup script '{}' failed: {:#}", startup_rc.display(), e);
+                persist_history(&mut rl, &hist);
+                shutdown_shell_state();
+                return Err(e.context("startup resource script failed"));
+            }
+        }
     }
 
     // Execute CLI-provided resource file (-r flag)
@@ -496,7 +551,23 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
             "{}",
             format!("[*] Loading resource script: {}", rc_file).cyan()
         );
-        execute_resource_file_inner(&mut ctx, rc_file, 0).await;
+        match execute_resource_file_inner(&mut ctx, rc_file, 0).await {
+            Ok(ScriptOutcome::Completed) => {}
+            Ok(ScriptOutcome::Quit) => {
+                persist_history(&mut rl, &hist);
+                shutdown_shell_state();
+                return Ok(());
+            }
+            Err(e) => {
+                // Same rule as the startup script: the operator asked for a
+                // scripted run, the script could not run, so the process must
+                // not report success.
+                crate::meprintln!("[!] Resource script '{}' failed: {:#}", rc_file, e);
+                persist_history(&mut rl, &hist);
+                shutdown_shell_state();
+                return Err(e.context(format!("resource script '{}' failed", rc_file)));
+            }
+        }
     }
 
     'main_loop: loop {
@@ -504,14 +575,55 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
         // the current target. Without it the operator has to remember which
         // module is selected after a long `find`/`info` detour.
         let prompt = build_prompt(&ctx);
-        let raw_input = match rl.readline(&prompt) {
-            Ok(line) => line,
-            Err(ReadlineError::Interrupted | ReadlineError::Eof) => break 'main_loop,
-            Err(e) => {
+        // `rl.readline` puts the terminal in raw mode and BLOCKS until the
+        // operator presses Enter. Called inline from this async fn it parks
+        // the Tokio worker for the whole wait — every other task on the
+        // runtime (background-job output drainers, the API server, the
+        // spool) stalls with it. Run the read on a dedicated blocking thread
+        // and take the editor back when it returns, so terminal and history
+        // state survive across reads.
+        let raw_input = match tokio::task::spawn_blocking({
+            let prompt = prompt.clone();
+            // The editor is moved onto the blocking thread and handed back
+            // with the read result, so terminal and history state survive.
+            let mut editor = match rl.take() {
+                Some(editor) => editor,
+                // No editor means the previous read lost it — nothing left to
+                // read from.
+                None => break 'main_loop,
+            };
+            move || {
+                let result = editor.readline(&prompt);
+                (result, editor)
+            }
+        })
+        .await
+        {
+            Ok((Ok(line), editor)) => {
+                rl = Some(editor);
+                line
+            }
+            Ok((Err(ReadlineError::Interrupted | ReadlineError::Eof), editor)) => {
+                rl = Some(editor);
+                break 'main_loop;
+            }
+            Ok((Err(e), editor)) => {
+                rl = Some(editor);
                 // A readline failure still has to persist the history, or the
                 // session's commands are lost.
                 persist_history(&mut rl, &hist);
+                shutdown_shell_state();
                 return Err(e.into());
+            }
+            Err(e) => {
+                // The blocking reader itself failed (panic / runtime
+                // shutdown) and took the editor with it — there is nothing
+                // left to read from, so say so and end the session with the
+                // state flush rather than looping on a dead prompt.
+                crate::meprintln!("[!] Shell input reader failed: {}", e);
+                persist_history(&mut rl, &hist);
+                shutdown_shell_state();
+                return Err(anyhow::anyhow!("shell input reader failed: {e}"));
             }
         };
 
@@ -536,11 +648,11 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
         // separators. Each command runs in order; failures don't abort the
         // chain (modules emit their own error messages). Chain depth is
         // capped at MAX_COMMAND_CHAIN_LENGTH to bound runaway lines.
-        let raw_segments: Vec<&str> = trimmed
-            .split(|c: char| CHAIN_SEPARATORS.contains(&c))
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
+        //
+        // The split is QUOTE-AWARE: the old `split` on the raw separators cut
+        // inside a quoted value (`set note "a & b"`, `use 'exploits/x;y'`),
+        // turning one command into two broken ones.
+        let raw_segments = split_chain_segments(trimmed);
         let truncated = raw_segments.len() > MAX_COMMAND_CHAIN_LENGTH;
         let commands: Vec<&str> = raw_segments
             .into_iter()
@@ -576,11 +688,15 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
             }
 
             ctx.record_command(cmd_input);
-            let should_break = execute_single_command(&mut ctx, cmd_input).await;
-            // Spool the command
+            // Spool the command line BEFORE it runs. Writing it afterwards
+            // put the transcript out of order: the output of a command
+            // appeared above the `rsf>` line that invoked it, so a replay
+            // reading top-to-bottom could not tell which output belonged to
+            // which command.
             if let Err(e) = crate::spool::SPOOL.write_line(&format!("rsf> {}", cmd_input)) {
                 crate::meprintln!("[!] Spool write error: {}", e);
             }
+            let should_break = execute_single_command(&mut ctx, cmd_input).await;
             if should_break {
                 break 'main_loop;
             }
@@ -588,6 +704,7 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
     }
 
     persist_history(&mut rl, &hist);
+    shutdown_shell_state();
     Ok(())
 }
 
@@ -595,9 +712,82 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
 ///
 /// Called on every exit path — including the abnormal one — so a session that
 /// ends in a readline error does not silently lose the operator's history.
-fn persist_history(rl: &mut Editor<RsfCompleter, FileHistory>, hist: &std::path::Path) {
-    if let Err(e) = rl.save_history(hist) {
+/// Persist the shell history to disk.
+///
+/// The editor is held in an `Option` because the blocking read moves it onto
+/// its thread and hands it back: when that transfer succeeds the history is
+/// saved normally, and when the reader task itself died (taking the editor
+/// with it) there is nothing left to save and the call is a no-op instead of
+/// a panic.
+fn persist_history(rl: &mut Option<Editor<RsfCompleter, FileHistory>>, hist: &std::path::Path) {
+    if let Some(editor) = rl.as_mut()
+        && let Err(e) = editor.save_history(hist)
+    {
         crate::meprintln!("[!] Failed to save history: {}", e);
+    }
+}
+
+/// Split a command line into its `&` / `;`-separated segments.
+///
+/// The split is quote-aware: a separator inside a single- or double-quoted
+/// run belongs to the value being quoted, not to the chain. The old
+/// `input.split(|c| CHAIN_SEPARATORS.contains(&c))` split anywhere, so
+/// `set note "backup & restore"` executed `set note "backup` and then
+/// `restore"` as a second command — corrupting the value and inventing a
+/// command. The quotes themselves are left in the returned segments: they
+/// are stripped by whoever consumes the value, and removing them here
+/// would lose the distinction between `"a  b"` and `a b`.
+fn split_chain_segments(input: &str) -> Vec<&str> {
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '\'' if !in_double => in_single = !in_single,
+            '"' if !in_single => in_double = !in_double,
+            c if CHAIN_SEPARATORS.contains(&c) && !in_single && !in_double => {
+                segments.push(&input[start..idx]);
+                start = idx + c.len_utf8();
+            }
+            _ => {}
+        }
+    }
+    segments.push(&input[start..]);
+    segments
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect()
+}
+
+/// Release everything a session holds when the shell goes away.
+///
+/// Called on EVERY exit path — normal `exit`, EOF/interrupt at the prompt, a
+/// readline error, and a failed input reader. The old code only reached
+/// `persist_history` on the two paths that fell out of the loop, so leaving
+/// via a readline error still stopped the spool nowhere: the transcript
+/// lost its trailer (and the `spool off` line), and background jobs this
+/// shell started kept running with nothing to report them.
+fn shutdown_shell_state() {
+    if let Some(name) = crate::spool::SPOOL.stop() {
+        crate::mprintln!(
+            "{}",
+            format!("[*] Spool stopped on exit — saved to '{}'.", name).cyan()
+        );
+    }
+    // Cancel the shell's background jobs: they are detached tasks in this
+    // process, so an exiting shell would otherwise leave them running with
+    // no consumer for their events or output.
+    let store = crate::tenant::resolve();
+    let manager = store.job_manager();
+    for (id, _module, _target, _started, status) in manager.list() {
+        if status == "Running" && manager.kill(id) {
+            crate::mprintln!(
+                "{}",
+                format!("[*] Job {} cancelled on shell exit.", id).cyan()
+            );
+        }
     }
 }
 
@@ -670,26 +860,22 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
     // Normalize the two compound commands: "show options" → "show_options" and
     // "show target" → "show_target".
     //
-    // Match on a whitespace-COLLAPSED, case-folded copy. The old prefix test
-    // had two holes: a habitual double space turned `show  options` into
-    // `show_ options`, which split_command then surfaced as a red
-    // `Unknown command: 'show_ options'` — an underscore leaking into the echo
-    // being the tell that the normaliser, not the operator, was wrong; and
-    // `Show options` / `SHOW TARGET` were rejected outright even though every
-    // command here is documented as case-insensitive. Collapsing also fixes the
-    // same class for `jobs -k  7` and `export  json  x.json`.
-    let normalized = {
-        let collapsed = cmd_input.split_whitespace().collect::<Vec<_>>().join(" ");
-        match collapsed.to_ascii_lowercase().as_str() {
-            "show options" => "show_options".to_string(),
-            "show target" | "show targets" => "show_target".to_string(),
-            "clear target" | "clear targets" => "clear_target".to_string(),
-            _ => collapsed,
+    // Match on a whitespace-COLLAPSED, case-folded copy, but dispatch the
+    // ORIGINAL text: the collapsed form used to BE the dispatched line, so
+    // every argument value was rewritten before its command ever saw it — a
+    // password, note or path containing a run of spaces came back with single
+    // spaces.
+    let dispatched = {
+        let folded = cmd_input.split_whitespace().collect::<Vec<_>>().join(" ");
+        match folded.to_ascii_lowercase().as_str() {
+            "show options" => "show_options",
+            "show target" | "show targets" => "show_target",
+            "clear target" | "clear targets" => "clear_target",
+            _ => cmd_input,
         }
     };
-    let cmd_input = normalized.as_str();
 
-    match split_command(cmd_input) {
+    match split_command(dispatched) {
         Some((cmd, rest)) => {
             let command_key = resolve_command(&cmd);
             match command_key.as_str() {
@@ -835,21 +1021,6 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         // Route target/rhost/rhosts to the target-setter
                         if raw_key == "target" || raw_key == "t" {
                             handle_set_target(raw_val).await;
-                        } else if raw_key == "source_ip" {
-                            // `set LHOST <ip>` normalises to this key, but no
-                            // code anywhere reads a `source_ip` global option
-                            // (the outbound bind port reads `source_port`).
-                            // Name the real option instead of printing a green
-                            // success for a dead one.
-                            crate::mprintln!(
-                                "{}",
-                                format!(
-                                    "[!] '{}' is not a global option; nothing reads it. \
-                                     To bind outbound connections use 'set source_port <1-65535>'.",
-                                    raw_key
-                                )
-                                .yellow()
-                            );
                         } else if raw_key == "subnet" || raw_key == "sn" {
                             // `set subnet` / `set sn` are the documented long forms of
                             // the `subnet` / `sn` shortcuts, so they must reach the
@@ -866,67 +1037,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 format!("Usage: set {} <value>", raw_key).yellow()
                             );
                         } else {
-                            match (
-                                crate::utils::sanitize::sanitize_string_input(raw_key),
-                                crate::utils::sanitize::sanitize_string_input(raw_val),
-                            ) {
-                                (Ok(skey), Ok(sval)) => {
-                                    if skey == "port" || skey == "source_port" {
-                                        match sval.parse::<u16>() {
-                                            Ok(p) if p > 0 => {
-                                                if crate::global_options::GLOBAL_OPTIONS
-                                                    .set(&skey, &sval)
-                                                    .await
-                                                {
-                                                    crate::mprintln!(
-                                                        "{} => {}",
-                                                        skey.green(),
-                                                        sval
-                                                    );
-                                                } else {
-                                                    crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
-                                                }
-                                            }
-                                            _ if skey == "source_port"
-                                                && (sval == "0" || sval.is_empty()) =>
-                                            {
-                                                crate::global_options::GLOBAL_OPTIONS
-                                                    .unset("source_port")
-                                                    .await;
-                                                crate::mprintln!(
-                                                    "{}",
-                                                    "Source port cleared (will use OS-assigned)."
-                                                        .green()
-                                                );
-                                            }
-                                            _ => crate::mprintln!(
-                                                "{}",
-                                                format!("Invalid {}. Must be 1-65535.", skey)
-                                                    .yellow()
-                                            ),
-                                        }
-                                    } else if crate::global_options::GLOBAL_OPTIONS
-                                        .set(&skey, &sval)
-                                        .await
-                                    {
-                                        crate::mprintln!("{} => {}", skey.green(), sval);
-                                        if skey == "verbose" {
-                                            ctx.verbose = matches!(
-                                                sval.as_str(),
-                                                "y" | "yes" | "true" | "1" | "on"
-                                            );
-                                        }
-                                    } else {
-                                        crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
-                                    }
-                                }
-                                (Err(e), _) | (_, Err(e)) => {
-                                    crate::mprintln!(
-                                        "{}",
-                                        format!("[!] Invalid input: {}", e).red()
-                                    );
-                                }
-                            }
+                            // Everything else goes through the setter shared with
+                            // `setg` — alias folding, the reserved-`__` guard, port
+                            // validation, framework-key checking and the `verbose`
+                            // re-sync live there so the two spellings cannot drift.
+                            apply_global_option(ctx, raw_key, raw_val).await;
                         }
                     } else {
                         // Bare "set" or "set <something>" without a value
@@ -1060,88 +1175,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             // while the target never changed — the shell looked
                             // like it succeeded and the target never changed.
                             handle_set_subnet(value).await;
-                        } else if key.starts_with("__") {
-                            // The reserved `__` namespace carries transport
-                            // state (the API persists the caller's target under
-                            // `__target`). The WS set-option RPC and the MCP
-                            // option tools both reject it; the shell accepted
-                            // it, so an operator's stray `setg __target …`
-                            // silently overwrote the effective target of later
-                            // runs.
-                            crate::mprintln!(
-                                "{}",
-                                format!(
-                                    "[!] Option key '{}' is reserved; use 'setg target <value>'",
-                                    key
-                                )
-                                .red()
-                            );
                         } else {
-                            match (
-                                crate::utils::sanitize::sanitize_string_input(key),
-                                crate::utils::sanitize::sanitize_string_input(value),
-                            ) {
-                                (Ok(skey), Ok(sval)) => {
-                                    if skey == "port" || skey == "source_port" {
-                                        match sval.parse::<u16>() {
-                                            Ok(p) if p > 0 => {
-                                                if crate::global_options::GLOBAL_OPTIONS
-                                                    .set(&skey, &sval)
-                                                    .await
-                                                {
-                                                    crate::mprintln!(
-                                                        "{} => {}",
-                                                        skey.green(),
-                                                        sval
-                                                    );
-                                                } else {
-                                                    crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
-                                                }
-                                            }
-                                            // Mirror `set`: source_port 0/empty clears it.
-                                            _ if skey == "source_port"
-                                                && (sval == "0" || sval.is_empty()) =>
-                                            {
-                                                crate::global_options::GLOBAL_OPTIONS
-                                                    .unset("source_port")
-                                                    .await;
-                                                crate::mprintln!(
-                                                    "{}",
-                                                    "Source port cleared (will use OS-assigned)."
-                                                        .green()
-                                                );
-                                            }
-                                            _ => {
-                                                crate::mprintln!(
-                                                    "{}",
-                                                    format!("[!] Invalid port value: {}", sval)
-                                                        .red()
-                                                );
-                                            }
-                                        }
-                                    } else if crate::global_options::GLOBAL_OPTIONS
-                                        .set(&skey, &sval)
-                                        .await
-                                    {
-                                        crate::mprintln!("{} => {}", skey.green(), sval);
-                                        // Mirror `set`: keep the live shell verbose flag in sync.
-                                        if skey == "verbose" {
-                                            ctx.verbose = matches!(
-                                                sval.as_str(),
-                                                "y" | "yes" | "true" | "1" | "on"
-                                            );
-                                        }
-                                    } else {
-                                        crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
-                                    }
-                                }
-                                (Err(e), _) | (_, Err(e)) => {
-                                    crate::mprintln!(
-                                        "{}",
-                                        format!("[!] Invalid input: {}", e).red()
-                                    );
-                                }
-                            }
+                            // Same canonical setter `set` uses: it owns the
+                            // reserved-`__` rejection, the framework-key
+                            // check, the port rules and the `verbose` re-sync
+                            // (this arm used to carry a private copy of all
+                            // four).
+                            apply_global_option(ctx, key, value).await;
                         }
                     } else {
                         crate::mprintln!("{}", "Usage: setg <key> <value>".yellow());
@@ -1160,6 +1200,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         crate::mprintln!("{}", "Usage: unsetg <key>".yellow());
                     } else if crate::global_options::GLOBAL_OPTIONS.unset(key).await {
                         crate::mprintln!("{}", format!("Unset global option '{}'", key).green());
+                        // Removing `verbose` changes the effective verbosity too:
+                        // the live flag used to stay on (or off) from whatever
+                        // the last `set verbose` said, so the shell kept printing
+                        // verbose output for an option that no longer existed.
+                        if key == "verbose" {
+                            sync_verbose_from_global(ctx).await;
+                        }
                     } else {
                         crate::mprintln!(
                             "{}",
@@ -1220,6 +1267,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     "{}",
                                     format!("Loaded {} option(s) from '{}'", n, path).green()
                                 );
+                                // A profile can carry `verbose`: re-sync the live
+                                // shell flag from the option the profile just wrote
+                                // (the same helper `set`/`unsetg` use) so the
+                                // restored verbosity actually takes effect.
+                                sync_verbose_from_global(ctx).await;
                                 // Restore the target first so a prompt that
                                 // follows sees it, then the module.
                                 if let Some(target) = contents.target.as_deref() {
@@ -1228,11 +1280,51 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 match contents.module.as_deref() {
                                     Some(module) => match sanitize_module_path(module) {
                                         Some(safe) => {
-                                            ctx.current_module = Some(safe.clone());
-                                            crate::mprintln!(
-                                                "{}",
-                                                format!("Module '{}' restored.", safe).green()
-                                            );
+                                            // Validate it really exists before
+                                            // selecting it: a profile naming a
+                                            // module that was removed (or never
+                                            // compiled in) used to be "restored"
+                                            // with a green line, and the next
+                                            // `run` failed with "no module
+                                            // selected"-style confusion.
+                                            if utils::module_exists(&safe) {
+                                                ctx.current_module = Some(safe.clone());
+                                                crate::mprintln!(
+                                                    "{}",
+                                                    format!("Module '{}' restored.", safe).green()
+                                                );
+                                            } else if let Some(canonical) =
+                                                crate::commands::resolve_full_path(&safe)
+                                            {
+                                                ctx.current_module = Some(canonical.clone());
+                                                crate::mprintln!(
+                                                    "{}",
+                                                    format!(
+                                                        "Module '{}' restored (resolved from '{}').",
+                                                        canonical, safe
+                                                    )
+                                                    .green()
+                                                );
+                                            } else {
+                                                ctx.current_module = None;
+                                                crate::mprintln!(
+                                                    "{}",
+                                                    format!(
+                                                        "[!] Profile module '{}' does not exist in this build — nothing restored.",
+                                                        safe
+                                                    )
+                                                    .red()
+                                                );
+                                                if let Some(suggestion) =
+                                                    crate::commands::suggest_module(&safe)
+                                                {
+                                                    crate::mprintln!(
+                                                        "{}",
+                                                        format!("  Did you mean: {}?", suggestion)
+                                                            .yellow()
+                                                    );
+                                                }
+                                            }
                                         }
                                         None => crate::mprintln!(
                                             "{}",
@@ -1325,15 +1417,21 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         let host = match utils::prompt_required("Host").await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let port_str = match utils::prompt_default("Port", "0").await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let port: u16 = match port_str.parse() {
@@ -1353,22 +1451,31 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         let service = match utils::prompt_default("Service", "unknown").await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let username = match utils::prompt_required("Username").await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let secret = match utils::prompt_required("Password/Hash/Key").await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let ctype = match utils::prompt_default(
@@ -1379,8 +1486,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let cred_type = match ctype.as_str() {
@@ -1509,8 +1619,20 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     } else {
                         let depth = ctx.resource_depth;
                         ctx.resource_depth += 1;
-                        execute_resource_file_inner(ctx, &rest, depth).await;
+                        let outcome = execute_resource_file_inner(ctx, &rest, depth).await;
+                        // Restore the depth on every path so an `exit` inside a
+                        // nested script cannot leave the counter inflated.
                         ctx.resource_depth = depth;
+                        match outcome {
+                            Ok(ScriptOutcome::Completed) => {}
+                            // The script asked for a shell exit: propagate it up
+                            // so the shell actually quits instead of dropping
+                            // back to the prompt.
+                            Ok(ScriptOutcome::Quit) => return true,
+                            Err(e) => {
+                                crate::meprintln!("[!] Resource script failed: {:#}", e);
+                            }
+                        }
                     }
                 }
                 "history" => {
@@ -1552,19 +1674,36 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 // `execute_single_command`, which does NOT re-split
                                 // on the chain separators. A chained history line
                                 // used to replay as ONE bogus command and the rest
-                                // of the chain was silently lost.
+                                // of the chain was silently lost. The split is the
+                                // quote-aware one, so a quoted `&`/`;` inside a
+                                // value is not turned into two lines.
                                 let mut script = String::from(
                                     "# Created by makerc — replay with `resource <this file>`\n",
                                 );
                                 let mut count = 0usize;
+                                // The in-progress `makerc <file>` was recorded in
+                                // the session history BEFORE this arm ran, so it
+                                // would be emitted into the rc and replaying the
+                                // rc re-writes the file (each pass shrinking the
+                                // history it writes). Exclude the command being run
+                                // now and every `makerc` line.
+                                let this_command = cmd_input.trim();
                                 for cmd in ctx.full_history().await {
-                                    for seg in cmd.split(['&', ';']) {
-                                        let seg = seg.trim();
-                                        if !seg.is_empty() {
-                                            script.push_str(seg);
-                                            script.push('\n');
-                                            count += 1;
-                                        }
+                                    let cmd = cmd.trim();
+                                    if cmd.is_empty() || cmd == this_command {
+                                        continue;
+                                    }
+                                    let head = cmd
+                                        .split_once(char::is_whitespace)
+                                        .map(|(w, _)| w)
+                                        .unwrap_or(cmd);
+                                    if head.eq_ignore_ascii_case("makerc") {
+                                        continue;
+                                    }
+                                    for seg in split_chain_segments(cmd) {
+                                        script.push_str(seg);
+                                        script.push('\n');
+                                        count += 1;
                                     }
                                 }
                                 if count == 0 {
@@ -1687,6 +1826,36 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             3 => (Some(pre[0]), Some(pre[1]), None, Some(pre[2])),
                             _ => (Some(pre[0]), Some(pre[1]), Some(pre[2]), Some(pre[3])),
                         };
+                        // A one-shot form that omits a REQUIRED positional used
+                        // to fall through to an interactive prompt for it, so a
+                        // scripted `services add 10.0.0.1 80` (no service name)
+                        // hung on stdin instead of failing — the exact stall
+                        // the one-shot form exists to avoid. Only the bare
+                        // `services add` (no positionals) may prompt; once any
+                        // argument is supplied, list what is missing and stop.
+                        if one_shot && (host_pre.is_none() || port_pre.is_none() || svc_pre.is_none())
+                        {
+                            let mut missing: Vec<&str> = Vec::new();
+                            if host_pre.is_none() {
+                                missing.push("<host>");
+                            }
+                            if port_pre.is_none() {
+                                missing.push("<port>");
+                            }
+                            if svc_pre.is_none() {
+                                missing.push("<service>");
+                            }
+                            crate::mprintln!(
+                                "{}",
+                                format!("[!] services add: missing {}", missing.join(", ")).red()
+                            );
+                            crate::mprintln!(
+                                "{}",
+                                "Usage: services add <host> <port> <service> [protocol]"
+                                    .yellow()
+                            );
+                            return false;
+                        }
                         let host = match utils::prompt_required_or("Host IP", host_pre).await {
                             Ok(v) => v,
                             Err(e) => {
@@ -2013,6 +2182,39 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             crate::mprintln!("{}", "Usage: loot add <path>".yellow());
                             return false;
                         }
+                        // Validate the file BEFORE the three prompts and before
+                        // reading it whole: a missing/oversized file used to be
+                        // discovered only after the operator answered host,
+                        // type and description (and a huge file was slurped
+                        // into memory unchecked).
+                        match tokio::fs::metadata(path).await {
+                            Ok(meta) if !meta.is_file() => {
+                                crate::meprintln!(
+                                    "[!] '{}' is not a regular file — loot add aborted.",
+                                    path
+                                );
+                                return false;
+                            }
+                            Ok(meta) => {
+                                const MAX_LOOT_FILE_BYTES: u64 = 64 * 1024 * 1024;
+                                if meta.len() > MAX_LOOT_FILE_BYTES {
+                                    crate::meprintln!(
+                                        "[!] '{}' is {} bytes — exceeds the {}-byte loot cap; aborted before prompting.",
+                                        path,
+                                        meta.len(),
+                                        MAX_LOOT_FILE_BYTES
+                                    );
+                                    return false;
+                                }
+                            }
+                            Err(e) => {
+                                crate::meprintln!(
+                                    "[!] Cannot stat '{}': {} — loot add aborted (no prompts asked).",
+                                    path, e
+                                );
+                                return false;
+                            }
+                        }
                         // The one-shot form is scriptable, so the optional
                         // fields take their defaults rather than blocking on
                         // prompts the operator never asked for. `Description`
@@ -2093,8 +2295,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         let host = match utils::prompt_required("Host").await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let ltype = match utils::prompt_default(
@@ -2105,22 +2310,31 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let desc = match utils::prompt_required("Description").await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         let data = match utils::prompt_required("Data/content").await {
                             Ok(v) => v,
                             Err(e) => {
-                                tracing::debug!("prompt cancelled: {e}");
-                                return false;
+                                // A failed prompt must not vanish: the old arm logged at debug only,
+                                // so the operator saw the prompts stop with no explanation.
+                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
+                            tracing::debug!("prompt cancelled: {e}");
+                            return false;
                             }
                         };
                         if let Some(id) = crate::tenant::resolve()
@@ -2288,11 +2502,128 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     }
                 }
 
+                "sweeps" => {
+                    // Accountability trail: the last N mass-sweep entries from
+                    // the tenant's sweeps.log (start + finish, with host and
+                    // finding counts). `sweeps clean` empties the log.
+                    // `sweeps <count>` shows the last COUNT entries. A non-numeric argument
+                    // used to fall back to a silent 20, so `sweeps 5e` or
+                    // `sweeps all` looked like it had worked while quietly
+                    // showing a default the operator never asked for. `clean`
+                    // is the one non-numeric form and is matched explicitly.
+                    let arg = rest.trim();
+                    if arg.eq_ignore_ascii_case("clean") {
+                        let path = crate::tenant::resolve().base_dir().join("sweeps.log");
+                        match std::fs::remove_file(&path) {
+                            Ok(()) => crate::mprintln!(
+                                "{}",
+                                format!("[+] Sweep log cleared ({}).", path.display()).green()
+                            ),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                crate::mprintln!("{}", "No sweep log to clear.".dimmed());
+                            }
+                            Err(e) => crate::meprintln!(
+                                "[!] Failed to remove sweep log '{}': {}",
+                                path.display(),
+                                e
+                            ),
+                        }
+                    } else {
+                        // Bare `sweeps` keeps the historical default of 20.
+                        let limit: usize = if arg.is_empty() {
+                            20
+                        } else {
+                            match arg.parse::<usize>() {
+                                Ok(n) => n.clamp(1, 1000),
+                                Err(e) => {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!(
+                                            "[!] '{}' is not a sweep count (expected 1-1000): {}",
+                                            arg, e
+                                        )
+                                        .yellow()
+                                    );
+                                    return false;
+                                }
+                            }
+                        };
+                        let entries = crate::utils::sweeplog::tail(limit).await;
+                        if entries.is_empty() {
+                            crate::mprintln!(
+                                "{}",
+                                "No mass scans recorded yet. Sweeps are logged when a module runs against a CIDR/file/multi/random target.".dimmed()
+                            );
+                        } else {
+                            crate::mprintln!();
+                            crate::mprintln!("{}", "Recent mass scans:".bold().underline());
+                            crate::mprintln!();
+                            for entry in &entries {
+                                let elapsed = entry
+                                    .get("elapsed_secs")
+                                    .and_then(|v| v.as_f64())
+                                    .map(|s| format!("{:.1}s", s))
+                                    .unwrap_or_else(|| "-".to_string());
+                                crate::mprintln!(
+                                    "  {} {:<7} {:<32} hosts={:<8} findings={:<4} {}",
+                                    entry
+                                        .get("ts")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("?"),
+                                    entry
+                                        .get("event")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("?"),
+                                    entry
+                                        .get("module")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("?"),
+                                    entry
+                                        .get("hosts_examined")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0),
+                                    entry
+                                        .get("findings")
+                                        .and_then(|v| v.as_u64())
+                                        .unwrap_or(0),
+                                    elapsed.dimmed()
+                                );
+                            }
+                            crate::mprintln!();
+                        }
+                    }
+                }
+
                 // ═══════════════════════════════════════════════
                 // RUN (with -j background support)
                 // ═══════════════════════════════════════════════
                 "run" => {
-                    let background = rest.trim() == "-j" || rest.trim() == "--job";
+                    // `-j` / `--job` takes NO arguments. The old test compared
+                    // the whole remainder, so `run -j 1.2.3.4` simply wasn't
+                    // background and ran in the foreground — the flag the
+                    // operator typed was silently ignored and the target they
+                    // passed went nowhere. The target is not an argument to
+                    // `-j` (it comes from `set target` or the run prompt), so
+                    // anything after the flag is an error, never a silent
+                    // foreground run.
+                    let rest_trimmed = rest.trim();
+                    let background = match rest_trimmed.split_once(char::is_whitespace) {
+                        Some((flag, extra)) if flag == "-j" || flag == "--job" => {
+                            crate::mprintln!(
+                                "{}",
+                                format!(
+                                    "[!] 'run {}' takes no extra arguments ('{}' ignored). \
+                                     Set the target separately — e.g. 'set target <value>' then 'run {}'.",
+                                    flag,
+                                    extra.trim(),
+                                    flag
+                                )
+                                .red()
+                            );
+                            return false;
+                        }
+                        _ => rest_trimmed == "-j" || rest_trimmed == "--job",
+                    };
 
                     if let Some(ref module_path) = ctx.current_module {
                         // What does a target *mean* for this module? A radio
@@ -2300,7 +2631,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         // module has no target at all; everything else
                         // attacks a network host.
                         let target_kind = crate::module::find(module_path)
-                            .map(|m| m.capabilities().target_kind)
+                            .map(|m| m.capabilities().effective_target_kind())
                             .unwrap_or(crate::module::TargetKind::Network);
 
                         // Resolve the target for this run.
@@ -2327,7 +2658,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 None => String::new(),
                             };
                             if background {
-                                match crate::jobs::JOB_MANAGER.spawn(
+                                // Tenant-scoped, like every other state
+                                // command in this shell: a job spawned into the
+                                // process-global manager is invisible to the
+                                // tenant's `jobs` list and to a tenant-scoped
+                                // API client (and vice versa).
+                                let store = crate::tenant::resolve();
+                                let job_manager = store.job_manager();
+                                match job_manager.spawn(
                                     module_path.clone(),
                                     t.clone(),
                                     ctx.verbose,
@@ -2386,24 +2724,44 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     .unwrap_or(true);
 
                                 let mut skip_target = false;
-                                if honeypot_on
-                                    && !is_mass_scan
-                                    && target_kind.is_network()
-                                    && crate::utils::network::quick_honeypot_check(&t).await
-                                {
-                                    crate::mprintln!("{}", format!(
-                                            "[!] Target {} appears to be a honeypot (11+ common ports open)",
-                                            t
-                                        ).red().bold());
-                                    let proceed = utils::prompt_yes_no("Skip this honeypot?", true)
-                                        .await
-                                        .unwrap_or(true);
-                                    if proceed {
+                                if honeypot_on && !is_mass_scan && target_kind.is_network() {
+                                    let verdict = crate::utils::network::honeypot_verdict(&t).await;
+                                    if verdict.is_honeypot {
                                         crate::mprintln!(
                                             "{}",
-                                            "[*] Skipping honeypot target.".yellow()
+                                            format!(
+                                                "[!] Target {} appears to be a honeypot ({})",
+                                                t, verdict.reason
+                                            )
+                                            .red()
+                                            .bold()
                                         );
-                                        skip_target = true;
+                                        // An answer error (closed/EOF stdin, piped
+                                        // input exhausted) must not silently read
+                                        // as "yes, skip": abort the run loudly so
+                                        // the operator knows nothing ran.
+                                        let proceed = match utils::prompt_yes_no(
+                                            "Skip this honeypot?",
+                                            true,
+                                        )
+                                        .await
+                                        {
+                                            Ok(v) => v,
+                                            Err(e) => {
+                                                crate::meprintln!(
+                                                    "[!] Honeypot prompt failed ({e:#}) — aborting run. \
+                                                     Set `honeypot_detection off` or run interactively."
+                                                );
+                                                return false;
+                                            }
+                                        };
+                                        if proceed {
+                                            crate::mprintln!(
+                                                "{}",
+                                                "[*] Skipping honeypot target.".yellow()
+                                            );
+                                            skip_target = true;
+                                        }
                                     }
                                 }
 
@@ -2470,8 +2828,75 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     set_terminal_title(&format!(
                                         "rsf: {module_path} → {title_target}"
                                     ));
-                                    let outcome =
-                                        commands::run_module(module_path, &t, ctx.verbose).await;
+                                    // A foreground run can take minutes. Ctrl-C used to reach the process's
+                                    // default SIGINT disposition and kill rustsploit outright with the
+                                    // session state unflushed — no history save, no spool trailer,
+                                    // no cleanup. Race the run against `ctrl_c` and cancel the run's
+                                    // cancellation token instead: module code polls
+                                    // `context::is_cancelled()`, so this is a cooperative stop.
+                                    let outcome = {
+                                        let cancel = tokio_util::sync::CancellationToken::new();
+                                        let cancel_for_signal = cancel.clone();
+                                        // Clones for the closure: `module_path`, `t` and the
+                                        // verbose flag are still needed by the result handling
+                                        // below, so they cannot be moved into the `move` closure.
+                                        let module_for_run = module_path.clone();
+                                        let target_for_run = t.clone();
+                                        let verbose_for_run = ctx.verbose;
+                                        let run = crate::context::run_with_context_target_and_cancel(
+                                            crate::config::ModuleConfig {
+                                                api_mode: false,
+                                                ..Default::default()
+                                            },
+                                            target_for_run.clone(),
+                                            cancel,
+                                            || async move {
+                                                commands::run_module(
+                                                    &module_for_run,
+                                                    &target_for_run,
+                                                    verbose_for_run,
+                                                )
+                                                .await
+                                            },
+                                        );
+                                        // Pinned to a local so the Ctrl-C arm can re-poll it while the
+                                        // module unwinds instead of dropping it at the first signal.
+                                        let mut run = std::pin::pin!(run);
+                                        tokio::select! {
+                                            result = &mut run => result.0,
+                                            _ = tokio::signal::ctrl_c() => {
+                                                crate::meprintln!(
+                                                    "\n[!] Interrupted — cancelling the run."
+                                                );
+                                                cancel_for_signal.cancel();
+                                                // Give the module a short window to honour the
+                                                // cancellation so the findings it already recorded
+                                                // still land.
+                                                match tokio::time::timeout(
+                                                    std::time::Duration::from_secs(2),
+                                                    &mut run,
+                                                )
+                                                .await
+                                                {
+                                                    Ok((result, _ctx)) => result,
+                                                    Err(elapsed) => {
+                                                        tracing::debug!(
+                                                            "foreground run did not unwind within the 2s grace period: {elapsed}"
+                                                        );
+                                                        // The module never stopped on its own.
+                                                        // The shell itself survives the interrupt
+                                                        // (the old behaviour killed the process), so
+                                                        // the session state is intact and the exit
+                                                        // path still flushes it when the operator
+                                                        // leaves.
+                                                        Err(anyhow::anyhow!(
+                                                            "run cancelled by operator (Ctrl-C); module did not stop within 2s"
+                                                        ))
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    };
                                     match &outcome {
                                         Ok(()) => {
                                             set_terminal_title(&format!("rsf: {module_path} ✓"));
@@ -2522,53 +2947,68 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
 /// Maximum resource script nesting depth to prevent infinite recursion.
 const MAX_RESOURCE_DEPTH: usize = 16;
 
+/// What became of a resource script run.
+enum ScriptOutcome {
+    /// The script ran its commands to the end of the file.
+    Completed,
+    /// A command in the script requested a shell exit (`exit`/`quit`). The
+    /// caller must exit the SHELL, not merely stop reading the script —
+    /// breaking the script loop alone left an `exit` inside `-r script.rc`
+    /// looking like a no-op.
+    Quit,
+}
+
 /// Execute commands from a resource script file.
 /// Uses Box::pin to handle async recursion (resource scripts can call resource).
 /// Depth parameter prevents infinite recursion from self-referencing scripts.
+///
+/// Returns `Err` when the script could not be run at all (bad path, nesting
+/// too deep, unreadable file) so a scripted run (`-r`, `startup.rc`) can set
+/// a failing process exit code instead of reporting success.
 fn execute_resource_file_inner<'a>(
     ctx: &'a mut ShellContext,
     path: &'a str,
     depth: usize,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ScriptOutcome>> + 'a>> {
     Box::pin(async move {
         if depth >= MAX_RESOURCE_DEPTH {
             crate::mprintln!("{}", format!("[!] Resource script nesting too deep (max {}). Aborting to prevent infinite recursion.", MAX_RESOURCE_DEPTH).red());
-            return;
+            anyhow::bail!(
+                "resource script nesting too deep (max {})",
+                MAX_RESOURCE_DEPTH
+            );
         }
-        let safe_path = match crate::utils::sanitize::validate_safe_file_path(path) {
-            Ok(p) => p,
-            Err(e) => {
-                crate::mprintln!("{}", format!("[!] Invalid resource file path: {}", e).red());
-                return;
+        let safe_path = crate::utils::sanitize::validate_safe_file_path(path)
+            .with_context(|| format!("invalid resource file path '{}'", path))?;
+        let contents = tokio::fs::read_to_string(&safe_path)
+            .await
+            .with_context(|| format!("failed to read resource file '{}'", path))?;
+        let mut count = 0;
+        for line in contents.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
             }
-        };
-        match tokio::fs::read_to_string(&safe_path).await {
-            Ok(contents) => {
-                let mut count = 0;
-                for line in contents.lines() {
-                    let trimmed = line.trim();
-                    if trimmed.is_empty() || trimmed.starts_with('#') {
-                        continue;
-                    }
-                    crate::mprintln!("{}", format!("[rc] {}", trimmed).dimmed());
-                    let should_exit = execute_single_command(ctx, trimmed).await;
-                    count += 1;
-                    if should_exit {
-                        break;
-                    }
-                }
+            crate::mprintln!("{}", format!("[rc] {}", trimmed).dimmed());
+            let should_exit = execute_single_command(ctx, trimmed).await;
+            count += 1;
+            if should_exit {
                 crate::mprintln!(
                     "{}",
-                    format!("[+] Resource script complete ({} commands executed)", count).green()
+                    format!(
+                        "[*] Resource script stopped by `exit` ({} command(s) executed)",
+                        count
+                    )
+                    .yellow()
                 );
-            }
-            Err(e) => {
-                crate::mprintln!(
-                    "{}",
-                    format!("[!] Failed to read resource file '{}': {}", path, e).red()
-                );
+                return Ok(ScriptOutcome::Quit);
             }
         }
+        crate::mprintln!(
+            "{}",
+            format!("[+] Resource script complete ({} commands executed)", count).green()
+        );
+        Ok(ScriptOutcome::Completed)
     })
 }
 
@@ -2751,6 +3191,13 @@ async fn display_all_options(ctx: &ShellContext) {
             // error worth swallowing silently.
             None => "",
         };
+        // The typed registry is the source of truth for framework options:
+        // its description and value shape keep `show options` honest with
+        // what `setg` will actually accept.
+        let (desc, alias) = match crate::options::find(key) {
+            Some(spec) if spec.key == key => (spec.description, spec.alias),
+            _ => (desc, alias),
+        };
         let mut suffix = String::new();
         if !alias.is_empty() {
             suffix.push_str(&format!(" ({})", alias));
@@ -2829,6 +3276,181 @@ fn normalize_option_alias(input: &str) -> String {
     }
 }
 
+/// Fold a Metasploit-style alias to its canonical option key and lower-case
+/// it. `set RPORT 8080` → `port`, `set PORT 8080` → `port`.
+///
+/// The fold happens BEFORE any reserved-key or port check so both spellings
+/// behave identically, and it is shared by `set`/`setg` so a key rejected by
+/// one cannot be silently accepted by the other.
+fn fold_option_key(raw_key: &str) -> String {
+    match raw_key.trim().to_uppercase().as_str() {
+        "RHOST" | "RHOSTS" => "target".to_string(),
+        "RPORT" => "port".to_string(),
+        "LPORT" => "source_port".to_string(),
+        "LHOST" => "source_ip".to_string(),
+        "THREADS" => "concurrency".to_string(),
+        "MODULE_TIMEOUT" => "timeout".to_string(),
+        _ => raw_key.trim().to_ascii_lowercase(),
+    }
+}
+
+/// Keep the live shell verbose flag in sync with the `verbose` global option.
+///
+/// The flag used to be re-synced from a hand-written `matches!` list inside
+/// `set` only, so `set verbose Y` (upper case), `unsetg verbose`, and a
+/// profile that set `verbose` all left the shell running with the previous
+/// verbosity while the option said otherwise. `parse_bool` is case-insensitive
+/// and is the same predicate every other consumer uses.
+fn sync_verbose(ctx: &mut ShellContext, value: &str) {
+    ctx.verbose = crate::options::OptionSpec::parse_bool(value);
+}
+
+/// Same as [`sync_verbose`] but reads the option back from the global store —
+/// used after an `unsetg`/`load_profile`, where there is no value in hand.
+/// An unset option means "not verbose".
+async fn sync_verbose_from_global(ctx: &mut ShellContext) {
+    let verbose = crate::global_options::GLOBAL_OPTIONS
+        .get("verbose")
+        .await
+        .as_deref()
+        .map(crate::options::OptionSpec::parse_bool)
+        .unwrap_or(false);
+    ctx.verbose = verbose;
+}
+
+/// Canonical global-option setter shared by `set` and `setg`.
+///
+/// Both spellings used to carry their own copy of the alias folding, the
+/// reserved-`__` rejection, the port rules and the `verbose` re-sync, and every
+/// copy drifted: `set` accepted a reserved `__target` key that `setg` rejects
+/// (letting a stray `set __target …` overwrite the API transport's effective
+/// target), `set` skipped the framework-key validation `setg` applies, and
+/// neither re-synced `verbose` for the spellings it did not own. One
+/// implementation cannot drift.
+///
+/// Returns `true` when the option was stored.
+async fn apply_global_option(ctx: &mut ShellContext, raw_key: &str, raw_value: &str) -> bool {
+    let key = fold_option_key(raw_key);
+    let value = raw_value.trim();
+    if key.is_empty() || value.is_empty() {
+        crate::mprintln!("{}", format!("Usage: set {} <value>", key).yellow());
+        return false;
+    }
+    if key == "source_ip" {
+        // `set LHOST <ip>` normalises to this key, but no code anywhere reads
+        // a `source_ip` global option (the outbound bind port reads
+        // `source_port`). Name the real option instead of printing a green
+        // success for a dead one.
+        crate::mprintln!(
+            "{}",
+            format!(
+                "[!] '{}' is not a global option; nothing reads it. \
+                 To bind outbound connections use 'set source_port <1-65535>'.",
+                key
+            )
+            .yellow()
+        );
+        return false;
+    }
+    if key.starts_with("__") {
+        // The reserved `__` namespace carries transport state (the API
+        // persists the caller's target under `__target`). The WS set-option
+        // RPC and the MCP option tools both reject it; `setg` does too, but
+        // `set` used to sail past it — a stray `set __target …` silently
+        // overwrote the effective target of later runs.
+        crate::mprintln!(
+            "{}",
+            format!(
+                "[!] Option key '{}' is reserved; use 'set target <value>'",
+                key
+            )
+            .red()
+        );
+        return false;
+    }
+    match (
+        crate::utils::sanitize::sanitize_string_input(&key),
+        crate::utils::sanitize::sanitize_string_input(value),
+    ) {
+        (Ok(skey), Ok(sval)) => {
+            // A typo on a *framework* key used to be stored as a dead option
+            // with a green success message while the module quietly kept using
+            // its default. The registry now validates framework keys and
+            // suggests the intended one; module-scoped keys stay free-form
+            // (only the module knows them), so this is a warning, never a
+            // rejection.
+            if !crate::options::is_framework_key(&skey)
+                && let Some(guess) = crate::options::suggest(&skey)
+            {
+                crate::mprintln!(
+                    "{}",
+                    format!(
+                        "[!] '{}' is not a framework option — did you mean '{}'? Module-scoped keys are still accepted.",
+                        skey, guess
+                    )
+                    .yellow()
+                );
+            }
+            if skey == "port" || skey == "source_port" {
+                match sval.parse::<u16>() {
+                    Ok(p) if p > 0 => {
+                        if crate::global_options::GLOBAL_OPTIONS.set(&skey, &sval).await {
+                            crate::mprintln!("{} => {}", skey.green(), sval);
+                            if skey == "verbose" {
+                                sync_verbose(ctx, &sval);
+                            }
+                            true
+                        } else {
+                            crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
+                            false
+                        }
+                    }
+                    // `source_port 0` (or empty) clears the outbound bind.
+                    _ if skey == "source_port" && (sval == "0" || sval.is_empty()) => {
+                        crate::global_options::GLOBAL_OPTIONS.unset("source_port").await;
+                        crate::mprintln!(
+                            "{}",
+                            "Source port cleared (will use OS-assigned).".green()
+                        );
+                        true
+                    }
+                    _ => {
+                        crate::mprintln!(
+                            "{}",
+                            format!("Invalid {}. Must be 1-65535.", skey).yellow()
+                        );
+                        false
+                    }
+                }
+            } else {
+                match crate::global_options::GLOBAL_OPTIONS
+                    .set_checked(&skey, &sval)
+                    .await
+                {
+                    Ok(()) => {
+                        crate::mprintln!("{} => {}", skey.green(), sval);
+                        if skey == "verbose" {
+                            sync_verbose(ctx, &sval);
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        crate::mprintln!(
+                            "{}",
+                            format!("[!] Failed to set '{}': {}", skey, e).red()
+                        );
+                        false
+                    }
+                }
+            }
+        }
+        (Err(e), _) | (_, Err(e)) => {
+            crate::mprintln!("{}", format!("[!] Invalid input: {}", e).red());
+            false
+        }
+    }
+}
+
 /// Handle the subnet setter. Shared by `set subnet`, `set sn`, `subnet <CIDR>`
 /// and the bare `sn <CIDR>` shortcut so all four documented spellings behave
 /// identically.
@@ -2889,6 +3511,61 @@ async fn handle_set_subnet(raw_value: &str) {
     }
 }
 
+/// Decompose a scheme-less target answer into `(host, port, path)`.
+///
+/// `utils::is_domain` accepts `example.com:8443/admin`, but
+/// [`utils::prompt_domain_target`] reduces any answer to its bare host and
+/// then re-asks for protocol/port — silently discarding the port and path the
+/// operator just typed. This split recovers them so the caller can preserve
+/// them. Returns `None` for anything that is not plain `host[:port][/path]`
+/// (a scheme'd URL, an IPv6 literal, or junk).
+fn split_host_port_path(raw: &str) -> Option<(String, Option<u16>, Option<String>)> {
+    if raw.contains("://") {
+        return None;
+    }
+    let (before_path, path) = match raw.find('/') {
+        Some(idx) => (&raw[..idx], Some(raw[idx..].to_string())),
+        None => (raw, None),
+    };
+    let (host, port) = match before_path.rsplit_once(':') {
+        Some((h, p)) if !h.is_empty() => match p.parse::<u16>() {
+            // More than one ':' is an IPv6 literal (or garbage) — leave it to
+            // the IP path rather than reading the last group as a port.
+            Ok(port) if !h.contains(':') => (h.to_string(), Some(port)),
+            _ => (before_path.to_string(), None),
+        },
+        _ => (before_path.to_string(), None),
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((host, port, path))
+}
+
+/// Report what a URL-shaped target answer kept.
+///
+/// A target is `host[:port]` — the request path a module builds comes from the
+/// module itself — so a path in the answer cannot be carried in the target.
+/// Name it instead of dropping it without a word (which is how an operator
+/// ends up believing `/admin` was scanned).
+fn note_kept_target_path(target: &str, path: Option<&str>) {
+    match path {
+        Some(path) if !path.is_empty() && path != "/" => crate::mprintln!(
+            "{}",
+            format!(
+                "[*] Keeping target {} — the path '{}' is not part of a target \
+                 (modules build request URLs from the host and port).",
+                target, path
+            )
+            .yellow()
+        ),
+        _ => crate::mprintln!(
+            "{}",
+            format!("[*] Keeping target {} — port preserved from the answer.", target).cyan()
+        ),
+    }
+}
+
 /// Handle `set target <value>` (and aliases RHOST, RHOSTS, t).
 async fn handle_set_target(raw_value: &str) {
     let mut raw_value = raw_value.trim().to_string();
@@ -2915,13 +3592,33 @@ async fn handle_set_target(raw_value: &str) {
     match sanitize_target(raw_value) {
         Ok(valid_target) => {
             let final_target = if !valid_target.contains(',') && utils::is_domain(&valid_target) {
-                match utils::prompt_domain_target(&valid_target).await {
-                    Ok((resolved, _url)) => resolved,
-                    Err(e) => {
-                        crate::mprintln!("{}", format!("[!] Domain targeting failed: {}", e).red());
-                        crate::mprintln!("{}", "[*] Falling back to raw target".yellow());
-                        valid_target.clone()
+                // An answer that already carries a port or a path is not a bare
+                // domain: the interactive protocol prompt would reduce it to
+                // the host and re-ask for a protocol/port, silently discarding
+                // both. Preserve what the answer states instead.
+                match split_host_port_path(&valid_target) {
+                    Some((host, Some(port), path)) => {
+                        let kept = format!("{}:{}", host, port);
+                        note_kept_target_path(&kept, path.as_deref());
+                        kept
                     }
+                    Some((host, None, path)) => {
+                        note_kept_target_path(&host, path.as_deref());
+                        host
+                    }
+                    // A bare domain (or a scheme'd URL, which is kept verbatim
+                    // above) still goes through the interactive prompt.
+                    _ => match utils::prompt_domain_target(&valid_target).await {
+                        Ok((resolved, _url)) => resolved,
+                        Err(e) => {
+                            crate::mprintln!(
+                                "{}",
+                                format!("[!] Domain targeting failed: {}", e).red()
+                            );
+                            crate::mprintln!("{}", "[*] Falling back to raw target".yellow());
+                            valid_target.clone()
+                        }
+                    },
                 }
             } else {
                 valid_target.clone()
@@ -3112,27 +3809,36 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                         .await
                         .map_err(|e| anyhow::anyhow!("{}", e))
                     {
-                        Ok(input) => match sanitize_target(&input) {
-                            Ok(valid_target) => {
-                                if let Err(e) = config::GLOBAL_CONFIG.set_target(&valid_target) {
+                        Ok(input) => {
+                            // Answer through the same canonicalisation `set
+                            // target` uses: it accepts the documented
+                            // `file:<path>` prefix (this prompt used to reject
+                            // it outright as a traversal attempt), asks the
+                            // domain protocol question for a bare hostname,
+                            // and preserves a port/path from a URL-shaped
+                            // answer instead of silently discarding them.
+                            let answer = input.trim();
+                            let answer = match answer.strip_prefix("file:") {
+                                Some(rest) if !rest.trim().is_empty() => rest.trim().to_string(),
+                                Some(_) => {
                                     crate::mprintln!(
                                         "{}",
-                                        format!("[!] Failed to set target: {}", e).red()
+                                        "Usage: file:<path>".yellow()
                                     );
-                                    None
-                                } else {
-                                    crate::mprintln!(
-                                        "{}",
-                                        format!("[*] Target set to '{}'", valid_target).green()
-                                    );
-                                    Some(valid_target)
+                                    return None;
                                 }
+                                None => answer.to_string(),
+                            };
+                            if answer.is_empty() {
+                                crate::mprintln!(
+                                    "{}",
+                                    "[!] Invalid target: Target cannot be empty.".red()
+                                );
+                                return None;
                             }
-                            Err(e) => {
-                                crate::mprintln!("{}", format!("[!] Invalid target: {}", e).red());
-                                None
-                            }
-                        },
+                            handle_set_target(&answer).await;
+                            config::GLOBAL_CONFIG.get_target()
+                        }
                         Err(e) => {
                             crate::mprintln!("{}", format!("[!] Error reading input: {}", e).red());
                             None

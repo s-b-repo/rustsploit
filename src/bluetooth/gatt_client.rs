@@ -21,6 +21,62 @@ fn is_not_found(e: &anyhow::Error) -> bool {
     e.to_string().contains(NOT_FOUND_MARKER)
 }
 
+/// Bounds for the post-connect GATT operations. The initial `connect` was
+/// already time-bounded; discovery/read/write/subscribe were not, so a
+/// wedged peripheral (or a dropped link that btleplug never reports) could
+/// hang a module forever on the first characteristic operation.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const DISCOVER_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+const WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
+const PROPERTIES_TIMEOUT: Duration = Duration::from_secs(5);
+const DISCONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Run a btleplug operation under a timeout, keeping its error text and
+/// reporting an elapsed deadline as a first-class error.
+async fn op_timeout<T, E>(
+    label: &str,
+    bound: Duration,
+    fut: impl std::future::Future<Output = std::result::Result<T, E>>,
+) -> Result<T>
+where
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(bound, fut).await {
+        Ok(Ok(v)) => Ok(v),
+        Ok(Err(e)) => Err(anyhow!("{label}: {e}")),
+        Err(e) => Err(anyhow!(
+            "{label} timed out after {}s: {e}",
+            bound.as_secs()
+        )),
+    }
+}
+
+/// Whether a scan started by [`scan_for`] is ours to stop.
+///
+/// `scan_for` used to stop the adapter scan unconditionally — including
+/// when its `start_scan` had failed because a scan was *already* running
+/// (started by discovery/another module), silently killing that scan.
+/// Only a scan this call actually started may be stopped by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScanOwnership {
+    OwnedByScanFor,
+    OwnedElsewhere,
+}
+
+fn scan_ownership(start_scan_started: bool) -> ScanOwnership {
+    if start_scan_started {
+        ScanOwnership::OwnedByScanFor
+    } else {
+        ScanOwnership::OwnedElsewhere
+    }
+}
+
+fn should_stop_scan(ownership: ScanOwnership) -> bool {
+    ownership == ScanOwnership::OwnedByScanFor
+}
+
 /// Connect to a discovered peripheral by MAC, with retry/backoff and a
 /// per-attempt timeout — BLE links are flaky, so a single attempt is not
 /// production-grade.
@@ -132,11 +188,17 @@ async fn reacquire_by_fingerprint(central: &Adapter, mac: &str) -> Result<Option
     // only shares the company ID.
     let mut best: Option<(u8, i16, Peripheral, String)> = None;
     for p in peripherals {
-        let props = match p.properties().await {
-            Ok(Some(props)) => props,
-            Ok(None) => continue,
-            Err(e) => {
+        let props = match tokio::time::timeout(PROPERTIES_TIMEOUT, p.properties()).await {
+            Ok(Ok(Some(props))) => props,
+            Ok(Ok(None)) => continue,
+            Ok(Err(e)) => {
                 tracing::debug!("reading properties for fingerprint re-acquisition: {e:#}");
+                continue;
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "reading properties for fingerprint re-acquisition timed out after 5s: {e:#}"
+                );
                 continue;
             }
         };
@@ -185,11 +247,26 @@ async fn reacquire_by_fingerprint(central: &Adapter, mac: &str) -> Result<Option
 async fn scan_for(central: &Adapter, mac: &str) {
     let window = crate::bluetooth::adapter::scan_duration().await;
     tracing::debug!("target {mac} not discovered — starting a {window}s scan");
-    if let Err(e) = central.start_scan(ScanFilter::default()).await {
-        // BlueZ answers "InProgress" when a scan is already running; that is
-        // harmless here because the peripheral list is refreshed either way.
-        tracing::debug!("scan-on-demand start_scan failed: {e:#}");
-    }
+    // Track ownership: only stop a scan this call actually started. When
+    // BlueZ answers "InProgress" a scan started elsewhere is running — the
+    // peripheral list is still refreshed by it, and stopping it here would
+    // kill the owner's scan under them.
+    let start_result = tokio::time::timeout(
+        Duration::from_secs(10),
+        central.start_scan(ScanFilter::default()),
+    )
+    .await;
+    let ownership = match &start_result {
+        Ok(Ok(())) => scan_ownership(true),
+        Ok(Err(e)) => {
+            tracing::debug!("scan-on-demand start_scan failed: {e:#}");
+            scan_ownership(false)
+        }
+        Err(e) => {
+            tracing::debug!("scan-on-demand start_scan timed out after 10s: {e:#}");
+            scan_ownership(false)
+        }
+    };
     let deadline = tokio::time::Instant::now() + Duration::from_secs(window);
     loop {
         if peripheral_present(central, mac).await {
@@ -202,8 +279,16 @@ async fn scan_for(central: &Adapter, mac: &str) {
         }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    if let Err(e) = central.stop_scan().await {
-        tracing::debug!("scan-on-demand stop_scan failed: {e:#}");
+    if should_stop_scan(ownership) {
+        match tokio::time::timeout(Duration::from_secs(5), central.stop_scan()).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("scan-on-demand stop_scan failed: {e:#}"),
+            Err(e) => tracing::debug!("scan-on-demand stop_scan timed out after 5s: {e:#}"),
+        }
+    } else {
+        tracing::debug!(
+            "scan-on-demand did not start the scan for {mac} — leaving the owner's scan running"
+        );
     }
 }
 
@@ -217,14 +302,17 @@ async fn peripheral_present(central: &Adapter, mac: &str) -> bool {
         }
     };
     for p in peripherals {
-        match p.properties().await {
-            Ok(Some(props)) => {
+        match tokio::time::timeout(PROPERTIES_TIMEOUT, p.properties()).await {
+            Ok(Ok(Some(props))) => {
                 if props.address.to_string().eq_ignore_ascii_case(mac) {
                     return true;
                 }
             }
-            Ok(None) => {}
-            Err(e) => tracing::debug!("reading peripheral properties: {e:#}"),
+            Ok(Ok(None)) => {}
+            Ok(Err(e)) => tracing::debug!("reading peripheral properties: {e:#}"),
+            Err(e) => {
+                tracing::debug!("reading peripheral properties timed out after 5s: {e:#}")
+            }
         }
     }
     false
@@ -253,22 +341,33 @@ async fn retry_backoff_ms() -> u64 {
 /// `label` is the address the operator (and the console) knows the peer by, so
 /// it is used verbatim in every error message.
 async fn attach(p: &Peripheral, label: &str) -> Result<Peripheral> {
-    let already_connected = match p.is_connected().await {
-        Ok(c) => c,
-        Err(e) => {
+    let already_connected = match tokio::time::timeout(Duration::from_secs(5), p.is_connected()).await {
+        Ok(Ok(c)) => c,
+        Ok(Err(e)) => {
             tracing::debug!("is_connected check on {label} failed, assuming not connected: {e:#}");
+            false
+        }
+        Err(e) => {
+            tracing::debug!(
+                "is_connected check on {label} timed out after 5s, assuming not connected: {e:#}"
+            );
             false
         }
     };
     if !already_connected {
-        tokio::time::timeout(Duration::from_secs(10), p.connect())
-            .await
-            .map_err(|e| anyhow!("connect to {label} timed out after 10s: {e}"))?
-            .map_err(|e| anyhow!("connecting to {label}: {e}"))?;
+        op_timeout(
+            &format!("connecting to {label}"),
+            CONNECT_TIMEOUT,
+            p.connect(),
+        )
+        .await?;
     }
-    p.discover_services()
-        .await
-        .map_err(|e| anyhow!("discovering services on {label}: {e}"))?;
+    op_timeout(
+        &format!("discovering services on {label}"),
+        DISCOVER_TIMEOUT,
+        p.discover_services(),
+    )
+    .await?;
     Ok(p.clone())
 }
 
@@ -280,11 +379,15 @@ async fn connect_once(central: &Adapter, mac: &str) -> Result<Peripheral> {
         .await
         .map_err(|e| anyhow!("listing discovered peripherals: {e}"))?;
     for p in peripherals {
-        let addr = match p.properties().await {
-            Ok(Some(props)) => props.address.to_string(),
-            Ok(None) => continue,
-            Err(e) => {
+        let addr = match tokio::time::timeout(PROPERTIES_TIMEOUT, p.properties()).await {
+            Ok(Ok(Some(props))) => props.address.to_string(),
+            Ok(Ok(None)) => continue,
+            Ok(Err(e)) => {
                 tracing::debug!("reading peripheral properties: {e:#}");
+                continue;
+            }
+            Err(e) => {
+                tracing::debug!("reading peripheral properties timed out after 5s: {e:#}");
                 continue;
             }
         };
@@ -315,17 +418,18 @@ pub async fn write(p: &Peripheral, uuid: Uuid, data: &[u8], with_response: bool)
     } else {
         WriteType::WithoutResponse
     };
-    p.write(&ch, data, write_type)
-        .await
-        .map_err(|e| anyhow!("writing {} bytes to {uuid}: {e}", data.len()))
+    op_timeout(
+        &format!("writing {} bytes to {uuid}", data.len()),
+        WRITE_TIMEOUT,
+        p.write(&ch, data, write_type),
+    )
+    .await
 }
 
 /// Read a characteristic's value.
 pub async fn read(p: &Peripheral, uuid: Uuid) -> Result<Vec<u8>> {
     let ch = find_characteristic(p, uuid)?;
-    p.read(&ch)
-        .await
-        .map_err(|e| anyhow!("reading {uuid}: {e}"))
+    op_timeout(&format!("reading {uuid}"), READ_TIMEOUT, p.read(&ch)).await
 }
 
 /// Write a request and await one notification on `notify_uuid`, bounded by
@@ -339,13 +443,18 @@ pub async fn write_and_await(
     timeout: Duration,
 ) -> Result<Option<Vec<u8>>> {
     let notify_ch = find_characteristic(p, notify_uuid)?;
-    p.subscribe(&notify_ch)
-        .await
-        .map_err(|e| anyhow!("subscribing to {notify_uuid}: {e}"))?;
-    let mut stream = p
-        .notifications()
-        .await
-        .map_err(|e| anyhow!("opening notification stream: {e}"))?;
+    op_timeout(
+        &format!("subscribing to {notify_uuid}"),
+        SUBSCRIBE_TIMEOUT,
+        p.subscribe(&notify_ch),
+    )
+    .await?;
+    let mut stream = op_timeout(
+        "opening notification stream",
+        SUBSCRIBE_TIMEOUT,
+        p.notifications(),
+    )
+    .await?;
 
     write(p, write_uuid, data, true).await?;
 
@@ -370,7 +479,26 @@ pub async fn write_and_await(
 
 /// Best-effort disconnect — errors are non-fatal (the device may already be gone).
 pub async fn disconnect(p: &Peripheral) {
-    if let Err(e) = p.disconnect().await {
-        tracing::debug!("ble disconnect failed: {e:#}");
+    match tokio::time::timeout(DISCONNECT_TIMEOUT, p.disconnect()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!("ble disconnect failed: {e:#}"),
+        Err(e) => tracing::debug!("ble disconnect timed out after 5s: {e:#}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Scan-on-demand must only stop a scan it started itself: a failed
+    /// `start_scan` (e.g. BlueZ "InProgress" because discovery/another
+    /// module owns the running scan) must leave that scan alone.
+    #[test]
+    fn scan_ownership_only_stops_scans_we_started() {
+        assert_eq!(scan_ownership(true), ScanOwnership::OwnedByScanFor); // audit-allow: test
+        assert_eq!(scan_ownership(false), ScanOwnership::OwnedElsewhere); // audit-allow: test
+        assert!(should_stop_scan(scan_ownership(true))); // audit-allow: test
+        assert!(!should_stop_scan(scan_ownership(false))); // audit-allow: test
+        assert!(!should_stop_scan(ScanOwnership::OwnedElsewhere)); // audit-allow: test
     }
 }

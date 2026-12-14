@@ -492,8 +492,16 @@ async fn try_ftp_login(
     }
 }
 
+/// Pre-flight validation: wordlist/credential-file paths and port values
+/// that are already resolved (globals / API custom_prompts) are checked once,
+/// so a bad option fails the run here instead of once per host.
+async fn ftp_bruteforce_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common(ctx).await
+}
+
 crate::register_native_module!(
     crate::module::Category::Creds,
     "generic/ftp_bruteforce",
-    native
+    native,
+    pre_check = ftp_bruteforce_pre_check
 );

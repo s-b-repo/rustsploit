@@ -57,7 +57,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration) -> LoginResult {
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     // Negotiate protocols best-to-worst: NLA → TLS → Standard. The native
     // helper picks whichever the server selects.
     let proto = PROTO_HYBRID | PROTO_SSL | PROTO_RDP;

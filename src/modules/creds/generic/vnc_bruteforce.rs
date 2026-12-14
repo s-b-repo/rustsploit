@@ -67,7 +67,7 @@ async fn probe(host: &str, port: u16, pass: &str, timeout: Duration) -> LoginRes
     use des as legacy_des;
     use tokio::io::AsyncWriteExt;
 
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let mut stream = match crate::utils::creds_helper::connect_with_timeout(&addr, timeout).await {
         Ok(s) => s,
         Err(e) => {

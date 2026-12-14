@@ -85,302 +85,32 @@ struct MsfOption {
     required: bool,
 }
 
-/// Very simple regex-free extractor: scans each line for known MSF DSL
-/// patterns. This covers ~90% of standard Metasploit modules; exotic
-/// dynamically-constructed options will produce a warning but still
-/// generate a compilable stub.
+/// Extract MSF metadata by delegating to the framework bridge parser
+/// (`crate::frameworks::msf`), which already handles single- and
+/// double-quoted metadata, bracket-aware reference lists (bounded so an
+/// unbalanced block cannot consume the rest of the file), and word-boundary
+/// `Opt::` matching (`Opt::RHOST` inside `Opt::RHOSTS`).
 fn extract_msf_meta(source: &str, module_path: &str) -> MsfMeta {
-    let mut meta = MsfMeta::default();
-    let mut lines = source.lines().peekable();
-
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-
-        // 'Name' => 'Foo Bar',
-        if let Some(name) = extract_single_quoted(trimmed, "Name") {
-            meta.name = name;
-            continue;
-        }
-        // 'Description' => %q|...| or 'Description' => '...'
-        if let Some(desc) = extract_multiline_desc(&mut lines, trimmed) {
-            meta.description = desc;
-            continue;
-        }
-        // 'Author' => ['alice', 'bob'],
-        if let Some(authors) = extract_array_strings(trimmed, "Author") {
-            meta.authors = authors;
-            continue;
-        }
-        // 'References' => [['CVE','2024-1234'], ['URL','https://...']],
-        if let Some(refs) = extract_references(trimmed, &mut lines) {
-            meta.references = refs;
-            continue;
-        }
-        // 'DisclosureDate' => '2024-01-15',
-        if let Some(date) = extract_single_quoted(trimmed, "DisclosureDate") {
-            meta.disclosure_date = Some(date);
-            continue;
-        }
-        // 'DefaultOptions' => { 'RPORT' => 8080 },
-        if let Some(port) = extract_default_port(trimmed, &mut lines) {
-            meta.default_port = Some(port);
-            continue;
-        }
-        // register_options([Opt::RPORT(443), Opt::RHOST(...)]),
-        if trimmed.contains("register_options") {
-            extract_options(&mut meta, trimmed, &mut lines);
-            continue;
-        }
-        // Rank = NormalRanking / ExcellentRanking / etc.
-        if trimmed.contains("Rank") && trimmed.contains("Ranking") {
-            if trimmed.contains("Excellent") {
-                meta.rank = "Excellent".into();
-            } else if trimmed.contains("Great") {
-                meta.rank = "Great".into();
-            } else if trimmed.contains("Good") {
-                meta.rank = "Good".into();
-            } else {
-                meta.rank = "Normal".into();
-            }
-        }
-    }
-
-    // Fallback: use filename as module name
-    if meta.name.is_empty() {
-        meta.name = Path::new(module_path)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("unknown")
-            .to_string();
-    }
-
-    meta
-}
-
-fn extract_single_quoted(line: &str, key: &str) -> Option<String> {
-    let prefix = format!("'{}'", key);
-    if !line.trim().starts_with(&prefix) {
-        return None;
-    }
-    // Find the value between single quotes after =>
-    let after_arrow = line.split("=>").nth(1)?;
-    let start = after_arrow.find('\'')?;
-    let rest = &after_arrow[start + 1..];
-    let end = rest.find('\'')?;
-    Some(rest[..end].to_string())
-}
-
-fn extract_multiline_desc<'a>(
-    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
-    first_line: &str,
-) -> Option<String> {
-    let trimmed = first_line.trim();
-    if !trimmed.starts_with("'Description'") {
-        return None;
-    }
-
-    // Could be single-line: 'Description' => '...'
-    if let Some(v) = extract_single_quoted(first_line, "Description") {
-        return Some(v);
-    }
-    // Multi-line: 'Description' => %q| ... |
-    let after_arrow = trimmed.split("=>").nth(1)?;
-    let delimiter = if after_arrow.contains("%q|") {
-        '|'
-    } else if after_arrow.contains("%q{") {
-        '}'
-    } else if after_arrow.contains("%q(") {
-        ')'
-    } else {
-        return None;
-    };
-
-    let mut desc = String::new();
-    // If the first line already has content after the delimiter
-    if let Some(start) = after_arrow.find(delimiter) {
-        desc.push_str(&after_arrow[start + 1..]);
-    }
-    while let Some(line) = lines.next() {
-        if line.contains(delimiter) {
-            // Last line — capture up to the delimiter
-            if let Some(end) = line.find(delimiter) {
-                desc.push_str(&line[..end]);
-                break;
-            }
-        }
-        desc.push_str(line);
-        desc.push('\n');
-    }
-    Some(desc.trim().to_string())
-}
-
-fn extract_array_strings(line: &str, key: &str) -> Option<Vec<String>> {
-    let prefix = format!("'{}'", key);
-    if !line.trim().starts_with(&prefix) {
-        return None;
-    }
-    let after_bracket = line.find('[')?;
-    let content = &line[after_bracket + 1..];
-    let end = content.rfind(']')?;
-    let inner = &content[..end];
-    let mut authors = Vec::new();
-    for part in inner.split(',') {
-        let cleaned = part.trim().trim_matches('\'').trim_matches('"');
-        if !cleaned.is_empty() {
-            authors.push(cleaned.to_string());
-        }
-    }
-    Some(authors)
-}
-
-fn extract_references<'a>(
-    first_line: &str,
-    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
-) -> Option<Vec<String>> {
-    let trimmed = first_line.trim();
-    if !trimmed.starts_with("'References'") {
-        return None;
-    }
-
-    let mut refs = Vec::new();
-    let mut collector = String::new();
-
-    // If there's content after the opening bracket on the first line
-    if let Some(bracket) = trimmed.find('[') {
-        collector.push_str(&trimmed[bracket..]);
-    }
-
-    // Collect lines until we find the closing ]]
-    while !collector.contains("]]") {
-        match lines.next() {
-            Some(line) => collector.push_str(line),
-            None => break,
-        }
-    }
-
-    // Parse [[TYPE, VALUE], ...] pairs
-    for pair in collector.split("],") {
-        let clean = pair.trim().trim_start_matches('[').trim_end_matches(']');
-        let parts: Vec<&str> = clean
-            .split(',')
-            .map(|s| s.trim().trim_matches('\'').trim_matches('"'))
-            .collect();
-        if parts.len() >= 2 {
-            let ref_type = parts[0].to_uppercase();
-            let value = parts[1];
-            match ref_type.as_str() {
-                "CVE" => refs.push(format!("CVE-{}", value)),
-                "BID" => refs.push(format!("BID-{}", value)),
-                "OSVDB" => refs.push(format!("OSVDB-{}", value)),
-                "URL" => refs.push(value.to_string()),
-                _ => refs.push(format!("{}: {}", ref_type, value)),
-            }
-        }
-    }
-    if refs.is_empty() { None } else { Some(refs) }
-}
-
-fn extract_default_port<'a>(
-    first_line: &str,
-    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
-) -> Option<u16> {
-    let trimmed = first_line.trim();
-    if !trimmed.starts_with("'DefaultOptions'") {
-        return None;
-    }
-
-    let mut collector = String::from(trimmed);
-    while !collector.contains('}') {
-        match lines.next() {
-            Some(line) => collector.push_str(line.trim()),
-            None => break,
-        }
-    }
-
-    // Look for RPORT => <number>
-    for part in collector.split(',') {
-        if let Some(rport) = part.split("RPORT").nth(1) {
-            if let Some(val) = rport.split("=>").nth(1) {
-                if let Ok(port) = val.trim().trim_matches('\'').trim_matches('"').parse() {
-                    return Some(port);
-                }
-            }
-        }
-    }
-    None
-}
-
-fn extract_options<'a>(
-    meta: &mut MsfMeta,
-    first_line: &str,
-    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
-) {
-    let mut collector = String::from(first_line.trim());
-    while !collector.contains("])") && !collector.contains(")]") {
-        match lines.next() {
-            Some(line) => collector.push_str(line.trim()),
-            None => break,
-        }
-    }
-
-    // Parse Opt::RPORT(default) patterns
-    for opt in [
-        "RPORT", "RHOST", "RHOSTS", "THREADS", "TIMEOUT", "SSL", "Proxies", "VHOST", "URIPATH",
-    ] {
-        if let Some(rest) = collector.split(&format!("Opt::{}", opt)).nth(1) {
-            let trimmed = rest.trim();
-            // Extract the default value in parentheses
-            if let Some(paren_start) = trimmed.find('(') {
-                let after_paren = &trimmed[paren_start + 1..];
-                if let Some(paren_end) = after_paren.find(')') {
-                    let val = after_paren[..paren_end]
-                        .trim()
-                        .trim_matches('\'')
-                        .trim_matches('"');
-                    // Special-case known options
-                    match opt {
-                        "RPORT" => {
-                            if let Ok(port) = val.parse() {
-                                meta.default_port = Some(port);
-                            }
-                        }
-                        _ => {
-                            meta.options.push(MsfOption {
-                                name: rustsploit_name(opt).to_string(),
-                                default: val.to_string(),
-                                description: msf_option_description(opt),
-                                required: matches!(opt, "RHOST" | "RHOSTS"),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn rustsploit_name(msf_opt: &str) -> &'static str {
-    match msf_opt {
-        "RHOST" | "RHOSTS" => "target",
-        "RPORT" => "port",
-        "LPORT" => "source_port",
-        "THREADS" => "concurrency",
-        "TIMEOUT" => "timeout",
-        _ => "custom",
-    }
-}
-
-fn msf_option_description(msf_opt: &str) -> String {
-    match msf_opt {
-        "RHOST" | "RHOSTS" => "Target host(s)".into(),
-        "RPORT" => "Target port".into(),
-        "THREADS" => "Number of concurrent threads".into(),
-        "TIMEOUT" => "Request timeout in seconds".into(),
-        "SSL" => "Use SSL/TLS".into(),
-        "Proxies" => "Proxy chain".into(),
-        "VHOST" => "Virtual host".into(),
-        "URIPATH" => "Target URI path".into(),
-        other => format!("{} (from MSF)", other),
+    let meta = crate::frameworks::msf::extract_msf_meta(source, Path::new(module_path));
+    MsfMeta {
+        name: meta.name,
+        description: meta.description,
+        authors: meta.authors,
+        references: meta.references,
+        disclosure_date: meta.disclosure_date,
+        rank: meta.rank,
+        default_port: meta.default_port,
+        category: String::new(),
+        options: meta
+            .options
+            .into_iter()
+            .map(|o| MsfOption {
+                name: o.name,
+                default: o.default,
+                description: o.description,
+                required: o.required,
+            })
+            .collect(),
     }
 }
 
@@ -388,19 +118,29 @@ fn msf_option_description(msf_opt: &str) -> String {
 
 /// Generate a RustSploit native module .rs file from extracted MSF metadata.
 fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str) -> String {
+    // Every interpolated string below goes through a real Rust string-literal
+    // escaper (doc-comment text additionally has line breaks flattened), so
+    // hostile metadata cannot inject code into the generated module.
+    let lit = crate::frameworks::generate::rust_string_literal;
+    let doc = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c == '\n' || c == '\r' || u32::from(c) < 0x20 { ' ' } else { c })
+            .collect::<String>()
+            .replace("*/", "* /")
+    };
     let mut out = String::new();
 
     // Module header
     out.push_str(&format!(
         "//! {} — translated from Metasploit module\n",
-        meta.name
+        doc(&meta.name)
     ));
     out.push_str("//!\n");
-    out.push_str(&format!("//! {}\n", meta.description));
+    out.push_str(&format!("//! {}\n", doc(&meta.description)));
     if !meta.authors.is_empty() {
         out.push_str(&format!(
             "//! Original authors: {}\n",
-            meta.authors.join(", ")
+            doc(&meta.authors.join(", "))
         ));
     }
     out.push_str("\n");
@@ -412,7 +152,9 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     out.push_str("use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};\n");
     out.push_str("use crate::module_info::{ModuleInfo, ModuleRank};\n");
     out.push_str("use crate::utils::{\n");
-    out.push_str("    build_http_client, cfg_prompt_default, cfg_prompt_port,\n");
+    out.push_str(
+        "    build_http_client, cfg_prompt_default, cfg_prompt_port, cfg_prompt_required,\n",
+    );
     out.push_str("    cfg_prompt_yes_no, normalize_target,\n");
     out.push_str("};\n\n");
 
@@ -425,16 +167,16 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     // info() function
     out.push_str("pub fn info() -> ModuleInfo {\n");
     out.push_str("    ModuleInfo {\n");
-    out.push_str(&format!("        name: \"{}\".to_string(),\n", meta.name));
+    out.push_str(&format!("        name: {}.to_string(),\n", lit(&meta.name)));
     out.push_str(&format!(
-        "        description: \"{}\".to_string(),\n",
-        meta.description
+        "        description: {}.to_string(),\n",
+        lit(&meta.description)
     ));
     out.push_str(&format!(
         "        authors: vec![{}],\n",
         meta.authors
             .iter()
-            .map(|a| format!("\"{}\".to_string()", a))
+            .map(|a| format!("{}.to_string()", lit(a)))
             .collect::<Vec<_>>()
             .join(", ")
     ));
@@ -442,14 +184,14 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
         "        references: vec![{}],\n",
         meta.references
             .iter()
-            .map(|r| format!("\"{}\".to_string()", r))
+            .map(|r| format!("{}.to_string()", lit(r)))
             .collect::<Vec<_>>()
             .join(", ")
     ));
     if let Some(ref date) = meta.disclosure_date {
         out.push_str(&format!(
-            "        disclosure_date: Some(\"{}\".to_string()),\n",
-            date
+            "        disclosure_date: Some({}.to_string()),\n",
+            lit(date)
         ));
     } else {
         out.push_str("        disclosure_date: None,\n");
@@ -474,26 +216,26 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     out.push_str("pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {\n");
     out.push_str("    let target = ctx.target.as_single()\n");
     out.push_str(&format!(
-        "        .context(\"{} requires a single-host target\")?;\n",
-        module_name
+        "        .context({})?;\n",
+        lit(&format!("{module_name} requires a single-host target"))
     ));
     out.push_str("    let normalized = normalize_target(target)?;\n\n");
 
     out.push_str("    // Mass-scan guard\n");
     out.push_str("    if crate::utils::is_batch_mode() {\n");
     out.push_str(&format!(
-        "        anyhow::bail!(\"{} interactive mode is not suitable for mass scan.\");\n",
-        module_name
+        "        anyhow::bail!({});\n",
+        lit(&format!("{module_name} interactive mode is not suitable for mass scan."))
     ));
     out.push_str("    }\n\n");
 
     out.push_str("    // Prompt-harvest dry run\n");
     out.push_str("    if ctx.prompt_only {\n");
-    out.push_str("        let _ = cfg_prompt_port(\"port\", \"Target port\", ");
+    out.push_str("        drop(cfg_prompt_port(\"port\", \"Target port\", ");
     if let Some(port) = meta.default_port {
-        out.push_str(&format!("{}).await?;\n", port));
+        out.push_str(&format!("{}).await?);\n", port));
     } else {
-        out.push_str("443).await?;\n");
+        out.push_str("443).await?);\n");
     }
     out.push_str("        return Ok(ModuleOutcome::ok());\n");
     out.push_str("    }\n\n");
@@ -510,15 +252,36 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
 
     // Generate prompt calls for each extracted MSF option (using the fields from MsfOption)
     for opt in &meta.options {
+        // `opt.name` becomes a variable identifier: keep only [a-z0-9_].
+        let ident: String = opt
+            .name
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let ident = if ident.is_empty() { "option".to_string() } else { ident };
+        // Required options must be supplied (no silent default): prompt with
+        // cfg_prompt_required so a missing required value fails the run
+        // instead of probing with an empty string.
         if opt.required {
             out.push_str(&format!(
-                "    let _{} = cfg_prompt_default(\"{}\", \"{}\", \"{}\").await?;\n",
-                opt.name, opt.name, opt.description, opt.default
+                "    let _{} = cfg_prompt_required({}, {}).await?;\n",
+                ident,
+                lit(&opt.name),
+                lit(&opt.description)
             ));
         } else {
             out.push_str(&format!(
-                "    let _{} = cfg_prompt_default(\"{}\", \"{}\", \"{}\").await?;\n",
-                opt.name, opt.name, opt.description, opt.default
+                "    let _{} = cfg_prompt_default({}, {}, {}).await?;\n",
+                ident,
+                lit(&opt.name),
+                lit(&opt.description),
+                lit(&opt.default)
             ));
         }
     }
@@ -531,26 +294,24 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     out.push_str("    let url = format!(\"https://{}:{}\", normalized, port);\n");
     out.push_str("    let resp = client.get(&url).send().await\n");
     out.push_str("        .context(\"HTTP request failed\")?;\n");
-    out.push_str("    let body = resp.text().await\n");
+    out.push_str("    let body = crate::utils::network::read_http_body_text_capped(resp, crate::utils::network::DEFAULT_BODY_CAP).await\n");
     out.push_str("        .context(\"read response body\")?;\n\n");
 
+    // Evidence-based verdict: this stub has no real exploit logic, so a
+    // "vulnerable" substring in the banner is NOT a verdict — it is recorded
+    // as a Note for the operator to verify by hand.
     out.push_str("    let mut outcome = ModuleOutcome::ok();\n");
-    out.push_str("    if body.contains(\"vulnerable\") {\n");
-    out.push_str(
-        "        crate::mprintln!(\"{}\", \"[+] Target appears vulnerable!\".green().bold());\n",
-    );
-    out.push_str("        outcome.findings.push(Finding {\n");
-    out.push_str("            target: normalized.clone(),\n");
-    out.push_str("            kind: FindingKind::Vulnerable,\n");
+    out.push_str("    let marker = body.contains(\"vulnerable\");\n");
+    out.push_str("    crate::mprintln!(\"{}\", format!(\"[*] stub probe responded (HTTP {} bytes, marker={})\", body.len(), marker).cyan());\n");
+    out.push_str("    outcome.findings.push(Finding {\n");
+    out.push_str("        target: normalized.clone(),\n");
+    out.push_str("        kind: FindingKind::Note,\n");
     out.push_str(&format!(
-        "            message: \"{} — target responded with vulnerable marker\".into(),\n",
-        meta.name
+        "        message: {}.into(),\n",
+        lit(&format!("{} — stub probe (manual exploit logic required)", doc(&meta.name)))
     ));
-    out.push_str("            data: None,\n");
-    out.push_str("        });\n");
-    out.push_str("    } else {\n");
-    out.push_str("        crate::mprintln!(\"{}\", \"[-] Target not vulnerable\".yellow());\n");
-    out.push_str("    }\n");
+    out.push_str("        data: Some(serde_json::json!({\"marker_present\": marker, \"body_len\": body.len(), \"stub\": true})),\n");
+    out.push_str("    });\n");
     out.push_str("    Ok(outcome)\n");
     out.push_str("}\n\n");
 
@@ -563,8 +324,9 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
         _ => "Exploits",
     };
     out.push_str(&format!(
-        "crate::register_native_module!(crate::module::Category::{}, \"{}\", native);\n",
-        cat_variant, module_name
+        "crate::register_native_module!(crate::module::Category::{}, {}, native);\n",
+        cat_variant,
+        lit(module_name)
     ));
 
     out
@@ -605,6 +367,34 @@ fn load_generic_manifest(path: &str) -> Result<MsfMeta> {
 }
 
 // ── Main ────────────────────────────────────────────────────────────
+
+/// Validate the operator-supplied output directory: it must be a relative
+/// path under `src/modules/<category>/` with no `..` components, so a
+/// translation cannot overwrite arbitrary files outside the modules tree.
+fn validate_output_dir(raw: &str, category: &str) -> Result<std::path::PathBuf> {
+    let path = Path::new(raw.trim());
+    if path.is_absolute() {
+        anyhow::bail!("output_dir '{}' must be a relative path under src/modules/{category}", raw);
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+                anyhow::bail!("output_dir '{}' contains a traversal component", raw);
+            }
+            _ => {}
+        }
+    }
+    let expected_prefix = Path::new("src/modules").join(category);
+    if !path.starts_with(&expected_prefix) {
+        anyhow::bail!(
+            "output_dir '{}' must be under {}",
+            raw,
+            expected_prefix.display()
+        );
+    }
+    Ok(path.to_path_buf())
+}
+
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
@@ -656,29 +446,56 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         ),
     };
 
-    // Derive a safe module name from the filename
-    let module_name = Path::new(target)
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("translated_module")
-        .replace(['-', ' '], "_")
-        .to_lowercase();
+    // Derive a safe module name from the filename (shared sanitizer).
+    let module_name = crate::frameworks::generate::module_name_from(Path::new(target));
 
+    // Validate the category (rejects traversal/absolute segments outright).
     let category = if meta.category.is_empty() {
-        "translated"
+        "exploits".to_string()
     } else {
-        &meta.category
+        crate::frameworks::generate::validate_category(&meta.category)
+            .with_context(|| format!("translator category '{}'", meta.category))?
     };
-    let cat_str = category.to_string();
+    let cat_str = category.clone();
     let qualified = format!("{}/{}", category, module_name);
+
+    // Resolve the output directory: an untouched default follows the
+    // category; any explicit value must validate under src/modules/<category>.
+    let effective_output_dir = if output_dir.trim() == "src/modules/exploits/translated/" {
+        format!("src/modules/{category}/translated")
+    } else {
+        output_dir.clone()
+    };
+    let output_path_buf = validate_output_dir(&effective_output_dir, &category)
+        .context("validate translator output_dir")?
+        .join(format!("{module_name}.rs"));
+    let output_dir_buf = output_path_buf
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| Path::new("src/modules").join(&category));
     let code = generate_rustsploit_module(&meta, &cat_str, &qualified);
 
-    // Create output directory
-    std::fs::create_dir_all(&output_dir)?;
-    let output_path = format!("{}/{}.rs", output_dir, module_name);
-    tokio::fs::write(&output_path, &code)
+    // Create output directory and write the module.
+    std::fs::create_dir_all(&output_dir_buf)
+        .with_context(|| format!("create {}", output_dir_buf.display()))?;
+    let output_path = output_path_buf.to_string_lossy().to_string();
+    tokio::fs::write(&output_path_buf, &code)
         .await
         .context("write generated module")?;
+
+    // Wire the declaration where the file actually landed
+    // (`<output_dir>/mod.rs`, creating it, plus `pub mod translated;` in the
+    // category root for the translated subdir) — otherwise the generated
+    // module compiles away and can never be run.
+    let registered = crate::frameworks::generate::declare_in_parent(&output_dir_buf, &module_name);
+    if registered {
+        crate::mprintln!("[i] declared in {}", output_dir_buf.join("mod.rs").display());
+    } else {
+        crate::meprintln!(
+            "[!] generated module was NOT wired into a mod.rs — add `pub mod {module_name};` to {} manually",
+            output_dir_buf.join("mod.rs").display()
+        );
+    }
 
     crate::mprintln!(
         "{}",
@@ -703,6 +520,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             "output": output_path,
             "framework": framework,
             "module_name": qualified,
+            "registered_in_parent": registered,
         })),
     });
     Ok(outcome)
@@ -769,3 +587,48 @@ fn extract_cs_meta(module_path: &str) -> Result<MsfMeta> {
 }
 
 crate::register_native_module!(crate::module::Category::Plugins, "msf_translator", native);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn meta() -> MsfMeta {
+        MsfMeta {
+            name: "Evil \" \\ \n injected".to_string(),
+            description: "desc \"quote\" \n //! injected".to_string(),
+            authors: vec!["a\"b".to_string()],
+            references: vec!["https://e.example/x\".to_string()".to_string()],
+            disclosure_date: Some("2024-01-01".to_string()),
+            rank: "Good".to_string(),
+            default_port: Some(8443),
+            category: "exploits".to_string(),
+            options: vec![MsfOption {
+                name: "target".to_string(),
+                default: "d\"ef".to_string(),
+                description: "Target \"host\"".to_string(),
+                required: true,
+            }],
+        }
+    }
+
+    #[test]
+    fn generated_module_escapes_all_metadata() {
+        let code = generate_rustsploit_module(&meta(), "exploits", "exploits/evil");
+        // No raw newline-injected doc code, no unescaped quote break-out.
+        assert!(!code.contains("\n //! injected")); // audit-allow: test
+        assert!(!code.contains("name: \"Evil \"")); // audit-allow: test
+        assert!(code.contains("FindingKind::Note")); // audit-allow: test
+        assert!(!code.contains("FindingKind::Vulnerable")); // audit-allow: test
+        assert!(!code.contains("resp.text()")); // audit-allow: test
+        assert!(code.contains("read_http_body_text_capped")); // audit-allow: test
+    }
+
+    #[test]
+    fn output_dir_validation_rejects_traversal() {
+        assert!(validate_output_dir("src/modules/exploits/translated", "exploits").is_ok()); // audit-allow: test
+        assert!(validate_output_dir("../../etc", "exploits").is_err()); // audit-allow: test
+        assert!(validate_output_dir("/tmp/x", "exploits").is_err()); // audit-allow: test
+        assert!(validate_output_dir("src/modules/scanners/translated", "exploits").is_err()); // audit-allow: test
+        assert!(validate_output_dir("src/modules/../../x", "exploits").is_err()); // audit-allow: test
+    }
+}

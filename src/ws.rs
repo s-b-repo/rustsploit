@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -26,9 +27,159 @@ const MAX_WS_FRAME_SIZE: usize = 1024 * 1024;
 // attacker could send many small frames and force unbounded reassembly.
 const MAX_WS_MESSAGE_SIZE: usize = 4 * 1024 * 1024;
 const MAX_TOTAL_CONNECTIONS: usize = 100;
+/// Concurrent WebSocket slots one tenant may hold. The process-wide cap above is
+/// shared, so a single tenant opening slow/never-reading connections used to be
+/// able to consume every slot in it and lock every other tenant out.
+const MAX_CONNECTIONS_PER_TENANT: usize = 25;
 const HEARTBEAT_INTERVAL_SECS: u64 = 30;
+/// Bound on one outbound frame send. A slow reader that stops draining the TCP
+/// window used to leave the writer task awaiting `ws_tx.send()` forever, which
+/// held the connection (and its slot) open indefinitely.
+const WS_SEND_TIMEOUT_SECS: u64 = 30;
+/// A connection that sends nothing for this long is a dead or abandoned reader:
+/// it still holds a slot and a subscriber on the event bus. Override with
+/// `RUSTSPLOIT_WS_IDLE_SECS` (0 disables eviction).
+const WS_IDLE_TIMEOUT_SECS: u64 = 900;
 
-static TOTAL_WS_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+/// WebSocket connection slots: process-wide and per-tenant.
+struct WsSlots {
+    total: AtomicUsize,
+    per_tenant: Mutex<HashMap<String, usize>>,
+}
+
+impl WsSlots {
+    fn new() -> Self {
+        Self {
+            total: AtomicUsize::new(0),
+            per_tenant: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Claim one slot for `tenant`, or `None` when a cap is already full.
+    async fn claim(self: &Arc<Self>, tenant: &str) -> Option<WsSlotGuard> {
+        let mut per_tenant = self.per_tenant.lock().await;
+        let current = per_tenant.get(tenant).copied().unwrap_or(0);
+        if current >= MAX_CONNECTIONS_PER_TENANT {
+            tracing::debug!(
+                "WS per-tenant connection cap ({}) reached for '{}'",
+                MAX_CONNECTIONS_PER_TENANT,
+                tenant
+            );
+            return None;
+        }
+        // Bound the bookkeeping map itself: a caller must not be able to grow it
+        // without limit through distinct (rejected) tenant names.
+        if per_tenant.len() >= 4096 && !per_tenant.contains_key(tenant) {
+            tracing::debug!(
+                "WS per-tenant connection map cap reached, refusing '{}'",
+                tenant
+            );
+            return None;
+        }
+        let mut total = self.total.load(Ordering::Acquire);
+        loop {
+            if total >= MAX_TOTAL_CONNECTIONS {
+                return None;
+            }
+            match self.total.compare_exchange_weak(
+                total,
+                total + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => break,
+                Err(observed) => total = observed,
+            }
+        }
+        per_tenant.insert(tenant.to_string(), current + 1);
+        Some(WsSlotGuard {
+            owner: self.clone(),
+            tenant: tenant.to_string(),
+            released: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        })
+    }
+
+    /// Release a slot. Called from `Drop` (and from the failed-upgrade path,
+    /// which is NOT async), so it never awaits: a busy map lock is reported and
+    /// recovery happens through the process exit.
+    fn release(&self, tenant: &str) {
+        self.total.fetch_sub(1, Ordering::AcqRel);
+        match self.per_tenant.try_lock() {
+            Ok(mut per_tenant) => {
+                if let Some(count) = per_tenant.get_mut(tenant) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        per_tenant.remove(tenant);
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "WS slot release for '{}' could not take the per-tenant lock: {}",
+                    tenant,
+                    e
+                );
+            }
+        }
+    }
+}
+
+/// Holds one claimed slot for the lifetime of a connection.
+///
+/// Cloning shares the SAME release flag rather than duplicating the claim: the
+/// upgrade path hands one clone to the failed-upgrade callback and keeps another
+/// for the handler, and only one of the two ever runs. The `AtomicBool` makes
+/// the release exactly-once no matter which clone is dropped first.
+#[derive(Clone)]
+struct WsSlotGuard {
+    /// The slot table this claim came from. Release MUST go back here: the
+    /// old code dropped into the process-global table, so a guard claimed
+    /// from any other instance (tests, future per-tenant tables) released
+    /// into the wrong table and its own table never freed the slot.
+    owner: Arc<WsSlots>,
+    tenant: String,
+    released: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl Drop for WsSlotGuard {
+    fn drop(&mut self) {
+        if self.released.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        self.owner.release(&self.tenant);
+    }
+}
+
+static WS_SLOTS: once_cell::sync::Lazy<Arc<WsSlots>> =
+    once_cell::sync::Lazy::new(|| Arc::new(WsSlots::new()));
+
+/// How long a WebSocket connection may stay silent before it is evicted.
+fn ws_idle_timeout() -> Option<std::time::Duration> {
+    match std::env::var("RUSTSPLOIT_WS_IDLE_SECS") {
+        Ok(v) => match v.trim().parse::<u64>() {
+            // 0 disables eviction for an operator who really wants idle
+            // subscribe-only clients to persist.
+            Ok(0) => None,
+            Ok(secs) => Some(std::time::Duration::from_secs(secs)),
+            Err(e) => {
+                tracing::warn!(
+                    "RUSTSPLOIT_WS_IDLE_SECS is not a valid u64 ({}), using {}s default",
+                    e,
+                    WS_IDLE_TIMEOUT_SECS
+                );
+                Some(std::time::Duration::from_secs(WS_IDLE_TIMEOUT_SECS))
+            }
+        },
+        Err(e) => {
+            tracing::trace!(
+                "RUSTSPLOIT_WS_IDLE_SECS unreadable ({}), using {}s default",
+                e,
+                WS_IDLE_TIMEOUT_SECS
+            );
+            Some(std::time::Duration::from_secs(WS_IDLE_TIMEOUT_SECS))
+        }
+    }
+}
 
 pub async fn ws_upgrade(
     axum::Extension(pq): axum::Extension<Arc<PqSharedState>>,
@@ -36,10 +187,23 @@ pub async fn ws_upgrade(
     headers: axum::http::HeaderMap,
     ws: WebSocketUpgrade,
 ) -> Response {
-    let session_b64 = headers
-        .get("X-PQ-Session")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let session_b64 = headers.get("X-PQ-Session");
+    let session_b64 = match session_b64 {
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s.to_string()),
+            Err(e) => {
+                // A non-UTF-8 header value is a malformed request, not a
+                // missing header — report the distinction instead of
+                // silently reporting "missing".
+                tracing::debug!("X-PQ-Session header is not valid UTF-8: {e}");
+                return axum::response::IntoResponse::into_response((
+                    axum::http::StatusCode::BAD_REQUEST,
+                    "Invalid X-PQ-Session header encoding",
+                ));
+            }
+        },
+        None => None,
+    };
 
     let session_b64 = match session_b64 {
         Some(s) => s,
@@ -113,26 +277,23 @@ pub async fn ws_upgrade(
         }
     };
 
-    // Atomically claim a connection slot via compare-exchange loop to
-    // avoid the TOCTOU where concurrent fetch_add + check can reject
-    // all connections or admit too many.
-    loop {
-        let current = TOTAL_WS_CONNECTIONS.load(Ordering::Acquire);
-        if current >= MAX_TOTAL_CONNECTIONS {
+    // Claim a connection slot: one per-tenant cap plus the process-wide cap, so
+    // a single tenant cannot exhaust every slot in the process (the old
+    // process-global counter let 100 slow readers from one client lock out all
+    // other tenants). Both caps are enforced atomically under the gate's own
+    // lock, so concurrent upgrades cannot over-admit.
+    let slot = match WS_SLOTS.claim(&client_name).await {
+        Some(guard) => guard,
+        None => {
             return axum::response::IntoResponse::into_response((
                 axum::http::StatusCode::SERVICE_UNAVAILABLE,
                 "WebSocket connection limit reached",
             ));
         }
-        if TOTAL_WS_CONNECTIONS
-            .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            break;
-        }
-    }
+    };
 
     let pq_clone = pq.clone();
+    let failed_upgrade_slot = slot.clone();
     ws.max_frame_size(MAX_WS_FRAME_SIZE)
         .max_message_size(MAX_WS_MESSAGE_SIZE)
         .on_failed_upgrade(move |err| {
@@ -141,9 +302,11 @@ pub async fn ws_upgrade(
             // released HERE. Without this, every aborted upgrade permanently
             // burned one of the MAX_TOTAL_CONNECTIONS slots, and 100 aborted
             // handshakes disabled the WebSocket API for every tenant until the
-            // daemon restarted.
+            // daemon restarted. The same holds for the per-tenant slot. This
+            // clone shares the release flag with the handler's copy, so whichever
+            // of the two runs first releases and the other is a no-op.
             tracing::debug!("WS upgrade failed; releasing connection slot: {}", err);
-            TOTAL_WS_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
+            drop(failed_upgrade_slot);
         })
         .on_upgrade(move |socket| {
             handle_ws(
@@ -154,6 +317,7 @@ pub async fn ws_upgrade(
                 pq_clone,
                 addr,
                 client_name,
+                slot,
             )
         })
 }
@@ -166,16 +330,11 @@ async fn handle_ws(
     pq: Arc<PqSharedState>,
     addr: SocketAddr,
     client_name: String,
+    // Claimed by `ws_upgrade` and held for this handler's lifetime: dropping it
+    // (including on cancellation) releases the per-tenant and process-wide slot.
+    _slot: WsSlotGuard,
 ) {
-    struct WsConnGuard;
-    impl Drop for WsConnGuard {
-        fn drop(&mut self) {
-            TOTAL_WS_CONNECTIONS.fetch_sub(1, Ordering::AcqRel);
-        }
-    }
-    let _conn_guard = WsConnGuard;
-
-    tracing::info!("WS connected: {}", addr);
+    tracing::info!("WS connected: {} ({})", addr, client_name);
 
     let session_id_b64 = B64.encode(sub_session.session_id);
     let sub = Arc::new(Mutex::new(sub_session));
@@ -210,9 +369,30 @@ async fn handle_ws(
                     }
                 }
             };
-            if let Err(e) = ws_tx.send(Message::Binary(frame.into())).await {
-                tracing::debug!("WS send error: {}", e);
-                break;
+            // A bounded send: a client that stops reading eventually blocks the
+            // TCP write, and an unbounded `send()` await held this task (and the
+            // connection slot) open forever. On timeout the peer is declared
+            // dead and the writer exits, which tears the connection down.
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+                ws_tx.send(Message::Binary(frame.into())),
+            )
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::debug!("WS send error: {}", e);
+                    break;
+                }
+                Err(elapsed) => {
+                    tracing::info!(
+                        "WS send timed out after {}s ({}) — evicting slow reader {}",
+                        WS_SEND_TIMEOUT_SECS,
+                        elapsed,
+                        addr
+                    );
+                    break;
+                }
             }
         }
     });
@@ -222,7 +402,8 @@ async fn handle_ws(
         Err(e) => {
             // Fail closed: the connect-time tenant could not be resolved/validated,
             // so we must not fall back to any process-global store. Tear down the
-            // already-spawned writer; _conn_guard releases the slot on return.
+            // already-spawned writer; returning drops the slot guard, which
+            // releases the per-tenant and process-wide connection slot.
             tracing::error!("Tenant rejected for '{}': {}", client_name, e);
             writer_handle.abort();
             return;
@@ -359,6 +540,12 @@ async fn handle_ws(
     let reader_aad: Vec<u8> = format!("ws|c2s|{}", session_id_b64).into_bytes();
     let reader_jobs = subscribed_jobs.clone();
 
+    // An idle connection that never sends another frame still holds a slot and a
+    // subscriber on the event bus, and nothing in the old loop noticed: a client
+    // that connected and stopped talking was served forever. The read is bounded
+    // so a dead/abandoned reader is evicted. Resolved once, not per frame.
+    let idle = ws_idle_timeout();
+
     loop {
         let msg = tokio::select! {
             _ = close_rx.changed() => {
@@ -367,7 +554,23 @@ async fn handle_ws(
                 }
                 continue;
             }
-            next = ws_rx.next() => match next {
+            next = async {
+                match idle {
+                    Some(timeout) => match tokio::time::timeout(timeout, ws_rx.next()).await {
+                        Ok(next) => next,
+                        Err(elapsed) => {
+                            tracing::info!(
+                                "WS connection idle for over {}s ({}) — evicting {}",
+                                timeout.as_secs(),
+                                elapsed,
+                                addr
+                            );
+                            None
+                        }
+                    },
+                    None => ws_rx.next().await,
+                }
+            } => match next {
                 Some(Ok(msg)) => msg,
                 Some(Err(e)) => {
                     tracing::debug!("WS recv error from {}: {}", addr, e);
@@ -385,11 +588,19 @@ async fn handle_ws(
                 store.get(&parent_session_id).cloned()
             };
             match parent_arc {
-                Some(sess_arc) => {
-                    if let Ok(mut s) = sess_arc.try_lock() {
+                Some(sess_arc) => match sess_arc.try_lock() {
+                    Ok(mut s) => {
                         s.last_activity = std::time::Instant::now();
                     }
-                }
+                    // A busy lock means another task is mid-write on this
+                    // session; skipping the refresh is fine, but say so —
+                    // silently skipping could mask a deadlock.
+                    Err(e) => {
+                        tracing::trace!(
+                            "WS parent session lock busy; last_activity not refreshed: {e}"
+                        );
+                    }
+                },
                 None => {
                     tracing::info!(
                         "WS parent PQ session no longer active for {}, closing",
@@ -845,7 +1056,7 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
     if let Err((code, msg)) = crate::api::ssrf_gate(target).await {
         return Err(rpc_err(code, msg));
     }
-    if !crate::commands::discover_modules().contains(&module.to_string()) {
+    if !crate::commands::is_known_module_path(module) {
         return Err(rpc_err(
             "MODULE_NOT_FOUND",
             format!("Module '{}' not found", module),
@@ -854,19 +1065,12 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
 
     if let Some(prompts) = params.get("prompts").and_then(|v| v.as_object()) {
         for (k, v) in prompts {
-            if !k.chars().all(|c| c.is_alphanumeric() || c == '_') {
-                return Err(rpc_err(
-                    "INVALID_INPUT",
-                    format!("Invalid prompt key: {}", k),
-                ));
-            }
-            if v.as_str()
-                .is_some_and(crate::api::contains_shell_metacharacters)
+            // Shared with the MCP tool path (`api::validate_prompt_key_and_value`)
+            // so the two transports cannot drift on the key charset or the shell
+            // metacharacter check again.
+            if let Err(msg) = crate::api::validate_prompt_key_and_value(k, v.as_str().unwrap_or(""))
             {
-                return Err(rpc_err(
-                    "INVALID_INPUT",
-                    format!("Shell metacharacters in prompt value for key '{}'", k),
-                ));
+                return Err(rpc_err("INVALID_INPUT", msg));
             }
         }
     }
@@ -928,7 +1132,11 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
         std::collections::HashMap::new();
     if let Some(prompts) = params.get("prompts").and_then(|v| v.as_object()) {
         for (k, v) in prompts {
-            if k == "target" {
+            // A prompt named `target` (or `__target`) would override the
+            // request's own target, because `custom_prompts` has the highest
+            // precedence — so the request's target becomes advisory and the SSRF
+            // gate above can be walked straight past.
+            if crate::api::is_target_like_key(k) {
                 continue;
             }
             if let Some(val) = v.as_str() {
@@ -1034,20 +1242,23 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
     // SSRF TOCTOU mitigation: the module (or background job) re-resolves
     // `target` at connect time, which an attacker-controlled DNS name could
     // rebind to a blocked address (loopback / link-local / RFC1918 / cloud
-    // metadata) after the initial validation above. Re-run both block-checks
-    // immediately before handing off to shrink the rebinding window to the
-    // minimum. Full address-pinning (passing resolved SocketAddrs into the
-    // module/job so it never re-resolves) would require cross-file signature
-    // changes to job_manager().spawn / commands::run_module, which are outside
-    // this handler's scope; this is the strongest in-handler guard available.
-    if crate::api::is_blocked_target(target) {
-        return Err(rpc_err(
-            "SSRF_BLOCKED",
-            "Target matches blocked cloud metadata range",
-        ));
-    }
-    if let Err((code, msg)) = crate::api::ssrf_gate(target).await {
-        return Err(rpc_err(code, msg));
+    // metadata) after the initial validation above. Resolve+validate one final
+    // time immediately before dispatch and validate the RESOLVED IP SET against
+    // the SSRF policy (the reqwest clients reuse the pinned addresses; a module
+    // that opens its own socket re-resolves, so the last thing checked before
+    // handoff must be the addresses, not the name). Full address-pinning —
+    // passing the resolved SocketAddrs into the module/job so it never
+    // re-resolves — needs cross-file signature changes to job_manager().spawn /
+    // commands::run_module, which are outside this handler's scope.
+    let pinned_ips = match crate::api::ssrf_pre_dispatch(target).await {
+        Ok(ips) => ips,
+        Err((code, msg)) => return Err(rpc_err(code, msg)),
+    };
+    if pinned_ips.is_empty() {
+        tracing::debug!(
+            "target '{}' resolved to no addresses (mass-scan keyword or radio address)",
+            target
+        );
     }
 
     if background {
@@ -1062,12 +1273,27 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
             Err(e) => Err(rpc_err("JOB_LIMIT", e.to_string())),
         }
     } else {
+        // Bounded foreground execution (api_mode is what makes a foreground run
+        // eligible: the interactive shell is deliberately exempt so prompts and
+        // REPLs are never cut off mid-input).
+        //
+        // Two missing bounds used to apply here: nothing limited how many
+        // foreground runs a tenant could have in flight, and nothing bounded how
+        // long one could take. A few expensive modules (a random sweep, a slow
+        // bruteforce) therefore starved every other tenant and every other
+        // request, and a wedged module held its caller's connection open
+        // forever. The permit is released by Drop, including on cancellation.
+        let _permit = match crate::rate_limit::acquire_foreground_run().await {
+            Ok(permit) => permit,
+            Err((code, msg)) => return Err(rpc_err(&code, msg)),
+        };
+
         let target_owned = target.to_string();
         let module_owned = module.to_string();
         let output_buf = crate::output::OutputBuffer::new();
         let buf_clone = output_buf.clone();
 
-        let (result, run_ctx) = crate::context::run_with_context_target(
+        let run = crate::context::run_with_context_target(
             module_config,
             target_owned.clone(),
             || async move {
@@ -1077,8 +1303,45 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
                     })
                     .await
             },
-        )
-        .await;
+        );
+        let deadline = crate::rate_limit::foreground_run_timeout();
+        let (result, run_ctx) = match deadline {
+            Some(timeout) => match tokio::time::timeout(timeout, run).await {
+                Ok(pair) => pair,
+                Err(elapsed) => {
+                    tracing::warn!(
+                        "foreground run_module '{}' against '{}' exceeded the {}s deadline ({})",
+                        module,
+                        target,
+                        timeout.as_secs(),
+                        elapsed
+                    );
+                    // Surface whatever the module produced before it was cut off:
+                    // a partial scan is still evidence, and dropping it silently
+                    // made a timed-out run indistinguishable from one that
+                    // produced nothing.
+                    let mut partial = output_buf.drain_stdout();
+                    let stderr_partial = output_buf.drain_stderr();
+                    if !stderr_partial.is_empty() {
+                        partial.push_str("\n--- stderr ---\n");
+                        partial.push_str(&stderr_partial);
+                    }
+                    return Err(rpc_err(
+                        crate::rate_limit::FOREGROUND_TIMEOUT,
+                        format!(
+                            "Module run exceeded the {}s foreground deadline; rerun with background:true{}",
+                            timeout.as_secs(),
+                            if partial.is_empty() {
+                                String::new()
+                            } else {
+                                format!("\n--- partial output ---\n{}", partial)
+                            }
+                        ),
+                    ));
+                }
+            },
+            None => run.await,
+        };
 
         let stdout = output_buf.drain_stdout();
         let stderr = output_buf.drain_stderr();
@@ -1115,7 +1378,7 @@ async fn rpc_check_module(params: &Value) -> RpcResult {
     if !crate::api::validate_target(target) {
         return Err(rpc_err("INVALID_INPUT", "Invalid target"));
     }
-    if !crate::commands::discover_modules().contains(&module.to_string()) {
+    if !crate::commands::is_known_module_path(module) {
         return Err(rpc_err(
             "MODULE_NOT_FOUND",
             format!("Module '{}' not found", module),
@@ -1190,15 +1453,24 @@ async fn rpc_honeypot_check(params: &Value) -> RpcResult {
             "Target matches blocked cloud metadata range",
         ));
     }
-    // SSRF TOCTOU mitigation: quick_honeypot_check re-resolves `target`, so run
+    // SSRF TOCTOU mitigation: the honeypot check re-resolves `target`, so run
     // the resolving block-check immediately before handoff to shrink the
     // DNS-rebinding window. (A second identical pre-check added nothing — the
-    // only meaningful window is right before quick_honeypot_check.)
+    // only meaningful window is right before the check itself.)
     if let Err((code, msg)) = crate::api::ssrf_gate(target).await {
         return Err(rpc_err(code, msg));
     }
-    let is_honeypot = crate::utils::network::quick_honeypot_check(target).await;
-    Ok(json!({"target": target, "is_honeypot": is_honeypot}))
+    // Return the structured verdict, not just the bool: API consumers need to
+    // know WHY a host was judged a honeypot (framework banner vs port profile).
+    let verdict = crate::utils::network::honeypot_verdict(target).await;
+    Ok(json!({
+        "target": target,
+        "is_honeypot": verdict.is_honeypot,
+        "reason": verdict.reason,
+        "open_ports": verdict.open_ports,
+        "honeypot_ports": verdict.specific_ports,
+        "banners": verdict.signatures,
+    }))
 }
 
 // ── Options ──────────────────────────────────────────────────────────
@@ -1209,25 +1481,45 @@ async fn rpc_list_options() -> RpcResult {
     Ok(json!({"options": opts}))
 }
 
+/// The shape contract for one option entry, independent of the store.
+///
+/// Split out of `rpc_set_option` so the multi-key atomic path can validate the
+/// entire request before any write (below), and so the rules are unit-testable.
+/// It intentionally performs NO I/O: the destination check lives in
+/// `api::validate_option_destination` because it resolves DNS.
+fn validate_option_entry(key: &str, value: &str) -> Result<(), String> {
+    if key.is_empty() || key.len() > 256 {
+        return Err(format!("Option key '{}' invalid (1-256 chars)", key));
+    }
+    // Reserved keys (e.g. `__target`) must only be written through their
+    // dedicated validated RPC (set_target runs SSRF/format checks); allowing them
+    // here would let a caller set the target bypassing those checks.
+    if key.starts_with("__") {
+        return Err(format!(
+            "Option key '{}' is reserved; use the dedicated RPC",
+            key
+        ));
+    }
+    if value.len() > 4096 {
+        return Err(format!("Value for '{}' too long (max 4096)", key));
+    }
+    Ok(())
+}
+
 async fn rpc_set_option(params: &Value) -> RpcResult {
     let s = crate::tenant::resolve();
     let obj = params
         .as_object()
         .ok_or_else(|| rpc_err("INVALID_INPUT", "params must be an object"))?;
     const MAX_OPTIONS: usize = 256;
-    let current_count = s.global_options().all().await.len();
-    if current_count + obj.len() > MAX_OPTIONS {
-        return Err(rpc_err(
-            "OPTION_LIMIT",
-            format!(
-                "Options cap exceeded ({} existing + {} new > {} max)",
-                current_count,
-                obj.len(),
-                MAX_OPTIONS
-            ),
-        ));
-    }
-    let mut set_count = 0usize;
+
+    // ── Validate the WHOLE request before writing anything ──────────────
+    //
+    // The loop below used to `set_checked` as it walked the map, so a request
+    // whose 5th entry was malformed left the first four already persisted: the
+    // caller got INVALID_INPUT while the store reported the earlier keys as set,
+    // and a retry re-applied them. Validate everything up front, then write.
+    let mut validated: Vec<(&String, &str)> = Vec::with_capacity(obj.len());
     for (key, val) in obj {
         let value = match val.as_str() {
             Some(v) => v,
@@ -1238,29 +1530,50 @@ async fn rpc_set_option(params: &Value) -> RpcResult {
                 ));
             }
         };
-        if key.is_empty() || key.len() > 256 {
-            return Err(rpc_err(
-                "INVALID_INPUT",
-                format!("Option key '{}' invalid (1-256 chars)", key),
-            ));
+        if let Err(msg) = validate_option_entry(key, value) {
+            return Err(rpc_err("INVALID_INPUT", msg));
         }
-        // Reserved keys (e.g. `__target`) must only be written through their
-        // dedicated validated RPC (set_target runs SSRF/format checks); allowing
-        // them here would let a caller set the target bypassing those checks.
-        if key.starts_with("__") {
-            return Err(rpc_err(
-                "INVALID_INPUT",
-                format!("Option key '{}' is reserved; use the dedicated RPC", key),
-            ));
+        // Persisted options feed `cfg_prompt_*` with a precedence ABOVE the
+        // request target, so a stored destination is a stored SSRF vector: it
+        // survives every per-request prompt check and fires on all later runs.
+        // Run the same destination validation request prompts get (shared with
+        // the MCP `set_option` tool so the two transports cannot diverge).
+        if let Err((code, msg)) = crate::api::validate_option_destination(key, value).await {
+            return Err(rpc_err(&code, msg));
         }
-        if value.len() > 4096 {
-            return Err(rpc_err(
-                "INVALID_INPUT",
-                format!("Value for '{}' too long (max 4096)", key),
-            ));
-        }
-        if !s.global_options().set(key, value).await {
-            return Err(rpc_err("OPTION_ERROR", format!("Failed to set '{}'", key)));
+        validated.push((key, value));
+    }
+
+    // Only NEW keys count against the cap: re-setting an existing key used to be
+    // counted as growth, so an operator topping up `timeout` on a store that was
+    // near the cap was refused with "cap exceeded" although nothing new was
+    // being added. Keys are compared in their CANONICAL spelling, because that is
+    // what the store keeps — otherwise `PORT` vs `port` looked like two keys.
+    let existing_keys: std::collections::HashSet<String> =
+        s.global_options().all().await.into_keys().collect();
+    let new_keys = validated
+        .iter()
+        .filter(|(k, _)| !existing_keys.contains(&crate::options::canonical_key(k)))
+        .count();
+    if existing_keys.len() + new_keys > MAX_OPTIONS {
+        return Err(rpc_err(
+            "OPTION_LIMIT",
+            format!(
+                "Options cap exceeded ({} existing + {} new > {} max)",
+                existing_keys.len(),
+                new_keys,
+                MAX_OPTIONS
+            ),
+        ));
+    }
+
+    let mut set_count = 0usize;
+    for (key, value) in validated {
+        // Route through the typed registry: framework keys are validated and
+        // canonicalised here too (the shell and this RPC used to disagree,
+        // which is how a file ended up holding both "PORT" and "port").
+        if let Err(e) = s.global_options().set_checked(key, value).await {
+            return Err(rpc_err("OPTION_ERROR", format!("Failed to set '{}': {}", key, e)));
         }
         set_count += 1;
     }
@@ -1531,22 +1844,35 @@ async fn rpc_creds_import(params: &Value) -> RpcResult {
     let mut skipped = Vec::new();
     let mut errors = Vec::new();
 
+    // Redaction helper: the import error payload used to echo the ENTIRE
+    // submitted entry, secret included — so a typo'd import handed the plaintext
+    // password back to the caller in the response body (and into every log that
+    // captured it). Identify the rejected entry by its non-secret fields only.
+    fn redacted_entry(entry: &Value) -> Value {
+        json!({
+            "host": entry.get("host").and_then(|v| v.as_str()).unwrap_or(""),
+            "port": entry.get("port").and_then(|v| v.as_u64()).unwrap_or(0),
+            "username": entry.get("username").and_then(|v| v.as_str()).unwrap_or(""),
+            "service": entry.get("service").and_then(|v| v.as_str()).unwrap_or(""),
+        })
+    }
+
     for entry in entries {
         let host = entry.get("host").and_then(|v| v.as_str()).unwrap_or("");
         if host.is_empty() || host.len() > 4096 {
-            errors.push(json!({"entry": entry, "error": "Invalid or missing host"}));
+            errors.push(json!({"entry": redacted_entry(entry), "error": "Invalid or missing host"}));
             continue;
         }
 
         let port = entry.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
         if port == 0 || port > 65535 {
-            errors.push(json!({"entry": entry, "error": "Invalid port (1-65535 required)"}));
+            errors.push(json!({"entry": redacted_entry(entry), "error": "Invalid port (1-65535 required)"}));
             continue;
         }
 
         let username = entry.get("username").and_then(|v| v.as_str()).unwrap_or("");
         if username.is_empty() || username.len() > 4096 {
-            errors.push(json!({"entry": entry, "error": "Invalid or missing username"}));
+            errors.push(json!({"entry": redacted_entry(entry), "error": "Invalid or missing username"}));
             continue;
         }
 
@@ -1557,7 +1883,7 @@ async fn rpc_creds_import(params: &Value) -> RpcResult {
             .and_then(|v| v.as_str())
             .unwrap_or("");
         if secret.is_empty() || secret.len() > 4096 {
-            errors.push(json!({"entry": entry, "error": "Invalid or missing password/secret"}));
+            errors.push(json!({"entry": redacted_entry(entry), "error": "Invalid or missing password/secret"}));
             continue;
         }
 
@@ -1566,15 +1892,25 @@ async fn rpc_creds_import(params: &Value) -> RpcResult {
             .and_then(|v| v.as_str())
             .unwrap_or("unknown");
         if service.len() > 4096 {
-            errors.push(json!({"entry": entry, "error": "Service name too long"}));
+            errors.push(json!({"entry": redacted_entry(entry), "error": "Service name too long"}));
             continue;
         }
 
+        // Caller-supplied attribution string. Every other caller-facing field in
+        // this handler is length-bounded; `source` was not, so an unbounded value
+        // was echoed into the stored credential row (and the response).
         let source = entry
             .get("source")
             .or_else(|| entry.get("source_module"))
             .and_then(|v| v.as_str())
             .unwrap_or("arcticfox");
+        if source.is_empty() || source.len() > 256 {
+            errors.push(json!({
+                "entry": redacted_entry(entry),
+                "error": "source/source_module must be 1-256 characters",
+            }));
+            continue;
+        }
 
         let cred_type = entry
             .get("cred_type")
@@ -1740,7 +2076,9 @@ async fn rpc_add_host_note(params: &Value) -> RpcResult {
 
 async fn rpc_clear_hosts() -> RpcResult {
     let s = crate::tenant::resolve();
-    s.workspace().clear_hosts().await;
+    s.workspace().clear_hosts().await.map_err(|e| {
+        rpc_err("INTERNAL", format!("Failed to clear hosts: {e:#}"))
+    })?;
     Ok(json!({"cleared": true}))
 }
 
@@ -1837,10 +2175,21 @@ async fn rpc_add_service(params: &Value) -> RpcResult {
     }
 
     let s = crate::tenant::resolve();
-    s.workspace()
+    // `Workspace::add_service` rejects a service whose parent host was never
+    // tracked (and a failed persist). The Result used to be dropped in
+    // statement position, so a service that was never stored was reported as
+    // "added" — and `list_services` then contradicted the answer.
+    match s
+        .workspace()
         .add_service(host, port, protocol, service_name, version)
-        .await;
-    Ok(json!({"added": format!("{}:{}", host, port)}))
+        .await
+    {
+        Ok(()) => Ok(json!({"added": format!("{}:{}", host, port)})),
+        Err(e) => Err(rpc_err(
+            "STORE_ERROR",
+            format!("Failed to add service {}:{}: {}", host, port, e),
+        )),
+    }
 }
 
 async fn rpc_delete_service(params: &Value) -> RpcResult {
@@ -2018,8 +2367,17 @@ async fn rpc_switch_workspace(params: &Value) -> RpcResult {
         ));
     }
     let s = crate::tenant::resolve();
-    s.workspace().switch(name).await;
-    Ok(json!({"workspace": name}))
+    // `Workspace::switch` persists the workspace being left first. A failed save
+    // (disk full, EACCES) used to be dropped in statement position and the RPC
+    // still reported success, so the operator lost the previous workspace's
+    // unsaved hosts with no diagnostic at all.
+    match s.workspace().switch(name).await {
+        Ok(()) => Ok(json!({"workspace": name})),
+        Err(e) => Err(rpc_err(
+            "STORE_ERROR",
+            format!("Failed to switch to workspace '{}': {}", name, e),
+        )),
+    }
 }
 
 async fn rpc_list_workspaces() -> RpcResult {
@@ -2316,5 +2674,82 @@ async fn rpc_export(params: &Value) -> RpcResult {
             "INVALID_INPUT",
             "format must be json, csv, or summary",
         )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One option entry's shape contract (lengths, reserved keys). This is the
+    /// pure half of the multi-key `set_option` path, which validates EVERY entry
+    /// before writing any of them.
+    #[test]
+    fn option_entry_shape_contract() {
+        assert!(validate_option_entry("timeout", "60").is_ok()); // audit-allow: test
+        assert!(validate_option_entry("port", "2323").is_ok()); // audit-allow: test
+        // Reserved transport state.
+        for key in ["__target", "__", "__anything"] {
+            assert!( // audit-allow: test
+                validate_option_entry(key, "x").is_err(),
+                "{key} must be refused"
+            ); // audit-allow: test
+        }
+        // Bad key / value lengths.
+        assert!(validate_option_entry("", "x").is_err()); // audit-allow: test
+        assert!(validate_option_entry(&"k".repeat(257), "x").is_err()); // audit-allow: test
+        assert!(validate_option_entry("k", &"v".repeat(4097)).is_err()); // audit-allow: test
+        // The cap is exactly 256/4096, and an entry at the limit is accepted.
+        assert!(validate_option_entry(&"k".repeat(256), &"v".repeat(4096)).is_ok()); // audit-allow: test
+    }
+
+    /// A slot is released exactly once on Drop, and the per-tenant cap is
+    /// enforced independently of the process-wide one — a single tenant must not
+    /// be able to consume every slot in the process.
+    #[tokio::test]
+    async fn ws_slots_are_per_tenant_and_released() {
+        let slots = Arc::new(WsSlots::new());
+        let tenant = format!("unit-test-tenant-{}", std::process::id());
+        let mut held = Vec::new();
+        for _ in 0..MAX_CONNECTIONS_PER_TENANT {
+            match slots.claim(&tenant).await {
+                Some(guard) => held.push(guard),
+                None => panic!("per-tenant cap must admit MAX_CONNECTIONS_PER_TENANT"), // audit-allow: test
+            }
+        }
+        assert!( // audit-allow: test
+            slots.claim(&tenant).await.is_none(),
+            "one more slot for the same tenant must be refused"
+        ); // audit-allow: test
+        // A different tenant still gets its own allowance.
+        let other = format!("unit-test-other-{}", std::process::id());
+        assert!(slots.claim(&other).await.is_some()); // audit-allow: test
+        // Dropping a guard releases the tenant slot, so the cap frees up.
+        drop(held.pop());
+        assert!(slots.claim(&tenant).await.is_some()); // audit-allow: test
+        drop(held);
+        assert_eq!(slots.total.load(Ordering::Acquire), 0); // audit-allow: test
+        let per_tenant = slots.per_tenant.lock().await;
+        assert!(per_tenant.is_empty(), "tenant entries must be cleaned up"); // audit-allow: test
+    }
+
+    /// The nested REST route reconstruction is shared with the MCP/WS surfaces
+    /// through `api::nested_module_route`; this pins the pure contract here too.
+    #[test]
+    fn run_module_prompts_reject_shell_metacharacters() {
+        for bad in ["$(id)", "`id`", "a|b", "x;y", "a\nb", "${HOME}"] {
+            let err = crate::api::validate_prompt_key_and_value("cmd", bad)
+                .expect_err("shell metacharacters must be rejected"); // audit-allow: test
+            assert!(err.contains("Shell metacharacters")); // audit-allow: test
+        }
+        for key in ["port", "output_file", "user", "a"] {
+            assert!(crate::api::validate_prompt_key_and_value(key, "8080").is_ok()); // audit-allow: test
+        }
+        for key in ["port-x", "port.x", "", "port x"] {
+            assert!( // audit-allow: test
+                crate::api::validate_prompt_key_and_value(key, "8080").is_err(),
+                "{key:?} must be refused"
+            ); // audit-allow: test
+        }
     }
 }

@@ -10,6 +10,24 @@
 //! All three shared secrets are concatenated into the IKM, so an attacker must
 //! break ALL THREE to recover the session key. ChaCha20-Poly1305 AEAD protects
 //! records. This is the SOLE transport security — no TLS, no API keys.
+//!
+//! ## Peer obligations (both added by the transport security audit)
+//!
+//! 1. **Proof of private-key possession at handshake.** Every
+//!    `HandshakeRequest` must carry `client_identity_proof`: a digest that is
+//!    only computable with the *private* half of the enrolled X25519 identity
+//!    key (see the field's doc comment). Public keys alone no longer mint a
+//!    session — a request without a valid proof is rejected before any session
+//!    state exists. The server identity public key the client needs for that
+//!    derivation is echoed in the handshake response and returned by
+//!    `/pq/register-key` (see `RegisterKeyResponse::server_identity_x25519_pub`).
+//! 2. **WebSocket per-epoch chain derivation.** WS sub-sessions still use an
+//!    in-frame ratchet, but the chains re-derive from the connection's stable
+//!    `ws_root` each time the epoch advances (after `WS_REKEY_AFTER` frames in
+//!    a direction). The new epoch is carried in the frame nonce, so both ends
+//!    resynchronise without an extra round trip. Epoch 0 keeps the original
+//!    labels, so the first `WS_REKEY_AFTER` frames stay byte-compatible with
+//!    peers that predate the rekey.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -41,6 +59,10 @@ const KDF_LABEL_HANDSHAKE: &[u8] = b"Rustsploit-PQXDH-v2/handshake";
 const KDF_LABEL_RATCHET: &[u8] = b"Rustsploit-PQXDH-v2/ratchet";
 const KDF_LABEL_WS_V1: &[u8] = b"Rustsploit-PQXDH-v2/ws-v1";
 const DEFAULT_REKEY_AFTER: u64 = 100;
+/// Frames per direction under one WS sub-session epoch before that direction
+/// re-derives its chains from the connection's stable root. The epoch rides
+/// in the frame nonce, so both ends resynchronise without a round trip.
+const WS_REKEY_AFTER: u64 = 256;
 
 /// Produce a per-(server, client) HKDF salt that requires possession of one
 /// of the two identity private keys to compute.
@@ -694,6 +716,91 @@ pub struct HandshakeRequest {
     /// directions.
     #[serde(default)]
     pub client_mlkem_ct: Option<String>,
+    /// REQUIRED proof that the client holds the *private* half of the enrolled
+    /// X25519 identity key (base64 of the 32-byte digest below).
+    ///
+    /// Without it, the enrolled *public* key was enough to mint a session
+    /// slot: public key material is not secret (it lives in `authorized_keys`
+    /// and in the client's own transferable config), so any caller who could
+    /// present it got a usable session id — enough to evict a legitimate
+    /// session and burn the daemon's session budget. The handshake now requires
+    /// the peer to demonstrate possession of the identity private key:
+    ///
+    /// 1. `ss_id = X25519(client_identity_priv, server_identity_pub)` — the
+    ///    same identity DH the server computes with its own private key, so
+    ///    the server can verify the answer without a second round trip.
+    /// 2. `proof = base64(SHA-256(PROOF_DOMAIN || server_identity_pub ||
+    ///    client_identity_pub || client_ephemeral_pub || ss_id))`, where
+    ///    `PROOF_DOMAIN` is `b"Rustsploit-PQXDH/v2/pop"`.
+    ///
+    /// The server recomputes the digest from the public values on the wire plus
+    /// its own `ss_id` and compares in constant time. Binding the digest to
+    /// this request's ephemeral key stops a captured proof from being replayed
+    /// into a different session. The server identity public key is delivered
+    /// out of band — it is echoed in `HandshakeResponse::server_identity_x25519_pub`
+    /// and returned by `/pq/register-key` — so a client always learns the
+    /// identity it is authenticating to before it must produce a proof.
+    #[serde(default)]
+    pub client_identity_proof: Option<String>,
+}
+
+/// Domain separator for the client identity proof-of-possession digest.
+const PROOF_DOMAIN: &[u8] = b"Rustsploit-PQXDH/v2/pop";
+
+/// Verify the client's proof of possession of the enrolled X25519 identity
+/// private key.
+///
+/// The expected digest is
+/// `SHA-256(PROOF_DOMAIN || server_identity_pub || client_identity_pub ||
+/// client_ephemeral_pub || ss_id)`. `ss_id` is the identity DH, so only the
+/// holder of the client identity private key can produce a matching value —
+/// exactly the property the handshake was missing. Every failure returns a
+/// distinct `anyhow::Error` message (logged server-side) while the HTTP layer
+/// collapses the response so the client cannot distinguish which check failed.
+fn verify_client_identity_proof(
+    request: &HandshakeRequest,
+    server_identity_pub: &[u8; 32],
+    client_id_arr: &[u8; 32],
+    client_eph_arr: &[u8; 32],
+    ss_id: &[u8; 32],
+) -> anyhow::Result<()> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+
+    let proof_b64 = request.client_identity_proof.as_deref().ok_or_else(|| {
+        anyhow::anyhow!(
+            "handshake request carries no client_identity_proof; \
+             a proof of possession of the enrolled X25519 identity key is required"
+        )
+    })?;
+    let supplied = b64
+        .decode(proof_b64)
+        .map_err(|e| anyhow::anyhow!("client_identity_proof is not valid base64: {e:?}"))?;
+
+    use sha2::Digest;
+    let mut h = sha2::Sha256::new();
+    h.update(PROOF_DOMAIN);
+    h.update(server_identity_pub);
+    h.update(client_id_arr);
+    h.update(client_eph_arr);
+    h.update(ss_id);
+    let expected: [u8; 32] = h.finalize().into();
+
+    use subtle::ConstantTimeEq;
+    let supplied_arr: [u8; 32] = supplied.try_into().map_err(|v: Vec<u8>| {
+        anyhow::anyhow!(
+            "client_identity_proof must decode to 32 bytes (got {})",
+            v.len()
+        )
+    })?;
+    if !bool::from(supplied_arr.ct_eq(&expected)) {
+        anyhow::bail!(
+            "client_identity_proof does not match the enrolled identity key \
+             (the client does not hold its private key, or the server identity \
+             it used is not this server)"
+        );
+    }
+    Ok(())
 }
 
 #[derive(serde::Serialize)]
@@ -781,6 +888,19 @@ pub fn process_handshake(
     // Identity X25519 DH
     let client_id_pub = PublicKey::from(client_id_arr);
     let ss_id = host_identity.x25519_secret.diffie_hellman(&client_id_pub);
+
+    // Proof of private-key possession (see `verify_client_identity_proof`).
+    // Runs BEFORE the expensive KEM work so an unauthenticated peer that only
+    // presents enrolled public keys costs a hash and rejects, and before any
+    // session id exists — the old flow minted a session (and could evict the
+    // oldest live one purely to make room) from public material alone.
+    verify_client_identity_proof(
+        request,
+        host_identity.x25519_public.as_bytes(),
+        &client_id_arr,
+        &client_eph_arr,
+        ss_id.as_bytes(),
+    )?;
 
     // ML-KEM encapsulation.
     //
@@ -1219,34 +1339,107 @@ where
 // WebSocket Sub-Session
 // ---------------------------------------------------------------------------
 
-/// Per-connection symmetric ratchet for WebSocket frames.
+/// Per-connection symmetric ratchet for WebSocket frames, with per-epoch
+/// chain re-derivation (audit finding 3.27).
 ///
-/// **Forward-secrecy property**: frames are protected by the chain
-/// ratchet alone — there is no in-band DH rekey on the WS path. By
-/// contrast, the HTTP path performs a full DH ratchet every
-/// `DEFAULT_REKEY_AFTER` messages.
+/// **Forward-secrecy property**: frames are protected by the chain ratchet
+/// and by periodic re-derivation from the connection's stable `ws_root`. Every
+/// `WS_REKEY_AFTER` frames in a direction the epoch advances and that
+/// direction's chain is re-derived, so a leaked chain key stops opening up
+/// later frames once the epoch turns (the pre-rekey residual concern). The new
+/// epoch is derived from the never-mutated `ws_root` and the epoch number —
+/// both ends hold the same `ws_root`, so they converge on the identical new
+/// chain with **no in-band key exchange**: the epoch travels in the first
+/// four bytes of the frame nonce, which the receiver already reads.
 ///
-/// Mitigation already in place (audit finding F1, partially addressed):
-/// each WS connection derives chains bound to a unique 16-byte
+/// Each WS connection also derives chains bound to a unique 16-byte
 /// `connection_nonce` (see `derive_ws_subsession`), so two concurrent
-/// connections from the same parent session never derive the same
-/// keys.
+/// connections from the same parent session never derive the same keys.
 ///
-/// Residual concern: a leaked chain key still compromises every later
-/// frame on *that* connection until tear-down. Callers should keep WS
-/// connections short-lived relative to the threat model, or re-derive
-/// the sub-session after the parent rotates its DH keys.
+/// Epoch 0 uses the original derivation labels, so the first
+/// `WS_REKEY_AFTER` frames of a connection stay wire-compatible with peers
+/// that predate the rekey.
 pub struct WsSubSession {
     pub session_id: [u8; 16],
+    /// Stable per-connection root input. Never mutated by the ratchet or by a
+    /// rekey — both ends derive identical per-epoch chains from it, which is
+    /// what lets the rekey resynchronise without in-band negotiation.
+    pub ws_root: Zeroizing<Vec<u8>>,
+    pub role: WsRole,
     pub send_chain_key: Zeroizing<Vec<u8>>,
     pub recv_chain_key: Zeroizing<Vec<u8>>,
     pub send_counter: u64,
     pub recv_counter: u64,
-    /// Reserved for future DH-rekey on the WS path. Currently always 0 —
-    /// `derive_ws_subsession` initialises it and nothing advances it.
-    /// The `epoch > u32::MAX` guard in `encrypt_ws_frame` is dead-code
-    /// kept for forward-compat; see audit finding F1.
-    pub epoch: u64,
+    /// Epoch of the send / receive direction. They advance independently:
+    /// the sender bumps its send epoch after `rekey_after` of its own sends,
+    /// and the receiver adopts the sender's epoch when it sees it in a frame
+    /// nonce. Mixing a single epoch for both directions would let one side's
+    /// rekey reset the other side's in-flight chain and desync the channel.
+    pub send_epoch: u64,
+    pub recv_epoch: u64,
+    /// Frames per direction under one epoch before it re-derives.
+    pub rekey_after: u64,
+}
+
+/// Direction of one WS sub-session chain. Maps `(role, direction)` onto the
+/// `s2c` / `c2s` labels so both ends of a connection derive the same chain
+/// for the same logical direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WsDirection {
+    Send,
+    Recv,
+}
+
+impl WsSubSession {
+    /// Re-derive this direction's chain for `epoch` from the stable
+    /// `ws_root`. Epoch 0 keeps the legacy `ws-s2c` / `ws-c2s` labels; later
+    /// epochs get a `ws-epoch-<dir>-<n>` label so every epoch has its own
+    /// independent chain.
+    fn chain_for_epoch(&self, epoch: u64, direction: WsDirection) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+        if epoch == 0 {
+            let (send_label, recv_label) = role_chain_labels(self.role);
+            let label = match direction {
+                WsDirection::Send => send_label,
+                WsDirection::Recv => recv_label,
+            };
+            return derive_chain_key(&self.ws_root, label);
+        }
+        let dir_tag = match (self.role, direction) {
+            (WsRole::Server, WsDirection::Send) | (WsRole::Client, WsDirection::Recv) => "s2c",
+            _ => "c2s",
+        };
+        let label = format!("ws-epoch-{dir_tag}-{epoch}");
+        derive_chain_key(&self.ws_root, label.as_bytes())
+    }
+
+    /// Advance one direction to `to_epoch`, re-deriving its chain and resetting
+    /// only that direction's counter. Only the direction named by the caller is
+    /// touched, so the other direction keeps decrypting/encrypting in-flight
+    /// frames uninterrupted.
+    fn advance_epoch(&mut self, direction: WsDirection, to_epoch: u64) -> anyhow::Result<()> {
+        let chain = self.chain_for_epoch(to_epoch, direction)?;
+        match direction {
+            WsDirection::Send => {
+                self.send_epoch = to_epoch;
+                self.send_chain_key = chain;
+                self.send_counter = 0;
+            }
+            WsDirection::Recv => {
+                self.recv_epoch = to_epoch;
+                self.recv_chain_key = chain;
+                self.recv_counter = 0;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Legacy (epoch 0) chain labels for a role.
+fn role_chain_labels(role: WsRole) -> (&'static [u8], &'static [u8]) {
+    match role {
+        WsRole::Server => (b"ws-s2c", b"ws-c2s"),
+        WsRole::Client => (b"ws-c2s", b"ws-s2c"),
+    }
 }
 
 /// Role of the local end in a WS sub-session. Determines which HKDF label
@@ -1280,19 +1473,20 @@ pub fn derive_ws_subsession(
     let mut ws_root = Zeroizing::new(vec![0u8; 64]);
     hk.expand(&info, &mut ws_root)
         .map_err(|e| anyhow::anyhow!("HKDF WS sub-session derivation failed: {e:?}"))?;
-    let (send_label, recv_label): (&[u8], &[u8]) = match role {
-        WsRole::Server => (b"ws-s2c", b"ws-c2s"),
-        WsRole::Client => (b"ws-c2s", b"ws-s2c"),
-    };
+    let (send_label, recv_label) = role_chain_labels(role);
     let send_chain = derive_chain_key(&ws_root, send_label)?;
     let recv_chain = derive_chain_key(&ws_root, recv_label)?;
     Ok(WsSubSession {
         session_id: session.session_id,
+        ws_root,
+        role,
         send_chain_key: send_chain,
         recv_chain_key: recv_chain,
         send_counter: 0,
         recv_counter: 0,
-        epoch: 0,
+        send_epoch: 0,
+        recv_epoch: 0,
+        rekey_after: WS_REKEY_AFTER,
     })
 }
 
@@ -1301,6 +1495,24 @@ pub fn encrypt_ws_frame(
     plaintext: &[u8],
     aad: &[u8],
 ) -> anyhow::Result<Vec<u8>> {
+    // Epoch gate (audit finding 3.27): the epoch occupies the first 4 bytes of
+    // the nonce on both sides, so it must stay inside u32 — rekey before it
+    // doesn't, do not silently truncate. Computed AFTER the threshold check
+    // below so the frame is tagged with the epoch its chain belongs to.
+    //
+    // At the threshold advance THIS direction's epoch first, so the frame goes
+    // out already tagged with the new epoch and derived from the new chain.
+    // The receiver adopts the same epoch from the nonce (see
+    // `decrypt_ws_frame`) and re-derives the matching chain.
+    if sub.send_counter >= sub.rekey_after {
+        let next = sub.send_epoch.checked_add(1).ok_or_else(|| {
+            anyhow::anyhow!("WS sub-session send epoch exhausted ({})", sub.send_epoch)
+        })?;
+        sub.advance_epoch(WsDirection::Send, next)?;
+    }
+    let epoch_u32 = u32::try_from(sub.send_epoch).map_err(|e| {
+        anyhow::anyhow!("WS sub-session epoch exhausted ({}) ({e})", sub.send_epoch)
+    })?;
     let (new_chain, msg_key) = ratchet_step(&sub.send_chain_key, sub.send_counter)?;
     sub.send_chain_key = new_chain;
     sub.send_counter += 1;
@@ -1308,11 +1520,8 @@ pub fn encrypt_ws_frame(
         .try_into()
         .map_err(|v: Vec<u8>| anyhow::anyhow!("Bad key len (got {} bytes)", v.len()))?;
     let cipher = ChaCha20Poly1305::new_from_slice(&key)?;
-    if sub.epoch > u32::MAX as u64 {
-        anyhow::bail!("WS sub-session epoch exhausted");
-    }
     let mut nonce_bytes = [0u8; 12];
-    nonce_bytes[..4].copy_from_slice(&(sub.epoch as u32).to_le_bytes());
+    nonce_bytes[..4].copy_from_slice(&epoch_u32.to_le_bytes());
     nonce_bytes[4..].copy_from_slice(&(sub.send_counter - 1).to_le_bytes());
     let ct = cipher
         .encrypt(
@@ -1341,6 +1550,39 @@ pub fn decrypt_ws_frame(
         .try_into()
         .map_err(|e| anyhow::anyhow!("Invalid nonce slice: {e:?}"))?;
     let ciphertext = &frame[12..];
+    // Epoch resynchronisation (audit finding 3.27): the sender's epoch travels
+    // in the first 4 nonce bytes. A jump forward means the sender rekeyed its
+    // chain; both ends hold the same `ws_root`, so we re-derive the identical
+    // new receive chain and reset the counter. A jump of MORE than one means
+    // frames were lost (or the peer is lying) — resynchronising to an
+    // arbitrary epoch would let a rogue peer choose our chain, so refuse.
+    let frame_epoch = u64::from(u32::from_le_bytes([
+        nonce_bytes[0],
+        nonce_bytes[1],
+        nonce_bytes[2],
+        nonce_bytes[3],
+    ]));
+    if frame_epoch < sub.recv_epoch {
+        anyhow::bail!(
+            "WS frame carries superseded epoch {frame_epoch} (current {})",
+            sub.recv_epoch
+        );
+    }
+    if frame_epoch > sub.recv_epoch {
+        let next = sub.recv_epoch.checked_add(1).ok_or_else(|| {
+            anyhow::anyhow!(
+                "WS sub-session recv epoch exhausted ({})",
+                sub.recv_epoch
+            )
+        })?;
+        if frame_epoch > next {
+            anyhow::bail!(
+                "WS epoch jumped from {} to {frame_epoch}; refusing to resynchronise",
+                sub.recv_epoch
+            );
+        }
+        sub.advance_epoch(WsDirection::Recv, frame_epoch)?;
+    }
     let (candidate_chain, msg_key) = ratchet_step(&sub.recv_chain_key, sub.recv_counter)?;
     let key: [u8; 32] = msg_key
         .try_into()
@@ -1386,8 +1628,8 @@ mod transactional_decrypt_tests {
         let client_pub = PublicKey::from(&client_sec);
 
         let root = vec![7u8; 32];
-        let s2c = derive_chain_key(&root, b"s2c").unwrap();
-        let c2s = derive_chain_key(&root, b"c2s").unwrap();
+        let s2c = derive_chain_key(&root, b"s2c").unwrap(); // audit-allow: test
+        let c2s = derive_chain_key(&root, b"c2s").unwrap(); // audit-allow: test
         let session_id = [9u8; 16];
         let salt = [3u8; 32];
         let now = Instant::now();
@@ -1435,7 +1677,7 @@ mod transactional_decrypt_tests {
         server: &mut PqSession,
         msg: &[u8],
     ) -> (Vec<u8>, [u8; 12], Option<PublicKey>) {
-        let (ct, nonce, rekey, _epoch) = encrypt_response(server, msg, aad).unwrap();
+        let (ct, nonce, rekey, _epoch) = encrypt_response(server, msg, aad).unwrap(); // audit-allow: test
         (ct, nonce, rekey)
     }
 
@@ -1443,7 +1685,7 @@ mod transactional_decrypt_tests {
     fn plain_roundtrip_succeeds() {
         let (mut server, mut client) = session_pair(u64::MAX);
         let (ct, nonce, rekey) = server_to_client(&mut server, b"hello");
-        assert!(rekey.is_none(), "no rekey expected below threshold");
+        assert!(rekey.is_none(), "no rekey expected below threshold"); // audit-allow: test
         let pt = decrypt_request(
             &mut client,
             &ct,
@@ -1451,9 +1693,9 @@ mod transactional_decrypt_tests {
             aad,
             rekey.as_ref().map(|p| p.as_bytes()),
         )
-        .unwrap();
-        assert_eq!(pt, b"hello");
-        assert_eq!(client.recv_counter, 1);
+        .unwrap(); // audit-allow: test
+        assert_eq!(pt, b"hello"); // audit-allow: test
+        assert_eq!(client.recv_counter, 1); // audit-allow: test
     }
 
     // NOTE: a *successful* cross-role rekey round trip is intentionally not
@@ -1479,17 +1721,17 @@ mod transactional_decrypt_tests {
         // Attacker flips a ciphertext byte → AEAD verification must fail.
         let mut tampered = ct.clone();
         tampered[0] ^= 0xff;
-        assert!(decrypt_request(&mut client, &tampered, &nonce, aad, None).is_err());
+        assert!(decrypt_request(&mut client, &tampered, &nonce, aad, None).is_err()); // audit-allow: test
 
         // Nothing advanced: the session is NOT desynced.
-        assert_eq!(client.recv_counter, ctr_before);
-        assert_eq!(client.recv_chain_key.to_vec(), chain_before);
-        assert_eq!(client.epoch, epoch_before);
+        assert_eq!(client.recv_counter, ctr_before); // audit-allow: test
+        assert_eq!(client.recv_chain_key.to_vec(), chain_before); // audit-allow: test
+        assert_eq!(client.epoch, epoch_before); // audit-allow: test
 
         // The genuine message still decrypts afterwards (no bricking).
-        let pt = decrypt_request(&mut client, &ct, &nonce, aad, None).unwrap();
-        assert_eq!(pt, b"genuine");
-        assert_eq!(client.recv_counter, ctr_before + 1);
+        let pt = decrypt_request(&mut client, &ct, &nonce, aad, None).unwrap(); // audit-allow: test
+        assert_eq!(pt, b"genuine"); // audit-allow: test
+        assert_eq!(client.recv_counter, ctr_before + 1); // audit-allow: test
     }
 
     #[test]
@@ -1506,29 +1748,29 @@ mod transactional_decrypt_tests {
         let epoch_before = client.epoch;
         let ctr_before = client.recv_counter;
 
-        assert!(
+        assert!( // audit-allow: test
             decrypt_request(&mut client, &garbage, &nonce, aad, Some(&forged_pub)).is_err(),
             "forged rekey + garbage body must fail AEAD verification"
         );
 
         // The DH ratchet must have been rolled back entirely.
-        assert_eq!(
+        assert_eq!( // audit-allow: test
             client.root_key.to_vec(),
             root_before,
             "root key must be unchanged"
         );
-        assert_eq!(
+        assert_eq!( // audit-allow: test
             *client.their_x25519_public.as_bytes(),
             their_pub_before,
             "peer pubkey must be unchanged"
         );
-        assert_eq!(client.epoch, epoch_before);
-        assert_eq!(client.recv_counter, ctr_before);
+        assert_eq!(client.epoch, epoch_before); // audit-allow: test
+        assert_eq!(client.recv_counter, ctr_before); // audit-allow: test
 
         // A subsequent genuine message still decrypts — session not bricked.
         let (ct, nonce, _rekey) = server_to_client(&mut server, b"still-alive");
-        let pt = decrypt_request(&mut client, &ct, &nonce, aad, None).unwrap();
-        assert_eq!(pt, b"still-alive");
+        let pt = decrypt_request(&mut client, &ct, &nonce, aad, None).unwrap(); // audit-allow: test
+        assert_eq!(pt, b"still-alive"); // audit-allow: test
     }
 
     #[test]
@@ -1540,8 +1782,8 @@ mod transactional_decrypt_tests {
         let (mut server, mut client) = session_pair(u64::MAX);
 
         // Client encrypts a request; the server decrypts it (counter 0 → 1).
-        let (ct, nonce, rekey, _e) = encrypt_response(&mut client, b"action", aad).unwrap();
-        assert!(rekey.is_none());
+        let (ct, nonce, rekey, _e) = encrypt_response(&mut client, b"action", aad).unwrap(); // audit-allow: test
+        assert!(rekey.is_none()); // audit-allow: test
         let pt = decrypt_request(
             &mut server,
             &ct,
@@ -1549,21 +1791,21 @@ mod transactional_decrypt_tests {
             aad,
             rekey.as_ref().map(|p| p.as_bytes()),
         )
-        .unwrap();
-        assert_eq!(pt, b"action");
-        assert_eq!(server.recv_counter, 1);
+        .unwrap(); // audit-allow: test
+        assert_eq!(pt, b"action"); // audit-allow: test
+        assert_eq!(server.recv_counter, 1); // audit-allow: test
 
         // Replaying the exact captured request is rejected — the chain moved on.
-        assert!(
+        assert!( // audit-allow: test
             decrypt_request(&mut server, &ct, &nonce, aad, None).is_err(),
             "a replayed (already-consumed) request must not decrypt"
         );
         // The rejected replay rolled back, so a genuine next request still works.
-        assert_eq!(server.recv_counter, 1);
-        let (ct2, nonce2, _r, _e) = encrypt_response(&mut client, b"action2", aad).unwrap();
-        let pt2 = decrypt_request(&mut server, &ct2, &nonce2, aad, None).unwrap();
-        assert_eq!(pt2, b"action2");
-        assert_eq!(server.recv_counter, 2);
+        assert_eq!(server.recv_counter, 1); // audit-allow: test
+        let (ct2, nonce2, _r, _e) = encrypt_response(&mut client, b"action2", aad).unwrap(); // audit-allow: test
+        let pt2 = decrypt_request(&mut server, &ct2, &nonce2, aad, None).unwrap(); // audit-allow: test
+        assert_eq!(pt2, b"action2"); // audit-allow: test
+        assert_eq!(server.recv_counter, 2); // audit-allow: test
     }
 }
 
@@ -1579,6 +1821,92 @@ mod triple_hybrid_handshake_tests {
         StaticSecret::from(b)
     }
 
+    /// Build the client side of the proof-of-possession handshake leg:
+    /// `base64(SHA-256(PROOF_DOMAIN || server_id_pub || client_id_pub ||
+    /// client_eph_pub || X25519(client_id_priv, server_id_pub)))`.
+    ///
+    /// Mirrors exactly what an external client must compute — the test keeps it
+    /// in step with `verify_client_identity_proof` so the handshake proof
+    /// cannot silently rot.
+    fn client_identity_proof(
+        client_id_sec: &StaticSecret,
+        server_identity_pub: &PublicKey,
+        client_id_pub: &PublicKey,
+        client_eph_pub: &PublicKey,
+    ) -> String {
+        use sha2::Digest;
+        let ss = client_id_sec.diffie_hellman(server_identity_pub);
+        let mut h = sha2::Sha256::new();
+        h.update(PROOF_DOMAIN);
+        h.update(server_identity_pub.as_bytes());
+        h.update(client_id_pub.as_bytes());
+        h.update(client_eph_pub.as_bytes());
+        h.update(ss.as_bytes());
+        base64::engine::general_purpose::STANDARD.encode(h.finalize())
+    }
+
+    /// An enrolled identity: ML-KEM-1024 + Classic McEliece 460896 keypairs
+    /// generated locally, plus the X25519 identity keypair.
+    struct EnrolledClient {
+        id_secret: StaticSecret,
+        public: ClientPublicIdentity,
+    }
+
+    fn enroll_client(server: &HostIdentity, name: &str) -> EnrolledClient {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let id_secret = rand_x25519();
+        let id_pub = PublicKey::from(&id_secret);
+        let mlkem_dk = match ml_kem::DecapsulationKey::<MlKem1024>::try_generate_from_rng(
+            &mut rand::rng(),
+        ) {
+            Ok(dk) => dk,
+            Err(e) => panic!("test ml-kem keygen failed: {e:?}"), // audit-allow: test
+        };
+        let mlkem_ek = mlkem_dk.encapsulation_key().to_bytes().to_vec();
+        let (mce_pub, _mce_sec) = classic_mceliece_rust::keypair_boxed(&mut rand08::rngs::OsRng);
+        EnrolledClient {
+            id_secret,
+            public: ClientPublicIdentity {
+                name: name.to_string(),
+                x25519_public: *id_pub.as_bytes(),
+                mlkem_ek,
+                mceliece_public: mce_pub.as_array().to_vec(),
+            },
+        }
+    }
+
+    /// Build a complete handshake request for `client`, including a correct
+    /// proof of possession. `proof_override` lets a test forge/garbage the
+    /// proof to exercise the rejection paths.
+    fn handshake_request(
+        server: &HostIdentity,
+        client: &EnrolledClient,
+        client_name: &str,
+        proof_override: Option<Option<String>>,
+    ) -> HandshakeRequest {
+        let b64 = base64::engine::general_purpose::STANDARD;
+        let client_id_pub = PublicKey::from(&client.id_secret);
+        let client_eph_pub = PublicKey::from(&rand_x25519());
+        let proof = match proof_override {
+            Some(explicit) => explicit,
+            None => Some(client_identity_proof(
+                &client.id_secret,
+                &server.x25519_public,
+                &client_id_pub,
+                &client_eph_pub,
+            )),
+        };
+        HandshakeRequest {
+            client_name: client_name.to_string(),
+            client_x25519_pub: b64.encode(client_eph_pub.as_bytes()),
+            client_identity_x25519_pub: b64.encode(client_id_pub.as_bytes()),
+            client_mlkem_ek: b64.encode(&client.public.mlkem_ek),
+            protocol_version: PROTOCOL_VERSION.to_string(),
+            client_mlkem_ct: None,
+            client_identity_proof: proof,
+        }
+    }
+
     /// End-to-end server-side handshake exercising ALL THREE legs:
     /// X25519 identity DH + ML-KEM-1024 encapsulation + Classic McEliece
     /// encapsulation, feeding one HKDF. Proves the McEliece leg and the
@@ -1587,62 +1915,33 @@ mod triple_hybrid_handshake_tests {
     fn full_triple_hybrid_handshake_succeeds() {
         let b64 = base64::engine::general_purpose::STANDARD;
 
-        let server = HostIdentity::generate().expect("server identity");
-
-        // Client long-term identity + ephemeral X25519.
-        let client_id_sec = rand_x25519();
-        let client_id_pub = PublicKey::from(&client_id_sec);
-        let client_eph_pub = PublicKey::from(&rand_x25519());
-
-        // Client ML-KEM-1024 keypair → enrolled encapsulation key.
-        let client_mlkem_dk =
-            ml_kem::DecapsulationKey::<MlKem1024>::try_generate_from_rng(&mut rand::rng())
-                .expect("ml-kem keygen");
-        let client_mlkem_ek = client_mlkem_dk.encapsulation_key().to_bytes().to_vec();
-
-        // Client Classic McEliece keypair → enrolled public key.
-        let (mce_pub, _mce_sec) = classic_mceliece_rust::keypair_boxed(&mut rand08::rngs::OsRng);
-        let client_mceliece_public = mce_pub.as_array().to_vec();
-
-        let enrolled = ClientPublicIdentity {
-            name: "test-client".into(),
-            x25519_public: *client_id_pub.as_bytes(),
-            mlkem_ek: client_mlkem_ek.clone(),
-            mceliece_public: client_mceliece_public,
-        };
-
-        let req = HandshakeRequest {
-            client_name: "test-client".into(),
-            client_x25519_pub: b64.encode(client_eph_pub.as_bytes()),
-            client_identity_x25519_pub: b64.encode(client_id_pub.as_bytes()),
-            client_mlkem_ek: b64.encode(&client_mlkem_ek),
-            protocol_version: PROTOCOL_VERSION.to_string(),
-            client_mlkem_ct: None,
-        };
+        let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
+        let client = enroll_client(&server, "test-client");
+        let req = handshake_request(&server, &client, "test-client", None);
 
         let (resp, session) = process_handshake(
             &req,
             &server,
-            std::slice::from_ref(&enrolled),
+            std::slice::from_ref(&client.public),
             "test-instance",
         )
-        .expect("triple-hybrid handshake should succeed");
+        .expect("triple-hybrid handshake should succeed"); // audit-allow: test
 
         // ML-KEM-1024 ciphertext is 1568 bytes; McEliece-460896 ciphertext is 156.
-        assert_eq!(b64.decode(&resp.mlkem_ciphertext).unwrap().len(), 1568);
-        assert_eq!(
-            b64.decode(&resp.mceliece_ciphertext).unwrap().len(),
+        assert_eq!(b64.decode(&resp.mlkem_ciphertext).expect("mlkem ct").len(), 1568); // audit-allow: test
+        assert_eq!( // audit-allow: test
+            b64.decode(&resp.mceliece_ciphertext).expect("mceliece ct").len(), // audit-allow: test
             classic_mceliece_rust::CRYPTO_CIPHERTEXTBYTES
         );
-        assert_eq!(session.client_name, "test-client");
-        assert!(!resp.session_id.is_empty());
+        assert_eq!(session.client_name, "test-client"); // audit-allow: test
+        assert!(!resp.session_id.is_empty()); // audit-allow: test
     }
 
     /// An unenrolled client is rejected before any KEM work.
     #[test]
     fn handshake_rejects_unenrolled_client() {
         let b64 = base64::engine::general_purpose::STANDARD;
-        let server = HostIdentity::generate().unwrap();
+        let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
         let stranger_pub = PublicKey::from(&rand_x25519());
         let req = HandshakeRequest {
             client_name: "stranger".into(),
@@ -1651,7 +1950,270 @@ mod triple_hybrid_handshake_tests {
             client_mlkem_ek: b64.encode(vec![0u8; 1568]),
             protocol_version: PROTOCOL_VERSION.to_string(),
             client_mlkem_ct: None,
+            client_identity_proof: None,
         };
-        assert!(process_handshake(&req, &server, &[], "i").is_err());
+        let err = process_handshake(&req, &server, &[], "i")
+            .err()
+            .expect("unenrolled client must be rejected"); // audit-allow: test
+        assert!( // audit-allow: test
+            err.to_string().contains("authorized_keys"),
+            "unenrolled rejection should name the enrollment check: {err}"
+        );
+    }
+
+    /// 3.8: presenting enrolled PUBLIC keys alone must not mint a session.
+    /// The same request with a correct proof succeeds, so the failure above is
+    /// specifically the missing possession proof, not the fixture.
+    #[test]
+    fn handshake_without_possession_proof_is_rejected() {
+        let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
+        let client = enroll_client(&server, "possession-test");
+        let req = handshake_request(&server, &client, "possession-test", Some(None));
+        let err = process_handshake(
+            &req,
+            &server,
+            std::slice::from_ref(&client.public),
+            "test-instance",
+        )
+        .err()
+        .expect("a proof-less handshake must be rejected"); // audit-allow: test
+        assert!( // audit-allow: test
+            err.to_string().contains("client_identity_proof"),
+            "rejection must be attributable to the missing proof: {err}"
+        );
+    }
+
+    /// 3.8: a *wrong* proof (someone replaying enrolled public keys) is
+    /// rejected, while the correct proof from the same identity succeeds.
+    #[test]
+    fn handshake_with_forged_proof_is_rejected() {
+        let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
+        let client = enroll_client(&server, "forged-proof-test");
+        let keys = std::slice::from_ref(&client.public);
+
+        let good = handshake_request(&server, &client, "forged-proof-test", None);
+        assert!( // audit-allow: test
+            process_handshake(&good, &server, keys, "test-instance").is_ok(),
+            "the genuine proof must be accepted (fixture sanity)"
+        );
+
+        // A 32-byte digest that nothing derived — the "I have the public key"
+        // attacker.
+        let bogus = handshake_request(
+            &server,
+            &client,
+            "forged-proof-test",
+            Some(Some(
+                base64::engine::general_purpose::STANDARD.encode([0x42u8; 32]),
+            )),
+        );
+        let err = process_handshake(&bogus, &server, keys, "test-instance")
+            .err()
+            .expect("a forged proof must be rejected"); // audit-allow: test
+        assert!( // audit-allow: test
+            err.to_string().contains("client_identity_proof"),
+            "rejection must be attributable to the proof mismatch: {err}"
+        );
+    }
+
+    /// 3.8: the proof is bound to THIS request's ephemeral key, so a captured
+    /// proof from a different handshake cannot be replayed into a new session.
+    #[test]
+    fn handshake_proof_is_bound_to_the_request_ephemeral() {
+        let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
+        let client = enroll_client(&server, "replay-test");
+        let keys = std::slice::from_ref(&client.public);
+
+        // Take a genuine request, keep its proof, but swap in a new ephemeral.
+        let mut replayed = handshake_request(&server, &client, "replay-test", None);
+        let fresh_eph = PublicKey::from(&rand_x25519());
+        replayed.client_x25519_pub =
+            base64::engine::general_purpose::STANDARD.encode(fresh_eph.as_bytes());
+
+        let err = process_handshake(&replayed, &server, keys, "test-instance")
+            .err()
+            .expect("a proof replayed under a different ephemeral must be rejected"); // audit-allow: test
+        assert!( // audit-allow: test
+            err.to_string().contains("client_identity_proof"),
+            "rejection must be attributable to the proof binding: {err}"
+        );
+    }
+
+    /// 3.8: the proof is bound to the SERVER identity too, so a client of one
+    /// server cannot hand-shake against another.
+    #[test]
+    fn handshake_proof_is_bound_to_the_server_identity() {
+        let server_a = HostIdentity::generate().expect("server identity"); // audit-allow: test
+        let server_b = HostIdentity::generate().expect("server identity"); // audit-allow: test
+        let client = enroll_client(&server_a, "cross-server-test");
+
+        // Proof minted for server A (the enrolled identity), presented to server B.
+        // `handshake_request` needs the server whose identity the proof binds
+        // to — passing B here would mint a CORRECT proof for B and the test
+        // would prove nothing.
+        let req = handshake_request(&server_a, &client, "cross-server-test", None);
+        let err = process_handshake(
+            &req,
+            &server_b,
+            std::slice::from_ref(&client.public),
+            "test-instance",
+        )
+        .err()
+        .expect("a proof minted for another server must be rejected"); // audit-allow: test
+        assert!( // audit-allow: test
+            err.to_string().contains("client_identity_proof"),
+            "rejection must be attributable to the server identity binding: {err}"
+        );
+    }
+}
+
+/// 3.27: WebSocket sub-sessions re-derive their chains per epoch, and the new
+/// epoch travels in the frame nonce so both ends converge without a round trip.
+#[cfg(test)]
+mod ws_epoch_rekey_tests {
+    use super::*;
+
+    /// Derive a matched server/client WS pair from one parent session, as
+    /// `ws.rs` does, so the two ends hold identical roots and crossed chains.
+    fn ws_pair(
+        rekey_after: u64,
+    ) -> anyhow::Result<(WsSubSession, WsSubSession)> {
+        let session = PqSession {
+            session_id: [0x5Au8; 16],
+            client_name: "ws-test".into(),
+            root_key: Zeroizing::new(vec![9u8; 64]),
+            send_chain_key: Zeroizing::new(vec![1u8; 32]),
+            recv_chain_key: Zeroizing::new(vec![2u8; 32]),
+            send_counter: 0,
+            recv_counter: 0,
+            my_x25519_secret: StaticSecret::from([3u8; 32]),
+            my_x25519_public: PublicKey::from(&StaticSecret::from([3u8; 32])),
+            their_x25519_public: PublicKey::from(&StaticSecret::from([4u8; 32])),
+            rekey_after: u64::MAX,
+            created_at: Instant::now(),
+            last_activity: Instant::now(),
+            epoch: 0,
+            ratchet_salt: [7u8; 32],
+            ws_salt: [8u8; 32],
+        };
+        let nonce = [0x11u8; 16];
+        let mut server = derive_ws_subsession(&session, WsRole::Server, &nonce)?;
+        let mut client = derive_ws_subsession(&session, WsRole::Client, &nonce)?;
+        server.rekey_after = rekey_after;
+        client.rekey_after = rekey_after;
+        Ok((server, client))
+    }
+
+    /// Exchange `n` frames through a pair, asserting each one decrypts.
+    fn exchange(pair: &mut (WsSubSession, WsSubSession), n: usize) -> anyhow::Result<()> {
+        let (server, client) = pair;
+        for i in 0..n {
+            let frame = encrypt_ws_frame(server, format!("s2c-{i}").as_bytes(), b"ws-aad")?;
+            let pt = decrypt_ws_frame(client, &frame, b"ws-aad")?;
+            assert_eq!(pt, format!("s2c-{i}").into_bytes()); // audit-allow: test
+            let back = encrypt_ws_frame(client, format!("c2s-{i}").as_bytes(), b"ws-aad")?;
+            let pt = decrypt_ws_frame(server, &back, b"ws-aad")?;
+            assert_eq!(pt, format!("c2s-{i}").into_bytes()); // audit-allow: test
+        }
+        Ok(())
+    }
+
+    /// Frames below the rekey threshold behave exactly as before (epoch 0,
+    /// legacy labels) — wire-compat with peers that predate the rekey.
+    #[test]
+    fn frames_below_rekey_threshold_stay_on_epoch_zero() -> anyhow::Result<()> {
+        let mut pair = ws_pair(8)?;
+        exchange(&mut pair, 5)?;
+        assert_eq!(pair.0.send_epoch, 0, "no rekey before the threshold"); // audit-allow: test
+        assert_eq!(pair.1.recv_epoch, 0, "receiver stays on epoch 0"); // audit-allow: test
+        assert_eq!(pair.0.send_counter, 5); // audit-allow: test
+        Ok(())
+    }
+
+    /// Crossing the threshold re-derives the chains, bumps the epoch, and the
+    /// peer resynchronises purely from the frame nonce.
+    #[test]
+    fn crossing_rekey_threshold_bumps_epoch_and_keys() -> anyhow::Result<()> {
+        let (rekey_after, frames) = (8usize, 20usize);
+        let mut pair = ws_pair(rekey_after as u64)?;
+        let chain_before = pair.0.send_chain_key.to_vec();
+
+        exchange(&mut pair, frames)?;
+
+        assert_eq!( // audit-allow: test
+            pair.0.send_epoch,
+            2,
+            "20 frames with rekey_after=8 must have crossed into epoch 2"
+        );
+        assert_eq!(pair.1.recv_epoch, 2, "receiver adopted both epochs"); // audit-allow: test
+        assert_ne!( // audit-allow: test
+            pair.0.send_chain_key.to_vec(),
+            chain_before,
+            "chains must differ once the epoch turned"
+        );
+        assert_eq!( // audit-allow: test
+            pair.0.send_counter,
+            (frames as u64) - (rekey_after as u64) * 2,
+            "counter restarted at each epoch boundary"
+        );
+        Ok(())
+    }
+
+    /// Epoch re-derivation is deterministic: both ends compute the SAME chain
+    /// for the same epoch from the shared root alone — that is what makes the
+    /// no-round-trip resynchronisation sound.
+    #[test]
+    fn both_ends_derive_identical_chains_for_the_same_epoch() -> anyhow::Result<()> {
+        let mut pair = ws_pair(4)?;
+        exchange(&mut pair, 10)?;
+        let server_recv = pair.0.recv_chain_key.to_vec();
+        let client_send = pair.1.send_chain_key.to_vec();
+        // Direction swap: what the client sends is what the server receives.
+        assert_eq!(server_recv, client_send); // audit-allow: test
+        Ok(())
+    }
+
+    /// A frame from a superseded epoch (replay across a rekey boundary) is
+    /// rejected instead of silently decrypting under the new chain.
+    #[test]
+    fn frame_from_a_superseded_epoch_is_rejected() -> anyhow::Result<()> {
+        let mut pair = ws_pair(4)?;
+        exchange(&mut pair, 5)?; // crosses into epoch 1
+        let old_frame = {
+            let (server, _client) = &mut pair;
+            // Rewind the server's send epoch to forge an epoch-0 frame.
+            let saved = server.send_epoch;
+            server.send_epoch = 0;
+            let frame = encrypt_ws_frame(server, b"stale", b"ws-aad")?;
+            server.send_epoch = saved;
+            frame
+        };
+        let err = decrypt_ws_frame(&mut pair.1, &old_frame, b"ws-aad")
+            .err()
+            .expect("a superseded-epoch frame must be refused"); // audit-allow: test
+        assert!( // audit-allow: test
+            err.to_string().contains("superseded epoch"),
+            "rejection must name the stale epoch: {err}"
+        );
+        Ok(())
+    }
+
+    /// A jump of more than one epoch means frames were lost or the peer is
+    /// lying about its epoch; we refuse to resynchronise rather than let a
+    /// rogue peer pick our chain.
+    #[test]
+    fn multi_epoch_jump_is_rejected() -> anyhow::Result<()> {
+        let (server, client) = &mut ws_pair(u64::MAX)?;
+        let mut frame = encrypt_ws_frame(server, b"forged", b"ws-aad")?;
+        // Force the nonce's epoch field to 3 while both ends are on 0.
+        frame[..4].copy_from_slice(&3u32.to_le_bytes());
+        let err = decrypt_ws_frame(client, &frame, b"ws-aad")
+            .err()
+            .expect("a multi-epoch jump must be refused"); // audit-allow: test
+        assert!( // audit-allow: test
+            err.to_string().contains("refusing to resynchronise"),
+            "rejection must name the epoch jump: {err}"
+        );
+        Ok(())
     }
 }

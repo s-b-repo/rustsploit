@@ -26,6 +26,10 @@ pub struct ProfileContents {
     pub module: Option<String>,
     /// The target that was set when the profile was saved.
     pub target: Option<String>,
+    /// Profile keys whose value is not a string/number/bool (e.g. a TOML
+    /// array or table). They cannot become a global-option value, so they are
+    /// listed here instead of being dropped without a trace (bug 2.54).
+    pub skipped: Vec<String>,
 }
 
 pub fn load_profile(path: &Path) -> Result<ProfileContents> {
@@ -42,7 +46,19 @@ pub fn load_profile(path: &Path) -> Result<ProfileContents> {
             toml::Value::Integer(i) => i.to_string(),
             toml::Value::Float(f) => f.to_string(),
             toml::Value::Boolean(b) => b.to_string(),
-            _ => continue,
+            other => {
+                // Non-scalar values cannot be a global option. Record the key
+                // so the caller can TELL the operator which entry was skipped
+                // instead of silently converging profile and live state.
+                contents.skipped.push(key.clone());
+                tracing::debug!(
+                    "profile '{}': key '{}' holds a non-scalar value ({:?}) and was skipped",
+                    path.display(),
+                    key,
+                    other
+                );
+                continue;
+            }
         };
         // Reserved session-state keys are split out; everything else is an
         // option.
@@ -57,29 +73,91 @@ pub fn load_profile(path: &Path) -> Result<ProfileContents> {
     Ok(contents)
 }
 
+/// Put every global option back to `snapshot` (set the ones that were there,
+/// remove the ones the profile added).
+///
+/// Used to roll a half-applied profile back: the documented contract is that a
+/// profile is never half-applied, so a failure part-way through must undo the
+/// options that already landed (bug 2.53).
+async fn restore_options(snapshot: &HashMap<String, String>) -> Result<()> {
+    let go = &crate::global_options::GLOBAL_OPTIONS;
+    let current = go.all().await;
+    let mut failures: Vec<String> = Vec::new();
+    for (key, value) in snapshot {
+        if !go.set(key, value).await {
+            failures.push(format!("{key} = {value}"));
+        }
+    }
+    // Keys the profile created that the snapshot did not have must be removed,
+    // or they survive the rollback and leak into the next run.
+    for key in current.keys() {
+        if !snapshot.contains_key(key) && !go.unset(key).await {
+            failures.push(format!("{key} could not be removed"));
+        }
+    }
+    if failures.is_empty() {
+        Ok(())
+    } else {
+        Err(anyhow::anyhow!(
+            "could not restore global options: {}",
+            failures.join(", ")
+        ))
+    }
+}
+
 /// Apply a profile's global options and report the rest to the caller.
 ///
 /// Returns the parsed contents so the shell can also restore the selected
 /// module and the target; the option count is `contents.options.len()`.
-pub async fn read_profile(path: &Path) -> Result<ProfileContents> {
-    load_profile(path)
-}
-
+///
+/// Parse-first means a corrupt profile fails before any option is touched. If
+/// an option cannot be applied part-way through, the options already applied
+/// are rolled back to the pre-profile snapshot before the error is returned —
+/// a half-applied profile used to look like a success while the shell ran with
+/// a mixture of old and new options (bug 2.53).
 pub async fn apply_profile(path: &Path) -> Result<ProfileContents> {
-    // Parse everything first, so a corrupt profile fails before any option is
-    // touched — never half-applied.
     let contents = load_profile(path)?;
+    // Report the keys that could not be applied at all, with a count, so an
+    // operator who pointed at a profile knows their entries were not all used
+    // (bug 2.54).
+    if !contents.skipped.is_empty() {
+        crate::meprintln!(
+            "[!] Profile '{}': {} entr{} skipped (not a string/number/bool): {}.",
+            path.display(),
+            contents.skipped.len(),
+            if contents.skipped.len() == 1 { "y" } else { "ies" },
+            contents.skipped.join(", ")
+        );
+    }
     let go = &crate::global_options::GLOBAL_OPTIONS;
+    let before = go.all().await;
+    let mut applied = 0usize;
     for (key, value) in &contents.options {
         // `set` returns false when the key/value is too long or the store is
-        // full; surface it instead of dropping the bool, so a profile that
-        // cannot be applied is not reported as a success.
-        if !go.set(key, value).await {
-            return Err(anyhow::anyhow!(
-                "Could not apply profile option '{}': value is too long or the                  option store is full",
-                key
-            ));
+        // full; roll back and surface it instead of dropping the bool, so a
+        // profile that cannot be applied is not reported as a success.
+        if go.set(key, value).await {
+            applied += 1;
+            continue;
         }
+        crate::meprintln!(
+            "[!] Profile '{}': could not apply option '{}' — rolled back the {} option(s) already applied.",
+            path.display(),
+            key,
+            applied
+        );
+        if let Err(restore_err) = restore_options(&before).await {
+            // A failed rollback must be loud: the state is now neither the old
+            // one nor the profile's.
+            crate::meprintln!("[!] Profile rollback incomplete: {restore_err}");
+        }
+        return Err(anyhow::anyhow!(
+            "could not apply profile option '{}': the value is too long or the option store is full \
+             ({} of {} options had been applied; rolled back)",
+            key,
+            applied,
+            contents.options.len()
+        ));
     }
     Ok(contents)
 }
@@ -118,10 +196,16 @@ pub async fn save_profile(path: &Path, state: &SaveProfileState<'_>) -> Result<(
     }
     let content = toml::to_string_pretty(&table).context("Failed to serialize profile")?;
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        tokio::fs::create_dir_all(parent)
+            .await
             .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
     }
-    std::fs::write(path, content)
+    // Atomic write: a unique O_EXCL temp file created 0600, then rename. A
+    // profile records the operator's session (target, options) and can carry
+    // secrets, so it must never sit world-readable, and a crash mid-write must
+    // not leave a half-written profile that the next load rejects as corrupt.
+    crate::utils::persistence::atomic_write(path, content.as_bytes())
+        .await
         .with_context(|| format!("Failed to write profile '{}'", path.display()))?;
     Ok(())
 }

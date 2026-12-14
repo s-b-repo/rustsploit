@@ -199,19 +199,21 @@ fn scan_secrets(body: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
 
     for (label, pattern) in SECRET_PATTERNS {
-        if let Ok(re) = regex::Regex::new(&format!("(?i){}", pattern)) {
-            for m in re.find_iter(body).take(3) {
-                let snippet = &body[m.start()..m.end()];
-                // Truncate very long matches
-                let short = if snippet.len() > 60 {
-                    format!("{}...", &snippet[..60])
-                } else {
-                    snippet.to_string()
-                };
-                // Only add if not already found this label
-                if !found.iter().any(|(l, _)| l == label) {
-                    found.push((label.to_string(), short));
+        match regex::Regex::new(&format!("(?i){}", pattern)) {
+            Ok(re) => {
+                for m in re.find_iter(body).take(3) {
+                    // NEVER slice the secret into output (byte-slicing also
+                    // panicked on multibyte boundaries): record only a
+                    // redacted length marker. Char count via chars() is the
+                    // safe truncation primitive if a preview is ever needed.
+                    let redacted = format!("[REDACTED len={}]", m.as_str().chars().count());
+                    if !found.iter().any(|(l, _)| l == label) {
+                        found.push((label.to_string(), redacted));
+                    }
                 }
+            }
+            Err(e) => {
+                crate::meprintln!("[!] cicd secret pattern '{}' failed to compile: {}", label, e);
             }
         }
     }
@@ -286,12 +288,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let baseline_url = format!("{}/__rustsploit_ci_nonexistent_9f2a__", base);
     let baseline_len = match client.get(&baseline_url).send().await {
         Ok(r) => {
-            let b = crate::utils::network::read_http_body_text_capped(
+            let b = match crate::utils::network::read_http_body_text_capped(
                 r,
                 crate::utils::safe_io::DEFAULT_BODY_CAP,
             )
             .await
-            .unwrap_or_default();
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    crate::meprintln!("[!] cicd baseline body read failed: {}", e);
+                    String::new()
+                }
+            };
             b.len()
         }
         Err(e) => {
@@ -344,12 +352,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             .and_then(|v| v.to_str().ok())
                             .unwrap_or("")
                             .to_ascii_lowercase();
-                        let body = crate::utils::network::read_http_body_text_capped(
+                        let body = match crate::utils::network::read_http_body_text_capped(
                             r,
                             crate::utils::safe_io::DEFAULT_BODY_CAP,
                         )
                         .await
-                        .unwrap_or_default();
+                        {
+                            Ok(b) => b,
+                            Err(e) => {
+                                crate::meprintln!("[!] cicd body read failed for {}: {}", full, e);
+                                return (label, full, None);
+                            }
+                        };
                         (label, full, Some((status, ct, body)))
                     }
                     Err(e) => {
@@ -446,11 +460,16 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             _ => severity.dimmed().to_string(),
         };
 
-        let snippet: String = body
-            .chars()
-            .take(140)
-            .collect::<String>()
-            .replace(['\n', '\r'], " ");
+        // First-140 preview only when NO secrets matched; a body that IS a
+        // secret file must not land in persistent console/job output.
+        let snippet: String = if secrets.is_empty() {
+            body.chars()
+                .take(140)
+                .collect::<String>()
+                .replace(['\n', '\r'], " ")
+        } else {
+            "[body redacted — secret pattern(s) matched]".to_string()
+        };
         crate::mprintln!(
             "[{}] {} status={} ct='{}' len={} :: {}",
             colored_sev,

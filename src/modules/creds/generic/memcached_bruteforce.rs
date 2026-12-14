@@ -57,7 +57,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration) -> LoginResult {
     use tokio::io::AsyncWriteExt;
 
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let mut stream = match crate::utils::creds_helper::connect_with_timeout(&addr, timeout).await {
         Ok(s) => s,
         Err(e) => {

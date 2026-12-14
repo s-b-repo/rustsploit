@@ -144,7 +144,18 @@ impl HciSocket {
         pkt.push(HCI_COMMAND_PKT);
         pkt.push((opcode & 0xFF) as u8);
         pkt.push((opcode >> 8) as u8);
-        pkt.push(params.len() as u8);
+        // The HCI command packet's parameter-length field is ONE octet and
+        // has no multi-octet form, so a longer parameter list cannot be
+        // encoded at all: `params.len() as u8` truncated the high bits while
+        // every byte was still appended, so the controller read a body far
+        // shorter than what followed and desynchronised the command stream.
+        let param_len = u8::try_from(params.len()).map_err(|e| {
+            anyhow!(
+                "HCI command parameter list too long: {} bytes (the length field is 8-bit) ({e})",
+                params.len()
+            )
+        })?;
+        pkt.push(param_len);
         pkt.extend_from_slice(params);
         self.write_all(&pkt)?;
 
@@ -173,24 +184,31 @@ impl HciSocket {
         // depth bound, so a busy ACL connection (which every one of these
         // modules holds open) recursed once per packet until it exhausted the
         // worker stack.
+        //
+        // `timeout` is the budget for the WHOLE event, not per read: handing
+        // the full timeout to every `read_exact_bounded` call meant a slow
+        // stream of ACL/SCO traffic reset the deadline on each octet and the
+        // call could block for many multiples of `timeout`. One deadline is
+        // computed up front and every read is bounded by the time left.
+        let deadline = std::time::Instant::now() + timeout;
         loop {
             let mut ptype = [0u8; 1];
-            self.read_exact_bounded(&mut ptype, timeout)?;
+            self.read_exact_bounded(&mut ptype, deadline)?;
             match ptype[0] {
                 HCI_EVENT_PKT => {
                     let mut header = [0u8; 2];
-                    self.read_exact_bounded(&mut header, timeout)?;
+                    self.read_exact_bounded(&mut header, deadline)?;
                     // `read_exact_bounded` filled the array, so both octets are
                     // present; `first`/`last` express that without an index.
                     let code = *header.first().unwrap_or(&0xff);
                     let body_len = usize::from(*header.last().unwrap_or(&0));
                     let mut body = vec![0u8; body_len];
-                    self.read_exact_bounded(&mut body, timeout)?;
+                    self.read_exact_bounded(&mut body, deadline)?;
                     return Ok(HciEvent { code, params: body });
                 }
                 HCI_ACL_PKT => {
                     let mut hdr = [0u8; 4];
-                    self.read_exact_bounded(&mut hdr, timeout)?;
+                    self.read_exact_bounded(&mut hdr, deadline)?;
                     let mut sink = vec![
                         0u8;
                         usize::from(u16::from_le_bytes([
@@ -198,13 +216,13 @@ impl HciSocket {
                             *hdr.get(3).unwrap_or(&0),
                         ]))
                     ];
-                    self.read_exact_bounded(&mut sink, timeout)?;
+                    self.read_exact_bounded(&mut sink, deadline)?;
                 }
                 HCI_SCO_PKT => {
                     let mut hdr = [0u8; 3];
-                    self.read_exact_bounded(&mut hdr, timeout)?;
+                    self.read_exact_bounded(&mut hdr, deadline)?;
                     let mut sink = vec![0u8; usize::from(*hdr.get(2).unwrap_or(&0))];
-                    self.read_exact_bounded(&mut sink, timeout)?;
+                    self.read_exact_bounded(&mut sink, deadline)?;
                 }
                 other => {
                     tracing::trace!("skipping unknown HCI packet type 0x{other:02X}");
@@ -248,34 +266,40 @@ impl HciSocket {
     pub fn read_acl(&mut self, timeout: Duration) -> Result<(u16, Vec<u8>)> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            let remaining = deadline
-                .checked_duration_since(std::time::Instant::now())
-                .ok_or_else(|| anyhow!("timeout waiting for ACL data"))?;
+            // Per-read budget = time LEFT on the overall deadline, never the
+            // full `timeout`: a trickle of events/SCO while skipping to an ACL
+            // packet must not restart the deadline on every octet.
+            if std::time::Instant::now() >= deadline {
+                anyhow::bail!("timed out after {}ms waiting for an ACL packet", timeout.as_millis());
+            }
             let mut ptype = [0u8; 1];
-            self.read_exact_bounded(&mut ptype, timeout)?;
+            // `read_exact_bounded` budgets each read by the time LEFT on
+            // `deadline`, so a trickle of events/SCO while skipping to an ACL
+            // packet cannot restart the deadline on every octet.
+            self.read_exact_bounded(&mut ptype, deadline)?;
             match ptype[0] {
                 HCI_ACL_PKT => {
                     let mut hdr = [0u8; 4];
-                    self.read_exact_bounded(&mut hdr, remaining)?;
+                    self.read_exact_bounded(&mut hdr, deadline)?;
                     let handle = u16::from_le_bytes([hdr[0], hdr[1]]) & 0x0FFF;
                     let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
                     let mut payload = vec![0u8; len];
-                    self.read_exact_bounded(&mut payload, remaining)?;
+                    self.read_exact_bounded(&mut payload, deadline)?;
                     return Ok((handle, payload));
                 }
                 HCI_EVENT_PKT => {
                     // Skip the event: header(2) + body.
                     let mut header = [0u8; 2];
-                    self.read_exact_bounded(&mut header, remaining)?;
+                    self.read_exact_bounded(&mut header, deadline)?;
                     let mut body = vec![0u8; header[1] as usize];
-                    self.read_exact_bounded(&mut body, remaining)?;
+                    self.read_exact_bounded(&mut body, deadline)?;
                 }
                 HCI_SCO_PKT => {
                     // SCO: handle(2) + len(1) + data.
                     let mut hdr = [0u8; 3];
-                    self.read_exact_bounded(&mut hdr, remaining)?;
+                    self.read_exact_bounded(&mut hdr, deadline)?;
                     let mut sink = vec![0u8; usize::from(hdr[2])];
-                    self.read_exact_bounded(&mut sink, remaining)?;
+                    self.read_exact_bounded(&mut sink, deadline)?;
                 }
                 _ => {
                     return Err(anyhow!(
@@ -309,15 +333,28 @@ impl HciSocket {
         Ok(())
     }
 
-    fn read_exact_bounded(&mut self, buf: &mut [u8], timeout: Duration) -> Result<()> {
+    /// Read exactly `buf.len()` bytes, giving up once `deadline` passes.
+    ///
+    /// Taking the deadline (rather than a timeout) means a packet that
+    /// trickles in one octet at a time still respects the overall budget:
+    /// every poll waits only for the time that is LEFT, so the total time
+    /// spent in a single call can never exceed the deadline.
+    fn read_exact_bounded(
+        &mut self,
+        buf: &mut [u8],
+        deadline: std::time::Instant,
+    ) -> Result<()> {
         let mut got = 0usize;
         while got < buf.len() {
+            let remaining = deadline
+                .checked_duration_since(std::time::Instant::now())
+                .ok_or_else(|| anyhow!("HCI read timed out"))?;
             let mut pfd = pollfd {
                 fd: self.fd,
                 events: libc::POLLIN,
                 revents: 0,
             };
-            let millis = timeout.as_millis() as c_int;
+            let millis = remaining.as_millis() as c_int;
             let rc = unsafe { poll(&mut pfd as *mut pollfd, 1, millis.max(0)) };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
@@ -452,18 +489,22 @@ impl HciSocket {
         let mut params = [0u8; 2];
         params.copy_from_slice(&handle.to_le_bytes());
         let ev = self.command(HCI_OP_READ_ENC_KEY_SIZE, &params, Duration::from_secs(3))?;
-        // Return params: status(1) | handle(2) | key_size(1).
-        if ev.params.len() < 4 {
-            return Err(anyhow!("short Read_Encryption_Key_Size response"));
+        // Return parameters: status(1) | handle(2) | key_size(1).
+        let ret = ev.return_params()?;
+        if ret.len() < 4 {
+            return Err(anyhow!(
+                "short Read_Encryption_Key_Size response: {} return octets",
+                ret.len()
+            ));
         }
-        let status = ev.params[0];
+        let status = ret[0];
         if status != 0 {
             anyhow::bail!(
                 "Read_Encryption_Key_Size failed with status 0x{status:02X} ({})",
                 hci_status_name(status)
             );
         }
-        Ok(ev.params[3])
+        Ok(ret[3])
     }
 
     /// Request the friendly remote name of a Classic device.
@@ -495,14 +536,24 @@ impl HciSocket {
     /// Local controller version info (for inventory / capability checks).
     pub fn read_local_version(&mut self) -> Result<(u16, u16, u16)> {
         let ev = self.command(HCI_OP_READ_LOCAL_VERSION, &[], Duration::from_secs(3))?;
-        // status(1) hci_ver(1) hci_rev(2) lmp_ver(1) manufacturer(2) lmp_subver(2)
-        if ev.params.len() < 9 {
-            return Err(anyhow!("short Read_Local_Version response"));
+        let ret = ev.return_params()?;
+        // Status(1) hci_ver(1) hci_rev(2) lmp_ver(1) manufacturer(2) lmp_subver(2)
+        if ret.len() < 9 {
+            return Err(anyhow!(
+                "short Read_Local_Version response: {} return octets",
+                ret.len()
+            ));
         }
-        let lmp_ver = ev.params[4];
-        let manufacturer = u16::from_le_bytes([ev.params[5], ev.params[6]]);
-        let lmp_subver = u16::from_le_bytes([ev.params[7], ev.params[8]]);
-        Ok((u16::from(lmp_ver), manufacturer, lmp_subver))
+        let lmp_ver = u16::from(*ret.get(4).unwrap_or(&0));
+        let manufacturer = u16::from_le_bytes([
+            *ret.get(5).unwrap_or(&0),
+            *ret.get(6).unwrap_or(&0),
+        ]);
+        let lmp_subver = u16::from_le_bytes([
+            *ret.get(7).unwrap_or(&0),
+            *ret.get(8).unwrap_or(&0),
+        ]);
+        Ok((lmp_ver, manufacturer, lmp_subver))
     }
 
     /// Read the controller's supported-command bitmap.
@@ -515,14 +566,16 @@ impl HciSocket {
             &[],
             Duration::from_secs(3),
         )?;
-        if ev.params.len() < 65 {
-            return Err(anyhow!(
-                "short Read_Local_Supported_Commands response ({} bytes)",
-                ev.params.len()
-            ));
-        }
+        let ret = ev.return_params()?;
+        // Status(1) | Supported_Commands(64)
+        let bytes = ret.get(1..65).ok_or_else(|| {
+            anyhow!(
+                "short Read_Local_Supported_Commands response: {} return octets",
+                ret.len()
+            )
+        })?;
         let mut bitmap = [0u8; 64];
-        bitmap.copy_from_slice(&ev.params[1..65]);
+        bitmap.copy_from_slice(bytes);
         Ok(bitmap)
     }
 
@@ -533,14 +586,16 @@ impl HciSocket {
             &[],
             Duration::from_secs(3),
         )?;
-        if ev.params.len() < 9 {
-            return Err(anyhow!(
-                "short Read_Local_Supported_Features response ({} bytes)",
-                ev.params.len()
-            ));
-        }
+        let ret = ev.return_params()?;
+        // Status(1) | LMP_Features(8)
+        let bytes = ret.get(1..9).ok_or_else(|| {
+            anyhow!(
+                "short Read_Local_Supported_Features response: {} return octets",
+                ret.len()
+            )
+        })?;
         let mut bitmap = [0u8; 8];
-        bitmap.copy_from_slice(&ev.params[1..9]);
+        bitmap.copy_from_slice(bytes);
         Ok(bitmap)
     }
 
@@ -551,14 +606,16 @@ impl HciSocket {
             &[],
             Duration::from_secs(3),
         )?;
-        if ev.params.len() < 9 {
-            return Err(anyhow!(
-                "short LE_Read_Local_Supported_Features response ({} bytes)",
-                ev.params.len()
-            ));
-        }
+        let ret = ev.return_params()?;
+        // Status(1) | LE_Features(8)
+        let bytes = ret.get(1..9).ok_or_else(|| {
+            anyhow!(
+                "short LE_Read_Local_Supported_Features response: {} return octets",
+                ret.len()
+            )
+        })?;
         let mut bitmap = [0u8; 8];
-        bitmap.copy_from_slice(&ev.params[1..9]);
+        bitmap.copy_from_slice(bytes);
         Ok(bitmap)
     }
 
@@ -570,16 +627,7 @@ impl HciSocket {
     /// every LE L2CAP COC segment the framework can send.
     pub fn read_le_buffer_size(&mut self) -> Result<(u16, u8, u16)> {
         let ev = self.command(HCI_OP_LE_READ_BUFFER_SIZE, &[], Duration::from_secs(3))?;
-        if ev.params.len() < 8 {
-            return Err(anyhow!(
-                "short LE_Read_Buffer_Size response ({} bytes)",
-                ev.params.len()
-            ));
-        }
-        let le_acl_len = u16::from_le_bytes([ev.params[1], ev.params[2]]);
-        let num_packets = ev.params[3];
-        let total_packets = u16::from_le_bytes([ev.params[5], ev.params[6]]);
-        Ok((le_acl_len, num_packets, total_packets))
+        parse_le_buffer_size(ev.return_params()?)
     }
 
     /// Read the next event whose code is one of `codes` (others are skipped),
@@ -879,6 +927,52 @@ pub struct HciEvent {
     pub params: Vec<u8>,
 }
 
+impl HciEvent {
+    /// The return parameters of a `Command Complete` event.
+    ///
+    /// A `Command Complete` event body is
+    /// `Num_HCI_Command_Packets(1) | Command_Opcode(2) | Return_Parameters`, so
+    /// the return parameters begin at offset 3 and open with the command's own
+    /// Status octet. Reading the return parameters from offset 0/1 made every
+    /// caller mistake `Num_HCI_Command_Packets` (always >= 1, so every reply
+    /// looked like a failure) and the opcode octets for command data.
+    ///
+    /// A `Command Status` event — which some controllers send instead when a
+    /// command cannot execute — carries no return parameters, so a non-zero
+    /// status there is surfaced as the error it is rather than mis-parsed.
+    pub fn return_params(&self) -> Result<&[u8]> {
+        if self.code != EVT_CMD_COMPLETE {
+            if self.code == EVT_CMD_STATUS {
+                let status = self
+                    .params
+                    .first()
+                    .copied()
+                    .ok_or_else(|| anyhow!("Command Status event with no status octet"))?;
+                if status != 0 {
+                    anyhow::bail!(
+                        "HCI command failed with status 0x{status:02X} ({})",
+                        hci_status_name(status)
+                    );
+                }
+                return Err(anyhow!(
+                    "command accepted but still pending: Command Status carries no return \
+                     parameters"
+                ));
+            }
+            return Err(anyhow!(
+                "event 0x{:02X} is not a Command Complete event",
+                self.code
+            ));
+        }
+        self.params.get(3..).ok_or_else(|| {
+            anyhow!(
+                "truncated Command Complete event: {} octets (need 4)",
+                self.params.len()
+            )
+        })
+    }
+}
+
 fn matches_command(ev: &HciEvent, opcode: u16) -> Option<HciEvent> {
     match ev.code {
         EVT_CMD_COMPLETE if ev.params.len() >= 4 => {
@@ -1136,6 +1230,45 @@ pub fn build_adv_data(
     Ok(out)
 }
 
+/// Parse the return parameters of `HCI_LE_Read_Buffer_Size`:
+/// `Status(1) | HC_LE_ACL_Data_Packet_Length(2) | Total_Num_HC_LE_ACL_Data_Packets(1)`.
+///
+/// The command reports a single ACL packet count, so both the count and the
+/// "total" slot of the returned tuple carry it — the callers' existing
+/// `(payload_length, packet_count, total_packets)` shape is preserved rather
+/// than changed. The previous reader took its fields from offset 1/3/5 of the
+/// FULL event body, which is the opcode and the status octet, so every
+/// controller reported a nonsense payload length and a zero packet count.
+fn parse_le_buffer_size(ret: &[u8]) -> Result<(u16, u8, u16)> {
+    let status = ret
+        .first()
+        .copied()
+        .ok_or_else(|| anyhow!("short LE_Read_Buffer_Size response: no return octets"))?;
+    if status != 0 {
+        anyhow::bail!(
+            "LE_Read_Buffer_Size failed with status 0x{status:02X} ({})",
+            hci_status_name(status)
+        );
+    }
+    let len_field = ret.get(1..3).ok_or_else(|| {
+        anyhow!(
+            "short LE_Read_Buffer_Size response: {} return octets",
+            ret.len()
+        )
+    })?;
+    let total = ret.get(3).copied().ok_or_else(|| {
+        anyhow!(
+            "short LE_Read_Buffer_Size response: {} return octets",
+            ret.len()
+        )
+    })?;
+    Ok((
+        u16::from_le_bytes([*len_field.first().unwrap_or(&0), *len_field.get(1).unwrap_or(&0)]),
+        total,
+        u16::from(total),
+    ))
+}
+
 /// Map common HCI error codes to names (subset used by this framework).
 pub fn hci_status_name(status: u8) -> &'static str {
     match status {
@@ -1244,5 +1377,63 @@ mod tests {
         assert_eq!(bdaddr_to_string(&r.bdaddr), "33:22:11:C8:56:65"); // audit-allow: test
         assert_eq!(r.class_of_device, 0x0C0204); // audit-allow: test
         assert_eq!(r.rssi, None); // audit-allow: test
+    }
+
+    /// A `Command Complete` event body is
+    /// `Num_HCI_Command_Packets(1) | Command_Opcode(2) | Return_Parameters`, so
+    /// the return parameters — and the Status octet that opens them — start at
+    /// offset 3. The readers used to take the status from offset 0, which is
+    /// `Num_HCI_Command_Packets` (never 0), so every capability query failed.
+    #[test]
+    fn command_complete_return_params_start_after_the_opcode() {
+        let ev = HciEvent {
+            code: EVT_CMD_COMPLETE,
+            params: vec![
+                0x01, // Num_HCI_Command_Packets
+                0x08, 0x05, // opcode 0x0508 (Read_Encryption_Key_Size)
+                0x00, // Status: success
+                0x40, 0x00, // Connection_Handle
+                0x10, // Key_Size = 16
+            ],
+        };
+        let ret = ev.return_params().expect("return params"); // audit-allow: test
+        assert_eq!(ret, &[0x00, 0x40, 0x00, 0x10]); // audit-allow: test
+        // The KNOB primitive reads the negotiated key size out of those
+        // offsets: status at 0, key size at 3.
+        assert_eq!(ret.first().copied(), Some(0)); // audit-allow: test
+        assert_eq!(ret.get(3).copied(), Some(16)); // audit-allow: test
+    }
+
+    /// A `Command Status` event opens with the status itself; a failing one is
+    /// the answer, and a passing one still carries no return parameters.
+    #[test]
+    fn command_status_with_a_failure_status_is_an_error() {
+        let ev = HciEvent {
+            code: EVT_CMD_STATUS,
+            params: vec![0x0C, 0x01, 0x08, 0x00], // command disallowed
+        };
+        assert!(ev.return_params().is_err()); // audit-allow: test
+        let pending = HciEvent {
+            code: EVT_CMD_STATUS,
+            params: vec![0x00, 0x01, 0x08, 0x00], // accepted, pending
+        };
+        assert!(pending.return_params().is_err()); // audit-allow: test
+    }
+
+    /// `HCI_LE_Read_Buffer_Size` returns
+    /// `Status(1) | ACL length(2) | packet count(1)`. The old reader took its
+    /// fields from offsets 1/3/5 of the full event body — the opcode and
+    /// status octets — so it reported an 8194-byte payload and zero packets.
+    #[test]
+    fn le_buffer_size_returns_are_parsed_from_the_spec_offsets() {
+        let ret = [0x00, 0x1B, 0x00, 0x27]; // OK, 27-byte payload, 0x27 buffers
+        let (len, num, total) = parse_le_buffer_size(&ret).expect("parse"); // audit-allow: test
+        assert_eq!(len, 27); // audit-allow: test
+        assert_eq!(num, 0x27); // audit-allow: test
+        assert_eq!(total, 0x27); // audit-allow: test
+        // A failed status is an error, not a silently zeroed buffer.
+        assert!(parse_le_buffer_size(&[0x0C]).is_err()); // audit-allow: test
+        // A truncated reply is an error too.
+        assert!(parse_le_buffer_size(&[0x00, 0x1B]).is_err()); // audit-allow: test
     }
 }

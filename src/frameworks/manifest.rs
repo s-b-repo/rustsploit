@@ -99,6 +99,11 @@ impl FrameworkAdapter for ManifestAdapter {
             .name
             .clone()
             .unwrap_or_else(|| "manifest template".to_string());
+        let category = match manifest.category.as_deref() {
+            Some(raw) => super::generate::validate_category(raw)
+                .with_context(|| format!("manifest category '{raw}'"))?,
+            None => "scanners".to_string(),
+        };
         Ok(Template {
             framework: "json".to_string(),
             name,
@@ -109,7 +114,7 @@ impl FrameworkAdapter for ManifestAdapter {
             severity: Severity::parse(manifest.severity.as_deref().unwrap_or("info")),
             disclosure_date: manifest.disclosure_date,
             default_port: manifest.default_port,
-            category: manifest.category.unwrap_or_else(|| "scanners".to_string()),
+            category,
             options: manifest
                 .options
                 .into_iter()

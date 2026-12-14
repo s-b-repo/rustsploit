@@ -63,7 +63,7 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             };
         }
     };
-    let url = format!("http://{}:{}/", host, port);
+    let url = format!("{}/", crate::utils::sanitize::build_base_url("http", host, port));
     let resp = client.get(&url).basic_auth(user, Some(pass)).send().await;
     let status = match resp {
         Ok(r) => r.status().as_u16(),

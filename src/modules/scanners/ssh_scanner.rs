@@ -163,7 +163,7 @@ fn grab_ssh_banner(host: &str, port: u16, timeout_secs: u64) -> Option<String> {
     let addr_str = if host.contains(':') && !host.starts_with('[') {
         format!("[{}]:{}", host, port)
     } else {
-        format!("{}:{}", host, port)
+        crate::utils::network::format_host_port(host, port)
     };
 
     // Resolve and connect
@@ -295,11 +295,18 @@ fn load_targets_from_file(path: &str, port: u16) -> Result<Vec<(String, u16)>> {
 }
 
 /// Main scan function
+/// Clamp operator thread counts: 0 would deadlock the semaphore and a huge
+/// value would panic Semaphore::new / exhaust file descriptors.
+fn clamp_threads(raw: usize) -> usize {
+    raw.clamp(1, 256)
+}
+
 pub async fn scan_ssh(
     targets: Vec<(String, u16)>,
     threads: usize,
     timeout_secs: u64,
 ) -> Vec<SshScanResult> {
+    let threads = clamp_threads(threads);
     let total = targets.len();
     crate::mprintln!("{}", format!("[*] Scanning {} targets...", total).cyan());
 
@@ -325,15 +332,21 @@ pub async fn scan_ssh(
         if crate::context::is_cancelled() {
             break;
         }
-        let semaphore = Arc::clone(&semaphore);
         let results = Arc::clone(&results);
         let stats = Arc::clone(&stats);
 
+        // Acquire BEFORE spawning: bounded outstanding tasks instead of
+        // spawning one task per target and letting them queue on the permit.
+        let permit = match Arc::clone(&semaphore).acquire_owned().await {
+            Ok(permit) => permit,
+            Err(e) => {
+                crate::meprintln!("[!] SSH scan semaphore closed — stopping spawn: {e}");
+                break;
+            }
+        };
+
         let handle: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
-            let _permit = semaphore
-                .acquire()
-                .await
-                .context("Semaphore acquisition failed")?;
+            let _permit = permit;
             if crate::context::is_cancelled() {
                 return Ok(());
             }
@@ -500,7 +513,19 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         &DEFAULT_THREADS.to_string(),
     )
     .await?;
-    let threads: usize = threads_str.parse().unwrap_or(DEFAULT_THREADS);
+    let threads: usize = match threads_str.trim().parse::<usize>() {
+        Ok(n) => {
+            let clamped = clamp_threads(n);
+            if clamped != n {
+                crate::meprintln!("[!] threads={n} clamped to {clamped} (valid range 1..=256)");
+            }
+            clamped
+        }
+        Err(e) => {
+            crate::meprintln!("[!] invalid threads '{}': {e} — using default {}", threads_str, DEFAULT_THREADS);
+            DEFAULT_THREADS
+        }
+    };
     let timeout_str = cfg_prompt_default(
         "timeout",
         "Connection timeout (seconds)",
@@ -520,7 +545,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     for r in &results {
         // Each discovered SSH service is a Banner finding
         outcome.findings.push(Finding {
-            target: format!("{}:{}", r.host, r.port),
+            target: crate::utils::network::format_host_port(&r.host, r.port),
             kind: FindingKind::Banner,
             message: format!("SSH service: {}", r.banner),
             data: Some(serde_json::json!({
@@ -534,7 +559,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let banner_lower = r.banner.to_lowercase();
         if banner_lower.contains("ssh-1.") {
             outcome.findings.push(Finding {
-                target: format!("{}:{}", r.host, r.port),
+                target: crate::utils::network::format_host_port(&r.host, r.port),
                 kind: FindingKind::Note,
                 message: format!("Deprecated SSH protocol version: {}", r.banner),
                 data: Some(serde_json::json!({

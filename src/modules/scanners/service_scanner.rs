@@ -484,7 +484,7 @@ fn parse_port_list(input: &str) -> Result<Vec<u16>> {
 // ---------------------------------------------------------------------------
 
 async fn probe_service(target: &str, port: u16, timeout_secs: u64) -> Option<ServiceResult> {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let dur = Duration::from_secs(timeout_secs);
 
     let stream = match crate::utils::network::tcp_connect_str(&addr, dur).await {
@@ -495,7 +495,7 @@ async fn probe_service(target: &str, port: u16, timeout_secs: u64) -> Option<Ser
         }
     };
 
-    match port {
+    let probed = match port {
         21 => probe_ftp(stream, port, dur).await,
         22 => probe_ssh(stream, port, dur).await,
         23 => probe_telnet(stream, port, dur).await,
@@ -515,7 +515,36 @@ async fn probe_service(target: &str, port: u16, timeout_secs: u64) -> Option<Ser
         11211 => probe_memcached(stream, port, dur).await,
         27017 => probe_mongodb(stream, port, dur).await,
         _ => probe_generic(stream, port, dur).await,
+    };
+    // Evidence gate: several probes preset `service` from the port number and
+    // return Some(...) even on immediate EOF / write failure. A bare port
+    // number is not a service identification — require banner/version (or a
+    // protocol-response note) before reporting the service at all.
+    match probed {
+        Some(r) if has_service_evidence(&r) => Some(r),
+        Some(r) => {
+            tracing::debug!(
+                port,
+                service = %r.service,
+                "service probe on port {port} returned no banner evidence — not reporting as a service"
+            );
+            None
+        }
+        None => None,
     }
+}
+
+/// True when a probe produced actual protocol evidence (banner/version, or a
+/// note that only a real protocol response produces). Port-number-only
+/// results and EOF/write-failure stubs have none of these.
+fn has_service_evidence(r: &ServiceResult) -> bool {
+    if !r.banner.trim().is_empty() || !r.version.trim().is_empty() {
+        return true;
+    }
+    !matches!(
+        r.notes.trim(),
+        "" | "Open, no banner" | "TLS connection failed or timeout"
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -768,7 +797,10 @@ async fn probe_https(target: &str, port: u16, dur: Duration) -> Option<ServiceRe
     let mut r = ServiceResult::new(port);
     r.service = "HTTPS".to_string();
 
-    let url = format!("https://{}:{}/", target, port);
+    let url = format!(
+        "https://{}/",
+        crate::utils::network::format_host_port(target, port)
+    );
     let client = crate::utils::build_http_client(dur).ok()?;
     match client.get(&url).send().await {
         Ok(resp) => {
@@ -1329,3 +1361,22 @@ fn build_is_master_query() -> Vec<u8> {
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "service_scanner", native);
+
+#[cfg(test)]
+mod tests {
+    use super::{ServiceResult, has_service_evidence};
+
+    #[test]
+    fn evidence_gate_rejects_port_only_results() {
+        let mut r = ServiceResult::new(6379);
+        r.service = "Redis".to_string();
+        assert!(!has_service_evidence(&r)); // audit-allow: test
+        r.notes = "Open, no banner".to_string();
+        assert!(!has_service_evidence(&r)); // audit-allow: test
+        r.notes = "Authentication required".to_string();
+        assert!(has_service_evidence(&r)); // audit-allow: test
+        r.banner = "SSH-2.0-OpenSSH_9.3".to_string();
+        r.notes = String::new();
+        assert!(has_service_evidence(&r)); // audit-allow: test
+    }
+}

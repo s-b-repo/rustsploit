@@ -198,16 +198,8 @@ fn tag_provider(host: &str) -> Option<&'static str> {
 }
 
 fn sanitize(t: &str) -> String {
-    t.trim()
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .split('/')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .to_string()
+    // Bracket-aware: split(':') destroyed IPv6 literals (7.64).
+    crate::utils::sanitize::sanitize_host(t)
 }
 
 /// Resolve one host's CNAME chain — the per-item future for the parallel
@@ -238,36 +230,60 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let from_file =
         cfg_prompt_yes_no("from_file", "Treat target as a path to a host list?", false).await?;
 
-    let hosts: Vec<String> = if from_file {
-        let raw = tokio::fs::read_to_string(target)
+    // Stream the host file in bounded batches (512 lines) instead of loading
+    // it whole + collecting every result into one Vec before processing.
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let mut file_reader: Option<tokio::io::Lines<BufReader<tokio::fs::File>>> = if from_file {
+        let file = tokio::fs::File::open(target)
             .await
-            .with_context(|| format!("read {}", target))?;
-        raw.lines()
-            .map(sanitize)
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-            .collect()
+            .with_context(|| format!("open {}", target))?;
+        Some(BufReader::new(file).lines())
     } else {
-        vec![sanitize(target)]
+        None
     };
 
     let mut dangling: usize = 0;
     let mut tagged: usize = 0;
 
-    // Resolve up to CNAME_CONCURRENCY hosts in parallel; preserve input order.
-    // The per-host work is a named `async fn` (see `resolve_host_chain`) — a
-    // closure returning an opaque async block that borrows this scope cannot
-    // be lifetime-generalized inside the async-trait-boxed `run`.
-    let resolved: Vec<(String, Vec<String>, Option<bool>, Option<String>)> = futures::stream::iter(
-        hosts
-            .iter()
-            .cloned()
-            .map(|host| resolve_host_chain(ctx, host, &resolver)),
-    )
-    .buffered(CNAME_CONCURRENCY)
-    .collect()
-    .await;
+    loop {
+        let hosts: Vec<String> = match file_reader.as_mut() {
+            Some(reader) => {
+                let mut batch: Vec<String> = Vec::new();
+                while batch.len() < 512 {
+                    match reader.next_line().await {
+                        Ok(Some(line)) => {
+                            let cleaned = sanitize(&line);
+                            if !cleaned.is_empty() && !cleaned.starts_with('#') {
+                                batch.push(cleaned);
+                            }
+                        }
+                        Ok(None) => break,
+                        Err(e) => {
+                            return Err(anyhow::anyhow!("reading {}: {}", target, e));
+                        }
+                    }
+                }
+                if batch.is_empty() {
+                    break;
+                }
+                batch
+            }
+            None => vec![sanitize(target)],
+        };
 
-    for (host, chain, resolves, chain_error) in resolved {
+        // Resolve up to CNAME_CONCURRENCY hosts in parallel; preserve input order.
+        let resolved: Vec<(String, Vec<String>, Option<bool>, Option<String>)> =
+            futures::stream::iter(
+                hosts
+                    .iter()
+                    .cloned()
+                    .map(|host| resolve_host_chain(ctx, host, &resolver)),
+            )
+            .buffered(CNAME_CONCURRENCY)
+            .collect()
+            .await;
+
+        for (host, chain, resolves, chain_error) in resolved {
         let terminal = chain.last().cloned().unwrap_or_else(|| host.clone());
         let provider = tag_provider(&terminal);
         let chain_str = if chain.is_empty() {
@@ -358,6 +374,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 message: format!("CNAME chain for {host} incomplete: {err}"),
                 data: None,
             });
+        }
+        } // per-host results in this batch
+
+        if file_reader.is_none() {
+            break;
         }
     }
 

@@ -122,7 +122,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     outcome.findings.push(Finding {
-        target: format!("{}:{}", target, port),
+        target: crate::utils::network::format_host_port(target, port),
         kind: FindingKind::Banner,
         message: format!("JARM fingerprint {} ({}:{})", report.jarm, target, port),
         data: Some(serde_json::json!({

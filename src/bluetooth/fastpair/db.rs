@@ -503,7 +503,7 @@ mod tests {
     #[test]
     fn bare_model_id_is_pairing_mode() {
         let parsed = parse_service_data(&[0x05, 0x82, 0xFD]);
-        assert_eq!(
+        assert_eq!( // audit-allow: test
             // audit-allow: test
             parsed,
             Some(FastPairServiceData {
@@ -512,7 +512,7 @@ mod tests {
                 ..Default::default()
             })
         );
-        assert_eq!(
+        assert_eq!( // audit-allow: test
             model_id_from_service_data(&[0x05, 0x82, 0xFD]),
             Some(0x0582FD)
         ); // audit-allow: test

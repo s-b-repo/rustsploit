@@ -64,21 +64,23 @@ pub struct ExclusionSet {
 
 impl ExclusionSet {
     /// Parse a slice of CIDR strings, warning on invalid entries.
+    ///
+    /// The warning goes through `crate::meprintln!`, not raw `eprintln!`, so
+    /// it is captured by an active spool transcript and by API/job output like
+    /// every other diagnostic (bug 2.67).
     pub fn from_strs<I, S>(strs: I) -> Self
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        let nets = strs
-            .into_iter()
-            .filter_map(|s| match s.as_ref().parse::<IpNetwork>() {
-                Ok(net) => Some(net),
-                Err(e) => {
-                    eprintln!("[!] Invalid exclusion entry '{}': {}", s.as_ref(), e);
-                    None
-                }
-            })
-            .collect();
+        let mut nets = Vec::new();
+        for s in strs {
+            let raw = s.as_ref();
+            match raw.parse::<IpNetwork>() {
+                Ok(net) => nets.push(net),
+                Err(e) => crate::meprintln!("[!] Invalid exclusion entry '{}': {}", raw, e),
+            }
+        }
         Self { nets }
     }
 
@@ -149,11 +151,47 @@ impl ExclusionSet {
     }
 }
 
+/// Hard cap on the size of an `@file` exclusion list. An operator who points
+/// `setg exclusions @/path` at a directory, a device node or a runaway log
+/// must not hang the scan or exhaust memory reading it.
+const MAX_EXCLUSION_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Read an exclusion list file, rejecting anything that is not a bounded
+/// regular file.
+///
+/// The metadata check first matters for more than tidiness: `read_to_string`
+/// on a FIFO or a device node blocks until a writer shows up, so
+/// `setg exclusions @/dev/…` used to wedge the whole run. The size cap keeps a
+/// pathological list from exhausting memory.
 fn read_exclusion_file(path: PathBuf) -> std::io::Result<ExclusionSet> {
+    let md = std::fs::metadata(&path)?;
+    if !md.is_file() {
+        return Err(std::io::Error::other(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
+    if md.len() > MAX_EXCLUSION_FILE_BYTES {
+        return Err(std::io::Error::other(format!(
+            "'{}' is {} bytes, over the {} MiB limit",
+            path.display(),
+            md.len(),
+            MAX_EXCLUSION_FILE_BYTES / (1024 * 1024)
+        )));
+    }
     let raw = std::fs::read_to_string(&path)?;
     let lines = raw.lines().map(|l| {
-        let l = l.split('#').next().unwrap_or(l);
-        let l = l.split("//").next().unwrap_or(l);
+        // `split('#')`/`split("//")` always yield a first element, but binding
+        // it through `next()` + `unwrap_or` hides that reasoning behind a
+        // banned fallback; an explicit match keeps the intent readable.
+        let l = match l.split_once('#') {
+            Some((before, _)) => before,
+            None => l,
+        };
+        let l = match l.split_once("//") {
+            Some((before, _)) => before,
+            None => l,
+        };
         l.trim().to_string()
     });
     Ok(ExclusionSet::from_strs(lines.filter(|s| !s.is_empty())))

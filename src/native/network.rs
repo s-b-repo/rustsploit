@@ -81,6 +81,12 @@ pub fn apply_raw_send_timeout(socket: &socket2::Socket) {
 /// before we report a "usable" budget back to the caller.
 pub const RESERVED_FDS: u64 = 256;
 
+/// Bounded stand-in used when the `RLIMIT_NPROC` query itself fails. The
+/// previous fallback was `u64::MAX` ("unlimited"), which let a failed query
+/// silently disable thread-count clamping. An unknown limit is now treated
+/// as this finite default so worker clamping still applies.
+pub const FALLBACK_NPROC_LIMIT: u64 = 1024;
+
 /// Snapshot of the per-process resource limits relevant to DoS modules.
 /// `usable_fds` is the FD budget the module is allowed to consume after we
 /// account for `RESERVED_FDS`; modules should clamp `worker_count` /
@@ -136,11 +142,26 @@ fn setrlimit_native(
 /// configurations where the syscall fails.
 #[cfg(unix)]
 pub fn read_dos_limits() -> Option<DosLimits> {
-    let (no_soft, no_hard) = getrlimit_native(libc::RLIMIT_NOFILE).ok()?;
-    // RLIMIT_NPROC is BSD/Linux; some libc targets won't define it, but on
-    // every Unix we ship for it does. If the syscall fails (rare), we fall
-    // back to "unlimited" so we don't block a run on a missing knob.
-    let (np_soft, np_hard) = getrlimit_native(libc::RLIMIT_NPROC).unwrap_or((u64::MAX, u64::MAX));
+    let (no_soft, no_hard) = match getrlimit_native(libc::RLIMIT_NOFILE) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!("RLIMIT_NOFILE query failed: {e}");
+            return None;
+        }
+    };
+    // RLIMIT_NPROC is BSD/Linux; on every Unix we ship for it is defined.
+    // If the syscall fails (rare), treat the limit as *unknown* with a
+    // bounded default rather than "unlimited" — a failed query must not
+    // silently disable worker clamping.
+    let (np_soft, np_hard) = match getrlimit_native(libc::RLIMIT_NPROC) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(
+                "RLIMIT_NPROC query failed ({e}); treating NPROC as unknown (bounded default {FALLBACK_NPROC_LIMIT})"
+            );
+            (FALLBACK_NPROC_LIMIT, FALLBACK_NPROC_LIMIT)
+        }
+    };
     Some(DosLimits {
         nofile_soft: no_soft,
         nofile_hard: no_hard,
@@ -178,59 +199,101 @@ fn is_root() -> bool {
 ///   target, whichever is smaller). When running as root we additionally
 ///   raise the hard limit so the soft can follow.
 /// * Same logic applies to `NPROC` against `needed_threads`.
-/// * Failures to raise are non-fatal — we return whatever ceiling we ended
-///   up with so the caller can clamp instead of bailing.
+/// * Failures to raise are non-fatal but *logged* — we return whatever
+///   ceiling we ended up with so the caller can clamp instead of bailing.
+/// * A failed `RLIMIT_NPROC` query is treated as unknown/bounded
+///   ([`FALLBACK_NPROC_LIMIT`]), never as unlimited.
 #[cfg(unix)]
 pub fn prepare_dos_limits(needed_fds: u64, needed_threads: u64) -> std::io::Result<DosLimits> {
     let (mut no_soft, mut no_hard) = getrlimit_native(libc::RLIMIT_NOFILE)?;
-    let (mut np_soft, mut np_hard) =
-        getrlimit_native(libc::RLIMIT_NPROC).unwrap_or((u64::MAX, u64::MAX));
+    // Unknown (query failed) is NOT unlimited: fall back to a bounded
+    // default so clamping still applies, and surface the failure.
+    let (mut np_soft, mut np_hard) = match getrlimit_native(libc::RLIMIT_NPROC) {
+        Ok(v) => v,
+        Err(e) => {
+            crate::meprintln!(
+                "[!] RLIMIT_NPROC query failed ({e}); treating NPROC as unknown (bounded default {FALLBACK_NPROC_LIMIT})"
+            );
+            (FALLBACK_NPROC_LIMIT, FALLBACK_NPROC_LIMIT)
+        }
+    };
 
     let target_no_soft = needed_fds.saturating_add(RESERVED_FDS);
     let target_np_soft = needed_threads.saturating_add(64);
     let mut raised = false;
     let root = is_root();
 
-    // RLIMIT_NOFILE
+    // RLIMIT_NOFILE — setrlimit failures are surfaced, never swallowed:
+    // a failed raise keeps the old ceiling so the caller clamps against.
     if no_soft < target_no_soft {
         // Root can push the hard cap up first; non-root can only ride it up
         // to the existing hard cap.
         if root && no_hard < target_no_soft {
             let new_hard = target_no_soft;
-            if setrlimit_native(libc::RLIMIT_NOFILE, new_hard, new_hard).is_ok() {
-                no_soft = new_hard;
-                no_hard = new_hard;
-                raised = true;
+            match setrlimit_native(libc::RLIMIT_NOFILE, new_hard, new_hard) {
+                Ok(()) => {
+                    no_soft = new_hard;
+                    no_hard = new_hard;
+                    raised = true;
+                }
+                Err(e) => {
+                    crate::meprintln!(
+                        "[!] setrlimit RLIMIT_NOFILE hard raise to {new_hard} failed: {e}"
+                    );
+                }
             }
         }
         if no_soft < target_no_soft {
             let new_soft = target_no_soft.min(no_hard);
-            if new_soft > no_soft
-                && setrlimit_native(libc::RLIMIT_NOFILE, new_soft, no_hard).is_ok()
-            {
-                no_soft = new_soft;
-                raised = true;
+            if new_soft > no_soft {
+                match setrlimit_native(libc::RLIMIT_NOFILE, new_soft, no_hard) {
+                    Ok(()) => {
+                        no_soft = new_soft;
+                        raised = true;
+                    }
+                    Err(e) => {
+                        crate::meprintln!(
+                            "[!] setrlimit RLIMIT_NOFILE soft raise to {new_soft} failed: {e}"
+                        );
+                    }
+                }
             }
         }
     }
 
     // RLIMIT_NPROC — only meaningful if we have a finite hard cap. If NPROC
-    // is unlimited (often the case for root) we leave it alone.
+    // genuinely queried as unlimited (RLIM_INFINITY, often for root) we
+    // leave it alone; a failed query landed on the bounded fallback above.
     if np_hard != u64::MAX && np_soft < target_np_soft {
         if root && np_hard < target_np_soft {
             let new_hard = target_np_soft;
-            if setrlimit_native(libc::RLIMIT_NPROC, new_hard, new_hard).is_ok() {
-                np_soft = new_hard;
-                np_hard = new_hard;
-                raised = true;
+            match setrlimit_native(libc::RLIMIT_NPROC, new_hard, new_hard) {
+                Ok(()) => {
+                    np_soft = new_hard;
+                    np_hard = new_hard;
+                    raised = true;
+                }
+                Err(e) => {
+                    crate::meprintln!(
+                        "[!] setrlimit RLIMIT_NPROC hard raise to {new_hard} failed: {e}"
+                    );
+                }
             }
         }
         if np_soft < target_np_soft {
             let new_soft = target_np_soft.min(np_hard);
-            if new_soft > np_soft && setrlimit_native(libc::RLIMIT_NPROC, new_soft, np_hard).is_ok()
-            {
-                np_soft = new_soft;
-                raised = true;
+            if new_soft > np_soft {
+                match setrlimit_native(libc::RLIMIT_NPROC, new_soft, np_hard) {
+                    Ok(()) => {
+                        np_soft = new_soft;
+                        raised = true;
+                    }
+                    Err(e) => {
+                        crate::meprintln!(
+                            "[!] setrlimit RLIMIT_NPROC soft raise to {new_soft} failed: {e}"
+                        );
+                    }
+                }
             }
         }
     }

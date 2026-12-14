@@ -64,9 +64,10 @@ pub async fn try_login(
         Err(e) => return Ok(RdpLoginResult::ConnectionFailed(e.to_string())),
     };
 
-    // 2. X.224 Connection Request
-    let cookie = if user.is_empty() { "rustsploit" } else { user };
-    let cr_pdu = build_x224_cr(cookie, requested_protocols)?;
+    // 2. X.224 Connection Request — the username is sanitized and bounded
+    // for the cookie in build_x224_cr (raw user input must never reach the
+    // Cookie header unsanitized, and a long username must not fail here).
+    let cr_pdu = build_x224_cr(user, requested_protocols)?;
 
     let mut stream = stream;
     match timeout(timeout_duration, stream.write_all(&cr_pdu)).await {
@@ -219,8 +220,34 @@ async fn read_credssp_message<S: AsyncReadExt + Unpin>(
 // X.224 Protocol
 // ============================================================================
 
+/// Maximum username length embedded in the X.224 `mstshash` cookie. The
+/// X.224 length-indicator byte caps the whole CR payload at 255 bytes, so an
+/// unbounded username used to fail the entire connection attempt.
+const MAX_X224_COOKIE_USERNAME: usize = 48;
+
+/// Sanitize a username for the X.224 `Cookie: mstshash=` value: keep only
+/// cookie-safe ASCII (`A-Za-z0-9._-@\`), dropping CR/LF and every other
+/// control/delimiter byte (header injection), then truncate to
+/// [`MAX_X224_COOKIE_USERNAME`] bytes at a char boundary. An empty result
+/// falls back to the historical default.
+fn sanitize_cookie_username(user: &str) -> String {
+    let cleaned: String = user
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '@' | '\\'))
+        .collect();
+    let truncated: String = cleaned.chars().take(MAX_X224_COOKIE_USERNAME).collect();
+    if truncated.is_empty() {
+        "rustsploit".to_string()
+    } else {
+        truncated
+    }
+}
+
 fn build_x224_cr(cookie: &str, protocols: u32) -> Result<Vec<u8>> {
-    let cookie_str = format!("Cookie: mstshash={}\r\n", cookie);
+    let cookie_str = format!(
+        "Cookie: mstshash={}\r\n",
+        sanitize_cookie_username(cookie)
+    );
     let cookie_bytes = cookie_str.as_bytes();
     // Negotiation Request: type(1) + flags(1) + length(2) + protocols(4) = 8
     let x224_payload_len = 6 + cookie_bytes.len() + 8; // 6 = CR fields after length
@@ -410,7 +437,14 @@ where
     };
 
     // Step 3: Build NTLM Authenticate (Type 3) and send
-    let ntlm_auth = build_ntlm_authenticate(user, pass, "", &challenge);
+    let ntlm_auth = match build_ntlm_authenticate(user, pass, "", &challenge) {
+        Ok(v) => v,
+        Err(e) => {
+            return Ok(RdpLoginResult::ProtocolError(format!(
+                "NTLM authenticate build: {e}"
+            )));
+        }
+    };
     let spnego_resp = wrap_spnego_response(&ntlm_auth);
     let ts_req3 = build_ts_request(6, Some(&spnego_resp), None, None);
 
@@ -536,7 +570,23 @@ fn parse_ntlm_challenge(data: &[u8]) -> Result<NtlmChallenge> {
     })
 }
 
-fn build_ntlm_authenticate(user: &str, pass: &str, domain: &str, ch: &NtlmChallenge) -> Vec<u8> {
+/// Checked `usize` → `u16` for an NTLM security-buffer length. Long
+/// usernames/domains used to truncate silently with `as u16`, corrupting
+/// the Type 3 layout; oversize is now a hard error.
+fn secbuf_len(len: usize, field: &str) -> Result<u16> {
+    u16::try_from(len).map_err(|e| anyhow!("NTLM {field} too long ({len} bytes, max 65535): {e}"))
+}
+
+fn checked_u32_len(len: usize, field: &str) -> Result<u32> {
+    u32::try_from(len).map_err(|e| anyhow!("NTLM {field} too long ({len} bytes): {e}"))
+}
+
+fn build_ntlm_authenticate(
+    user: &str,
+    pass: &str,
+    domain: &str,
+    ch: &NtlmChallenge,
+) -> Result<Vec<u8>> {
     // NT Hash = MD4(UTF16LE(password))
     let nt_hash = md4_hash(&to_utf16le(pass));
     // ResponseKeyNT = HMAC_MD5(NT_Hash, UTF16LE(UPPER(user) + domain))
@@ -545,7 +595,7 @@ fn build_ntlm_authenticate(user: &str, pass: &str, domain: &str, ch: &NtlmChalle
 
     // Client blob
     let client_challenge: [u8; 8] = rand::random();
-    let timestamp = windows_filetime_now();
+    let timestamp = windows_filetime_now()?;
     let mut blob = Vec::new();
     blob.extend_from_slice(&[0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
     blob.extend_from_slice(&timestamp);
@@ -568,28 +618,41 @@ fn build_ntlm_authenticate(user: &str, pass: &str, domain: &str, ch: &NtlmChalle
 
     let base: u32 = 88;
     let lm_off = base;
-    let nt_off = lm_off + lm_response.len() as u32;
-    let dom_off = nt_off + nt_response.len() as u32;
-    let usr_off = dom_off + domain_b.len() as u32;
-    let ws_off = usr_off + user_b.len() as u32;
-    let sk_off = ws_off + ws_b.len() as u32;
+    let nt_off = lm_off
+        .checked_add(checked_u32_len(lm_response.len(), "LMResponse")?)
+        .ok_or_else(|| anyhow!("NTLM payload offset overflow"))?;
+    let dom_off = nt_off
+        .checked_add(checked_u32_len(nt_response.len(), "NTResponse")?)
+        .ok_or_else(|| anyhow!("NTLM payload offset overflow"))?;
+    let usr_off = dom_off
+        .checked_add(checked_u32_len(domain_b.len(), "DomainName")?)
+        .ok_or_else(|| anyhow!("NTLM payload offset overflow"))?;
+    let ws_off = usr_off
+        .checked_add(checked_u32_len(user_b.len(), "UserName")?)
+        .ok_or_else(|| anyhow!("NTLM payload offset overflow"))?;
+    let sk_off = ws_off
+        .checked_add(checked_u32_len(ws_b.len(), "Workstation")?)
+        .ok_or_else(|| anyhow!("NTLM payload offset overflow"))?;
 
     let mut msg = Vec::new();
     msg.extend_from_slice(NTLMSSP_SIG);
     msg.extend_from_slice(&3u32.to_le_bytes()); // Type 3
 
-    // Security buffer fields: Len(2) + MaxLen(2) + Offset(4)
-    fn push_secbuf(v: &mut Vec<u8>, len: u16, off: u32) {
+    // Security buffer fields: Len(2) + MaxLen(2) + Offset(4), each length
+    // checked-converted (oversize errors instead of truncating to u16).
+    fn push_secbuf(v: &mut Vec<u8>, payload: &[u8], field: &str, off: u32) -> Result<()> {
+        let len = secbuf_len(payload.len(), field)?;
         v.extend_from_slice(&len.to_le_bytes());
         v.extend_from_slice(&len.to_le_bytes());
         v.extend_from_slice(&off.to_le_bytes());
+        Ok(())
     }
-    push_secbuf(&mut msg, lm_response.len() as u16, lm_off);
-    push_secbuf(&mut msg, nt_response.len() as u16, nt_off);
-    push_secbuf(&mut msg, domain_b.len() as u16, dom_off);
-    push_secbuf(&mut msg, user_b.len() as u16, usr_off);
-    push_secbuf(&mut msg, ws_b.len() as u16, ws_off);
-    push_secbuf(&mut msg, 0, sk_off); // EncryptedRandomSessionKey (empty)
+    push_secbuf(&mut msg, &lm_response, "LMResponse", lm_off)?;
+    push_secbuf(&mut msg, &nt_response, "NTResponse", nt_off)?;
+    push_secbuf(&mut msg, &domain_b, "DomainName", dom_off)?;
+    push_secbuf(&mut msg, &user_b, "UserName", usr_off)?;
+    push_secbuf(&mut msg, &ws_b, "Workstation", ws_off)?;
+    push_secbuf(&mut msg, &[], "EncryptedRandomSessionKey", sk_off)?; // empty
     msg.extend_from_slice(&ch.flags.to_le_bytes());
 
     // Pad to base offset
@@ -603,17 +666,32 @@ fn build_ntlm_authenticate(user: &str, pass: &str, domain: &str, ch: &NtlmChalle
     msg.extend_from_slice(&domain_b);
     msg.extend_from_slice(&user_b);
     msg.extend_from_slice(&ws_b);
-    msg
+    Ok(msg)
 }
 
-fn windows_filetime_now() -> [u8; 8] {
-    // Windows FILETIME: 100ns intervals since 1601-01-01
-    // Unix epoch offset: 116444736000000000
-    let now = std::time::SystemTime::now()
+/// Windows FILETIME offset between the Unix epoch and 1601-01-01, in 100ns.
+const WINDOWS_FILETIME_UNIX_OFFSET: u64 = 116_444_736_000_000_000;
+
+fn windows_filetime_from_duration(dur: std::time::Duration) -> Result<[u8; 8]> {
+    let intervals = u64::try_from(dur.as_nanos() / 100)
+        .map_err(|e| anyhow!("system time too far in the future for FILETIME: {e}"))?;
+    let ft = intervals
+        .checked_add(WINDOWS_FILETIME_UNIX_OFFSET)
+        .ok_or_else(|| anyhow!("system time overflowed FILETIME range"))?;
+    Ok(ft.to_le_bytes())
+}
+
+fn windows_filetime_at(t: std::time::SystemTime) -> Result<[u8; 8]> {
+    // A pre-epoch clock (bad RTC, VM snapshot) must error loudly here
+    // instead of defaulting to a 1601 timestamp no server will accept.
+    let dur = t
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    let ft = (now.as_nanos() / 100) as u64 + 116_444_736_000_000_000u64;
-    ft.to_le_bytes()
+        .map_err(|e| anyhow!("system clock is before the Unix epoch: {e}"))?;
+    windows_filetime_from_duration(dur)
+}
+
+fn windows_filetime_now() -> Result<[u8; 8]> {
+    windows_filetime_at(std::time::SystemTime::now())
 }
 
 // ============================================================================
@@ -1114,4 +1192,59 @@ fn unwrap_spnego_response(data: &[u8]) -> Option<Vec<u8>> {
         return Some(data[pos..].to_vec());
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn filetime_rejects_pre_epoch_clock() {
+        let before = UNIX_EPOCH - Duration::from_secs(1);
+        assert!(windows_filetime_at(before).is_err()); // audit-allow: test
+        let epoch = windows_filetime_at(UNIX_EPOCH).expect("epoch should convert"); // audit-allow: test
+        assert_eq!(u64::from_le_bytes(epoch), WINDOWS_FILETIME_UNIX_OFFSET); // audit-allow: test
+    }
+
+    #[test]
+    fn secbuf_length_is_checked_not_truncated() {
+        assert_eq!(secbuf_len(65535, "UserName").expect("max fits"), 65535); // audit-allow: test
+        assert!(secbuf_len(65536, "UserName").is_err()); // audit-allow: test
+        let ch = NtlmChallenge {
+            flags: 0,
+            server_challenge: [0u8; 8],
+            target_info: Vec::new(),
+        };
+        // >32767 UTF-16 chars => >65535 UTF-16LE bytes => checked error.
+        let long_user = "a".repeat(40_000);
+        assert!(build_ntlm_authenticate(&long_user, "pw", "", &ch).is_err()); // audit-allow: test
+        assert!(build_ntlm_authenticate("alice", "pw", "", &ch).is_ok()); // audit-allow: test
+    }
+
+    #[test]
+    fn x224_cookie_username_is_sanitized_and_bounded() {
+        assert_eq!(sanitize_cookie_username("alice\r\nInjected: x"), "aliceInjectedx"); // audit-allow: test
+        assert_eq!(sanitize_cookie_username(""), "rustsploit"); // audit-allow: test
+        assert_eq!(sanitize_cookie_username("\r\n :"), "rustsploit"); // audit-allow: test
+        let long = "a".repeat(500);
+        assert_eq!(sanitize_cookie_username(&long).len(), MAX_X224_COOKIE_USERNAME); // audit-allow: test
+        // A long hostile username no longer fails the whole attempt, and no
+        // injected header line survives into the CR PDU.
+        let cr = build_x224_cr(&format!("{long}\r\nInjected: evil"), PROTO_RDP)
+            .expect("sanitized CR should build"); // audit-allow: test
+        let text = String::from_utf8_lossy(&cr);
+        assert!(!text.contains("Injected")); // audit-allow: test
+        assert!(text.contains("mstshash=")); // audit-allow: test
+    }
+
+    #[test]
+    fn parse_ts_request_huge_lengths_do_not_panic() {
+        // Huge SEQUENCE length, clamped by the checked bounds (4.51, verified).
+        let seq = [0x30u8, 0x84, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(parse_ts_request(&seq).is_ok()); // audit-allow: test
+        // Huge field length inside a tiny SEQUENCE.
+        let field = [0x30u8, 0x06, 0xA0, 0x84, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(parse_ts_request(&field).is_ok()); // audit-allow: test
+    }
 }

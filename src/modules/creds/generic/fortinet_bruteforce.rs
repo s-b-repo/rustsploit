@@ -68,7 +68,7 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             };
         }
     };
-    let url = format!("https://{}:{}/remote/logincheck", host, port);
+    let url = format!("{}/remote/logincheck", crate::utils::sanitize::build_base_url("https", host, port));
     let body = format!(
         "username={}&secretkey={}&ajax=1",
         crate::utils::url_encode(user),

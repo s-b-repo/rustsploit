@@ -304,21 +304,38 @@ impl LootStore {
     }
 
     /// Clear all loot entries and remove loot files from disk.
+    ///
+    /// File-first, like `delete()`: the loot files are removed BEFORE the
+    /// index is rewritten. The old order erased the index first, so a crash
+    /// (or a failed unlink) in between orphaned every loot file on disk
+    /// with no index entry left to name it. A non-ENOENT unlink failure
+    /// aborts the clear with the index intact so the caller can retry.
     pub async fn clear(&self) {
         let filenames: Vec<String> = {
-            let mut entries = self.entries.write().await;
-            let names: Vec<String> = entries.iter().map(|e| e.filename.clone()).collect();
-            entries.clear();
-            self.save_locked(&entries).await;
-            names
+            let entries = self.entries.read().await;
+            entries.iter().map(|e| e.filename.clone()).collect()
         };
-        for fname in filenames {
-            if let Some(path) = self.file_path(&fname)
-                && let Err(e) = tokio::fs::remove_file(&path).await
-            {
-                eprintln!("[!] Failed to remove loot file {}: {}", path.display(), e);
+        for fname in &filenames {
+            if let Some(path) = self.file_path(fname) {
+                match tokio::fs::remove_file(&path).await {
+                    Ok(_) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        tracing::debug!(path = %path.display(), "loot file already gone during clear");
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[!] Failed to remove loot file {}: {} — loot index preserved",
+                            path.display(),
+                            e
+                        );
+                        return;
+                    }
+                }
             }
         }
+        let mut entries = self.entries.write().await;
+        entries.clear();
+        self.save_locked(&entries).await;
     }
 
     /// Get the full path to a loot file.
@@ -369,6 +386,13 @@ impl LootStore {
         let mut file = file;
         if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, json.as_bytes()).await {
             eprintln!("[!] Failed to write loot index data: {}", e);
+            return;
+        }
+        // fsync BEFORE the rename: without it a crash can leave the renamed
+        // index empty or stale (the cred store already syncs; this was the
+        // odd one out). Only rename once the bytes are durable.
+        if let Err(e) = file.sync_all().await {
+            eprintln!("[!] Failed to sync loot index: {}", e);
             return;
         }
         if let Err(e) = tokio::fs::rename(&tmp, &self.index_path).await {

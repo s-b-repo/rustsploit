@@ -387,7 +387,41 @@ pub fn create_malicious_lnk(
     create_lnk_binary(output_path, &target_file, icon_location)
 }
 
-fn create_lnk_binary(output_path: &Path, target_path: &str, icon_location: &str) -> Result<()> {
+/// MS-SHLLINK `LinkFlags` bits this generator actually emits structures for.
+/// The previous constant `0x9B` also claimed structures the writer never
+/// emitted (and omitted `IsUnicode` while writing UTF-16LE), so parsers
+/// walked off the end of the file partway through StringData.
+const LINK_FLAG_HAS_TARGET_IDLIST: u32 = 0x0000_0001;
+const LINK_FLAG_HAS_NAME: u32 = 0x0000_0008;
+const LINK_FLAG_HAS_ICON_LOCATION: u32 = 0x0000_0080;
+const LINK_FLAG_IS_UNICODE: u32 = 0x0000_0100;
+
+/// A counted StringData string: `CountCharacters` (u16) followed by that
+/// many UTF-16LE code units. The count is in *characters* (code units), not
+/// bytes — the old writer stored `len * 2`, so a Unicode parser consumed
+/// the following string as part of the first one.
+fn lnk_counted_string_utf16(s: &str, field: &str) -> Result<Vec<u8>> {
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let count = u16::try_from(utf16.len())
+        .map_err(|e| anyhow::anyhow!("LNK {field} too long for u16 character count: {e}"))?;
+    let mut out = Vec::with_capacity(2 + utf16.len() * 2);
+    out.extend_from_slice(&count.to_le_bytes());
+    for &c in &utf16 {
+        out.extend_from_slice(&c.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Build the complete .lnk bytes. Layout (MS-SHLLINK), matching the flags:
+/// ShellLinkHeader (76 B) → LinkTargetIDList (empty: size 2 + TerminalID)
+/// → StringData in flag order: Name (= target path), IconLocation.
+/// No LinkInfo, RelativePath, WorkingDir, or Arguments structures are
+/// emitted, and none of their flag bits are set.
+fn build_lnk_bytes(target_path: &str, icon_location: &str) -> Result<Vec<u8>> {
+    let link_flags = LINK_FLAG_HAS_TARGET_IDLIST
+        | LINK_FLAG_HAS_NAME
+        | LINK_FLAG_HAS_ICON_LOCATION
+        | LINK_FLAG_IS_UNICODE;
     let mut lnk_data = Vec::new();
 
     // LNK Header
@@ -396,7 +430,7 @@ fn create_lnk_binary(output_path: &Path, target_path: &str, icon_location: &str)
         0x01, 0x14, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0xC0, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
         0x46,
     ]);
-    lnk_data.extend_from_slice(&0x0000009B_u32.to_le_bytes()); // LinkFlags
+    lnk_data.extend_from_slice(&link_flags.to_le_bytes()); // LinkFlags
     lnk_data.extend_from_slice(&0x00000020_u32.to_le_bytes()); // FileAttributes
     lnk_data.extend_from_slice(&[0u8; 24]); // Timestamps
     lnk_data.extend_from_slice(&0u32.to_le_bytes()); // FileSize
@@ -404,26 +438,19 @@ fn create_lnk_binary(output_path: &Path, target_path: &str, icon_location: &str)
     lnk_data.extend_from_slice(&0x00000001_u32.to_le_bytes()); // ShowCommand
     lnk_data.extend_from_slice(&[0u8; 2]); // HotKey
     lnk_data.extend_from_slice(&[0u8; 10]); // Reserved
-    lnk_data.extend_from_slice(&0x02_u16.to_le_bytes()); // Empty IDList
+    // LinkTargetIDList: IDListSize = 2 (TerminalID only).
+    lnk_data.extend_from_slice(&0x02_u16.to_le_bytes());
 
-    // TARGET_PATH string
-    let target_utf16: Vec<u16> = target_path.encode_utf16().collect();
-    let target_byte_len = u16::try_from(target_utf16.len() * 2)
-        .map_err(|e| anyhow::anyhow!("Target path too long for LNK u16 length field: {e}"))?;
-    lnk_data.extend_from_slice(&target_byte_len.to_le_bytes());
-    for &c in &target_utf16 {
-        lnk_data.extend_from_slice(&c.to_le_bytes());
-    }
+    // StringData, in the order the set flags prescribe: Name, then
+    // IconLocation (RelativePath/WorkingDir/Arguments flags are clear).
+    lnk_data.extend_from_slice(&lnk_counted_string_utf16(target_path, "target path")?);
+    lnk_data.extend_from_slice(&lnk_counted_string_utf16(icon_location, "icon location")?);
 
-    // ICON_LOCATION string
-    let icon_utf16: Vec<u16> = icon_location.encode_utf16().collect();
-    let icon_byte_len = u16::try_from(icon_utf16.len() * 2)
-        .map_err(|e| anyhow::anyhow!("Icon location too long for LNK u16 length field: {e}"))?;
-    lnk_data.extend_from_slice(&icon_byte_len.to_le_bytes());
-    for &c in &icon_utf16 {
-        lnk_data.extend_from_slice(&c.to_le_bytes());
-    }
+    Ok(lnk_data)
+}
 
+fn create_lnk_binary(output_path: &Path, target_path: &str, icon_location: &str) -> Result<()> {
+    let lnk_data = build_lnk_bytes(target_path, icon_location)?;
     let mut file = File::create(output_path)
         .with_context(|| format!("Failed to create LNK file at {}", output_path.display()))?;
     file.write_all(&lnk_data)
@@ -1002,11 +1029,18 @@ pub fn mutate_payloads(
 ) -> Vec<String> {
     let mut all = HashSet::new();
 
+    // Enforce `max_total` including the seeds themselves: the previous code
+    // inserted every seed first, so a seed list larger than the cap blew
+    // straight past it before any mutation-side check ran.
+    let mut current_gen: Vec<String> = Vec::new();
     for s in seeds {
-        all.insert(s.clone());
+        if all.len() >= config.max_total {
+            break;
+        }
+        if all.insert(s.clone()) {
+            current_gen.push(s.clone());
+        }
     }
-
-    let mut current_gen: Vec<String> = seeds.to_vec();
 
     for _ in 0..config.depth {
         let mut next_gen = Vec::new();
@@ -1926,7 +1960,7 @@ fn extract_traversal_target(payload: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_zero_width, encode_zero_width};
+    use super::*;
 
     fn round_trip(payload: &[u8]) {
         let encoded = encode_zero_width(payload);
@@ -1955,5 +1989,57 @@ mod tests {
     fn zero_width_decoder_handles_empty() {
         assert_eq!(decode_zero_width(""), Vec::<u8>::new()); // audit-allow: test
         assert_eq!(decode_zero_width("no zero width here"), Vec::<u8>::new()); // audit-allow: test
+    }
+
+    #[test]
+    fn lnk_bytes_match_declared_link_flags() {
+        // Non-ASCII + an astral character: character counts (UTF-16 code
+        // units) differ from byte counts, which is where the old writer broke.
+        let target = "\\\\server\\share\\caf\u{e9}\u{1f600}";
+        let icon = "%SystemRoot%\\System32\\SHELL32.dll";
+        let bytes = build_lnk_bytes(target, icon).expect("lnk should build"); // audit-allow: test
+        // LinkFlags at header offset 20.
+        let flags = u32::from_le_bytes(bytes[20..24].try_into().expect("flags slice")); // audit-allow: test
+        assert_eq!(flags, 0x0000_0189); // audit-allow: test
+        assert_eq!(flags & 0x0000_0004, 0, "HasLinkInfo must be clear: none emitted"); // audit-allow: test
+        assert_eq!(flags & 0x0000_0020, 0, "HasWorkingDir must be clear: none emitted"); // audit-allow: test
+        assert_ne!(flags & LINK_FLAG_IS_UNICODE, 0); // audit-allow: test
+        // Walk the layout a parser would: 76-byte header, empty IDList,
+        // then Name and IconLocation counted strings, ending exactly at EOF.
+        assert_eq!(u16::from_le_bytes(bytes[76..78].try_into().expect("idlist")), 2); // audit-allow: test
+        let mut pos = 78usize;
+        let mut strings = Vec::new();
+        for _ in 0..2 {
+            let count = usize::from(u16::from_le_bytes(
+                bytes[pos..pos + 2].try_into().expect("count slice"), // audit-allow: test
+            ));
+            pos += 2;
+            let units: Vec<u16> = bytes[pos..pos + count * 2]
+                .chunks_exact(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .collect();
+            pos += count * 2;
+            strings.push(String::from_utf16_lossy(&units));
+        }
+        assert_eq!(pos, bytes.len()); // audit-allow: test
+        assert_eq!(strings.first().map(String::as_str), Some(target)); // audit-allow: test
+        assert_eq!(strings.get(1).map(String::as_str), Some(icon)); // audit-allow: test
+    }
+
+    #[test]
+    fn mutator_cap_includes_seeds() {
+        let seeds: Vec<String> = (0..10).map(|i| format!("seed{i} ")).collect();
+        let cfg = MutatorConfig {
+            depth: 2,
+            max_variants_per_seed: 5,
+            max_total: 3,
+            traversal_max_depth: 2,
+            exhaustive_encoding: false,
+        };
+        let out = mutate_payloads(&seeds, PayloadCategory::SQLi, &cfg);
+        assert_eq!(out.len(), 3); // audit-allow: test
+        for s in seeds.iter().take(3) {
+            assert!(out.contains(s)); // audit-allow: test
+        }
     }
 }

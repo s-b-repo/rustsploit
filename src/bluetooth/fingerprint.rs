@@ -38,16 +38,48 @@ pub struct DeviceFingerprint {
     pub service_data: Vec<(Uuid, Vec<u8>)>,
 }
 
+/// Minimum manufacturer-payload length that can act as a device identity.
+///
+/// A 0- or 1-octet manufacturer payload is a type/subtype code shared by
+/// every product of a maker (e.g. an Apple Continuity type octet), not a
+/// device-specific identity — matching on it connects to whichever device
+/// of that product line happens to be loudest. Service data needs no such
+/// floor: it is keyed by service UUID, so even a short payload under a
+/// specific service is discriminating.
+const MIN_MANUFACTURER_IDENTITY_LEN: usize = 2;
+
+fn usable_manufacturer_entry(entry: &(u16, Vec<u8>)) -> bool {
+    entry.1.len() >= MIN_MANUFACTURER_IDENTITY_LEN
+}
+
+fn usable_service_entry(entry: &(Uuid, Vec<u8>)) -> bool {
+    !entry.1.is_empty()
+}
+
 impl DeviceFingerprint {
     /// Build a fingerprint from a classified device.
+    ///
+    /// Empty payload blobs are dropped: an entry with an empty body carries
+    /// no identity, and keeping it would let it "match" any other device
+    /// advertising the same company/service with an empty body.
     pub fn from_device(dev: &BtDevice) -> Self {
         let mut services = dev.uuids.clone();
         services.sort();
         services.dedup();
         Self {
             services,
-            manufacturer_data: dev.manufacturer_data.clone(),
-            service_data: dev.service_data.clone(),
+            manufacturer_data: dev
+                .manufacturer_data
+                .iter()
+                .filter(|e| !e.1.is_empty())
+                .cloned()
+                .collect(),
+            service_data: dev
+                .service_data
+                .iter()
+                .filter(|e| !e.1.is_empty())
+                .cloned()
+                .collect(),
         }
     }
 
@@ -58,18 +90,47 @@ impl DeviceFingerprint {
         services.dedup();
         Self {
             services,
-            manufacturer_data: entry.manufacturer_data.clone(),
-            service_data: entry.service_data.clone(),
+            manufacturer_data: entry
+                .manufacturer_data
+                .iter()
+                .filter(|e| !e.1.is_empty())
+                .cloned()
+                .collect(),
+            service_data: entry
+                .service_data
+                .iter()
+                .filter(|e| !e.1.is_empty())
+                .cloned()
+                .collect(),
         }
     }
 
     /// `true` when the fingerprint carries no usable identity at all.
     ///
-    /// A peripheral that advertises neither manufacturer data nor service data
-    /// cannot be re-acquired by fingerprint — matching it would mean matching
-    /// every device in range.
+    /// A peripheral that advertises no usable manufacturer payload (see
+    /// `MIN_MANUFACTURER_IDENTITY_LEN`) and no non-empty service-data
+    /// payload cannot be re-acquired by fingerprint — matching it would
+    /// mean matching every device in range.
     pub fn is_empty(&self) -> bool {
-        self.manufacturer_data.is_empty() && self.service_data.is_empty()
+        !self
+            .manufacturer_data
+            .iter()
+            .any(usable_manufacturer_entry)
+            && !self.service_data.iter().any(usable_service_entry)
+    }
+
+    fn has_manufacturer_match(&self, other: &Self) -> bool {
+        self.manufacturer_data
+            .iter()
+            .filter(|e| usable_manufacturer_entry(e))
+            .any(|e| other.manufacturer_data.contains(e))
+    }
+
+    fn has_service_match(&self, other: &Self) -> bool {
+        self.service_data
+            .iter()
+            .filter(|e| usable_service_entry(e))
+            .any(|e| other.service_data.contains(e))
     }
 
     /// `true` when this fingerprint matches the live advertisement `other`.
@@ -79,9 +140,12 @@ impl DeviceFingerprint {
     /// * The advertised service-UUID sets must overlap. Two peripherals that
     ///   advertise disjoint service sets are different devices; a set that is
     ///   empty on either side is not a discriminator and is ignored.
-    /// * At least one **payload** must be identical — manufacturer data or
-    ///   service data. A matching service set alone is not enough, because
-    ///   whole classes of accessories advertise the same generic profile.
+    /// * At least one **usable payload** must be identical — a non-empty
+    ///   service-data blob, or a manufacturer blob long enough to be a
+    ///   device-specific identity rather than a shared type code. A matching
+    ///   service set alone is not enough, because whole classes of
+    ///   accessories advertise the same generic profile, and an empty blob
+    ///   "matches" every device that advertises an empty one.
     pub fn matches(&self, other: &Self) -> bool {
         if self.is_empty() || other.is_empty() {
             return false;
@@ -92,15 +156,7 @@ impl DeviceFingerprint {
         {
             return false;
         }
-        let mfr = self
-            .manufacturer_data
-            .iter()
-            .any(|entry| other.manufacturer_data.contains(entry));
-        let svc = self
-            .service_data
-            .iter()
-            .any(|entry| other.service_data.contains(entry));
-        mfr || svc
+        self.has_manufacturer_match(other) || self.has_service_match(other)
     }
 
     /// Strength of the match: 2 = identical service data, 1 = identical
@@ -112,17 +168,8 @@ impl DeviceFingerprint {
         if !self.matches(other) {
             return 0;
         }
-        let svc = self
-            .service_data
-            .iter()
-            .any(|entry| other.service_data.contains(entry));
-        let mfr = self
-            .manufacturer_data
-            .iter()
-            .any(|entry| other.manufacturer_data.contains(entry));
-        match (svc, mfr) {
-            (true, true) => 2,
-            (true, false) => 2,
+        match (self.has_service_match(other), self.has_manufacturer_match(other)) {
+            (true, _) => 2,
             (false, true) => 1,
             (false, false) => 0,
         }
@@ -203,6 +250,57 @@ mod tests {
         let b = DeviceFingerprint::default();
         assert!(a.is_empty()); // audit-allow: test
         assert!(!a.matches(&b)); // audit-allow: test
+    }
+
+    fn fp_with_manufacturer(company: u16, payload: &[u8]) -> DeviceFingerprint {
+        DeviceFingerprint {
+            services: Vec::new(),
+            manufacturer_data: vec![(company, payload.to_vec())],
+            service_data: Vec::new(),
+        }
+    }
+
+    /// An empty manufacturer blob is not an identity: it must not match a
+    /// different device that also advertises an empty blob under the same
+    /// company ID (the wrong-device re-acquisition bug).
+    #[test]
+    fn empty_manufacturer_blob_never_matches() {
+        let a = fp_with_manufacturer(0x0075, &[]);
+        let b = fp_with_manufacturer(0x0075, &[]);
+        assert!(a.is_empty()); // audit-allow: test
+        assert!(!a.matches(&b)); // audit-allow: test
+        assert_eq!(a.match_strength(&b), 0); // audit-allow: test
+        // Empty service-data blobs behave the same way.
+        let uuid = super::super::discovery::svc_uuid(0xFEF3);
+        let c = DeviceFingerprint {
+            services: vec![uuid.to_string()],
+            manufacturer_data: Vec::new(),
+            service_data: vec![(uuid, Vec::new())],
+        };
+        let d = c.clone();
+        assert!(c.is_empty()); // audit-allow: test
+        assert!(!c.matches(&d)); // audit-allow: test
+    }
+
+    /// A 1-octet manufacturer payload is a shared type code, not a device
+    /// identity; the multi-octet token from the rotating-address case is.
+    #[test]
+    fn generic_manufacturer_type_code_does_not_match_but_token_does() {
+        let a = fp_with_manufacturer(0x004C, &[0x10]);
+        let b = fp_with_manufacturer(0x004C, &[0x10]);
+        assert!(!a.matches(&b)); // audit-allow: test
+        // The 6-octet payload carried across every rotated address in the
+        // module docs (`356eb1885d0c`) is device-specific and still matches.
+        let token = [0x35u8, 0x6e, 0xb1, 0x88, 0x5d, 0x0c];
+        let c = fp_with_manufacturer(0x0075, &token);
+        let d = fp_with_manufacturer(0x0075, &token);
+        assert!(c.matches(&d)); // audit-allow: test
+        assert_eq!(c.match_strength(&d), 1); // audit-allow: test
+        // from_device drops empty blobs, so a device advertising only an
+        // empty manufacturer body builds an empty fingerprint.
+        let mut dev = BtDevice::default();
+        dev.manufacturer_data.push((0x0075, Vec::new()));
+        assert!(DeviceFingerprint::from_device(&dev).is_empty()); // audit-allow: test
     }
 
     /// A rotating payload still matches any of the blobs ever seen.

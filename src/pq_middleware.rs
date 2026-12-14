@@ -46,7 +46,58 @@ pub struct PqSharedState {
 
 const MAX_PQ_SESSIONS: usize = 1000;
 pub(crate) const HANDSHAKE_RATE_WINDOW_SECS: u64 = 60;
-const HANDSHAKE_RATE_MAX_PER_IP: usize = 10;
+/// Per-IP budget for unauthenticated PQ bootstrap endpoints
+/// (`/pq/handshake`, `/pq/register-key`), enforced BEFORE the body is read
+/// and before any base64 decode or key-size validation, so an unauthenticated
+/// flood costs a counter bump rather than a McEliece key validation (3.12).
+const UNAUTH_RATE_MAX_PER_IP: usize = 20;
+/// Pre-parse cap on the `/pq/register-key` JSON body (3.12). The body carries
+/// base64 of a 524160-byte McEliece public key (~700 KiB base64) plus two
+/// smaller keys, so ~1 MiB is the legitimate ceiling and everything beyond it
+/// is rejected before any base64 decode or key validation runs.
+const MAX_REGISTER_KEY_BODY_BYTES: usize = 1024 * 1024;
+/// Pre-parse cap on the `/pq/handshake` JSON body (3.12). The request is a
+/// handful of 32-byte keys plus small ciphertexts, so 64 KiB is generous.
+const MAX_HANDSHAKE_BODY_BYTES: usize = 64 * 1024;
+/// Hard cap on the PQ request ciphertext body read by the middleware before
+/// the session is even known (3.9). A garbage/unknown session id now costs one
+/// bounded 64 KiB read instead of buffering up to 2 MiB first.
+const MAX_PQ_REQUEST_BODY_BYTES: usize = 64 * 1024;
+/// Per-IP budget for failed decrypts on the PQ HTTP path (3.9). Exceeding it
+/// blocks the source for the same window, so a CPU-amplification attacker who
+/// replays garbage at a valid-looking session id cannot keep burning ChaCha
+/// cycles.
+const DECRYPT_FAIL_MAX_PER_IP: usize = 20;
+/// Window (seconds) for the failed-decrypt budget and for the unauthenticated
+/// pre-parse budget — one window serves both so the numbers stay comparable.
+const RATE_WINDOW_SECS: u64 = 60;
+/// Backoff once the decrypt-failure budget is exhausted (seconds).
+const DECRYPT_FAIL_BACKOFF_SECS: u64 = 30;
+/// Bound on the log-sanitized identity so a hostile `client_name` cannot
+/// inject newlines/ANSI into the audit log or pad a log line unbounded.
+const MAX_LOG_NAME_LEN: usize = 64;
+
+/// Render a peer-supplied identity safe for one log line: strip control
+/// characters (log injection / ANSI escape), cap the length, and mark the
+/// empty case explicitly. Never fails, never echoes raw bytes.
+fn sanitize_log_name(name: &str) -> String {
+    let mut out = String::with_capacity(MAX_LOG_NAME_LEN.min(name.len()) + 2);
+    for c in name.chars() {
+        if out.chars().count() >= MAX_LOG_NAME_LEN {
+            out.push('…');
+            break;
+        }
+        if c.is_control() || c == '\u{7f}' {
+            out.push('?');
+        } else {
+            out.push(c);
+        }
+    }
+    if out.is_empty() {
+        out.push_str("<unnamed>");
+    }
+    out
+}
 
 /// Identity proven by AEAD on the current request. Injected as a request
 /// extension by `pq_middleware`; handlers should prefer this over any
@@ -62,12 +113,133 @@ pub fn new_handshake_rate_limiter() -> HandshakeRateLimiter {
     Arc::new(Mutex::new(HashMap::new()))
 }
 
+/// Per-IP failed-decrypt counter with backoff (3.9).
+///
+/// One AEAD verification costs a ChaCha20-Poly1305 open over up to a 64 KiB
+/// body — cheap per request, but unbounded if an attacker who knows (or
+/// guesses) a session id can keep feeding it garbage. This throttles the
+/// *decrypt path itself*: once an IP burns `DECRYPT_FAIL_MAX_PER_IP` failures
+/// in the window it is locked out for `DECRYPT_FAIL_BACKOFF_SECS`.
+///
+/// Process-global (not a `PqSharedState` field) on purpose: the middleware
+/// needs it before it has resolved anything per-connection, and keeping it
+/// out of the state struct means the constructor used by the API server does
+/// not have to learn about it.
+pub struct DecryptFailThrottle {
+    failures: Mutex<HashMap<IpAddr, Vec<Instant>>>,
+    blocked_until: Mutex<HashMap<IpAddr, Instant>>,
+}
+
+impl DecryptFailThrottle {
+    fn new() -> Self {
+        Self {
+            failures: Mutex::new(HashMap::new()),
+            blocked_until: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns `true` when the caller must be refused right now, and prunes
+    /// stale buckets. Called before the (expensive) decrypt runs.
+    async fn is_blocked(&self, ip: IpAddr) -> bool {
+        let now = Instant::now();
+        let window = std::time::Duration::from_secs(RATE_WINDOW_SECS);
+        let mut blocked = self.blocked_until.lock().await;
+        if let Some(until) = blocked.get(&ip) {
+            if now < *until {
+                tracing::debug!("PQ decrypt-fail throttle is blocking {} (in backoff)", ip);
+                return true;
+            }
+            // Backoff expired — drop both the block and the history it was
+            // based on so the peer starts from a clean slate.
+            blocked.remove(&ip);
+            self.failures.lock().await.remove(&ip);
+            return false;
+        }
+        let mut failures = self.failures.lock().await;
+        if let Some(ts) = failures.get_mut(&ip) {
+            ts.retain(|t| now.duration_since(*t) < window);
+            if ts.is_empty() {
+                failures.remove(&ip);
+            }
+        }
+        false
+    }
+
+    /// Record one failed decrypt; engage a backoff when the budget is spent.
+    async fn record_failure(&self, ip: IpAddr) {
+        let now = Instant::now();
+        let window = std::time::Duration::from_secs(RATE_WINDOW_SECS);
+        let mut failures = self.failures.lock().await;
+        let ts = failures.entry(ip).or_default();
+        ts.retain(|t| now.duration_since(*t) < window);
+        ts.push(now);
+        let budget_spent = ts.len() >= DECRYPT_FAIL_MAX_PER_IP;
+        drop(failures);
+        if budget_spent {
+            let until = now + std::time::Duration::from_secs(DECRYPT_FAIL_BACKOFF_SECS);
+            self.blocked_until.lock().await.insert(ip, until);
+            tracing::warn!(
+                "PQ decrypt-fail budget exhausted for {}: {} failures in {}s; blocking for {}s \
+                 (possible CPU-amplification attempt)",
+                ip,
+                DECRYPT_FAIL_MAX_PER_IP,
+                RATE_WINDOW_SECS,
+                DECRYPT_FAIL_BACKOFF_SECS
+            );
+        }
+    }
+}
+
+static DECRYPT_FAIL_THROTTLE: once_cell::sync::Lazy<DecryptFailThrottle> =
+    once_cell::sync::Lazy::new(DecryptFailThrottle::new);
+
+/// Read an HTTP request body with a hard byte cap and a read deadline.
+///
+/// Returns the body bytes on success, or the status code the caller should
+/// surface. Used for the pre-parse bootstrap endpoints: the cap is applied
+/// BEFORE any JSON parsing, base64 decoding or key-size validation, so an
+/// oversized body costs nothing but a length check (3.12).
+async fn read_body_capped(
+    body: axum::body::Body,
+    cap: usize,
+    what: &str,
+) -> Result<Vec<u8>, (StatusCode, String)> {
+    let bytes =
+        tokio::time::timeout(std::time::Duration::from_secs(30), axum::body::to_bytes(body, cap))
+            .await
+            .map_err(|e| {
+                tracing::debug!("PQ {} body read timed out: {e:?}", what);
+                (
+                    StatusCode::REQUEST_TIMEOUT,
+                    format!("{what} request body read timed out"),
+                )
+            })?
+            .map_err(|e| {
+                tracing::debug!("PQ {} body too large: {e:?}", what);
+                (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("{what} request body too large"),
+                )
+            })?;
+    Ok(bytes.to_vec())
+}
+
 /// POST /pq/handshake — establish new PQ session
+///
+/// 3.12: the unauthenticated per-IP rate limit runs BEFORE the body is read
+/// and before any parsing/KEM work, so a flood costs a counter bump rather
+/// than a McEliece encapsulation.
+///
+/// 3.26: the response body carries no distinguishing detail — every failure is
+/// the same "handshake failed" string, so the wire response cannot be used to
+/// enumerate enrolled identities, probe the protocol version, or learn whether
+/// a key exists. The specific reason is logged server-side with the peer
+/// sanitized (`sanitize_log_name`), never echoed from `client_name`.
 pub async fn handshake_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     headers: axum::http::HeaderMap,
     axum::Extension(pq): axum::Extension<Arc<PqSharedState>>,
-    axum::Json(request): axum::Json<HandshakeRequest>,
+    body: axum::body::Body,
 ) -> Result<axum::Json<HandshakeResponse>, (StatusCode, String)> {
     // P1-9: when the operator launched with --trust-proxy, attribute the
     // request to the client IP recorded in X-Forwarded-For; otherwise ignore
@@ -91,18 +263,23 @@ pub async fn handshake_handler(
     } else {
         addr.ip()
     };
-    let now = Instant::now();
-    let window = std::time::Duration::from_secs(HANDSHAKE_RATE_WINDOW_SECS);
+
+    // 3.12: unauthenticated rate limit, ahead of any parsing or key work.
+    // Shares the handshake budget with `/pq/register-key`'s bad-token path so
+    // a caller cannot dodge one by switching endpoints.
     {
+        let now = Instant::now();
+        let window = std::time::Duration::from_secs(HANDSHAKE_RATE_WINDOW_SECS);
         let mut limiter = pq.handshake_rate_limiter.lock().await;
         let timestamps = limiter.entry(client_ip).or_default();
         timestamps.retain(|t| now.duration_since(*t) < window);
-        if timestamps.len() >= HANDSHAKE_RATE_MAX_PER_IP {
+        if timestamps.len() >= UNAUTH_RATE_MAX_PER_IP {
             tracing::debug!(
-                "PQ handshake rate-limited for {}: {}/{} in window",
+                "PQ handshake rate-limited for {}: {}/{} in {}s window (pre-parse)",
                 client_ip,
                 timestamps.len(),
-                HANDSHAKE_RATE_MAX_PER_IP
+                UNAUTH_RATE_MAX_PER_IP,
+                HANDSHAKE_RATE_WINDOW_SECS
             );
             return Err((
                 StatusCode::TOO_MANY_REQUESTS,
@@ -136,17 +313,36 @@ pub async fn handshake_handler(
         }
     }
 
+    // 3.12: hard body cap BEFORE parsing. The handshake request is a handful of
+    // 32-byte keys plus small ciphertexts, so 64 KiB is generous.
+    let body_bytes = read_body_capped(body, MAX_HANDSHAKE_BODY_BYTES, "handshake").await?;
+
+    let request: HandshakeRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
+        tracing::debug!("PQ handshake request is not valid JSON: {e:?}");
+        // Indistinguishable from every other rejection (3.26).
+        (
+            StatusCode::BAD_REQUEST,
+            "Handshake failed".to_string(),
+        )
+    })?;
+    // 3.26: the raw `client_name` is peer-controlled and MUST NOT reach the log
+    // (newline/ANSI injection) or the response (distinguishes enrolled from
+    // unknown identities). Log the sanitized form; answer every failure
+    // identically.
     let tenant_id = &request.client_name;
+    let tenant_label = sanitize_log_name(tenant_id);
 
     let (response, session) = {
         let keys = pq.authorized_keys.read().await;
         process_handshake(&request, &pq.host_identity, keys.as_slice(), tenant_id).map_err(|e| {
-            tracing::warn!("PQ handshake failed for tenant {}: {}", tenant_id, e);
+            tracing::warn!("PQ handshake rejected for {}: {}", tenant_label, e);
             crate::events::emit(crate::events::ModuleEvent::PqHandshakeRejected {
                 reason: format!("{e}"),
                 peer: client_ip.to_string(),
             });
-            (StatusCode::BAD_REQUEST, format!("Handshake failed: {e}"))
+            // Indistinguishable: no reason string, no identity, no state
+            // (3.26). The detail is in the server-side log above only.
+            (StatusCode::BAD_REQUEST, "Handshake failed".to_string())
         })?
     };
 
@@ -161,10 +357,18 @@ pub async fn handshake_handler(
         // waiting for the map.
         let mut oldest: Option<([u8; 16], std::time::Instant, String)> = None;
         for (id, sess_arc) in store.iter() {
-            if let Ok(sess) = sess_arc.try_lock() {
-                let la = sess.last_activity;
-                if oldest.as_ref().map(|(_, ts, _)| la < *ts).unwrap_or(true) {
-                    oldest = Some((*id, la, sess.client_name.clone()));
+            match sess_arc.try_lock() {
+                Ok(sess) => {
+                    let la = sess.last_activity;
+                    if oldest.as_ref().map(|(_, ts, _)| la < *ts).unwrap_or(true) {
+                        oldest = Some((*id, la, sess.client_name.clone()));
+                    }
+                }
+                Err(e) => {
+                    // Busy session: its last_activity is unreadable right now,
+                    // so it simply isn't a candidate this pass (the arbitrary
+                    // fallback below still bounds the store).
+                    tracing::debug!("pq session {id:02x?} busy during eviction scan ({e}) — skipped");
                 }
             }
         }
@@ -230,8 +434,49 @@ pub struct RegisterKeyResponse {
 pub async fn register_key_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     axum::Extension(pq): axum::Extension<Arc<PqSharedState>>,
-    axum::Json(request): axum::Json<RegisterKeyRequest>,
+    body: axum::body::Body,
 ) -> Result<axum::Json<RegisterKeyResponse>, (StatusCode, String)> {
+    // 3.12: rate-limit the unauthenticated caller and cap the body BEFORE any
+    // base64 decode. The endpoint parses a ~512 KiB Classic McEliece public
+    // key, so an unthrottled flood was an amplifier: a few hundred KiB of
+    // request bought ~700 KiB of allocation plus key-length validation per
+    // request, all before the enrolment token was ever checked. Now the
+    // per-IP budget and the byte cap both trip first.
+    {
+        let now = Instant::now();
+        let window = std::time::Duration::from_secs(HANDSHAKE_RATE_WINDOW_SECS);
+        let mut limiter = pq.handshake_rate_limiter.lock().await;
+        let timestamps = limiter.entry(addr.ip()).or_default();
+        timestamps.retain(|t| now.duration_since(*t) < window);
+        if timestamps.len() >= UNAUTH_RATE_MAX_PER_IP {
+            tracing::debug!(
+                "Rate-limited unauthenticated /pq/register-key from {}: {}/{} in {}s window (pre-parse)",
+                addr.ip(),
+                timestamps.len(),
+                UNAUTH_RATE_MAX_PER_IP,
+                HANDSHAKE_RATE_WINDOW_SECS
+            );
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Rate limit exceeded".to_string(),
+            ));
+        }
+        timestamps.push(now);
+    }
+
+    // 3.12: hard body cap BEFORE parsing. The legitimate worst case is base64
+    // of the 524160-byte McEliece key plus two smaller keys (~700 KiB), so
+    // 1 MiB is the ceiling; anything larger never reaches the decoder.
+    let body_bytes = read_body_capped(body, MAX_REGISTER_KEY_BODY_BYTES, "register-key").await?;
+
+    let request: RegisterKeyRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
+        tracing::debug!("register-key request is not valid JSON: {e:?}");
+        (
+            StatusCode::BAD_REQUEST,
+            "register-key request is not valid JSON".into(),
+        )
+    })?;
+
     // Validate the input shape FIRST so we can fail fast without taking the
     // token lock. Costs nothing to do this before authentication.
     if request.name.is_empty()
@@ -318,19 +563,25 @@ pub async fn register_key_handler(
         // per-IP budget that hammering /pq/handshake would — and actually
         // ENFORCE it: once the budget is spent, reject with 429 instead of
         // letting attempts continue unthrottled.
-        let mut limiter = pq.handshake_rate_limiter.lock().await;
-        let now = Instant::now();
-        let window = std::time::Duration::from_secs(HANDSHAKE_RATE_WINDOW_SECS);
-        let timestamps = limiter.entry(addr.ip()).or_default();
-        timestamps.retain(|t| now.duration_since(*t) < window);
-        if timestamps.len() >= HANDSHAKE_RATE_MAX_PER_IP {
-            tracing::warn!(
-                "Rate-limited /pq/register-key from {} (bad token, budget exhausted)",
-                addr
-            );
-            return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded".into()));
+        //
+        // The pre-parse gate above already counted this request, so a bad
+        // token does not get a second free attempt — the count here only
+        // catches callers who arrived when the budget was not yet spent.
+        {
+            let mut limiter = pq.handshake_rate_limiter.lock().await;
+            let now = Instant::now();
+            let window = std::time::Duration::from_secs(HANDSHAKE_RATE_WINDOW_SECS);
+            let timestamps = limiter.entry(addr.ip()).or_default();
+            timestamps.retain(|t| now.duration_since(*t) < window);
+            if timestamps.len() >= UNAUTH_RATE_MAX_PER_IP {
+                tracing::warn!(
+                    "Rate-limited /pq/register-key from {} (bad token, budget exhausted)",
+                    addr
+                );
+                return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded".into()));
+            }
+            timestamps.push(now);
         }
-        timestamps.push(now);
         tracing::warn!("Rejected /pq/register-key from {} (bad token)", addr);
         return Err((StatusCode::UNAUTHORIZED, "Invalid enrollment token".into()));
     }
@@ -385,12 +636,37 @@ pub async fn register_key_handler(
     }))
 }
 
+/// Attribute a middleware request to the peer IP, honouring the same
+/// rightmost-X-Forwarded-For rule as the pre-auth endpoints when the operator
+/// enabled `--trust-proxy`. Used for the decrypt-failure throttle (3.9).
+fn client_ip_from_request(request: &Request<Body>) -> IpAddr {
+    if crate::utils::network::get_global_trust_proxy() {
+        let xff = request
+            .headers()
+            .get("x-forwarded-for")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.split(',').next_back())
+            .map(|s| s.trim())
+            .and_then(|s| s.parse::<IpAddr>().ok());
+        if let Some(ip) = xff {
+            return ip;
+        }
+    }
+    // Fall back to the socket peer address recorded by axum's ConnectInfo.
+    request
+        .extensions()
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))
+}
+
 /// Middleware layer — wraps all /api/* routes. PQ is mandatory.
 pub async fn pq_middleware(
     axum::Extension(pq): axum::Extension<Arc<PqSharedState>>,
     request: Request<Body>,
     next: Next,
 ) -> Result<Response<Body>, StatusCode> {
+    let client_ip = client_ip_from_request(&request);
     let pq_header = match request.headers().get("X-PQ-Session") {
         Some(h) => h.clone(),
         None => {
@@ -465,12 +741,40 @@ pub async fn pq_middleware(
         .map(|pq| pq.as_str().to_string())
         .unwrap_or_else(|| request.uri().path().to_string());
 
+    // 3.9: LOOK UP THE SESSION FIRST — cheap header/size validation only, no
+    // body read. An unknown (or forged) session id must be refused before we
+    // spend a bounded-but-nonzero body read, and before any AEAD work. This
+    // also means a caller without a live session cannot probe the decrypt path
+    // at all.
+    //
+    // Look up the per-session mutex via a SHORT read lock on the map. Hold
+    // an Arc clone so the session survives concurrent registrations. The
+    // actual crypto state is then locked separately, so concurrent requests
+    // for **different** tenants don't serialize through one map lock.
+    let session_arc = {
+        // 3.9: per-IP failed-decrypt throttle. Checked before the AEAD open so
+        // an attacker who already burned the window is rejected without ever
+        // reaching the cipher.
+        if DECRYPT_FAIL_THROTTLE.is_blocked(client_ip_from_request(&request)).await {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+        let store = pq.sessions.read().await;
+        store
+            .get(&session_id)
+            .cloned()
+            .ok_or(StatusCode::UNAUTHORIZED)?
+    };
+
     let (mut parts, body) = request.into_parts();
-    // Symmetric with the response side at line ~341: a slow/malicious peer
-    // can otherwise hold this read open indefinitely.
+    // 3.9: the body is read only now that the session is known to exist, with
+    // a tighter cap than the generic /api/* router default — the ciphertext
+    // envelope for one API call is far smaller than a raw 2 MiB body, and an
+    // undersized cap is not a correctness limit (oversized payloads were never
+    // legitimate). Symmetric with the response side: a slow/malicious peer can
+    // otherwise hold this read open indefinitely.
     let body_bytes = tokio::time::timeout(
         std::time::Duration::from_secs(30),
-        axum::body::to_bytes(body, 1024 * 1024),
+        axum::body::to_bytes(body, MAX_PQ_REQUEST_BODY_BYTES),
     )
     .await
     .map_err(|e| {
@@ -482,18 +786,6 @@ pub async fn pq_middleware(
         StatusCode::PAYLOAD_TOO_LARGE
     })?;
 
-    // Look up the per-session mutex via a SHORT read lock on the map. Hold
-    // an Arc clone so the session survives concurrent registrations. The
-    // actual crypto state is then locked separately, so concurrent requests
-    // for **different** tenants don't serialize through one map lock.
-    let session_arc = {
-        let store = pq.sessions.read().await;
-        store
-            .get(&session_id)
-            .cloned()
-            .ok_or(StatusCode::UNAUTHORIZED)?
-    };
-
     let (plaintext, authenticated_identity) = {
         let mut session = session_arc.lock().await;
         // AAD is built INSIDE decrypt_request using the post-ratchet epoch
@@ -502,7 +794,7 @@ pub async fn pq_middleware(
         let session_id_b64_for_aad = session_id_b64.to_string();
         let path_aad_for_aad = path_aad.clone();
         let semantic_method_for_aad = semantic_method.clone();
-        let pt = decrypt_request(
+        let decrypt_result = decrypt_request(
             &mut session,
             &body_bytes,
             &nonce,
@@ -513,11 +805,19 @@ pub async fn pq_middleware(
                 .into_bytes()
             },
             rekey_pub.as_ref(),
-        )
-        .map_err(|e| {
-            tracing::debug!(?header_epoch, "PQ decrypt failed: {}", e);
-            StatusCode::BAD_REQUEST
-        })?;
+        );
+        let pt = match decrypt_result {
+            Ok(pt) => pt,
+            Err(e) => {
+                tracing::debug!(?header_epoch, "PQ decrypt failed: {}", e);
+                // 3.9: count this failed decrypt against the peer's budget; the
+                // throttle engages a backoff once the window's budget is spent.
+                DECRYPT_FAIL_THROTTLE.record_failure(client_ip).await;
+                // Always 400: the caller must not be able to tell a bad
+                // ciphertext apart from "you are now throttled".
+                return Err(StatusCode::BAD_REQUEST);
+            }
+        };
         // The session's `client_name` was bound at handshake time from the
         // matching authorized_keys entry; surfacing it here lets handlers
         // ACL on the identity proven by AEAD rather than trusting any
@@ -576,6 +876,32 @@ pub async fn pq_middleware(
     // it. This is the only trustworthy way to know who the request is from.
     new_req.extensions_mut().insert(authenticated_identity);
 
+    // 3.10: MEMBERSHIP RECHECK before the privileged work runs.
+    //
+    // The session lock above was released *before* `next.run`, so between the
+    // decrypt and the handler the session could have been revoked (via
+    // `/api/pq/revoke-key`), evicted to make room for a new handshake, or
+    // reaped by the idle-session cleanup task. Without this recheck a request
+    // that had already decrypted successfully would still execute its
+    // privileged handler — i.e. a revoked tenant finished the work it had just
+    // been cut off from. Re-take the map read lock (short, no per-session
+    // lock, so we cannot deadlock against a session that is mid-request) and
+    // refuse if the session is no longer registered.
+    //
+    // Note this check is about *authorisation to act now*, not about the
+    // ciphertext we already verified — the AEAD still proves the request came
+    // from the holder of the enrolled key.
+    let still_registered = {
+        let store = pq.sessions.read().await;
+        store.contains_key(&session_id)
+    };
+    if !still_registered {
+        tracing::debug!(
+            "PQ session was revoked or evicted after decrypt; refusing in-flight privileged work"
+        );
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+
     let response = next.run(new_req).await;
 
     let (resp_parts, resp_body) = response.into_parts();
@@ -609,6 +935,22 @@ pub async fn pq_middleware(
             StatusCode::INTERNAL_SERVER_ERROR
         })?
     };
+
+    // 3.10: re-verify the session is STILL registered immediately before the
+    // response leaves. The privileged handler ran on the strength of the
+    // pre-run recheck above, but a long-running request can be evicted (or its
+    // key revoked) while it is in flight; the response is a privileged
+    // disclosure, so it must not be sealed for a session that no longer exists.
+    {
+        let store = pq.sessions.read().await;
+        if !store.contains_key(&session_id) {
+            tracing::debug!(
+                "PQ session was revoked or evicted before the response was sealed; \
+                 dropping the response instead of encrypting it for a dead session"
+            );
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
 
     let mut resp = Response::new(Body::from(ct));
     *resp.status_mut() = resp_parts.status;
@@ -664,8 +1006,11 @@ pub struct RevokeKeyResponse {
 
 /// `POST /api/pq/revoke-key` — revoke an authorized key. Lives behind the
 /// PQ middleware so the request is AEAD-authenticated; only an existing
-/// authorized client can revoke. Refuses to let a client revoke its own
-/// only key (would brick the deployment with no recovery short of restart
+/// authorized client can revoke, and only its OWN key: the caller's tenant is
+/// proven by AEAD on the request (`AuthenticatedIdentity`), so a tenant that
+/// can revoke another tenant's key could terminate that tenant's sessions and
+/// evict it from the deployment. Refuses to let a caller revoke its own only
+/// key (would brick the deployment with no recovery short of restart
 /// + re-enrollment-token).
 pub async fn revoke_key_handler(
     axum::Extension(pq): axum::Extension<Arc<PqSharedState>>,
@@ -685,8 +1030,24 @@ pub async fn revoke_key_handler(
         ));
     }
 
-    // Don't let a caller revoke a key while it's the only one left — that
-    // would lock everyone out (the enrollment token is one-shot).
+    // OWNERSHIP: the revoke request is AEAD-authenticated, so `caller` is the
+    // identity that actually holds the enrolled private key. An authenticated
+    // tenant may only revoke the key enrolled to ITSELF. Cross-tenant
+    // revocation is refused outright (403) — it used to be allowed, letting
+    // any tenant evict any other and terminate its live sessions.
+    if target != caller.client_name {
+        tracing::warn!(
+            "PQ key revocation refused: caller={:?} tried to revoke a key owned by another tenant",
+            sanitize_log_name(&caller.client_name)
+        );
+        return Err((
+            StatusCode::FORBIDDEN,
+            "a client may only revoke its own enrolled key".into(),
+        ));
+    }
+
+    // Don't let a caller revoke its own key while it's the only one left —
+    // that would lock everyone out (the enrollment token is one-shot).
     {
         let keys = pq.authorized_keys.read().await;
         if keys.len() <= 1 && keys.iter().any(|k| k.name == target) {

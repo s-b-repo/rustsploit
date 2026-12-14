@@ -16,6 +16,10 @@ const MAX_HOSTNAME_LENGTH: usize = 253;
 pub struct GlobalConfig {
     /// Global target - can be a single IP or CIDR subnet
     target: Arc<RwLock<Option<TargetConfig>>>,
+    /// `--plan` dry-run mode: harvest options, print the resolved scan plan,
+    /// dispatch nothing. See `crate::scheduler::print_scan_plan`. Arc-wrapped
+    /// because `GlobalConfig` derives `Clone`.
+    plan_mode: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[derive(Clone, Debug)]
@@ -34,7 +38,20 @@ impl GlobalConfig {
     pub fn new() -> Self {
         Self {
             target: Arc::new(RwLock::new(None)),
+            plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    /// Enter (or leave) plan mode. Set once from the CLI `--plan` flag.
+    pub fn set_plan_mode(&self, on: bool) {
+        self.plan_mode
+            .store(on, std::sync::atomic::Ordering::Release);
+    }
+
+    /// True when this run should print its scan plan and dispatch nothing.
+    pub fn plan_mode(&self) -> bool {
+        self.plan_mode
+            .load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Set the global target (IP, hostname, or CIDR subnet)
@@ -90,6 +107,12 @@ impl GlobalConfig {
         // Sequential mass-scan keywords: `seq`/`sequential` (whole public range)
         // or `seq:<ip>`/`sequential:<ip>` (explicit start). Stored verbatim;
         // `module::Target::parse` turns it into `Target::Sequential`.
+        //
+        // An explicit start IP is VALIDATED here. It used to be accepted raw,
+        // so `seq:999.1.1.1` was stored verbatim and only failed later inside
+        // the scheduler's sequential fan-out — after the mass-scan advisory had
+        // already been printed and the run reported as a completed no-op sweep.
+        // Fail at `set` time, where the operator can see and fix it.
         {
             let lower = trimmed.to_ascii_lowercase();
             if lower == "seq"
@@ -97,6 +120,21 @@ impl GlobalConfig {
                 || lower.starts_with("seq:")
                 || lower.starts_with("sequential:")
             {
+                // `seq:` / `sequential:` with no start means "from the first
+                // public address"; anything else must be a real IPv4.
+                if let Some(rest) = lower
+                    .strip_prefix("seq:")
+                    .or_else(|| lower.strip_prefix("sequential:"))
+                {
+                    if !rest.is_empty() {
+                        rest.parse::<std::net::Ipv4Addr>().map_err(|e| {
+                            anyhow!(
+                                "Invalid sequential start IP '{}' (expected an IPv4 address): {e}",
+                                rest
+                            )
+                        })?;
+                    }
+                }
                 let mut target_guard = self
                     .target
                     .write()
@@ -139,7 +177,7 @@ impl GlobalConfig {
 
         // Comma-separated multi-target: "10.0.0.1, 192.168.1.0/24, example.com"
         if trimmed.contains(',') {
-            let targets: Vec<String> = trimmed
+            let mut targets: Vec<String> = trimmed
                 .split(',')
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
@@ -151,18 +189,58 @@ impl GlobalConfig {
                 // Single target after parsing — recurse without comma
                 return self.set_target(&targets[0]);
             }
-            // Validate each individual target
-            const MASS_SCAN_KEYWORDS: &[&str] = &["random", "0.0.0.0/0"];
-            for t in &targets {
-                // Allow mass scan keywords, CIDRs, file paths, and hostnames/IPs
-                if MASS_SCAN_KEYWORDS.contains(&t.as_str()) {
+            // Validate each individual target. A file member is canonicalized
+            // exactly as the single-file path is (eliminating `..`, symlinks
+            // and relative spelling), so a comma-list member can never smuggle
+            // a non-canonical path into the stored target while the bare form
+            // is refused one.
+            for t in targets.iter_mut() {
+                let member = t.trim();
+                // Mass-scan keywords, and sweep markers with an explicit start.
+                if Self::is_mass_scan_keyword(member) {
                     continue;
                 }
-                if std::path::Path::new(t.as_str()).is_file() {
+                if Self::is_sequential_marker(member) {
+                    // Validate the optional start IP here too, so a bad
+                    // `seq:<ip>` member fails at set time rather than deep in
+                    // the scheduler's fan-out. Lowercase ONCE into a binding:
+                    // borrowing `rest` out of a temporary `to_ascii_lowercase()`
+                    // result does not compile (the String would be dropped
+                    // while `rest` still points into it).
+                    let lowered = member.to_ascii_lowercase();
+                    if let Some(rest) = lowered
+                        .strip_prefix("seq:")
+                        .or_else(|| lowered.strip_prefix("sequential:"))
+                        && !rest.is_empty()
+                    {
+                        let rest_owned = rest.to_string();
+                        rest_owned.parse::<std::net::Ipv4Addr>().map_err(|e| {
+                            anyhow!(
+                                "Invalid sequential start IP '{}' (expected an IPv4 address): {e}",
+                                rest_owned
+                            )
+                        })?;
+                    }
                     continue;
                 }
-                if t.parse::<IpNetwork>().is_err() {
-                    Self::validate_hostname_or_ip(t)?;
+                if std::path::Path::new(member).is_file() {
+                    let canonical = std::path::Path::new(member)
+                        .canonicalize()
+                        .with_context(|| {
+                            format!("Failed to resolve file path '{}'", member)
+                        })?;
+                    let canonical_str = canonical.to_string_lossy().to_string();
+                    if canonical_str.len() > MAX_TARGET_LENGTH {
+                        return Err(anyhow!(
+                            "Canonical path too long (max {} characters)",
+                            MAX_TARGET_LENGTH
+                        ));
+                    }
+                    *t = canonical_str;
+                    continue;
+                }
+                if member.parse::<IpNetwork>().is_err() {
+                    Self::validate_hostname_or_ip(member)?;
                 }
             }
             let mut target_guard = self
@@ -270,55 +348,175 @@ impl GlobalConfig {
     }
 
     /// Check if global target is a subnet
+    ///
+    /// Recovers from a poisoned lock (same policy as `get_target`/`has_target`)
+    /// instead of returning `false`: a poisoned lock must not silently make the
+    /// framework forget that the operator set a subnet, because that flips the
+    /// mass-scan code paths (sweep advisory, fan-out, honeypot-skip) off and
+    /// runs a mass scan as if it were a single host.
     pub fn is_subnet(&self) -> bool {
         self.target
             .read()
-            .map(|g| {
-                matches!(
-                    g.as_ref(),
-                    Some(TargetConfig::Subnet(_)) | Some(TargetConfig::Multi(_))
-                )
-            })
-            .unwrap_or(false)
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|t| matches!(t, TargetConfig::Subnet(_) | TargetConfig::Multi(_)))
     }
 
-    /// Get the size of the target (number of IPs)
-    /// For single IPs, returns 1
-    /// For subnets, returns the subnet size without expanding
+    /// Get the size of the target (number of IPs).
+    ///
+    /// A mass scan uses this for ETA and throttling, so an inaccurate count is
+    /// not cosmetic: it drives how the scheduler paces itself.
+    ///
+    /// - A single IP/hostname is 1.
+    /// - A subnet is its address count (computed, never expanded).
+    /// - `random` / `seq:` / `0.0.0.0` (whole-internet sweeps) report
+    ///   `u64::MAX`-class "unbounded" rather than 1. They were stored as
+    ///   `Single`, so they counted as 1 host — which made the scheduler treat a
+    ///   full-internet sweep as a single-target run (no advisory, no pacing).
+    /// - A comma-list member that is a host file contributes its real line
+    ///   count, streamed with a byte cap and lossy decoding so a huge or
+    ///   partially-binary wordlist cannot be slurped whole into memory, and one
+    ///   bad byte cannot fail the whole count.
+    /// - A file member that cannot be read is **not** silently counted as 1:
+    ///   the unreadable member is surfaced and the rest of the list is still
+    ///   reported. Counting a failure as `1` made an unreadable host file look
+    ///   like a one-host scan, so the scheduler silently under-paced it.
     pub fn get_target_size(&self) -> Option<u64> {
         let target_guard = self.target.read().unwrap_or_else(|e| e.into_inner());
         match target_guard.as_ref() {
+            // Mass-scan markers are stored as `Single` by `set_target`; they are
+            // unbounded sweeps, not one host.
+            Some(TargetConfig::Single(s)) if Self::is_unbounded_sweep(s) => Some(u64::MAX),
             Some(TargetConfig::Single(_)) => Some(1),
             Some(TargetConfig::Subnet(net)) => Some(Self::network_size(net)),
             Some(TargetConfig::Multi(targets)) => {
                 let mut total = 0u64;
+                let mut unreadable: Vec<&str> = Vec::new();
                 for t in targets {
                     if let Ok(net) = t.parse::<IpNetwork>() {
                         total = total.saturating_add(Self::network_size(&net));
                     } else if std::path::Path::new(t).is_file() {
-                        // A file member contributes its real target count (one per
-                        // non-empty, non-comment line), not a flat 1 — otherwise a
-                        // comma-list containing a host file wildly under-estimates
-                        // the scan size used for ETA/throttling.
-                        let lines = std::fs::read_to_string(t)
-                            .map(|s| {
-                                s.lines()
-                                    .filter(|l| {
-                                        let l = l.trim();
-                                        !l.is_empty() && !l.starts_with('#')
-                                    })
-                                    .count() as u64
-                            })
-                            .unwrap_or(1);
-                        total = total.saturating_add(lines.max(1));
+                        match Self::count_file_targets(t) {
+                            Ok(lines) => total = total.saturating_add(lines.max(1)),
+                            Err(e) => {
+                                // Propagate the failure to the caller's view
+                                // rather than folding it into a flat 1, which
+                                // would under-report the scan size.
+                                unreadable.push(t.as_str());
+                                tracing::warn!(
+                                    "could not count targets in host file '{}': {:#}",
+                                    t,
+                                    e
+                                );
+                            }
+                        }
+                    } else if Self::is_unbounded_sweep(t) {
+                        total = total.saturating_add(u64::MAX / 2);
                     } else {
                         total = total.saturating_add(1);
                     }
+                }
+                if !unreadable.is_empty() {
+                    crate::meprintln!(
+                        "[!] Target size is an UNDER-COUNT: could not read host file(s) {} — the scan will be larger than reported.",
+                        unreadable.join(", ")
+                    );
                 }
                 Some(total)
             }
             None => None,
         }
+    }
+
+    /// True for the whole-internet sweep spellings `set_target` accepts.
+    /// Kept in one place so `set_target` and `get_target_size` cannot disagree
+    /// about which targets are unbounded.
+    fn is_unbounded_sweep(s: &str) -> bool {
+        Self::is_mass_scan_keyword(s) || Self::is_sequential_marker(s)
+    }
+
+    /// The bare mass-sweep markers: `random` and the `/0` spellings. These are
+    /// the spellings a comma-list member may use without being an IP, a CIDR
+    /// or a file.
+    fn is_mass_scan_keyword(s: &str) -> bool {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == "random" || lower == "0.0.0.0" || lower == "0.0.0.0/0"
+    }
+
+    /// The sequential whole-range markers, with or without an explicit start IP
+    /// (`seq`, `sequential`, `seq:<ip>`, `sequential:<ip>`).
+    fn is_sequential_marker(s: &str) -> bool {
+        let lower = s.trim().to_ascii_lowercase();
+        lower == "seq"
+            || lower == "sequential"
+            || lower.starts_with("seq:")
+            || lower.starts_with("sequential:")
+    }
+
+    /// Count the target lines in a host file, streaming with a hard byte cap and
+    /// lossy per-line decoding. One invalid UTF-8 byte (a stray CRLF-NUL in a
+    /// hand-edited list) must not fail the whole count, and a multi-gigabyte
+    /// wordlist must not be read into memory to be counted.
+    fn count_file_targets(path: &str) -> Result<u64> {
+
+        /// Ceiling on how much of a host file is read to count its entries.
+        /// A host list bigger than this is either a mistake or an attack; the
+        /// count is capped rather than unbounded.
+        const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
+        /// A single line longer than this is not a host entry (an IP is 45
+        /// bytes, a hostname 253). Skipping it keeps a garbage line from
+        /// inflating the count.
+        const MAX_LINE_BYTES: usize = 4096;
+
+        let file = std::fs::File::open(path)
+            .with_context(|| format!("open host file '{}'", path))?;
+        let mut reader = std::io::BufReader::new(file);
+        let mut budget = MAX_FILE_BYTES;
+        let mut count = 0u64;
+        while budget > 0 {
+            let mut line: Vec<u8> = Vec::with_capacity(64);
+            // Byte-at-a-time through the BufReader: `reader.take(..)`
+            // consumes the reader and `Take<BufReader<_>>` does not implement
+            // `BufRead`, so `read_until` is not available on it — and an
+            // uncapped `read_until` would allocate a whole crafted line.
+            let mut consumed = 0usize;
+            loop {
+                let mut byte = [0u8; 1];
+                match std::io::Read::read(&mut reader, &mut byte) {
+                    Ok(0) => break,
+                    Ok(_) => {
+                        consumed += 1;
+                        if consumed <= MAX_LINE_BYTES {
+                            line.push(byte[0]);
+                        }
+                        if byte[0] == b'\n' {
+                            break;
+                        }
+                    }
+                    Err(e) => return Err(anyhow::Error::from(e))
+                        .with_context(|| format!("read host file '{}'", path)),
+                }
+            }
+            if consumed == 0 {
+                break;
+            }
+            budget = budget.saturating_sub(consumed as u64);
+            // Lossy decode: a single non-UTF-8 byte is replaced rather than
+            // failing the count.
+            let text = String::from_utf8_lossy(&line);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                count = count.saturating_add(1);
+            }
+        }
+        if budget == 0 {
+            tracing::warn!(
+                "host file '{}' exceeded the {} byte counting cap — its target count is an under-count",
+                path,
+                MAX_FILE_BYTES
+            );
+        }
+        Ok(count)
     }
 
     /// Calculate the number of IPs in a network
@@ -465,24 +663,40 @@ pub fn get_run_target() -> Option<String> {
         .flatten()
 }
 
+/// The per-run results directory, created (0700) on first use.
+///
+/// `create_dir_all` is idempotent, so the former `exists()`-then-`create()`
+/// TOCTOU window is simply dropped: two concurrent runs could both observe
+/// "absent" and race into `create()`, where the loser's `Err(AlreadyExists)`
+/// was reported as a failure even though the directory existed and was usable.
+/// `create_dir_all` either succeeds or fails on a real error (permissions, a
+/// non-directory in the path), which is what the caller wants to see.
+///
+/// A creation failure is reported rather than swallowed: returning a path whose
+/// parent could not be produced makes every later results write fail opaquely
+/// while the run looks healthy.
 pub fn results_dir() -> std::path::PathBuf {
+
     let dir = home::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(".rustsploit")
         .join("results");
-    if !dir.exists() {
-        use std::os::unix::fs::DirBuilderExt;
-        if let Err(e) = std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&dir)
-        {
-            eprintln!(
-                "[!] Failed to create results directory {}: {}",
-                dir.display(),
-                e
-            );
-        }
+    if let Err(e) = std::fs::DirBuilder::new()
+        .recursive(true)
+        .create(&dir)
+        .and_then(|_| {
+            // `DirBuilder::mode` only applies on creation; an inherited
+            // world-readable `results/` must be tightened too, or a prior run's
+            // permissions leak into this one's artefacts.
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+        })
+    {
+        crate::meprintln!(
+            "[!] Failed to create/secure results directory {}: {}",
+            dir.display(),
+            e
+        );
     }
     dir
 }

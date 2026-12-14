@@ -118,6 +118,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     format!("[*] Target resolver: {}", resolved_display).cyan()
                 );
                 match query_target(
+                    ctx,
                     socket_addr,
                     &resolved_display,
                     &name,
@@ -186,6 +187,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 async fn query_target(
+    ctx: &ModuleCtx,
     socket_addr: SocketAddr,
     display_target: &str,
     name: &Name,
@@ -206,7 +208,8 @@ async fn query_target(
     let (mut client, bg) = Client::connect(stream)
         .await
         .context("Failed to initiate DNS client")?;
-    tokio::spawn(async {
+    // Tracked spawn: aborted with the run instead of leaking detached.
+    ctx.spawn(async move {
         if let Err(e) = bg.await {
             tracing::error!("DNS background task failed: {}", e);
         }
@@ -228,7 +231,10 @@ async fn query_target(
         outcome.findings.push(Finding {
             target: display_target.to_string(),
             kind: FindingKind::Vulnerable,
-            message: format!("Open DNS recursion at {} (RA flag set)", display_target),
+            message: format!(
+                "Open DNS recursion PROVEN at {} (recursive answer for {} {} with RD+RA, non-authoritative)",
+                display_target, name, record_type
+            ),
             data: Some(serde_json::json!({
                 "host": display_target,
                 "port": 53,
@@ -238,6 +244,18 @@ async fn query_target(
     }
 
     Ok(())
+}
+
+
+/// Pure open-recursion proof predicate (unit-tested).
+fn recursion_proven(
+    ra: bool,
+    rd: bool,
+    authoritative: bool,
+    rcode_noerror: bool,
+    answer_count: usize,
+) -> bool {
+    ra && rd && rcode_noerror && !authoritative && answer_count > 0
 }
 
 fn report_result(message: &Message, display_target: &str, record_type: RecordType) -> bool {
@@ -273,11 +291,21 @@ fn report_result(message: &Message, display_target: &str, record_type: RecordTyp
         .dimmed()
     );
 
-    if recursion_available && rcode != ResponseCode::Refused {
+    // Proof requires actual recursive resolution: RD requested, RA set,
+    // NoError, NON-authoritative answer with records. The RA flag alone
+    // (authoritative answer, or empty response) proves nothing.
+    let proven = recursion_proven(
+        recursion_available,
+        recursion_desired,
+        authoritative,
+        rcode == ResponseCode::NoError,
+        message.answers().len(),
+    );
+    if proven {
         crate::mprintln!(
             "{}",
             format!(
-                "[+] {} appears to allow recursion (RA flag set) for {} {} queries.",
+                "[+] {} PROVEN open recursion (RD+RA, non-authoritative answer) for {} {} queries.",
                 display_target,
                 record_type,
                 if authoritative {
@@ -301,6 +329,19 @@ fn report_result(message: &Message, display_target: &str, record_type: RecordTyp
             format!(
                 "[-] {} reports recursion available but refused the request (likely ACL protected).",
                 display_target
+            )
+            .yellow()
+        );
+        false
+    } else if recursion_available {
+        crate::mprintln!(
+            "{}",
+            format!(
+                "[?] {} sets RA but recursion is NOT proven (rcode={:?}, authoritative={}, answers={}) — RA alone is not evidence.",
+                display_target,
+                rcode,
+                authoritative,
+                message.answers().len()
             )
             .yellow()
         );
@@ -352,7 +393,7 @@ async fn resolve_target(host: &str, port: u16) -> Result<(SocketAddr, String)> {
 fn format_endpoint(host: &str, port: u16) -> String {
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V6(_)) => format!("[{}]:{}", host, port),
-        _ => format!("{}:{}", host, port),
+        _ => crate::utils::network::format_host_port(host, port),
     }
 }
 
@@ -397,3 +438,18 @@ pub fn info() -> crate::module_info::ModuleInfo {
     }
 }
 crate::register_native_module!(crate::module::Category::Scanners, "dns_recursion", native);
+
+#[cfg(test)]
+mod tests {
+    use super::recursion_proven;
+
+    #[test]
+    fn ra_alone_is_not_proof() {
+        assert!(recursion_proven(true, true, false, true, 3)); // audit-allow: test
+        assert!(!recursion_proven(true, true, true, true, 3)); // audit-allow: test
+        assert!(!recursion_proven(true, false, false, true, 3)); // audit-allow: test
+        assert!(!recursion_proven(true, true, false, false, 3)); // audit-allow: test
+        assert!(!recursion_proven(true, true, false, true, 0)); // audit-allow: test
+        assert!(!recursion_proven(false, true, false, true, 3)); // audit-allow: test
+    }
+}

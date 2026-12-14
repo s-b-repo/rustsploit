@@ -340,7 +340,7 @@ async fn run_probe(probe: &Probe, target: &str, client: Option<&reqwest::Client>
             }
         }
         ProbeType::Tcp { port } => {
-            let addr = format!("{}:{}", target, port);
+            let addr = crate::utils::network::format_host_port(target, *port);
             match crate::utils::network::tcp_connect(&addr, Duration::from_secs(3)).await {
                 Ok(_) => ProbeResult::OpenPort(*port),
                 Err(e) => ProbeResult::NotVulnerable(format!(
@@ -350,7 +350,7 @@ async fn run_probe(probe: &Probe, target: &str, client: Option<&reqwest::Client>
             }
         }
         ProbeType::TcpBanner { port, marker } => {
-            let addr = format!("{}:{}", target, port);
+            let addr = crate::utils::network::format_host_port(target, *port);
             match crate::utils::network::tcp_connect(&addr, Duration::from_secs(3)).await {
                 Ok(mut stream) => {
                     let mut buf = [0u8; 512];

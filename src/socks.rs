@@ -15,6 +15,24 @@ pub struct SocksProxy {
     sessions: Mutex<Vec<SocksSession>>,
 }
 
+/// Hard cap on registered sessions: a runaway loop registering mirrors
+/// must not grow the registry (and its fd table) without bound.
+const MAX_SESSIONS: usize = 1024;
+
+/// Try to insert `session`, rejecting duplicate IDs and enforcing the cap.
+/// Returns false (inserting nothing) on either rejection — the caller
+/// surfaces that instead of silently accumulating duplicates.
+fn insert_session(sessions: &mut Vec<SocksSession>, session: SocksSession) -> bool {
+    if sessions.len() >= MAX_SESSIONS {
+        return false;
+    }
+    if sessions.iter().any(|s| s.id == session.id) {
+        return false;
+    }
+    sessions.push(session);
+    true
+}
+
 impl SocksProxy {
     pub fn new() -> Self {
         Self {
@@ -22,12 +40,22 @@ impl SocksProxy {
         }
     }
 
-    pub async fn register(&self, id: u32, target: &str, stream: TcpStream) {
-        self.sessions.lock().await.push(SocksSession {
+    /// Register a session. Returns false — registering nothing — when `id`
+    /// is already registered or the registry is at capacity.
+    pub async fn register(&self, id: u32, target: &str, stream: TcpStream) -> bool {
+        let session = SocksSession {
             id,
             target: target.to_string(),
             stream: Arc::new(Mutex::new(Some(stream))),
-        });
+        };
+        let mut sessions = self.sessions.lock().await;
+        let inserted = insert_session(&mut sessions, session);
+        if !inserted {
+            crate::meprintln!(
+                "[!] SOCKS session {id} rejected (duplicate id or registry at capacity {MAX_SESSIONS})."
+            );
+        }
+        inserted
     }
 
     /// Register a *mirror* of `source`'s socket under `id`.
@@ -46,26 +74,44 @@ impl SocksProxy {
         source: &TcpStream,
     ) -> std::io::Result<()> {
         let mirror = duplicate_socket(source).await?;
-        self.sessions.lock().await.push(SocksSession {
+        let session = SocksSession {
             id,
             target: target.to_string(),
             stream: Arc::new(Mutex::new(Some(mirror))),
-        });
+        };
+        let mut sessions = self.sessions.lock().await;
+        if !insert_session(&mut sessions, session) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "SOCKS session id {id} rejected (duplicate id or registry at capacity {MAX_SESSIONS})"
+                ),
+            ));
+        }
         Ok(())
     }
 
     pub async fn list(&self) -> Vec<SocksSession> {
-        let mut sessions = self.sessions.lock().await;
-        // Prune sessions whose stream has been explicitly taken/closed.
-        let mut kept = Vec::with_capacity(sessions.len());
-        for s in sessions.drain(..) {
-            let has_stream = s.stream.lock().await.is_some();
-            if has_stream {
-                kept.push(s);
+        // Snapshot under the lock, then probe each stream OUTSIDE it:
+        // holding the global registry lock across per-stream awaits let one
+        // slow/taken stream stall every register/remove behind it.
+        let snapshot = self.sessions.lock().await.clone();
+        let mut live_ids: Vec<u32> = Vec::with_capacity(snapshot.len());
+        for s in &snapshot {
+            if s.stream.lock().await.is_some() {
+                live_ids.push(s.id);
             }
         }
-        *sessions = kept.clone();
-        kept
+        // Prune the dead ones from the registry (ids only — sessions added
+        // concurrently since the snapshot are untouched).
+        {
+            let mut sessions = self.sessions.lock().await;
+            sessions.retain(|s| live_ids.contains(&s.id));
+        }
+        snapshot
+            .into_iter()
+            .filter(|s| live_ids.contains(&s.id))
+            .collect()
     }
 
     pub async fn remove(&self, id: u32) -> bool {
@@ -188,6 +234,67 @@ mod mirror_tests {
             proxy.list().await.iter().all(|s| s.id != 7),
             "removed session must disappear from list()",
         )?;
+        Ok(())
+    }
+
+    fn stub_session(id: u32) -> SocksSession {
+        SocksSession {
+            id,
+            target: "stub".to_string(),
+            stream: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// Duplicate IDs and overflow past the cap are rejected, never stored.
+    #[test]
+    fn insert_session_rejects_duplicates_and_enforces_cap() -> Result<()> {
+        let mut sessions: Vec<SocksSession> = Vec::new();
+        check(insert_session(&mut sessions, stub_session(1)), "first insert")?;
+        check(
+            !insert_session(&mut sessions, stub_session(1)),
+            "duplicate id must be rejected",
+        )?;
+        check_eq(sessions.len(), 1, "duplicate must not grow the registry")?;
+        for id in 2..=(MAX_SESSIONS as u32) {
+            sessions.push(stub_session(id));
+        }
+        check_eq(sessions.len(), MAX_SESSIONS, "filled to cap")?;
+        check(
+            !insert_session(&mut sessions, stub_session(MAX_SESSIONS as u32 + 1)),
+            "insert past the cap must be rejected",
+        )?;
+        Ok(())
+    }
+
+    /// `register_dup` with an already-registered id fails loudly instead of
+    /// shadowing the live session.
+    #[tokio::test]
+    async fn register_dup_rejects_duplicate_id() -> Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .context("bind loopback")?;
+        let addr = listener.local_addr().context("local_addr")?;
+        let server = tokio::spawn(async move { listener.accept().await.map(|(s, _)| s) });
+        let source = tokio::net::TcpStream::connect(addr).await.context("connect")?;
+        let _accepted = server.await.context("server join")?.context("accept")?; // audit-allow: test
+
+        let proxy = SocksProxy::new();
+        proxy
+            .register_dup(7, "reverse_tcp", &source)
+            .await
+            .context("first register_dup")?;
+        match proxy.register_dup(7, "reverse_tcp", &source).await {
+            Ok(()) => Err(anyhow::anyhow!("duplicate id must be rejected")),
+            Err(e) => {
+                check_eq(
+                    e.kind(),
+                    std::io::ErrorKind::AlreadyExists,
+                    "duplicate rejection kind",
+                )?;
+                Ok(())
+            }
+        }?;
+        check_eq(proxy.list().await.len(), 1, "only the first session kept")?;
         Ok(())
     }
 

@@ -18,6 +18,32 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+
+/// Wildcard suppression predicate (subset logic): a candidate is a wildcard
+/// hit only when EVERY IP it resolved to is a known wildcard IP. Exact-set
+/// equality leaked round-robin wildcard answers; suppressing on any overlap
+/// hid genuine hosts sharing an edge IP. Subset is the safe middle ground.
+fn is_wildcard_subset(candidate_ips: &[String], wildcard_union: &[String]) -> bool {
+    !candidate_ips.is_empty()
+        && candidate_ips
+            .iter()
+            .all(|ip| wildcard_union.iter().any(|w| w == ip))
+}
+
+/// Union of all wildcard probe answer sets (round-robin DNS returns a
+/// different slice per query, so no single probe's set is authoritative).
+fn wildcard_union(hits: &[Vec<String>]) -> Vec<String> {
+    let mut union: Vec<String> = Vec::new();
+    for set in hits {
+        for ip in set {
+            if !union.contains(ip) {
+                union.push(ip.clone());
+            }
+        }
+    }
+    union
+}
+
 pub fn info() -> ModuleInfo {
     ModuleInfo {
         name: "DNS Subdomain Enumerator".into(),
@@ -277,22 +303,28 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             wildcard_hits.push(ips);
         }
     }
-    let wildcard_filter: Option<Vec<String>> = if wildcard_hits.len() >= 2 {
-        let ips = &wildcard_hits[0];
-        crate::mprintln!("{}", format!(
-            "[!] WILDCARD DNS DETECTED — *.{} resolves to {} ({}/3 probes matched). Filtering results.",
-            domain, ips.join(", "), wildcard_hits.len()
-        ).yellow().bold());
-        Some(ips.clone())
-    } else if wildcard_hits.len() == 1 {
-        crate::mprintln!("{}", format!(
-            "[?] Possible wildcard DNS — 1/3 probes resolved for *.{}. Not filtering (may be flaky).",
-            domain
-        ).yellow());
-        None
-    } else {
+    // Union every probe's answers: round-robin wildcard DNS returns varying
+    // slices per query. Even ONE random label resolving proves a wildcard
+    // (labels carry ~32 bits of entropy), so filtering engages from the
+    // first hit — but suppression is subset-only, so genuine hosts that
+    // merely share a wildcard IP survive. >=2 hits = confirmed wildcard.
+    let wildcard_filter: Option<Vec<String>> = if wildcard_hits.is_empty() {
         crate::mprintln!("{}", "[+] No wildcard DNS detected".green());
         None
+    } else {
+        let union = wildcard_union(&wildcard_hits);
+        if wildcard_hits.len() >= 2 {
+            crate::mprintln!("{}", format!(
+                "[!] WILDCARD DNS DETECTED — *.{} resolves to {} ({}/3 probes matched). Filtering subset matches.",
+                domain, union.join(", "), wildcard_hits.len()
+            ).yellow().bold());
+        } else {
+            crate::mprintln!("{}", format!(
+                "[?] Possible wildcard DNS — 1/3 probes resolved for *.{} -> {}. Filtering subset matches only.",
+                domain, union.join(", ")
+            ).yellow());
+        }
+        Some(union)
     };
 
     crate::mprintln!();
@@ -350,7 +382,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
                 if let Some(ips) = resolve_subdomain(&fqdn, timeout_dur).await {
                     if let Some(ref wildcard_ips) = wf
-                        && ips == *wildcard_ips
+                        && is_wildcard_subset(&ips, wildcard_ips)
                     {
                         tested.fetch_add(1, Ordering::Relaxed);
                         return;
@@ -515,3 +547,22 @@ crate::register_native_module!(
     "subdomain_scanner",
     native
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{is_wildcard_subset, wildcard_union};
+
+    #[test]
+    fn wildcard_union_and_subset_logic() {
+        let hits = vec![
+            vec!["1.1.1.1".to_string(), "2.2.2.2".to_string()],
+            vec!["2.2.2.2".to_string(), "3.3.3.3".to_string()],
+        ];
+        let union = wildcard_union(&hits);
+        assert_eq!(union.len(), 3); // audit-allow: test
+        // Round-robin slice (subset) suppressed; genuine extra IP kept.
+        assert!(is_wildcard_subset(&["1.1.1.1".to_string()], &union)); // audit-allow: test
+        assert!(!is_wildcard_subset(&["1.1.1.1".to_string(), "9.9.9.9".to_string()], &union)); // audit-allow: test
+        assert!(!is_wildcard_subset(&[], &union)); // audit-allow: test
+    }
+}

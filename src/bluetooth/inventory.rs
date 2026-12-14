@@ -5,7 +5,8 @@
 //! record carries the classification hints the attack matrix keys off.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context as _, Result};
 use serde::{Deserialize, Serialize};
@@ -60,6 +61,46 @@ pub struct InventoryEntry {
     /// Modules that have been run against this device.
     #[serde(default)]
     pub attacks_attempted: Vec<String>,
+    /// Device facts learned by **attack** modules rather than from an
+    /// advertisement — the only place a probe's *outcome* is remembered.
+    ///
+    /// `BtDevice`/`classes()` can only ever describe what a device
+    /// advertised, so a Classic device that never browsed SDP has an empty
+    /// `uuids` list and collapses to the single tag `classic`: the matrix
+    /// then cannot recommend `obex-paired`, `handsfree` or
+    /// `classic-bnep-reachable` no matter what the device really exposes.
+    /// Facts written here (an open BNEP PSM, a browsed OBEX RFCOMM channel,
+    /// a sub-minimum encryption key size) persist across sessions so a
+    /// later engagement does not have to re-derive them from scratch.
+    #[serde(default)]
+    pub observed: Vec<String>,
+    /// Open L2CAP PSMs reported by `l2cap_probe`, as `0x0019` hex strings.
+    #[serde(default)]
+    pub open_psms: Vec<String>,
+    /// RFCOMM channels resolved from SDP, as `label:channel` strings
+    /// (e.g. `OBEX-ObjectPush:4`).
+    #[serde(default)]
+    pub sdp_channels: Vec<String>,
+    /// Verdict log: every attack module that ran against this device, the
+    /// RFC3339 timestamp, and whether it reported success.
+    #[serde(default)]
+    pub attack_log: Vec<AttackRecord>,
+}
+
+/// One entry in a device's attack history — what ran, when, and what verdict
+/// it reached. `attack_log` is what makes a chained engagement resumable: a
+/// re-run reads it and skips the steps that already succeeded instead of
+/// repeating them (and alerting the target again).
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct AttackRecord {
+    /// Canonical `category/name` module path.
+    pub module: String,
+    /// RFC3339 timestamp.
+    pub at: String,
+    /// True when the module returned a Vulnerable/Credential finding.
+    pub success: bool,
+    /// Short verdict text (the finding's message, truncated).
+    pub verdict: String,
 }
 
 impl From<&BtDevice> for InventoryEntry {
@@ -67,7 +108,10 @@ impl From<&BtDevice> for InventoryEntry {
         let now = chrono::Utc::now().to_rfc3339();
         InventoryEntry {
             mac: d.mac.clone(),
-            name: d.name.clone(),
+            // Peer-controlled: an advert name can carry terminal escapes.
+            // Scrub at ingest so the persisted record is safe to display
+            // verbatim in the shell / API output.
+            name: crate::utils::scrub_stored_text(&d.name),
             rssi: d.rssi,
             classic: d.classic,
             le: d.le,
@@ -82,6 +126,10 @@ impl From<&BtDevice> for InventoryEntry {
             first_seen: now.clone(),
             last_seen: now,
             attacks_attempted: Vec::new(),
+            observed: Vec::new(),
+            open_psms: Vec::new(),
+            sdp_channels: Vec::new(),
+            attack_log: Vec::new(),
         }
     }
 }
@@ -106,41 +154,118 @@ impl From<&InventoryEntry> for BtDevice {
     }
 }
 
-/// Inventory file location: `$RUSTSPLOIT_HOME` or `~/.rustsploit/`.
+/// Inventory file location.
+///
+/// Routed through the tenant base dir (`tenant::resolve().base_dir()`) so
+/// API tenants cannot read or overwrite each other's device inventory —
+/// the same routing loot/creds already use. The legacy `$RUSTSPLOIT_HOME`
+/// override is honoured only in unscoped (shell/CLI) mode, where there is
+/// no tenant to isolate from.
 pub fn inventory_path() -> Result<std::path::PathBuf> {
-    let base = match std::env::var("RUSTSPLOIT_HOME") {
-        Ok(h) if !h.trim().is_empty() => h,
-        _ => {
-            let home =
-                std::env::var("HOME").map_err(|e| anyhow::anyhow!("resolving $HOME: {e}"))?;
-            format!("{home}/.rustsploit")
-        }
-    };
-    Ok(PathBuf::from(base).join("bluetooth_inventory.json"))
+    if crate::context::current_tenant_id().is_none()
+        && let Ok(h) = std::env::var("RUSTSPLOIT_HOME")
+        && !h.trim().is_empty()
+    {
+        return Ok(PathBuf::from(h).join("bluetooth_inventory.json"));
+    }
+    Ok(crate::tenant::resolve()
+        .base_dir()
+        .join("bluetooth_inventory.json"))
 }
 
-/// Load the whole inventory.
-pub fn load() -> Result<HashMap<String, InventoryEntry>> {
-    let path = inventory_path()?;
+/// Load the whole inventory from `path`.
+///
+/// Names are re-scrubbed on load: an inventory written before ingest-time
+/// scrubbing (or by another tool) may still carry peer-controlled terminal
+/// escapes, and the loader is the last place they can be stripped before
+/// the record is displayed or handed to a chain.
+pub(crate) fn load_from(path: &Path) -> Result<HashMap<String, InventoryEntry>> {
     if !path.exists() {
         return Ok(HashMap::new());
     }
     let raw =
-        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
-    serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut entries: HashMap<String, InventoryEntry> =
+        serde_json::from_str(&raw).with_context(|| format!("parsing {}", path.display()))?;
+    for entry in entries.values_mut() {
+        entry.name = crate::utils::scrub_stored_text(&entry.name);
+    }
+    Ok(entries)
 }
 
-/// Persist the whole inventory atomically.
-pub fn save(entries: &HashMap<String, InventoryEntry>) -> Result<()> {
-    let path = inventory_path()?;
+/// Load the whole inventory.
+pub fn load() -> Result<HashMap<String, InventoryEntry>> {
+    load_from(&inventory_path()?)
+}
+
+/// Write `bytes` to `path` atomically, owner-only (0600):
+///
+/// - the temp file is unique per writer (`<path>.tmp.<pid>.<seq>`) and
+///   opened `O_EXCL` + `O_NOFOLLOW`, so a pre-planted symlink or a
+///   concurrent writer can never be followed or interleaved;
+/// - `sync_all` (fsync) runs BEFORE the rename, so a crash cannot leave
+///   the renamed file empty or torn;
+/// - the parent directory is fsynced after the rename (best effort,
+///   surfaced if it fails) so the rename itself is durable.
+fn atomic_write_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+    let tmp = PathBuf::from(tmp_name);
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts
+            .open(&tmp)
+            .with_context(|| format!("creating {}", tmp.display()))?;
+        file.write_all(bytes)
+            .with_context(|| format!("writing {}", tmp.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing {}", tmp.display()))?;
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        if let Err(cleanup_err) = std::fs::remove_file(&tmp) {
+            crate::meprintln!(
+                "[!] Could not remove temp inventory file {} after failed rename: {cleanup_err}",
+                tmp.display()
+            );
+        }
+        return Err(e).with_context(|| format!("renaming into {}", path.display()));
+    }
+    #[cfg(unix)]
+    {
+        if let Some(parent) = path.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+            && let Err(e) = dir.sync_all()
+        {
+            crate::meprintln!(
+                "[!] Could not fsync inventory directory {} after rename: {e}",
+                parent.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Persist the whole inventory atomically to `path`.
+pub(crate) fn save_to(path: &Path, entries: &HashMap<String, InventoryEntry>) -> Result<()> {
     let json = serde_json::to_string_pretty(entries).context("serialising inventory")?;
-    let tmp = path.with_extension("json.tmp");
-    std::fs::write(&tmp, json).with_context(|| format!("writing {}", tmp.display()))?;
-    std::fs::rename(&tmp, &path).with_context(|| format!("renaming into {}", path.display()))
+    atomic_write_sync(path, json.as_bytes())
+}
+
+/// Persist the whole inventory atomically.
+pub fn save(entries: &HashMap<String, InventoryEntry>) -> Result<()> {
+    save_to(&inventory_path()?, entries)
 }
 
 /// Upsert one scanned device; preserves `first_seen` and attack history.
@@ -149,7 +274,7 @@ pub fn upsert(entries: &mut HashMap<String, InventoryEntry>, dev: &BtDevice) {
     match entries.get_mut(&key) {
         Some(existing) => {
             if dev.name != "(unknown)" {
-                existing.name = dev.name.clone();
+                existing.name = crate::utils::scrub_stored_text(&dev.name);
             }
             // Newest RSSI wins — keeping the first sample forever meant the
             // operator never saw a target approach or leave.
@@ -198,12 +323,67 @@ pub fn upsert(entries: &mut HashMap<String, InventoryEntry>, dev: &BtDevice) {
 }
 
 /// Record that an attack module ran against a device.
-pub fn record_attack(entries: &mut HashMap<String, InventoryEntry>, mac: &str, module: &str) {
+///
+/// Also stamps the outcome into `attack_log` so an engagement can be resumed:
+/// a later chain reads the log and skips steps that already succeeded on this
+/// device instead of repeating them against a target that has already seen
+/// the traffic once.
+pub fn record_attack(
+    entries: &mut HashMap<String, InventoryEntry>,
+    mac: &str,
+    module: &str,
+    success: bool,
+    verdict: &str,
+) {
     let key = mac.to_ascii_uppercase();
-    if let Some(entry) = entries.get_mut(&key)
-        && !entry.attacks_attempted.iter().any(|a| a == module)
-    {
+    let Some(entry) = entries.get_mut(&key) else {
+        return;
+    };
+    if !entry.attacks_attempted.iter().any(|a| a == module) {
         entry.attacks_attempted.push(module.to_string());
+    }
+    // One verdict per module per run: a re-run replaces the previous entry so
+    // the log does not grow without bound over a long engagement.
+    entry.attack_log.retain(|r| r.module != module);
+    let verdict: String = verdict.chars().take(200).collect();
+    entry.attack_log.push(AttackRecord {
+        module: module.to_string(),
+        at: chrono::Utc::now().to_rfc3339(),
+        success,
+        verdict,
+    });
+}
+
+/// Merge device facts observed by probe/attack modules into the inventory.
+///
+/// Values are merged, never replaced: an open PSM that a later probe failed
+/// to re-observe (the device was out of range) must not erase the fact that
+/// the surface exists.
+pub fn record_observed(
+    entries: &mut HashMap<String, InventoryEntry>,
+    mac: &str,
+    observed: &[String],
+    open_psms: &[String],
+    sdp_channels: &[String],
+) {
+    let key = mac.to_ascii_uppercase();
+    let Some(entry) = entries.get_mut(&key) else {
+        return;
+    };
+    for tag in observed {
+        if !tag.is_empty() && !entry.observed.contains(tag) {
+            entry.observed.push(tag.clone());
+        }
+    }
+    for psm in open_psms {
+        if !psm.is_empty() && !entry.open_psms.contains(psm) {
+            entry.open_psms.push(psm.clone());
+        }
+    }
+    for ch in sdp_channels {
+        if !ch.is_empty() && !entry.sdp_channels.contains(ch) {
+            entry.sdp_channels.push(ch.clone());
+        }
     }
 }
 
@@ -248,13 +428,12 @@ fn persist_account_key_sidecar(mac: &str, hex_key: &str) -> Result<()> {
         }
     };
     map.insert(mac.to_string(), hex_key.to_string());
+    // Account keys are pairing secrets: write them with the same
+    // owner-only, fsync-before-rename discipline as the inventory itself,
+    // never as a plain world-readable `fs::write`.
     let path = account_key_sidecar_path()?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("creating {}", parent.display()))?;
-    }
     let json = serde_json::to_string_pretty(&map).context("serialising account-key sidecar")?;
-    std::fs::write(&path, json).with_context(|| format!("writing {}", path.display()))
+    atomic_write_sync(&path, json.as_bytes())
 }
 
 /// Look up a planted account key for `mac` (returns hex).
@@ -273,6 +452,76 @@ pub fn lookup_account_key(mac: &str) -> Result<Option<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `record_attack` is the only writer of `attacks_attempted` /
+    /// `attack_log`. It had zero callers in the tree, so a chained
+    /// engagement could never see which modules already ran against a
+    /// device — the chain had to re-probe everything, every time.
+    #[test]
+    fn record_attack_populates_history_and_log() {
+        let mut entries: HashMap<String, InventoryEntry> = HashMap::new();
+        let mut dev = BtDevice {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            le: true,
+            ..Default::default()
+        };
+        crate::bluetooth::inventory::upsert(&mut entries, &dev);
+        // audit-allow: test
+        record_attack(
+            &mut entries,
+            "AA:BB:CC:DD:EE:FF",
+            "exploits/bluetooth/knob_probe",
+            true,
+            "key size 1 byte",
+        );
+        record_attack(
+            &mut entries,
+            "AA:BB:CC:DD:EE:FF",
+            "exploits/bluetooth/knob_probe",
+            false,
+            "second run",
+        );
+        let entry = entries.get("AA:BB:CC:DD:EE:FF").expect("entry present"); // audit-allow: test
+        assert_eq!(entry.attacks_attempted, vec!["exploits/bluetooth/knob_probe"]); // audit-allow: test
+        // One verdict per module — the newer run replaces the older one.
+        assert_eq!(entry.attack_log.len(), 1); // audit-allow: test
+        assert!(!entry.attack_log[0].success); // audit-allow: test
+        assert_eq!(entry.attack_log[0].verdict, "second run"); // audit-allow: test
+        // An unknown device must be a no-op, not an insert of a stub record.
+        record_attack(&mut entries, "11:22:33:44:55:66", "x/y", true, "z");
+        assert!(!entries.contains_key("11:22:33:44:55:66")); // audit-allow: test
+    }
+
+    /// Probe outcomes must MERGE, not replace: a device that goes out of
+    /// range before a later sweep re-observes an open PSM must not lose it.
+    #[test]
+    fn record_observed_merges_and_dedups() {
+        let mut entries: HashMap<String, InventoryEntry> = HashMap::new();
+        let dev = BtDevice {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            classic: true,
+            ..Default::default()
+        };
+        crate::bluetooth::inventory::upsert(&mut entries, &dev);
+        record_observed(
+            &mut entries,
+            "AA:BB:CC:DD:EE:FF",
+            &["bnep-open".into(), "avdtp-open".into()],
+            &["0x000F".into()],
+            &["OBEX-ObjectPush:4".into()],
+        );
+        record_observed(
+            &mut entries,
+            "AA:BB:CC:DD:EE:FF",
+            &["bnep-open".into(), "hid-open".into()],
+            &["0x0019".into()],
+            &[],
+        );
+        let entry = entries.get("AA:BB:CC:DD:EE:FF").expect("entry present"); // audit-allow: test
+        assert_eq!(entry.observed, vec!["bnep-open", "avdtp-open", "hid-open"]); // audit-allow: test
+        assert_eq!(entry.open_psms, vec!["0x000F", "0x0019"]); // audit-allow: test
+        assert_eq!(entry.sdp_channels, vec!["OBEX-ObjectPush:4"]); // audit-allow: test
+    }
 
     /// An inventory written by an older build must still load. The first
     /// field added to `InventoryEntry` (`fastpair_pairing_mode`) otherwise
@@ -338,5 +587,106 @@ mod tests {
         assert!(back.fastpair_pairing_mode); // audit-allow: test
         assert_eq!(back.manufacturer_data.len(), 1); // audit-allow: test
         assert_eq!(back.service_data.len(), 1); // audit-allow: test
+    }
+
+    fn temp_inventory_path(tag: &str) -> PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!(
+            "rustsploit-inventory-test-{}-{tag}-{nanos}",
+            std::process::id()
+        ))
+    }
+
+    /// Peer-controlled advert names must not retain terminal escapes once
+    /// persisted — neither on first insert nor on upsert of a known device.
+    #[test]
+    fn device_names_are_scrubbed_on_ingest() {
+        let mut entries: HashMap<String, InventoryEntry> = HashMap::new();
+        let dev = BtDevice {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            name: "evil\u{1b}[2Jname\u{7}\u{202e}end".into(),
+            ..Default::default()
+        };
+        upsert(&mut entries, &dev);
+        let entry = entries.get("AA:BB:CC:DD:EE:FF").expect("entry present"); // audit-allow: test
+        assert!(!entry.name.contains('\u{1b}')); // audit-allow: test
+        assert!(!entry.name.chars().any(|c| c.is_control())); // audit-allow: test
+        assert!(entry.name.contains("evilnameend"), "name: {:?}", entry.name); // audit-allow: test
+        let renamed = BtDevice {
+            name: "new\u{1b}]8;;http://x\u{7}label".into(),
+            ..dev.clone()
+        };
+        upsert(&mut entries, &renamed);
+        let entry = entries.get("AA:BB:CC:DD:EE:FF").expect("entry present"); // audit-allow: test
+        assert!(!entry.name.contains('\u{1b}')); // audit-allow: test
+        assert!(!entry.name.chars().any(|c| c.is_control())); // audit-allow: test
+    }
+
+    /// `save_to` must produce an owner-only file with no temp litter and
+    /// round-trip through `load_from`.
+    #[test]
+    fn save_to_is_owner_only_atomic_and_round_trips() {
+        let dir = temp_inventory_path("roundtrip");
+        let path = dir.join("bluetooth_inventory.json");
+        let mut entries: HashMap<String, InventoryEntry> = HashMap::new();
+        let dev = BtDevice {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            name: "tag".into(),
+            le: true,
+            ..Default::default()
+        };
+        upsert(&mut entries, &dev);
+        if let Err(e) = save_to(&path, &entries) {
+            panic!("save_to failed: {e:#}"); // audit-allow: test
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            match std::fs::metadata(&path) {
+                Ok(meta) => assert_eq!(meta.permissions().mode() & 0o777, 0o600), // audit-allow: test
+                Err(e) => panic!("metadata failed: {e}"),                          // audit-allow: test
+            }
+        }
+        // Exactly one file in the directory: the rename consumed the temp.
+        match std::fs::read_dir(&dir) {
+            Ok(rd) => assert_eq!(rd.count(), 1), // audit-allow: test
+            Err(e) => panic!("read_dir failed: {e}"), // audit-allow: test
+        }
+        match load_from(&path) {
+            Ok(loaded) => {
+                assert!(loaded.contains_key("AA:BB:CC:DD:EE:FF")); // audit-allow: test
+            }
+            Err(e) => panic!("load_from failed: {e:#}"), // audit-allow: test
+        }
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            tracing::debug!("inventory test cleanup failed: {e}");
+        }
+    }
+
+    /// A corrupt inventory must surface as an error and be left byte-for-byte
+    /// intact, so a caller that refuses to save over an unloadable file
+    /// (the chain) cannot destroy the engagement history by accident.
+    #[test]
+    fn load_from_rejects_corrupt_file_without_modifying_it() {
+        let dir = temp_inventory_path("corrupt");
+        let path = dir.join("bluetooth_inventory.json");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            panic!("create_dir_all failed: {e}"); // audit-allow: test
+        }
+        let corrupt = "{not json";
+        if let Err(e) = std::fs::write(&path, corrupt) {
+            panic!("write failed: {e}"); // audit-allow: test
+        }
+        assert!(load_from(&path).is_err()); // audit-allow: test
+        match std::fs::read_to_string(&path) {
+            Ok(after) => assert_eq!(after, corrupt), // audit-allow: test
+            Err(e) => panic!("read back failed: {e}"), // audit-allow: test
+        }
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            tracing::debug!("inventory test cleanup failed: {e}");
+        }
     }
 }

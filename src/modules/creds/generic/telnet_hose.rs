@@ -162,7 +162,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let host_hp = if host.contains(':') && !host.starts_with('[') {
             format!("[{}]:{}", host, port)
         } else {
-            format!("{}:{}", host, port)
+            crate::utils::network::format_host_port(&host, port)
         };
         let socket: SocketAddr = match host_hp.parse() {
             Ok(sa) => sa,
@@ -194,8 +194,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     crate::mprintln!(
                         "{}",
                         format!(
-                            "[+] {}:{} valid telnet creds — {}:{}",
-                            host, port, user, pass
+                            "[+] valid telnet creds for {} @ {}:{} (password redacted)",
+                            user, host, port
                         )
                         .green()
                         .bold()
@@ -230,8 +230,16 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     outcome.findings.push(Finding {
                         target: host.clone(),
                         kind: FindingKind::Credential,
-                        message: format!("telnet login {}:{}@{}:{}", user, pass, host, port),
-                        data: Some(payload),
+                        message: format!("telnet login valid for {} @ {}:{}", user, host, port),
+                        // Finding data must not carry the plaintext secret;
+                        // the loot payload above is the credential store copy.
+                        data: Some(serde_json::json!({
+                            "service": "telnet",
+                            "host": host,
+                            "port": port,
+                            "username": user,
+                            "password": "[redacted]",
+                        })),
                     });
                     found_any = true;
                     found_creds.push((host.clone(), port, user.to_string(), pass.to_string()));
@@ -273,6 +281,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             match opts.open(&path) {
                 Ok(mut file) => {
                     use std::io::Write;
+    use std::os::unix::fs::PermissionsExt;
+    // mode(0o600) only applies at creation; tighten an existing file too.
+    if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        crate::meprintln!("[!] could not tighten output file permissions to 0600: {e}");
+    }
+
                     for (host, port, user, pass) in &found_creds {
                         if let Err(e) = writeln!(file, "{}:{} {}:{}", host, port, user, pass) {
                             crate::meprintln!("[!] Write to '{}' failed: {}", path, e);
@@ -333,6 +347,10 @@ pub async fn try_login(
     connect_timeout: Duration,
     login_timeout: Duration,
 ) -> Result<bool> {
+    // CRLF injection guard: credentials are written as bare protocol lines.
+    if username.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
+        anyhow::bail!("credential contains CR/LF — rejected (protocol injection guard)");
+    }
     try_telnet_login_hose(socket, username, password, connect_timeout, login_timeout).await
 }
 
@@ -443,8 +461,13 @@ async fn do_telnet_session(
                 if state == TelnetState::WaitingForResult
                     || state == TelnetState::WaitingForHelpResponse
                 {
-                    // Timeout waiting for result/help usually means fail or stuck
-                    return Ok((false, banner_detected));
+                    // Timeout waiting for result/help is INCONCLUSIVE (slow
+                    // device, throttling, dropped line) — not a definitive
+                    // rejection. Surface it as an error so the caller retries
+                    // instead of typing the credential as wrong.
+                    return Err(anyhow::anyhow!(
+                        "telnet: timed out waiting for login result — inconclusive"
+                    ));
                 }
 
                 continue;

@@ -67,8 +67,14 @@ async fn detect(host: &str, port: u16, timeout: Duration) -> LoginResult {
         Ok(ip) => ip,
         Err(e) => {
             tracing::debug!("parse IP failed: {e}");
-            match tokio::net::lookup_host(format!("{}:{}", host, port)).await {
-                Ok(mut iter) => match iter.next() {
+            // Bounded lookup: an unbounded resolver hang must not stall the attempt.
+            match tokio::time::timeout(
+                timeout,
+                tokio::net::lookup_host(crate::utils::network::format_host_port(host, port)),
+            )
+            .await
+            {
+                Ok(Ok(mut iter)) => match iter.next() {
                     Some(sa) => sa.ip(),
                     None => {
                         return LoginResult::Error {
@@ -77,10 +83,16 @@ async fn detect(host: &str, port: u16, timeout: Duration) -> LoginResult {
                         };
                     }
                 },
-                Err(e) => {
+                Ok(Err(e)) => {
                     return LoginResult::Error {
                         message: format!("dns: {e}"),
                         retryable: false,
+                    };
+                }
+                Err(e) => {
+                    return LoginResult::Error {
+                        message: format!("dns lookup timed out (inconclusive): {e}"),
+                        retryable: true,
                     };
                 }
             }
@@ -98,7 +110,7 @@ async fn detect(host: &str, port: u16, timeout: Duration) -> LoginResult {
     };
 
     let pkt = build_sccrq();
-    if let Err(e) = sock.send_to(&pkt, format!("{}:{}", ip, port)).await {
+    if let Err(e) = sock.send_to(&pkt, (ip, port)).await {
         return LoginResult::Error {
             message: format!("send: {e}"),
             retryable: true,
@@ -115,8 +127,12 @@ async fn detect(host: &str, port: u16, timeout: Duration) -> LoginResult {
             };
         }
         Err(e) => {
-            tracing::debug!("timeout: {e}");
-            return LoginResult::AuthFailed;
+            // No reply within the window is INCONCLUSIVE (packet loss,
+            // filtering, slow gateway), never a definitive auth rejection.
+            return LoginResult::Error {
+                message: format!("l2tp recv timeout (response inconclusive): {e}"),
+                retryable: true,
+            };
         }
     };
     // L2TPv2 control packet: byte 0 has T (control) + L (length present) bits set

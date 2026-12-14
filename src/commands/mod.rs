@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use crate::cli::Cli;
 use crate::config;
-use crate::module::{self, Module, ModuleOptions, Target};
+use crate::module::{self, Module, ModuleOptions, ModuleOutcome, Target};
 use crate::scheduler;
 
 // ============================================================
@@ -23,8 +23,41 @@ use crate::scheduler;
 pub async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> {
     crate::utils::verbose_log(cli_args.verbose, "Handling CLI command...");
 
+    let module = match cli_args.module.clone() {
+        Some(m) => m,
+        None => return Err(anyhow::anyhow!("No module specified")),
+    };
+    let stripped = match command {
+        "exploit" => module.trim_start_matches("exploits/").to_string(),
+        "scanner" => module.trim_start_matches("scanners/").to_string(),
+        "creds" => module.trim_start_matches("creds/").to_string(),
+        "plugins" => module.trim_start_matches("plugins/").to_string(),
+        "osint" => module.trim_start_matches("osint/").to_string(),
+        _ => module,
+    };
+    if stripped.is_empty() {
+        return Err(anyhow::anyhow!("No module specified"));
+    }
+
+    // Resolve the module BEFORE enforcing the target rule. A module that
+    // drives the local Bluetooth radio (target = a device address) or works
+    // purely on local state has no network host to attack, so a missing
+    // `--target` must not be a hard CLI error for it. The per-kind target
+    // rules (radio: a non-MAC target is ignored with a warning; local: any
+    // target is dropped) are enforced downstream by the scheduler, exactly
+    // as on the shell / API / MCP paths.
+    let targetless_ok = module::find(&stripped)
+        .map(|m| m.capabilities().effective_target_kind())
+        .is_some_and(|kind| !kind.is_network());
+
     let raw = if let Some(t) = cli_args.target.clone() {
         t
+    } else if targetless_ok {
+        // Radio / local: no target. Deliberately does NOT inherit the global
+        // target — an IP left over from the last network module is
+        // meaningless for a module that never opens a socket (mirrors the
+        // rule in run_module_collecting below).
+        String::new()
     } else if config::GLOBAL_CONFIG.has_target() {
         match config::GLOBAL_CONFIG.get_target() {
             Some(t) => {
@@ -43,18 +76,6 @@ pub async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> {
         ));
     };
 
-    let module = cli_args.module.clone().unwrap_or_default();
-    let stripped = match command {
-        "exploit" => module.trim_start_matches("exploits/").to_string(),
-        "scanner" => module.trim_start_matches("scanners/").to_string(),
-        "creds" => module.trim_start_matches("creds/").to_string(),
-        "plugins" => module.trim_start_matches("plugins/").to_string(),
-        "osint" => module.trim_start_matches("osint/").to_string(),
-        _ => module,
-    };
-    if stripped.is_empty() {
-        return Err(anyhow::anyhow!("No module specified"));
-    }
     run_module(&stripped, &raw, cli_args.verbose).await
 }
 
@@ -62,6 +83,28 @@ pub async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> {
 /// unified scheduler. Replaces the legacy `dispatch_with_cidr` /
 /// `dispatch_single_target` machinery.
 pub async fn run_module(module_path: &str, raw_target: &str, verbose: bool) -> Result<()> {
+    run_module_collecting(module_path, raw_target, verbose)
+        .await
+        .map(|_| ())
+}
+
+/// [`run_module`], but returning the full [`ModuleOutcome`] so a caller can
+/// *consume* what the module actually found instead of only reading its
+/// console output.
+///
+/// The outcome-beta case is the Bluetooth attack chain: every probe module
+/// already emits its surface as structured finding data (`l2cap_probe`'s
+/// `open_psms`, `knob_probe`'s `key_size`, `gatt_enumerate`'s writable
+/// handles), but `run_module`'s `Result<()>` threw that away — so a chain
+/// could order the next step by *class tags* only and never by what the
+/// previous step actually observed. Findings are already routed into
+/// LootStore/Workspace/events by the scheduler; returning them here does not
+/// route anything twice.
+pub async fn run_module_collecting(
+    module_path: &str,
+    raw_target: &str,
+    verbose: bool,
+) -> Result<ModuleOutcome> {
     tracing::info!(module = %module_path, target = %raw_target, "Starting module execution");
     crate::utils::verbose_log(
         verbose,
@@ -83,7 +126,9 @@ pub async fn run_module(module_path: &str, raw_target: &str, verbose: bool) -> R
         }
     };
 
-    let target_kind = module_box.capabilities().target_kind;
+    // Effective, not raw: `network: false` folds onto the kind so a module
+    // that never opens a socket is never required to have a network target.
+    let target_kind = module_box.capabilities().effective_target_kind();
     let target_str = if raw_target.is_empty() {
         if !target_kind.is_network() {
             // A radio module (local Bluetooth radio) and a local-state module
@@ -156,22 +201,49 @@ pub async fn run_module(module_path: &str, raw_target: &str, verbose: bool) -> R
 
     crate::events::emit(crate::events::ModuleEvent::ModuleFinished {
         module: resolved_path,
-        target: target_str,
+        target: target_str.clone(),
         success: result.is_ok(),
     });
 
-    result.map(|_| ())
+    // Re-borrow the outcome for the caller: the scheduler already routed its
+    // findings into Loot/Workspace/events above, so this is a copy of the
+    // verdict, not a second write path.
+    result
 }
 
 // ============================================================
 // PUBLIC API SURFACE (consumed by shell, ws, mcp, jobs, api, utils)
 // ============================================================
 
+/// Process-wide cached module index: every registered `category/name` path
+/// (sorted, deterministic) plus a `HashSet` for O(1) membership checks.
+struct ModuleIndex {
+    paths: Vec<String>,
+    set: std::collections::HashSet<String>,
+}
+
+static MODULE_INDEX: std::sync::OnceLock<ModuleIndex> = std::sync::OnceLock::new();
+
+fn module_index() -> &'static ModuleIndex {
+    MODULE_INDEX.get_or_init(|| {
+        let paths = module::all_paths();
+        let set = paths.iter().cloned().collect();
+        ModuleIndex { paths, set }
+    })
+}
+
 /// Process-wide cached list of `category/name` paths for every registered
 /// module. Sorted, deterministic.
 pub fn discover_modules_cached() -> &'static Vec<String> {
-    static CACHE: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    CACHE.get_or_init(module::all_paths)
+    &module_index().paths
+}
+
+/// O(1) "is this a registered module path?" check, backed by the cached
+/// index. Callers doing path validation should use this instead of
+/// `discover_modules().contains(...)`, which cloned ~500 strings per call
+/// to then scan the copy linearly.
+pub fn is_known_module_path(module_path: &str) -> bool {
+    module_index().set.contains(module_path)
 }
 
 pub fn discover_modules() -> Vec<String> {
@@ -203,24 +275,28 @@ pub fn module_info(module_path: &str) -> Option<crate::module_info::ModuleInfo> 
 /// operator typed.
 ///
 /// Accepts, in order of preference:
-///   - `category/name`      exact
+///   - `category/name/with/path` exact (multi-segment names included)
 ///   - `name/with/path`     exact entry name, any category
-///   - `name`               exact entry name
+///   - `category/name/with/path` singular category + exact entry name
+///     (`exploit/foo/bar` — the spelling `module::find` accepts)
 ///   - `leaf`               the final segment of the entry name
 ///   - `category/leaf`      the final segment, restricted to one category
 ///
-/// This mirrors `module::find`'s resolution so that `use` and `info` agree:
-/// `info ssh_bruteforce` already worked, `use ssh_bruteforce` did not.
+/// The input is trimmed and case-folded, exactly like `module::find`, so
+/// `  SCANNERS/Bluetooth/Controller_Info  ` and the canonical spelling are
+/// the same lookup. This mirrors `module::find`'s resolution so that `use`
+/// and `info` agree: `info ssh_bruteforce` already worked, `use
+/// ssh_bruteforce` did not.
 ///
 /// Returns `None` for an unknown module.
 pub fn resolve_full_path(module_path: &str) -> Option<String> {
-    let path = module_path.trim();
+    let path = module_path.trim().to_ascii_lowercase();
     if path.is_empty() {
         return None;
     }
     let canonical = |e: &module::ModuleEntry| format!("{}/{}", e.category.as_str(), e.name);
 
-    // 1. Exact `category/name`.
+    // 1. Exact `category/name` (multi-segment names included).
     if let Some(e) = module::registered().find(|e| canonical(e) == path) {
         return Some(canonical(e));
     }
@@ -228,14 +304,24 @@ pub fn resolve_full_path(module_path: &str) -> Option<String> {
     if let Some(e) = module::registered().find(|e| e.name == path) {
         return Some(canonical(e));
     }
-    // 3. Leaf match — the final segment of the entry name (`ssh_bruteforce`).
+    // 3. Singular category prefix + exact entry name (`exploit/foo/bar`).
+    //    `module::find` has always accepted this spelling (it canonicalises
+    //    the leading category segment); resolve it here too so `use` and
+    //    `info` agree.
+    if let Some((cat, body)) = path.split_once('/')
+        && let Some(category) = module::Category::parse(cat)
+        && let Some(e) = module::registered().find(|e| e.category == category && e.name == body)
+    {
+        return Some(canonical(e));
+    }
+    // 4. Leaf match — the final segment of the entry name (`ssh_bruteforce`).
     //    First match wins so the result is deterministic.
     if let Some(e) =
         module::registered().find(|e| e.name.rsplit('/').next().unwrap_or(e.name) == path)
     {
         return Some(canonical(e));
     }
-    // 4. `category/leaf` — leaf match restricted to one category.
+    // 5. `category/leaf` — leaf match restricted to one category.
     if let Some((cat, leaf)) = path.split_once('/')
         && let Some(category) = module::Category::parse(cat)
         && let Some(e) = module::registered()
@@ -289,5 +375,83 @@ pub fn suggest_module(input: &str) -> Option<String> {
     match best {
         Some((suggestion, dist)) if dist < threshold => Some(suggestion.clone()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A registered module whose entry name has more than one segment, so
+    /// `category/<name>` is genuinely multi-segment.
+    fn multi_segment_entry() -> Option<&'static module::ModuleEntry> {
+        module::registered().find(|e| e.name.contains('/'))
+    }
+
+    #[test]
+    fn resolve_full_path_accepts_singular_category_and_multi_segment_body() {
+        let entry = match multi_segment_entry() {
+            Some(e) => e,
+            None => return, // nothing multi-segment registered
+        };
+        let canonical = format!("{}/{}", entry.category.as_str(), entry.name);
+
+        // Plural category + multi-segment body: exact `category/name`.
+        assert_eq!( // audit-allow: test
+            resolve_full_path(&canonical).as_deref(),
+            Some(canonical.as_str())
+        );
+
+        // Singular category prefix + the exact multi-segment entry name —
+        // the spelling `module::find` accepts (`exploit/foo/bar`).
+        let singular_cat = match entry.category {
+            module::Category::Scanners => "scanner",
+            module::Category::Exploits => "exploit",
+            module::Category::Creds => "credential",
+            module::Category::Osint => "osint",
+            module::Category::Plugins => "plugin",
+            module::Category::Post => "post",
+        };
+        let singular_spelling = format!("{singular_cat}/{}", entry.name);
+        assert_eq!( // audit-allow: test
+            resolve_full_path(&singular_spelling).as_deref(),
+            Some(canonical.as_str())
+        );
+
+        // Category-less multi-segment entry name still resolves (any category).
+        assert_eq!( // audit-allow: test
+            resolve_full_path(&entry.name).as_deref(),
+            Some(canonical.as_str())
+        );
+    }
+
+    #[test]
+    fn resolve_full_path_trims_and_case_folds() {
+        let entry = match multi_segment_entry() {
+            Some(e) => e,
+            None => return,
+        };
+        let canonical = format!("{}/{}", entry.category.as_str(), entry.name);
+        assert_eq!( // audit-allow: test
+            resolve_full_path(&format!("  {}  ", canonical.to_ascii_uppercase())).as_deref(),
+            Some(canonical.as_str())
+        );
+    }
+
+    #[test]
+    fn resolve_full_path_rejects_unknown_paths() {
+        assert!(resolve_full_path("definitely/not/a/registered/module").is_none()); // audit-allow: test
+        assert!(resolve_full_path("   ").is_none()); // audit-allow: test
+        assert!(resolve_full_path("").is_none()); // audit-allow: test
+    }
+
+    #[test]
+    fn is_known_module_path_matches_the_cached_index() {
+        let known = match discover_modules_cached().first() {
+            Some(p) => p.clone(),
+            None => return,
+        };
+        assert!(is_known_module_path(&known)); // audit-allow: test
+        assert!(!is_known_module_path("no/such/module/path")); // audit-allow: test
     }
 }

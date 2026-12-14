@@ -83,6 +83,41 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         format!("https://{}", target)
     };
     let mut outcome = ModuleOutcome::ok();
+
+    // Soft-404 calibration (same disease as dir_brute): random nonexistent
+    // paths reveal the catch-all (status, len); 200s matching it are NOT
+    // backup files.
+    let mut soft404_signatures: Vec<(u16, u64)> = Vec::new();
+    for _ in 0..3 {
+        let probe_url = format!("{}/rsprobe{}", base_url, rand::random::<u64>());
+        match client.get(&probe_url).send().await {
+            Ok(resp) => {
+                let st = resp.status().as_u16();
+                match crate::utils::safe_io::read_http_body_capped(
+                    resp,
+                    crate::utils::safe_io::DEFAULT_BODY_CAP,
+                )
+                .await
+                {
+                    Ok(bytes) => soft404_signatures.push((st, bytes.len() as u64)),
+                    Err(e) => {
+                        crate::meprintln!("[!] backup calibration body read failed: {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                crate::meprintln!("[!] backup calibration probe failed: {e}");
+            }
+        }
+    }
+    if !soft404_signatures.is_empty() {
+        crate::mprintln!(
+            "{}",
+            format!("[*] Soft-404 calibration signatures: {:?}", soft404_signatures).cyan()
+        );
+    }
+    let soft404_signatures = Arc::new(soft404_signatures);
+
     let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(50));
     let findings = Arc::new(Mutex::new(Vec::new()));
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
@@ -92,11 +127,17 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             break;
         }
         ctx.rate_limit(target).await;
-        let url = format!("{}/{}", base_url, pattern);
+        let encoded_pattern: String = pattern
+            .split('/')
+            .map(crate::utils::url_encode)
+            .collect::<Vec<_>>()
+            .join("/");
+        let url = format!("{}/{}", base_url, encoded_pattern);
         let client = client.clone();
         let permit = sem.clone();
         let t = target.to_string();
         let f = findings.clone();
+        let sigs = Arc::clone(&soft404_signatures);
         let h = tokio::spawn(async move {
             // Hold the permit for the whole task — binding to `let _` would
             // drop it immediately and unthrottle the scan.
@@ -111,7 +152,21 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 Ok(Ok(resp)) => {
                     let status = resp.status().as_u16();
                     if status == 200 {
-                        let size = resp.content_length().unwrap_or(0);
+                        let size = match crate::utils::safe_io::read_http_body_capped(
+                            resp,
+                            crate::utils::safe_io::DEFAULT_BODY_CAP,
+                        )
+                        .await
+                        {
+                            Ok(bytes) => bytes.len() as u64,
+                            Err(e) => {
+                                crate::meprintln!("[!] backup body read failed for {}: {}", url, e);
+                                return;
+                            }
+                        };
+                        if sigs.contains(&(status, size)) {
+                            return; // soft-404 catch-all, not a backup file
+                        }
                         crate::mprintln!(
                             "{}",
                             format!("[+] Found: {} (HTTP 200, {} bytes)", pattern, size).green()

@@ -64,6 +64,30 @@ const PARAM_NAMES: &[&str] = &[
     "q", "search", "id", "name", "page", "query", "s", "url", "user", "email",
 ];
 
+/// Capped body fetch: surfaces read errors, never an unbounded `.text()`.
+async fn fetch_capped(client: &reqwest::Client, url: &str) -> Option<String> {
+    match client.get(url).send().await {
+        Ok(resp) => {
+            match crate::utils::network::read_http_body_text_capped(
+                resp,
+                crate::utils::network::DEFAULT_BODY_CAP,
+            )
+            .await
+            {
+                Ok(body) => Some(body),
+                Err(e) => {
+                    crate::meprintln!("[-] SSTI body read failed for {}: {:#}", url, e);
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            crate::meprintln!("[-] SSTI request to {} failed: {:#}", url, e);
+            None
+        }
+    }
+}
+
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
@@ -79,69 +103,75 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let timeout_secs = ctx.options.get_or("timeout", 10u64).clamp(1, 60);
 
     let client = crate::utils::build_http_client(Duration::from_secs(timeout_secs))?;
-    let base_url = format!("https://{}:{}", target, port);
+    let base_url = format!(
+        "https://{}",
+        crate::utils::network::format_host_port(target, port)
+    );
 
     let mut outcome = ModuleOutcome::ok();
     let mut tested = 0u32;
     let mut vulnerable = 0u32;
 
-    for payload in SSTI_PAYLOADS {
-        // Test each payload against common parameter names
-        for param in PARAM_NAMES {
-            let url = format!("{}/?{}={}", base_url, param, payload.payload);
-            match client.get(&url).send().await {
-                Ok(resp) => {
-                    tested += 1;
-                    let body = match resp.text().await {
-                        Ok(b) => b,
-                        Err(e) => {
-                            crate::meprintln!(
-                                "[-] Failed to read body for SSTI '{}' on param '{}': {}",
-                                payload.name,
-                                param,
-                                e
-                            );
-                            continue;
-                        }
-                    };
+    // Per-parameter BASELINE first: a bare substring verdict ("49" anywhere
+    // on the page) fires on innocent content. A fingerprint only counts when
+    // it appears in the payload response but NOT in the baseline response
+    // for a benign unique marker value on the same parameter.
+    for param in PARAM_NAMES {
+        let baseline_marker = format!("rsbase{}", rand::random::<u32>());
+        let baseline_url = format!(
+            "{}/?{}={}",
+            base_url,
+            param,
+            crate::utils::url_encode(&baseline_marker)
+        );
+        let Some(baseline_body) = fetch_capped(&client, &baseline_url).await else {
+            continue;
+        };
+        tested += 1;
 
-                    // Check for engine fingerprints OR the computed value 49
-                    let mut matched = false;
-                    let mut engine_hint = "";
+        for payload in SSTI_PAYLOADS {
+            if payload.engine_fingerprints.is_empty() {
+                continue; // polyglot covers the header phase below
+            }
+            let url = format!(
+                "{}/?{}={}",
+                base_url,
+                param,
+                crate::utils::url_encode(payload.payload)
+            );
+            let Some(body) = fetch_capped(&client, &url).await else {
+                continue;
+            };
+            tested += 1;
 
-                    for fp in payload.engine_fingerprints {
-                        if body.contains(fp) {
-                            matched = true;
-                            engine_hint = fp;
-                            break;
-                        }
-                    }
-
-                    if matched {
-                        let msg = format!(
-                            "SSTI detected with payload '{}' on param '{}': reflected '{}' in response",
-                            payload.name, param, engine_hint,
-                        );
-                        crate::mprintln!("{}", format!("[+] {}", msg).green());
-                        outcome.findings.push(Finding {
-                            target: target.to_string(),
-                            kind: FindingKind::Vulnerable,
-                            message: msg,
-                            data: None,
-                        });
-                        vulnerable += 1;
-                        // Short-circuit: one hit per payload is enough
-                        break;
-                    }
+            let mut matched_fp: Option<&str> = None;
+            for fp in payload.engine_fingerprints {
+                if body.contains(fp) && !baseline_body.contains(fp) {
+                    matched_fp = Some(fp);
+                    break;
                 }
-                Err(e) => {
-                    crate::meprintln!(
-                        "[-] SSTI '{}' on param '{}' failed: {:#}",
-                        payload.name,
-                        param,
-                        e
-                    );
-                }
+            }
+
+            if let Some(fp) = matched_fp {
+                let msg = format!(
+                    "SSTI detected with payload '{}' on param '{}': marker '{}' present only in payload response (baseline diff)",
+                    payload.name, param, fp
+                );
+                crate::mprintln!("{}", format!("[+] {}", msg).green());
+                outcome.findings.push(Finding {
+                    target: target.to_string(),
+                    kind: FindingKind::Vulnerable,
+                    message: msg,
+                    data: Some(serde_json::json!({
+                        "payload": payload.name,
+                        "param": param,
+                        "marker": fp,
+                        "baseline_diff": true,
+                    })),
+                });
+                vulnerable += 1;
+                // Short-circuit: one hit per payload is enough
+                break;
             }
         }
     }
@@ -149,6 +179,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Header-based SSTI test with polyglot only
     crate::mprintln!("{}", "[*] Testing header-based SSTI (polyglot)".dimmed());
     let polyglot = "${{<%[%'\"}}%\\";
+    // Baseline body without the polyglot header, for the diff.
+    let header_baseline = fetch_capped(&client, &format!("{}/", base_url)).await;
     for header_name in &["User-Agent", "Referer", "X-Forwarded-For", "Cookie"] {
         match client
             .get(&base_url)
@@ -158,7 +190,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         {
             Ok(resp) => {
                 tested += 1;
-                let body = match resp.text().await {
+                let body = match crate::utils::network::read_http_body_text_capped(
+                    resp,
+                    crate::utils::network::DEFAULT_BODY_CAP,
+                )
+                .await
+                {
                     Ok(b) => b,
                     Err(e) => {
                         crate::meprintln!(
@@ -169,20 +206,26 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         continue;
                     }
                 };
-                // SSTI engines often echo the polyglot raw; look for partial reflection
-                if body.contains("{{<%[%") || body.contains("7*7") {
+                // Reflection alone is not execution: the polyglot has no
+                // computed marker, so a reflected fragment (absent from the
+                // no-header baseline) is reported as a Note, not Vuln.
+                let reflected = body.contains("{{<%[%") || body.contains("7*7");
+                let in_baseline = header_baseline
+                    .as_deref()
+                    .map(|b| b.contains("{{<%[%") || b.contains("7*7"))
+                    .unwrap_or(false);
+                if reflected && !in_baseline {
                     let msg = format!(
-                        "SSTI polyglot reflected via '{}' header in response body",
+                        "SSTI polyglot reflected via '{}' header (reflection only — execution unconfirmed)",
                         header_name
                     );
-                    crate::mprintln!("{}", format!("[+] {}", msg).green());
+                    crate::mprintln!("{}", format!("[*] {}", msg).yellow());
                     outcome.findings.push(Finding {
                         target: target.to_string(),
-                        kind: FindingKind::Vulnerable,
+                        kind: FindingKind::Note,
                         message: msg,
                         data: None,
                     });
-                    vulnerable += 1;
                     break;
                 }
             }

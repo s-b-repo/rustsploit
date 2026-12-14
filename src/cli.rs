@@ -16,7 +16,12 @@ pub struct Cli {
     pub module: Option<String>,
 
     /// Launch API server mode
-    #[arg(long)]
+    ///
+    /// Mutually exclusive with `--mcp`: both drive a long-running transport and
+    /// the process can only serve one, so accepting both silently
+    /// precedence-ordered them (MCP was ignored). Declared on BOTH sides so
+    /// clap names whichever flag the operator typed second in its error.
+    #[arg(long, conflicts_with = "mcp")]
     pub api: bool,
 
     /// Path to PQ authorized keys file (default: ~/.rustsploit/pq_authorized_keys)
@@ -69,6 +74,20 @@ pub struct Cli {
     #[arg(long)]
     pub list_checkpoints: bool,
 
+    /// Resume a specific scan id (see `--list-checkpoints`). The id overrides
+    /// the `(module, target)`-derived default for this run, so a sweep can be
+    /// continued after moving its target spelling (e.g. hostname → IP) or
+    /// cloned onto a second pass.
+    #[arg(long, value_name = "SCAN_ID", requires = "module")]
+    pub resume: Option<String>,
+
+    /// Dry-run plan mode: resolve the module's options (same prompt-harvest a
+    /// mass scan performs), print what WOULD run — target, host count,
+    /// effective port/concurrency/timeout, precheck behaviour — and dispatch
+    /// nothing. Useful for tuning a sweep before committing to it.
+    #[arg(long, requires = "module")]
+    pub plan: bool,
+
     /// Execute a resource script file on startup
     #[arg(short = 'r', long = "resource")]
     pub resource: Option<String>,
@@ -78,7 +97,7 @@ pub struct Cli {
     pub pq_host_key: Option<String>,
 
     /// Launch MCP (Model Context Protocol) server over stdio
-    #[arg(long)]
+    #[arg(long, conflicts_with = "api")]
     pub mcp: bool,
 
     /// Enable strict TLS verification for all modules. Without this flag, the

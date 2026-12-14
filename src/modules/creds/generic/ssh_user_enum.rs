@@ -106,7 +106,7 @@ fn time_auth_attempt(host: &str, port: u16, username: &str, timeout_secs: u64) -
     // `host` may be a hostname (or a bare IPv6 literal) — parse as a socket
     // address first, and fall back to DNS so a non-IP target still works
     // instead of silently dropping every sample.
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let socket = match addr.parse() {
         Ok(sa) => sa,
         Err(e) => {
@@ -173,7 +173,12 @@ fn time_auth_attempt(host: &str, port: u16, username: &str, timeout_secs: u64) -
 }
 
 /// Collect raw per-attempt auth timings for a username (empty if unreachable).
-fn collect_samples(
+///
+/// Rate limiting is applied PER ATTEMPT (each sample is a fresh SSH
+/// connection): the old code rate-limited once before hundreds of
+/// connections. The blocking measurement itself runs on spawn_blocking.
+async fn collect_samples(
+    ctx: &ModuleCtx,
     host: &str,
     port: u16,
     username: &str,
@@ -182,13 +187,73 @@ fn collect_samples(
 ) -> Vec<f64> {
     let mut times = Vec::new();
     for _ in 0..samples {
-        if let Some(t) = time_auth_attempt(host, port, username, timeout_secs) {
-            times.push(t);
+        if ctx.is_cancelled() {
+            crate::meprintln!("[!] ssh_user_enum cancelled — stopping sample collection");
+            break;
         }
-        // Small delay between samples
-        std::thread::sleep(Duration::from_millis(100));
+        ctx.rate_limit(host).await;
+        let host_owned = host.to_string();
+        let user_owned = username.to_string();
+        let measured = tokio::task::spawn_blocking(move || {
+            time_auth_attempt(&host_owned, port, &user_owned, timeout_secs)
+        })
+        .await;
+        match measured {
+            Ok(Some(t)) => times.push(t),
+            Ok(None) => {}
+            Err(e) => {
+                crate::meprintln!("[!] ssh timing measurement task failed: {e}");
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
     }
     times
+}
+
+/// Validate the `samples` prompt: 0 must never disable enumeration and huge
+/// values must not turn one run into an unbounded connection storm.
+fn validated_samples(raw: &str) -> usize {
+    match raw.trim().parse::<usize>() {
+        Ok(n) if n >= 3 => n.min(20),
+        Ok(n) => {
+            crate::meprintln!("[!] samples={n} is too small (minimum 3) — using {}", DEFAULT_SAMPLES);
+            DEFAULT_SAMPLES
+        }
+        Err(e) => {
+            crate::meprintln!("[!] invalid samples '{}': {e} — using {}", raw, DEFAULT_SAMPLES);
+            DEFAULT_SAMPLES
+        }
+    }
+}
+
+fn validated_timeout_secs(raw: &str) -> u64 {
+    match raw.trim().parse::<u64>() {
+        Ok(n) if (1..=60).contains(&n) => n,
+        Ok(n) => {
+            let clamped = n.clamp(1, 60);
+            crate::meprintln!("[!] timeout={n}s out of range (1..=60) — clamping to {clamped}s");
+            clamped
+        }
+        Err(e) => {
+            crate::meprintln!("[!] invalid timeout '{}': {e} — using {}s", raw, DEFAULT_TIMEOUT_SECS);
+            DEFAULT_TIMEOUT_SECS
+        }
+    }
+}
+
+fn validated_threshold(raw: &str) -> f64 {
+    match raw.trim().parse::<f64>() {
+        Ok(v) if v.is_finite() && (1.0..=10.0).contains(&v) => v,
+        Ok(v) => {
+            let clamped = if v.is_finite() { v.clamp(1.0, 10.0) } else { TIMING_THRESHOLD };
+            crate::meprintln!("[!] threshold={v} out of range (1.0..=10.0) — using {clamped}");
+            clamped
+        }
+        Err(e) => {
+            crate::meprintln!("[!] invalid threshold '{}': {e} — using {}", raw, TIMING_THRESHOLD);
+            TIMING_THRESHOLD
+        }
+    }
 }
 
 fn mean(xs: &[f64]) -> f64 {
@@ -245,6 +310,7 @@ fn load_usernames(path: &str) -> Result<Vec<String>> {
 /// Uses spawn_blocking to avoid blocking the tokio runtime, since
 /// SSH timing attacks require synchronous I/O for measurement accuracy.
 pub async fn enumerate_users(
+    ctx: &ModuleCtx,
     host: &str,
     port: u16,
     usernames: &[String],
@@ -275,33 +341,6 @@ pub async fn enumerate_users(
     );
     crate::mprintln!();
 
-    let host = host.to_string();
-    let usernames = usernames.to_vec();
-
-    // Run the blocking timing attack in a dedicated thread to avoid starving the runtime
-    let result = tokio::task::spawn_blocking(move || {
-        enumerate_users_blocking(&host, port, &usernames, samples, timeout_secs, threshold)
-    })
-    .await;
-
-    match result {
-        Ok(users) => users,
-        Err(e) => {
-            crate::meprintln!("{}", format!("[-] Enumeration task failed: {}", e).red());
-            Vec::new()
-        }
-    }
-}
-
-/// Synchronous implementation of timing-based user enumeration.
-fn enumerate_users_blocking(
-    host: &str,
-    port: u16,
-    usernames: &[String],
-    samples: usize,
-    timeout_secs: u64,
-    threshold: f64,
-) -> Vec<String> {
     // Establish baseline with known-invalid user
     let baseline_user = format!(
         "nonexistent_{}_{}",
@@ -310,15 +349,17 @@ fn enumerate_users_blocking(
     );
     crate::mprintln!("{}", "[*] Establishing baseline timing...".cyan());
 
-    // Baseline from MANY invalid-user samples → mean + stddev for a statistical
+    // Baseline from MANY invalid-user samples -> mean + stddev for a statistical
     // (not fixed-millisecond) cutoff.
     let baseline_samples = collect_samples(
+        ctx,
         host,
         port,
         &baseline_user,
         samples.max(BASELINE_SAMPLES),
         timeout_secs,
-    );
+    )
+    .await;
     if baseline_samples.is_empty() {
         crate::mprintln!(
             "{}",
@@ -329,14 +370,13 @@ fn enumerate_users_blocking(
     let baseline_mean = mean(&baseline_samples);
     let baseline_sd = stddev(&baseline_samples, baseline_mean);
     // One-sided cutoff: valid users are SLOWER (the server runs its KDF), so we
-    // flag only medians ABOVE the cutoff — the old `diff.abs()` also flagged
-    // faster-than-baseline users, which is backwards. `threshold` is a sigma
-    // multiplier; MIN_ABS_DELTA floors it when the baseline stddev is ~0.
+    // flag only medians ABOVE the cutoff. `threshold` is a sigma multiplier;
+    // MIN_ABS_DELTA floors it when the baseline stddev is ~0.
     let cutoff = baseline_mean + (threshold * baseline_sd).max(MIN_ABS_DELTA);
     crate::mprintln!(
         "{}",
         format!(
-            "[*] Baseline: mean {:.3}s, stddev {:.3}s → cutoff {:.3}s",
+            "[*] Baseline: mean {:.3}s, stddev {:.3}s -> cutoff {:.3}s",
             baseline_mean, baseline_sd, cutoff
         )
         .cyan()
@@ -348,6 +388,10 @@ fn enumerate_users_blocking(
     let mut valid_users = Vec::new();
 
     for (i, user) in usernames.iter().enumerate() {
+        if ctx.is_cancelled() {
+            crate::meprintln!("[!] ssh_user_enum cancelled — stopping enumeration");
+            break;
+        }
         crate::mprint!(
             "\r[{}/{}] Testing: {}          ",
             i + 1,
@@ -358,7 +402,7 @@ fn enumerate_users_blocking(
             crate::meprintln!("[!] Flush failed: {}", e);
         }
 
-        let user_samples = collect_samples(host, port, user, samples, timeout_secs);
+        let user_samples = collect_samples(ctx, host, port, user, samples, timeout_secs).await;
         if user_samples.is_empty() {
             continue; // unreachable this round — skip
         }
@@ -421,19 +465,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .await?
         .parse()
         .unwrap_or(DEFAULT_SSH_PORT);
-    let samples: usize = cfg_prompt_default("samples", "Samples per username", "5")
-        .await?
-        .parse()
-        .unwrap_or(DEFAULT_SAMPLES);
-    let timeout: u64 = cfg_prompt_default("timeout", "Connection timeout (seconds)", "10")
-        .await?
-        .parse()
-        .unwrap_or(DEFAULT_TIMEOUT_SECS);
-    let threshold: f64 =
-        cfg_prompt_default("threshold", "Detection cutoff (baseline std-devs)", "3.0")
-            .await?
-            .parse()
-            .unwrap_or(TIMING_THRESHOLD);
+    let samples = validated_samples(
+        &cfg_prompt_default("samples", "Samples per username", "5").await?,
+    );
+    let timeout = validated_timeout_secs(
+        &cfg_prompt_default("timeout", "Connection timeout (seconds)", "10").await?,
+    );
+    let threshold = validated_threshold(
+        &cfg_prompt_default("threshold", "Detection cutoff (baseline std-devs)", "3.0").await?,
+    );
 
     // Get usernames
     let mut usernames: Vec<String> = Vec::new();
@@ -483,9 +523,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     );
     crate::mprintln!();
 
-    // Run enumeration
-    ctx.rate_limit(&host).await;
-    let valid_users = enumerate_users(&host, port, &usernames, samples, timeout, threshold).await;
+    // Run enumeration (rate limiting happens per attempt inside
+    // collect_samples — hundreds of connections must not share one token).
+    let valid_users =
+        enumerate_users(ctx, &host, port, &usernames, samples, timeout, threshold).await;
     let mut outcome = ModuleOutcome::ok();
     for user in &valid_users {
         outcome.findings.push(Finding {
@@ -569,3 +610,22 @@ crate::register_native_module!(
     "generic/ssh_user_enum",
     native
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{validated_samples, validated_threshold, validated_timeout_secs};
+
+    #[test]
+    fn timing_params_are_validated() {
+        assert_eq!(validated_samples("0"), 5); // audit-allow: test
+        assert_eq!(validated_samples("3"), 3); // audit-allow: test
+        assert_eq!(validated_samples("999"), 20); // audit-allow: test
+        assert_eq!(validated_samples("abc"), 5); // audit-allow: test
+        assert_eq!(validated_timeout_secs("0"), 1); // audit-allow: test
+        assert_eq!(validated_timeout_secs("999"), 60); // audit-allow: test
+        assert_eq!(validated_threshold("inf"), 3.0); // audit-allow: test
+        assert_eq!(validated_threshold("NaN"), 3.0); // audit-allow: test
+        assert_eq!(validated_threshold("0.5"), 1.0); // audit-allow: test
+        assert_eq!(validated_threshold("2.5"), 2.5); // audit-allow: test
+    }
+}

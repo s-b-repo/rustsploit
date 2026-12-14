@@ -68,7 +68,7 @@ async fn probe(host: &str, port: u16, community: &str, timeout: Duration) -> Log
         Ok(ip) => ip,
         Err(e) => {
             tracing::debug!("parse IP failed: {e}");
-            match tokio::net::lookup_host(format!("{}:{}", host, port)).await {
+            match tokio::net::lookup_host(crate::utils::network::format_host_port(host, port)).await {
                 Ok(mut iter) => match iter.next() {
                     Some(sa) => sa.ip(),
                     None => {

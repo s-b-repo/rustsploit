@@ -78,7 +78,11 @@ pub(super) async fn scan_endpoint(
         return;
     }
 
-    let url = format!("{}{}", config.target_base, endpoint.path);
+    let url = format!(
+        "{}{}",
+        config.target_base,
+        encode_path_segments(&endpoint.path)
+    );
 
     for method in &config.methods {
         let method_str = method.as_str().to_string();
@@ -260,6 +264,25 @@ async fn scan_spoofing(
     }
 }
 
+/// URL-encode a path segment-by-segment (`/` separators and any existing
+/// query string preserved).
+fn encode_path_segments(path: &str) -> String {
+    let (path_part, query_part) = match path.split_once('?') {
+        Some((p, q)) => (p, Some(q)),
+        None => (path, None),
+    };
+    let mut out: String = path_part
+        .split('/')
+        .map(crate::utils::url_encode)
+        .collect::<Vec<_>>()
+        .join("/");
+    if let Some(q) = query_part {
+        out.push('?');
+        out.push_str(q);
+    }
+    out
+}
+
 async fn perform_injection(
     client: &Client,
     url: &str,
@@ -273,10 +296,14 @@ async fn perform_injection(
     let result_file = dir.join("injection_results.txt");
 
     // 1. URL injection — applies to every method.
+    // Payloads are attacker-controlled test strings: URL-encode them so a
+    // payload containing `&`, `#`, spaces or `%` cannot break out of the
+    // `test=` parameter (or the whole request line).
+    let encoded_payload = crate::utils::url_encode(payload);
     let injected_url = if url.contains('?') {
-        format!("{}&test={}", url, payload)
+        format!("{}&test={}", url, encoded_payload)
     } else {
-        format!("{}?test={}", url, payload)
+        format!("{}?test={}", url, encoded_payload)
     };
 
     perform_request(&RequestSpec {

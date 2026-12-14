@@ -274,14 +274,14 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         )
         .await?;
         let mut outcome = ModuleOutcome::ok();
-        for (host, user, pass) in &hits {
+        for (host, user, _pass) in &hits {
             outcome.findings.push(crate::module::Finding {
                 target: host.clone(),
                 kind: crate::module::FindingKind::Credential,
-                message: format!("Valid Redis credentials found: {}:{}", user, pass),
+                message: format!("Valid Redis credentials found for user '{}' (password redacted)", user),
                 data: Some(serde_json::json!({
                     "username": user,
-                    "password": pass,
+                    "password": "[redacted]",
                     "service": "redis",
                     "port": port,
                 })),
@@ -559,14 +559,14 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Surface every discovered credential as a Finding (was previously printed
     // and saved but never pushed into the outcome, so the scheduler/LootStore
     // never saw brute-forced Redis creds).
-    for (host, user, pass) in &result.found {
+    for (host, user, _pass) in &result.found {
         outcome.findings.push(crate::module::Finding {
             target: host.clone(),
             kind: crate::module::FindingKind::Credential,
-            message: format!("Valid Redis credentials found: {}:{}", user, pass),
+            message: format!("Valid Redis credentials found for user '{}' (password redacted)", user),
             data: Some(serde_json::json!({
                 "username": user,
-                "password": pass,
+                "password": "[redacted]",
                 "service": "redis",
                 "port": port,
             })),
@@ -605,6 +605,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             opts.mode(0o600);
             match opts.open(&filename) {
                 Ok(mut file) => {
+    use std::os::unix::fs::PermissionsExt;
+    // mode(0o600) only applies at creation; tighten an existing file too.
+    if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+        crate::meprintln!("[!] could not tighten output file permissions to 0600: {e}");
+    }
+
                     writeln!(
                         file,
                         "# Redis Bruteforce Unknown/Errored Responses (host,user,pass,error)"
@@ -643,7 +649,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 /// Send a PING to Redis. Returns Ok(true) if we get +PONG without auth,
 /// Ok(false) if auth is required (-NOAUTH), Err on connection failure.
 fn redis_ping(target: &str, port: u16, timeout_secs: u64) -> std::result::Result<bool, RedisError> {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let timeout = Duration::from_secs(timeout_secs);
 
     let socket_addr = std::net::ToSocketAddrs::to_socket_addrs(&addr)
@@ -700,6 +706,28 @@ fn resp_cmd(args: &[&[u8]]) -> Vec<u8> {
     cmd
 }
 
+
+/// RESP auth verdict helpers (pure, unit-tested): error replies are checked
+/// FIRST — an error message containing the substring "+OK" (e.g.
+/// `-ERR invalid password, expected +OK`) must never read as success — and
+/// success requires the first reply line to be exactly `+OK`.
+fn redis_reply_is_error(response: &str) -> bool {
+    response.lines().any(|l| {
+        let l = l.trim();
+        l.starts_with('-')
+            || l.contains("-ERR")
+            || l.contains("-WRONGPASS")
+            || l.contains("-NOAUTH")
+    })
+}
+
+fn redis_auth_succeeded(response: &str) -> bool {
+    if redis_reply_is_error(response) {
+        return false;
+    }
+    response.lines().next().map(|l| l.trim() == "+OK").unwrap_or(false)
+}
+
 /// Attempt Redis AUTH login using safe RESP protocol framing.
 /// Returns Ok(true) on +OK, Ok(false) on -ERR, Err on connection issues.
 /// On success, also sends INFO server to gather version info.
@@ -711,7 +739,7 @@ fn attempt_redis_login(
     acl_mode: bool,
     timeout_secs: u64,
 ) -> std::result::Result<bool, RedisError> {
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
     let timeout = Duration::from_secs(timeout_secs);
 
     let socket_addr = std::net::ToSocketAddrs::to_socket_addrs(&addr)
@@ -751,11 +779,22 @@ fn attempt_redis_login(
         .map_err(|e| RedisError::from_anyhow(e.into()))?;
     let response = String::from_utf8_lossy(&buffer[..n]);
 
-    if response.contains("+OK") {
+    // Error replies first: a `-ERR ... +OK ...` message is a rejection,
+    // never a success (substring `+OK` check used to invert this).
+    if redis_reply_is_error(&response) {
+        return Ok(false);
+    }
+
+    if redis_auth_succeeded(&response) {
         // Auth succeeded — gather server info
-        if stream.write_all(&resp_cmd(&[b"INFO", b"server"])).is_ok() {
+        match stream.write_all(&resp_cmd(&[b"INFO", b"server"])) {
+            Ok(()) => {}
+            Err(e) => crate::meprintln!("[!] Redis INFO write failed: {e}"),
+        }
+        {
             let mut info_buf = [0u8; 4096];
-            if let Ok(info_n) = stream.read(&mut info_buf) {
+            match stream.read(&mut info_buf) {
+                Ok(info_n) => {
                 let info_response = String::from_utf8_lossy(&info_buf[..info_n]);
                 // Extract version if available
                 for line in info_response.lines() {
@@ -773,6 +812,8 @@ fn attempt_redis_login(
                         break;
                     }
                 }
+                }
+                Err(e) => crate::meprintln!("[!] Redis INFO read failed: {e}"),
             }
         }
         // Clean disconnect
@@ -782,17 +823,6 @@ fn attempt_redis_login(
         return Ok(true);
     }
 
-    if response.contains("-ERR") || response.contains("-WRONGPASS") {
-        return Ok(false);
-    }
-
-    // `-NOAUTH` means the server REJECTED the command because no password was
-    // accepted — a failure signal, never a valid credential. The genuinely
-    // open (no-auth) Redis case is already reported by the pre-flight PING
-    // probe, which answers `+PONG`.
-    if response.contains("-NOAUTH") {
-        return Ok(false);
-    }
 
     Err(RedisError {
         error_type: RedisErrorType::ProtocolError,
@@ -800,8 +830,37 @@ fn attempt_redis_login(
     })
 }
 
+/// Pre-flight validation: wordlist/credential-file paths and port values
+/// that are already resolved (globals / API custom_prompts) are checked once,
+/// so a bad option fails the run here instead of once per host.
+async fn redis_bruteforce_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common(ctx).await
+}
+
 crate::register_native_module!(
     crate::module::Category::Creds,
     "generic/redis_bruteforce",
-    native
+    native,
+    pre_check = redis_bruteforce_pre_check
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{redis_auth_succeeded, redis_reply_is_error};
+
+    #[test]
+    fn error_containing_ok_is_not_success() {
+        // audit-allow: test
+        let err = "-ERR invalid password, expected +OK\r\n";
+        assert!(redis_reply_is_error(err)); // audit-allow: test
+        assert!(!redis_auth_succeeded(err)); // audit-allow: test
+    }
+
+    #[test]
+    fn exact_ok_line_is_success() {
+        assert!(redis_auth_succeeded("+OK\r\n")); // audit-allow: test
+        assert!(!redis_auth_succeeded("+OKAY\r\n")); // audit-allow: test
+        assert!(!redis_auth_succeeded("-WRONGPASS nope\r\n")); // audit-allow: test
+        assert!(!redis_auth_succeeded("")); // audit-allow: test
+    }
+}

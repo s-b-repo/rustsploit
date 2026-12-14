@@ -254,9 +254,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let combo_input =
         cfg_prompt_default("combo_mode", "Combo mode (linear/combo/spray)", "combo").await?;
 
-    let connect_addr = normalize_target(&format!("{}:{}", target, port)).unwrap_or_else(|e| {
+    let connect_addr = normalize_target(&crate::utils::network::format_host_port(target, port)).unwrap_or_else(|e| {
         tracing::debug!("normalize_target failed: {e}");
-        format!("{}:{}", target, port)
+        crate::utils::network::format_host_port(target, port)
     });
 
     crate::mprintln!(
@@ -564,8 +564,16 @@ fn is_ssh_auth_rejection(e: &ssh2::Error) -> bool {
     )
 }
 
+/// Pre-flight validation: wordlist/credential-file paths and port values
+/// that are already resolved (globals / API custom_prompts) are checked once,
+/// so a bad option fails the run here instead of once per host.
+async fn ssh_bruteforce_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common(ctx).await
+}
+
 crate::register_native_module!(
     crate::module::Category::Creds,
     "generic/ssh_bruteforce",
-    native
+    native,
+    pre_check = ssh_bruteforce_pre_check
 );

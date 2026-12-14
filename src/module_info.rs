@@ -50,49 +50,53 @@ impl std::fmt::Display for ModuleRank {
 }
 
 /// Pretty-print module info to the console.
+///
+/// Routed through `crate::mprintln!` (not `println!`) so API / background-job
+/// runs — where stdout is captured into the task-local output buffer — and
+/// the spool see this output too.
 pub fn display_module_info(module_path: &str, info: &ModuleInfo) {
-    println!();
-    println!(
+    crate::mprintln!();
+    crate::mprintln!(
         "{}",
         "╔══════════════════════════════════════════════════════════════╗".cyan()
     );
-    println!(
+    crate::mprintln!(
         "{}",
         "║                       Module Information                      ║".cyan()
     );
-    println!(
+    crate::mprintln!(
         "{}",
         "╚══════════════════════════════════════════════════════════════╝".cyan()
     );
-    println!();
-    println!("  {:<16} {}", "Path:".bold(), module_path);
-    println!("  {:<16} {}", "Name:".bold(), info.name);
-    println!(
+    crate::mprintln!();
+    crate::mprintln!("  {:<16} {}", "Path:".bold(), module_path);
+    crate::mprintln!("  {:<16} {}", "Name:".bold(), info.name);
+    crate::mprintln!(
         "  {:<16} {}",
         "Rank:".bold(),
         format!("{}", info.rank).green()
     );
     if let Some(ref date) = info.disclosure_date {
-        println!("  {:<16} {}", "Disclosed:".bold(), date);
+        crate::mprintln!("  {:<16} {}", "Disclosed:".bold(), date);
     }
-    println!();
-    println!("  {}", "Description:".bold());
+    crate::mprintln!();
+    crate::mprintln!("  {}", "Description:".bold());
     for line in info.description.lines() {
-        println!("    {}", line);
+        crate::mprintln!("    {}", line);
     }
-    println!();
+    crate::mprintln!();
     if !info.authors.is_empty() {
-        println!("  {}", "Authors:".bold());
+        crate::mprintln!("  {}", "Authors:".bold());
         for author in &info.authors {
-            println!("    - {}", author);
+            crate::mprintln!("    - {}", author);
         }
-        println!();
+        crate::mprintln!();
     }
     if !info.references.is_empty() {
-        println!("  {}", "References:".bold());
+        crate::mprintln!("  {}", "References:".bold());
         for reference in &info.references {
-            println!("    - {}", reference);
+            crate::mprintln!("    - {}", reference);
         }
-        println!();
+        crate::mprintln!();
     }
 }

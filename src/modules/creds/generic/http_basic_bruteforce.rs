@@ -336,9 +336,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let scheme = if use_https { "https" } else { "http" };
     let base_url = format!("{}://{}:{}{}", scheme, target, port, url_path);
-    let connect_addr = normalize_target(&format!("{}:{}", target, port)).unwrap_or_else(|e| {
+    let connect_addr = normalize_target(&crate::utils::network::format_host_port(target, port)).unwrap_or_else(|e| {
         tracing::debug!("normalize_target failed: {e}");
-        format!("{}:{}", target, port)
+        crate::utils::network::format_host_port(target, port)
     });
 
     crate::mprintln!(
@@ -658,8 +658,16 @@ async fn try_http_login(
     }
 }
 
+/// Pre-flight validation: wordlist/credential-file paths and port values
+/// that are already resolved (globals / API custom_prompts) are checked once,
+/// so a bad option fails the run here instead of once per host.
+async fn http_basic_bruteforce_pre_check(ctx: &crate::module::ModuleCtx) -> anyhow::Result<()> {
+    crate::utils::precheck::validate_common(ctx).await
+}
+
 crate::register_native_module!(
     crate::module::Category::Creds,
     "generic/http_basic_bruteforce",
-    native
+    native,
+    pre_check = http_basic_bruteforce_pre_check
 );

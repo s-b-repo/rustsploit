@@ -34,7 +34,7 @@ pub fn sanitize_string_input(input: &str) -> Result<String> {
     }
     let sanitized: String = input
         .chars()
-        .filter(|c| !c.is_control() || *c == '\t')
+        .filter(|c| (*c == '\t') || (!c.is_control() && !is_dangerous_format_char(*c)))
         .collect();
     Ok(sanitized)
 }
@@ -43,11 +43,48 @@ pub fn sanitize_string_input(input: &str) -> Result<String> {
 /// loot descriptions, etc.) for safe storage, export, and terminal display.
 pub fn scrub_stored_text(input: &str) -> String {
     const MAX_STORED_FIELD: usize = 4096;
-    input
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(MAX_STORED_FIELD)
-        .collect()
+    // Strip ANSI escape SEQUENCES whole (CSI `ESC[..letter`, OSC `ESC]..BEL`):
+    // filtering control chars one by one leaves the printable remainder
+    // (`[2J`) behind, which is still terminal-active when replayed.
+    let mut out = String::with_capacity(input.len());
+    let mut kept = 0usize;
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    // CSI: consume until a final byte in @..~
+                    for n in chars.by_ref() {
+                        if ('@'..='~').contains(&n) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    // OSC: consume until BEL or ST (ESC \).
+                    let mut prev_esc = false;
+                    for n in chars.by_ref() {
+                        if n == '\u{7}' || (prev_esc && n == '\\') {
+                            break;
+                        }
+                        prev_esc = n == '\u{1b}';
+                    }
+                }
+                Some(_) | None => {
+                    // Two-byte escape (or trailing ESC): drop it.
+                }
+            }
+            continue;
+        }
+        if !c.is_control() && !is_dangerous_format_char(c) {
+            out.push(c);
+            kept += 1;
+            if kept >= MAX_STORED_FIELD {
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Validate a file path for safety: rejects path traversal, null bytes,
@@ -70,10 +107,38 @@ pub fn validate_safe_file_path(path: &str) -> Result<String> {
             "Path traversal detected: '..' is not allowed in file paths"
         ));
     }
-    if let Ok(m) = p.symlink_metadata()
-        && m.file_type().is_symlink()
-    {
-        return Err(anyhow!("Symlinks are not allowed: {}", trimmed));
+    // Validate EVERY ancestor, not just the final component: a symlinked
+    // directory earlier in the path (`/var/www -> /etc`) was invisible to
+    // the old final-component check. Checking each path prefix also shrinks
+    // the TOCTOU window; a caller that later opens the file must still do so
+    // with O_NOFOLLOW semantics for a real guarantee.
+    let mut ancestor = p;
+    loop {
+        match ancestor.symlink_metadata() {
+            Ok(m) => {
+                if m.file_type().is_symlink() {
+                    return Err(anyhow!(
+                        "Symlinks are not allowed: {} (symlink at {})",
+                        trimmed,
+                        ancestor.display()
+                    ));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // The deepest existing prefix is reached; nothing below it
+                // can be a symlink yet.
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "symlink_metadata('{}') failed while validating path: {e}",
+                    ancestor.display()
+                );
+            }
+        }
+        match ancestor.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => ancestor = parent,
+            _ => break,
+        }
     }
     Ok(trimmed.to_string())
 }
@@ -115,6 +180,29 @@ fn is_bidi_control(c: char) -> bool {
             | '\u{2068}'
             | '\u{2069}'
     )
+}
+
+/// Dangerous format characters: bidi controls PLUS zero-width and
+/// soft-hyphen characters. `char::is_control()` only covers C0/C1, so the
+/// Unicode *format* (Cf) characters survived generic sanitization — most
+/// dangerously U+202E (right-to-left override), which reorders rendered
+/// text so a spilled filename, hostname, or command can display as
+/// something innocent while its bytes say otherwise.
+fn is_dangerous_format_char(c: char) -> bool {
+    is_bidi_control(c)
+        || matches!(
+            c,
+            '\u{00AD}'      // soft hyphen
+                | '\u{200B}' // zero-width space
+                | '\u{200C}' // zero-width non-joiner
+                | '\u{200D}' // zero-width joiner
+                | '\u{2060}' // word joiner
+                | '\u{2061}' // function application
+                | '\u{2062}' // invisible times
+                | '\u{2063}' // invisible separator
+                | '\u{2064}' // invisible plus
+                | '\u{FEFF}' // BOM / zero-width no-break space
+        )
 }
 
 /// Validates and sanitizes command input to prevent injection attacks and DoS.
@@ -196,15 +284,25 @@ pub fn validate_url(url: &str, allowed_schemes: Option<&[&str]>) -> Result<Strin
         ));
     }
     let parsed_url = Url::parse(trimmed).context("Invalid URL format")?;
-    if let Some(schemes) = allowed_schemes {
-        let scheme = parsed_url.scheme();
-        if !schemes.contains(&scheme) {
-            return Err(anyhow!(
-                "URL scheme '{}' not allowed. Allowed schemes: {:?}",
-                scheme,
-                schemes
-            ));
-        }
+    // Only http(s) is EVER permitted. With no allowlist configured the old
+    // code accepted any scheme, so `file:///etc/passwd` sailed straight
+    // through; the allowlist exists to narrow this further, never to widen
+    // it.
+    let scheme = parsed_url.scheme();
+    if !matches!(scheme, "http" | "https") {
+        return Err(anyhow!(
+            "URL scheme '{}' not allowed (only http/https)",
+            scheme
+        ));
+    }
+    if let Some(schemes) = allowed_schemes
+        && !schemes.contains(&scheme)
+    {
+        return Err(anyhow!(
+            "URL scheme '{}' not allowed. Allowed schemes: {:?}",
+            scheme,
+            schemes
+        ));
     }
     if parsed_url.host_str().is_none() {
         return Err(anyhow!("URL must contain a host"));
@@ -304,31 +402,51 @@ pub fn escape_js_command(cmd: &str, escape_shell_meta: bool) -> String {
 pub fn sanitize_host(target: &str) -> String {
     use std::str::FromStr;
     let t = target.trim();
-    let t = t
+    // Lowercase first, then strip the scheme case-insensitively: an
+    // uppercase `HTTP://…` used to survive as the host "HTTP".
+    let lowered = t.to_ascii_lowercase();
+    let mut t = lowered
         .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))
-        .unwrap_or(t);
-    let t = t.split('/').next().unwrap_or(t);
+        .or_else(|| lowered.strip_prefix("http://"))
+        .unwrap_or(&lowered)
+        .to_string();
+    // Strip any path component, then any `user:pass@` userinfo — that used
+    // to leave "user" as the host.
+    t.truncate(t.find('/').unwrap_or(t.len()));
+    if let Some(at) = t.rfind('@') {
+        t = t[at + 1..].to_string();
+    }
     // `[v6]` / `[v6]:port` — the bracketed form is the unambiguous one.
     if let Some(rest) = t.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest).to_string();
     }
     // Bare IPv6 literal: leave it whole (a port cannot follow without brackets).
-    if std::net::Ipv6Addr::from_str(t).is_ok() {
-        return t.to_string();
+    if std::net::Ipv6Addr::from_str(&t).is_ok() {
+        return t;
     }
     // `host:port` — a single colon means port, not address.
-    t.split(':').next().unwrap_or(t).to_string()
+    t.split(':').next().unwrap_or(&t).to_string()
 }
 
 /// Extract the registrable domain from a hostname. Handles multi-part ccTLDs
 /// like .co.za, .co.uk, .com.au, .co.jp, .co.nz.
 pub fn registrable_domain(host: &str) -> String {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() < 2 {
-        return host.to_string();
+    // Lowercase first and strip the trailing root dot: DNS is case-insensitive
+    // and "Example.COM" used to come back as "Example.COM", while
+    // "example.com." produced a bogus two-label match against the empty
+    // last label.
+    let mut h = host.trim().to_ascii_lowercase();
+    while h.ends_with('.') {
+        h.pop();
     }
-    let tld = parts[parts.len() - 1].to_ascii_lowercase();
+    if h.is_empty() {
+        return host.trim().to_string();
+    }
+    let parts: Vec<&str> = h.split('.').collect();
+    if parts.len() < 2 {
+        return h;
+    }
+    let tld = parts[parts.len() - 1].to_string();
     let multi_part_tlds: &[&[&str]] = &[
         &["co", "za"],
         &["ac", "za"],
@@ -369,7 +487,18 @@ pub fn registrable_domain(host: &str) -> String {
 /// Build a properly-formed base URL, omitting the port when it matches the
 /// scheme default (443 for https, 80 for http).
 pub fn build_base_url(scheme: &str, host: &str, port: u16) -> String {
-    let default_port = match scheme {
+    // Lowercase the scheme before the default-port lookup: `HTTPS` used to
+    // miss the 443 match and emit a needless "HTTPS://host:443".
+    let scheme = scheme.trim().to_ascii_lowercase();
+    // IPv6 literals must be bracketed inside a URL authority for EVERY
+    // scheme — `Url::parse` rejects "ftp://2001:db8::1:21" outright, and
+    // the old early-return skipped bracketing for unknown schemes.
+    let host = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]", host)
+    } else {
+        host.to_string()
+    };
+    let default_port = match scheme.as_str() {
         "https" => 443u16,
         "http" => 80u16,
         _ => return format!("{}://{}:{}", scheme, host, port),
@@ -421,5 +550,109 @@ mod tests {
     fn js_escape_escapes_quotes_and_backslashes() {
         let escaped = escape_js_command("say \"hi\"", false);
         assert_eq!(escaped, "say \\\"hi\\\""); // audit-allow: test
+    }
+
+    /// An uppercase scheme and a userinfo password must not leak into the
+    /// returned host: "HTTP://user:pass@Host.example.com:443/" used to
+    /// yield "HTTP", then "user".
+    #[test]
+    fn sanitize_host_handles_case_and_userinfo() {
+        assert_eq!(sanitize_host("HTTP://example.com"), "example.com"); // audit-allow: test
+        assert_eq!(sanitize_host("HTTPS://user:pass@Example.COM/x"), "example.com"); // audit-allow: test
+        assert_eq!(sanitize_host("http://example.com:8080/a"), "example.com"); // audit-allow: test
+        // IPv6 forms still work, bracketed and bare.
+        assert_eq!(sanitize_host("https://[2001:db8::1]:8443/x"), "2001:db8::1"); // audit-allow: test
+        assert_eq!(sanitize_host("2001:db8::1"), "2001:db8::1"); // audit-allow: test
+        assert_eq!(sanitize_host("10.0.0.1:22"), "10.0.0.1"); // audit-allow: test
+    }
+
+    /// `registrable_domain` must be case-insensitive and tolerate the
+    /// trailing root dot.
+    #[test]
+    fn registrable_domain_is_case_insensitive_and_dot_tolerant() {
+        assert_eq!(registrable_domain("Example.COM"), "example.com"); // audit-allow: test
+        assert_eq!(registrable_domain("example.com."), "example.com"); // audit-allow: test
+        assert_eq!(registrable_domain("sub.Example.co.uk"), "example.co.uk"); // audit-allow: test
+        assert_eq!(registrable_domain("a.b.example.com"), "example.com"); // audit-allow: test
+    }
+
+    /// IPv6 must be bracketed for every scheme, and an uppercase HTTPS must
+    /// still hit the default-port lookup.
+    #[test]
+    fn build_base_url_brackets_ipv6_for_every_scheme() {
+        assert_eq!(build_base_url("https", "2001:db8::1", 8443), "https://[2001:db8::1]:8443"); // audit-allow: test
+        assert_eq!(build_base_url("HTTPS", "2001:db8::1", 443), "https://[2001:db8::1]"); // audit-allow: test
+        assert_eq!(build_base_url("ftp", "2001:db8::1", 21), "ftp://[2001:db8::1]:21"); // audit-allow: test
+        assert_eq!(build_base_url("https", "[::1]", 443), "https://[::1]"); // audit-allow: test
+        assert_eq!(build_base_url("https", "example.com", 443), "https://example.com"); // audit-allow: test
+        let parsed = Url::parse(&build_base_url("https", "2001:db8::1", 8443));
+        assert!(parsed.is_ok(), "URL must parse"); // audit-allow: test
+    }
+
+    /// `file://` (and every other non-http(s) scheme) must be rejected even
+    /// with no allowlist configured.
+    #[test]
+    fn validate_url_rejects_non_http_schemes() {
+        assert!(validate_url("file:///etc/passwd", None).is_err()); // audit-allow: test
+        assert!(validate_url("ftp://example.com/x", None).is_err()); // audit-allow: test
+        assert!(validate_url("gopher://example.com", None).is_err()); // audit-allow: test
+        assert!(validate_url("data:text/plain,hi", None).is_err()); // audit-allow: test
+        assert!(validate_url("http://example.com/", None).is_ok()); // audit-allow: test
+        // An allowlist can only narrow further.
+        assert!(validate_url("https://example.com/", Some(&["http"])).is_err()); // audit-allow: test
+    }
+
+    /// Bidi overrides and zero-width format characters must not survive
+    /// generic sanitization.
+    #[test]
+    fn sanitize_string_input_strips_bidi_and_format_chars() {
+        let out = sanitize_string_input("ho\u{202E}st.exe").expect("should sanitize"); // audit-allow: test
+        assert_eq!(out, "host.exe"); // audit-allow: test
+        let out = sanitize_string_input("a\u{200B}b\u{FEFF}c\u{00AD}d").expect("should sanitize"); // audit-allow: test
+        assert_eq!(out, "abcd"); // audit-allow: test
+        let scrubbed = scrub_stored_text("note\u{202E} text\u{200D}");
+        assert_eq!(scrubbed, "note text"); // audit-allow: test
+    }
+
+    /// The symlink check must cover every ancestor, not just the final
+    /// component.
+    #[test]
+    fn validate_safe_file_path_rejects_symlinked_ancestor() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!(
+            "rustsploit-symlink-test-{}",
+            std::process::id()
+        ));
+        let target = base.join("real");
+        let link = base.join("link");
+        if let Err(e) = std::fs::create_dir_all(&target) {
+            tracing::debug!("test setup: create_dir_all failed: {e}");
+            return; // nothing to assert without the fixture
+        }
+        match symlink(&target, &link) {
+            Ok(()) => {
+                let inner = link.join("file.txt");
+                let path = inner.to_string_lossy().to_string();
+                let res = validate_safe_file_path(&path);
+                assert!(res.is_err(), "symlinked ancestor must be rejected: {path}"); // audit-allow: test
+                // The real target itself is fine.
+                let real = target.join("file.txt");
+                let real_path = real.to_string_lossy().to_string();
+                assert!(validate_safe_file_path(&real_path).is_ok()); // audit-allow: test
+            }
+            Err(e) => {
+                tracing::debug!("test setup: symlink failed: {e}");
+            }
+        }
+        if let Err(e) = std::fs::remove_dir_all(&base) {
+            tracing::debug!("test teardown: remove_dir_all failed: {e}");
+        }
+    }
+
+    /// A relative path with no symlinks must still validate.
+    #[test]
+    fn validate_safe_file_path_accepts_plain_paths() {
+        assert!(validate_safe_file_path("loot/creds.txt").is_ok()); // audit-allow: test
+        assert!(validate_safe_file_path("../etc/passwd").is_err()); // audit-allow: test
     }
 }

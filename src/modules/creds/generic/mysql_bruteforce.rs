@@ -72,7 +72,7 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     use sha1::{Digest, Sha1};
     use tokio::io::AsyncWriteExt;
 
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let mut stream = match crate::utils::creds_helper::connect_with_timeout(&addr, timeout).await {
         Ok(s) => s,
         Err(e) => {
@@ -206,79 +206,299 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             };
         }
 
-        // Read OK / ERR / AuthSwitchRequest.
-        let mut h2 = [0u8; 4];
-        if let Err(e) =
-            crate::utils::creds_helper::read_exact_with_timeout(&mut stream, &mut h2, timeout).await
-        {
-            return LoginResult::Error {
-                message: format!("read auth result: {e}"),
-                retryable: true,
-            };
-        }
-        let p2_len = u32::from_le_bytes([h2[0], h2[1], h2[2], 0]) as usize;
-        if !(1..=4096).contains(&p2_len) {
-            return LoginResult::Error {
-                message: format!("invalid auth-result length {p2_len}"),
-                retryable: false,
-            };
-        }
-        let mut p2 = vec![0u8; p2_len];
-        if let Err(e) =
-            crate::utils::creds_helper::read_exact_with_timeout(&mut stream, &mut p2, timeout).await
-        {
-            return LoginResult::Error {
-                message: format!("read auth body: {e}"),
-                retryable: true,
-            };
-        }
-        match p2[0] {
-            0x00 => LoginResult::Success,
-            0xff => {
-                // ERR packet: marker (1) + error-code (2 LE) + ...
-                if p2.len() >= 3 {
-                    let err_code = u16::from_le_bytes([p2[1], p2[2]]);
-                    match err_code {
-                        // Access/auth denials — definitive negatives.
-                        // 1044 db-access, 1045 access-denied, 1698 auth-plugin
-                        // denied, 1862 password-expired, 1226/1227 resource/priv,
-                        // 1130 host-not-privileged.
-                        1044 | 1045 | 1130 | 1226 | 1227 | 1698 | 1862 => LoginResult::AuthFailed,
-                        _ => {
-                            let msg = if p2.len() > 9 {
-                                String::from_utf8_lossy(&p2[9..]).to_string()
-                            } else {
-                                format!("MySQL error {err_code}")
+        // Read OK / ERR / AuthSwitchRequest, following auth switches: a
+        // server may demand a different plugin (caching_sha2_password,
+        // sha256_password, mysql_clear_password, ...) than the native password
+        // we offered first. Treating 0xfe as "wrong password" produced false
+        // negatives for every such account.
+        let mut packet = match read_mysql_packet(&mut stream, timeout).await {
+            Ok(p) => p,
+            Err(e) => return e,
+        };
+        for _round in 0..4 {
+            match packet.payload.first().copied() {
+                Some(0x00) => return LoginResult::Success,
+                Some(0xff) => return classify_mysql_err(&packet.payload),
+                Some(0xfe) => {
+                    let resp_payload = match auth_switch_response(&packet.payload, pass) {
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => {
+                            let plugin = auth_switch_plugin(&packet.payload);
+                            return LoginResult::Error {
+                                message: format!(
+                                    "unsupported MySQL auth plugin '{plugin}' — result inconclusive"
+                                ),
+                                retryable: false,
                             };
-                            // The server sent an ERR packet, so it DID respond —
-                            // not a transient/connection fault. Mark non-retryable
-                            // so an unexpected error code doesn't burn retries and
-                            // trip the consecutive-error lockout on a live server.
-                            LoginResult::Error {
-                                message: msg,
+                        }
+                        Err(e) => {
+                            return LoginResult::Error {
+                                message: format!("auth switch: {e}"),
+                                retryable: false,
+                            }
+                        }
+                    };
+                    if let Err(e) = write_mysql_packet(
+                        &mut stream,
+                        packet.seq.wrapping_add(1),
+                        &resp_payload,
+                    )
+                    .await
+                    {
+                        return LoginResult::Error {
+                            message: format!("write auth-switch response: {e}"),
+                            retryable: true,
+                        };
+                    }
+                    packet = match read_mysql_packet(&mut stream, timeout).await {
+                        Ok(p) => p,
+                        Err(e) => return e,
+                    };
+                }
+                Some(0x01) => {
+                    // AuthMoreData (caching_sha2_password / sha256_password):
+                    //   0x01 0x03 = fast auth succeeded, an OK packet follows.
+                    //   0x01 0x04 = full auth required (RSA-encrypted or clear
+                    //   password) — unsupported here, so inconclusive rather
+                    //   than a false "wrong password".
+                    match packet.payload.get(1).copied() {
+                        Some(0x03) => {
+                            packet = match read_mysql_packet(&mut stream, timeout).await {
+                                Ok(p) => p,
+                                Err(e) => return e,
+                            };
+                        }
+                        Some(0x04) => {
+                            return LoginResult::Error {
+                                message: "MySQL full authentication required (RSA/TLS) — result inconclusive".to_string(),
+                                retryable: false,
+                            }
+                        }
+                        _ => {
+                            return LoginResult::Error {
+                                message: "unexpected AuthMoreData from MySQL server — result inconclusive".to_string(),
                                 retryable: false,
                             }
                         }
                     }
-                } else {
-                    LoginResult::AuthFailed
+                }
+                Some(other) => {
+                    return LoginResult::Error {
+                        message: format!("unexpected auth-result marker 0x{other:02x}"),
+                        retryable: false,
+                    }
+                }
+                None => {
+                    return LoginResult::Error {
+                        message: "empty auth-result packet".to_string(),
+                        retryable: false,
+                    }
                 }
             }
-            0xfe => {
-                // AuthSwitchRequest — the server wants a different plugin.
-                // Treat as auth fail for now to avoid recursion.
-                LoginResult::AuthFailed
-            }
-            other => LoginResult::Error {
-                message: format!("unexpected auth-result marker 0x{other:02x}"),
-                retryable: false,
-            },
+        }
+        LoginResult::Error {
+            message: "too many MySQL auth switches".to_string(),
+            retryable: false,
         }
     } else {
         LoginResult::Error {
             message: "incomplete handshake (no auth-plugin data)".to_string(),
             retryable: false,
         }
+    }
+}
+
+
+struct MysqlPacket {
+    seq: u8,
+    payload: Vec<u8>,
+}
+
+async fn read_mysql_packet<S>(
+    stream: &mut S,
+    timeout: Duration,
+) -> std::result::Result<MysqlPacket, LoginResult>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut header = [0u8; 4];
+    if let Err(e) =
+        crate::utils::creds_helper::read_exact_with_timeout(stream, &mut header, timeout).await
+    {
+        return Err(LoginResult::Error {
+            message: format!("read auth packet header: {e}"),
+            retryable: true,
+        });
+    }
+    let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+    if !(1..=16384).contains(&len) {
+        return Err(LoginResult::Error {
+            message: format!("invalid auth packet length {len}"),
+            retryable: false,
+        });
+    }
+    let mut payload = vec![0u8; len];
+    if let Err(e) =
+        crate::utils::creds_helper::read_exact_with_timeout(stream, &mut payload, timeout).await
+    {
+        return Err(LoginResult::Error {
+            message: format!("read auth packet body: {e}"),
+            retryable: true,
+        });
+    }
+    Ok(MysqlPacket {
+        seq: header[3],
+        payload,
+    })
+}
+
+async fn write_mysql_packet<S>(
+    stream: &mut S,
+    seq: u8,
+    payload: &[u8],
+) -> std::result::Result<(), std::io::Error>
+where
+    S: tokio::io::AsyncWrite + Unpin,
+{
+    use tokio::io::AsyncWriteExt;
+    let len = payload.len() as u32;
+    let mut packet = Vec::with_capacity(4 + payload.len());
+    packet.push((len & 0xff) as u8);
+    packet.push(((len >> 8) & 0xff) as u8);
+    packet.push(((len >> 16) & 0xff) as u8);
+    packet.push(seq);
+    packet.extend_from_slice(payload);
+    stream.write_all(&packet).await
+}
+
+fn classify_mysql_err(p2: &[u8]) -> LoginResult {
+    if p2.len() < 3 {
+        return LoginResult::AuthFailed;
+    }
+    let err_code = u16::from_le_bytes([p2[1], p2[2]]);
+    match err_code {
+        1044 | 1045 | 1130 | 1226 | 1227 | 1698 | 1862 => LoginResult::AuthFailed,
+        _ => {
+            let msg = if p2.len() > 9 {
+                String::from_utf8_lossy(&p2[9..]).to_string()
+            } else {
+                format!("MySQL error {err_code}")
+            };
+            LoginResult::Error {
+                message: msg,
+                retryable: false,
+            }
+        }
+    }
+}
+
+fn auth_switch_plugin(payload: &[u8]) -> String {
+    let rest = payload.get(1..).unwrap_or(&[]);
+    let end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+    String::from_utf8_lossy(rest.get(..end).unwrap_or(&[])).to_string()
+}
+
+fn auth_switch_response(payload: &[u8], pass: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+    use sha1::{Digest as Sha1Digest, Sha1};
+    use sha2::Sha256;
+    let plugin = auth_switch_plugin(payload);
+    let rest = payload.get(1..).unwrap_or(&[]);
+    let name_end = rest.iter().position(|b| *b == 0).unwrap_or(rest.len());
+    let mut salt: &[u8] = rest.get(name_end + 1..).unwrap_or(&[]);
+    if salt.last() == Some(&0) {
+        salt = salt.get(..salt.len() - 1).unwrap_or(salt);
+    }
+    match plugin.as_str() {
+        "mysql_native_password" => {
+            if pass.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let pass_hash: [u8; 20] = Sha1::digest(pass.as_bytes()).into();
+            let pass_double: [u8; 20] = Sha1::digest(pass_hash).into();
+            let mut salted = Vec::with_capacity(salt.len() + 20);
+            salted.extend_from_slice(salt);
+            salted.extend_from_slice(&pass_double);
+            let salt_hash: [u8; 20] = Sha1::digest(&salted).into();
+            Ok(Some(
+                pass_hash
+                    .iter()
+                    .zip(salt_hash.iter())
+                    .map(|(a, b)| a ^ b)
+                    .collect(),
+            ))
+        }
+        "caching_sha2_password" | "sha256_password" => {
+            if pass.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            let stage1: [u8; 32] = Sha256::digest(pass.as_bytes()).into();
+            let stage2: [u8; 32] = Sha256::digest(stage1).into();
+            let mut buf = Vec::with_capacity(32 + salt.len());
+            buf.extend_from_slice(&stage2);
+            buf.extend_from_slice(salt);
+            let stage3: [u8; 32] = Sha256::digest(&buf).into();
+            Ok(Some(
+                stage1
+                    .iter()
+                    .zip(stage3.iter())
+                    .map(|(a, b)| a ^ b)
+                    .collect(),
+            ))
+        }
+        "mysql_clear_password" => {
+            let mut out = pass.as_bytes().to_vec();
+            out.push(0);
+            Ok(Some(out))
+        }
+        _ => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn switch_payload(plugin: &str, salt: &[u8]) -> Vec<u8> {
+        let mut v = vec![0xfe];
+        v.extend_from_slice(plugin.as_bytes());
+        v.push(0);
+        v.extend_from_slice(salt);
+        v.push(0);
+        v
+    }
+
+    #[test]
+    fn auth_switch_plugin_name_parsed() {
+        let p = switch_payload("caching_sha2_password", b"12345678901234567890");
+        assert_eq!(auth_switch_plugin(&p), "caching_sha2_password"); // audit-allow: test
+    }
+
+    #[test]
+    fn caching_sha2_response_is_32_bytes_and_deterministic() {
+        let p = switch_payload("caching_sha2_password", b"12345678901234567890");
+        let a = auth_switch_response(&p, "secret"); // audit-allow: test
+        let b = auth_switch_response(&p, "secret"); // audit-allow: test
+        assert_eq!(a, b); // audit-allow: test
+        match &a {
+            // audit-allow: test
+            Ok(Some(bytes)) => assert_eq!(bytes.len(), 32), // audit-allow: test
+            other => panic!("caching_sha2 response must be Some(32 bytes), got {other:?}"), // audit-allow: test
+        }
+        let c = auth_switch_response(&p, "other"); // audit-allow: test
+        assert_ne!(a, c); // audit-allow: test
+    }
+
+    #[test]
+    fn ed25519_switch_is_unsupported_not_wrong_password() {
+        let p = switch_payload("ed25519", b"12345678901234567890");
+        assert_eq!(auth_switch_response(&p, "secret").ok().flatten(), None); // audit-allow: test
+    }
+
+    #[test]
+    fn native_switch_response_len_20() {
+        let p = switch_payload("mysql_native_password", b"12345678901234567890");
+        let r = auth_switch_response(&p, "secret").ok().flatten(); // audit-allow: test
+        assert_eq!(r.map(|v| v.len()), Some(20)); // audit-allow: test
     }
 }
 

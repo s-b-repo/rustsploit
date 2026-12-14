@@ -23,6 +23,19 @@ fn safe_write(path: &str, data: &[u8]) -> Result<()> {
         file.write_all(data)
             .context(format!("Failed to write to '{}'", path))?;
         file.flush()?;
+        // `mode(0o600)` above only applies at CREATION: a pre-existing 0644
+        // export kept its world-readable mode, leaving every exported
+        // credential readable by any local user. Tighten explicitly.
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                crate::meprintln!(
+                    "[!] Could not tighten permissions on '{}' to 0600: {e}",
+                    path
+                );
+            }
+        }
+        file.sync_all()?;
         Ok(())
     }
     #[cfg(not(unix))]
@@ -262,10 +275,45 @@ fn csv_escape(s: &str) -> String {
     if needs_formula_guard {
         val = format!("'{}", val);
     }
-    if needs_formula_guard || val.contains(',') || val.contains('"') || val.contains('\n') {
+    // CR must force quoting too: a bare `\r` (or `\r\n`) inside a field is
+    // treated as a row terminator by many CSV readers, letting a crafted
+    // field inject a whole extra row (row injection) into the export.
+    if needs_formula_guard
+        || val.contains(',')
+        || val.contains('"')
+        || val.contains('\n')
+        || val.contains('\r')
+    {
         format!("\"{}\"", val.replace('"', "\"\""))
     } else {
         val
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::csv_escape;
+
+    /// A field carrying CR (alone or as CRLF) is a row-injection vector
+    /// unless quoted — most CSV readers treat CR as a line terminator.
+    #[test]
+    fn csv_escape_quotes_carriage_returns() {
+        assert_eq!(csv_escape("a\rb"), "\"a\rb\""); // audit-allow: test
+        assert_eq!(csv_escape("a\r\nb"), "\"a\r\nb\""); // audit-allow: test
+        assert_eq!(csv_escape("a\nb"), "\"a\nb\""); // audit-allow: test
+        // A CR-terminated fake header row must not survive unquoted.
+        let escaped = csv_escape("x\r# Credentials\rid,host");
+        assert!(escaped.starts_with('"') && escaped.ends_with('"')); // audit-allow: test
+    }
+
+    #[test]
+    fn csv_escape_existing_behaviour_intact() {
+        assert_eq!(csv_escape("plain"), "plain"); // audit-allow: test
+        assert_eq!(csv_escape("a,b"), "\"a,b\""); // audit-allow: test
+        assert_eq!(csv_escape("say \"hi\""), "\"say \"\"hi\"\"\""); // audit-allow: test
+        // Formula guard: leading whitespace before '=' is still guarded.
+        assert_eq!(csv_escape(" =cmd"), "\"' =cmd\""); // audit-allow: test
+        assert_eq!(csv_escape("\r=cmd"), "\"'\r=cmd\""); // audit-allow: test
     }
 }
 

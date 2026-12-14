@@ -30,6 +30,23 @@ const USER_AGENTS: &[&str] = &[
 
 const COMMON_STATUS_CODES: &[u16] = &[200, 201, 204, 301, 302, 307, 401, 403, 405, 421, 500];
 
+/// URL-encode a wordlist word segment-by-segment (`/` separators preserved).
+fn encode_word(word: &str) -> String {
+    word.split('/')
+        .map(crate::utils::url_encode)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Soft-404 calibration signature: (status, body_len) pairs returned for
+/// random NONEXISTENT paths. A wordlist hit matching a signature is the
+/// server's catch-all page, not a discovered file.
+type Soft404Signatures = std::sync::Arc<Vec<(u16, u64)>>;
+
+fn is_soft404(signatures: &[(u16, u64)], status: u16, len: u64) -> bool {
+    signatures.contains(&(status, len))
+}
+
 // --- Configuration Structs ---
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -472,6 +489,43 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
     )
     .context("Failed to build HTTP client")?;
 
+    // Soft-404 calibration: probe random nonexistent paths and record their
+    // (status, len) signatures. Without this, SPA catch-alls (200 + shell
+    // page for every path) mark the ENTIRE wordlist FOUND.
+    let soft404: Soft404Signatures = {
+        let mut sigs = Vec::new();
+        for _ in 0..3 {
+            let probe_word = format!("rsprobe{}", rand::random::<u64>());
+            let probe_url = format!("{}{}", base_url, encode_word(&probe_word));
+            match client.get(&probe_url).send().await {
+                Ok(resp) => {
+                    let st = resp.status().as_u16();
+                    match crate::utils::safe_io::read_http_body_capped(
+                        resp,
+                        crate::utils::safe_io::DEFAULT_BODY_CAP,
+                    )
+                    .await
+                    {
+                        Ok(bytes) => sigs.push((st, bytes.len() as u64)),
+                        Err(e) => {
+                            crate::meprintln!("[!] dir_brute calibration body read failed: {e}");
+                        }
+                    }
+                }
+                Err(e) => {
+                    crate::meprintln!("[!] dir_brute calibration probe failed: {e}");
+                }
+            }
+        }
+        if !sigs.is_empty() {
+            crate::mprintln!(
+                "{}",
+                format!("[*] Soft-404 calibration signatures: {:?}", sigs).cyan()
+            );
+        }
+        Arc::new(sigs)
+    };
+
     let results_mutex = Arc::new(Mutex::new(Vec::new()));
     let forbidden_count = Arc::new(AtomicUsize::new(0));
 
@@ -506,6 +560,7 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
             let module_path = ctx.module_path.clone();
             let cancel = ctx.cancel.clone();
             let delay = delay;
+            let soft404 = Arc::clone(&soft404);
 
             async move {
                 if cancel.is_cancelled() || crate::context::is_cancelled() {
@@ -517,7 +572,7 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
                     tokio::time::sleep(delay).await;
                 }
 
-                let url = format!("{}{}", base, word);
+                let url = format!("{}{}", base, encode_word(word.trim()));
 
                 for method in &methods {
                     // Stop destructive methods promptly on cancellation —
@@ -542,7 +597,24 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
                     match req_builder.send().await {
                         Ok(resp) => {
                             let status = resp.status().as_u16();
-                            let len = resp.content_length().unwrap_or(0);
+                            // Real body length (capped) — Content-Length is
+                            // absent under chunked framing, which would break
+                            // soft-404 matching.
+                            let len = match crate::utils::safe_io::read_http_body_capped(
+                                resp,
+                                crate::utils::safe_io::DEFAULT_BODY_CAP,
+                            )
+                            .await
+                            {
+                                Ok(bytes) => bytes.len() as u64,
+                                Err(e) => {
+                                    crate::meprintln!("[!] dir_brute body read failed for {}: {}", url, e);
+                                    continue;
+                                }
+                            };
+                            if is_soft404(&soft404, status, len) {
+                                continue; // catch-all page, not a hit
+                            }
 
                             // Special handling for 403 Forbidden
                             if status == 403 {
@@ -747,3 +819,23 @@ pub fn info() -> crate::module_info::ModuleInfo {
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "dir_brute", native);
+
+#[cfg(test)]
+mod tests {
+    use super::{encode_word, is_soft404};
+
+    #[test]
+    fn words_are_encoded_segmentwise() {
+        assert_eq!(encode_word("admin login"), "admin%20login"); // audit-allow: test
+        assert_eq!(encode_word("a/b?c=d"), "a/b%3Fc%3Dd"); // audit-allow: test
+        assert_eq!(encode_word("plain"), "plain"); // audit-allow: test
+    }
+
+    #[test]
+    fn soft404_signature_matches_status_and_len() {
+        let sigs = vec![(200u16, 4321u64)];
+        assert!(is_soft404(&sigs, 200, 4321)); // audit-allow: test
+        assert!(!is_soft404(&sigs, 200, 99)); // audit-allow: test
+        assert!(!is_soft404(&sigs, 404, 4321)); // audit-allow: test
+    }
+}

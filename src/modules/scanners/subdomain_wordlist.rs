@@ -23,6 +23,30 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
+
+/// Wildcard suppression predicate (subset logic): a candidate is a wildcard
+/// hit only when EVERY IP it resolved to is a known wildcard IP.
+fn is_wildcard_subset(candidate_ips: &[String], wildcard_union: &[String]) -> bool {
+    !candidate_ips.is_empty()
+        && candidate_ips
+            .iter()
+            .all(|ip| wildcard_union.iter().any(|w| w == ip))
+}
+
+/// Union of all wildcard probe answer sets (round-robin DNS varies per query).
+fn wildcard_union(hits: &[Vec<String>]) -> Vec<String> {
+    let mut union: Vec<String> = Vec::new();
+    for set in hits {
+        for ip in set {
+            if !union.contains(ip) {
+                union.push(ip.clone());
+            }
+        }
+    }
+    union
+}
+
+
 pub fn info() -> ModuleInfo {
     ModuleInfo {
         name: "DNS Subdomain Wordlist Brute-forcer".into(),
@@ -145,7 +169,7 @@ async fn scan_batch(
 
             if let Some(ips) = resolve_subdomain(&fqdn, timeout_dur).await {
                 if let Some(ref wildcard_ips) = wf
-                    && ips == *wildcard_ips
+                    && is_wildcard_subset(&ips, wildcard_ips)
                 {
                     tested.fetch_add(1, Ordering::Relaxed);
                     return;
@@ -282,34 +306,37 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             wildcard_hits.push(ips);
         }
     }
-    let wildcard_filter: Option<Vec<String>> = if wildcard_hits.len() >= 2 {
-        let ips = wildcard_hits[0].clone();
-        crate::mprintln!(
-            "{}",
-            format!(
-                "[!] WILDCARD DNS DETECTED — *.{} resolves to {} ({}/3 probes). Filtering matches.",
-                domain,
-                ips.join(", "),
-                wildcard_hits.len()
-            )
-            .yellow()
-            .bold()
-        );
-        Some(ips)
+    // Union-of-probes filter (see subdomain_scanner): engage on >=1 resolving
+    // random probe, suppress by subset, never by exact-set equality.
+    let wildcard_filter: Option<Vec<String>> = if wildcard_hits.is_empty() {
+        crate::mprintln!("{}", "[+] No wildcard DNS detected".green());
+        None
     } else {
-        if wildcard_hits.len() == 1 {
+        let union = wildcard_union(&wildcard_hits);
+        if wildcard_hits.len() >= 2 {
             crate::mprintln!(
                 "{}",
                 format!(
-                    "[?] Possible wildcard DNS — 1/3 probes resolved for *.{} (not filtering).",
-                    domain
+                    "[!] WILDCARD DNS DETECTED — *.{} resolves to {} ({}/3 probes). Filtering subset matches.",
+                    domain,
+                    union.join(", "),
+                    wildcard_hits.len()
+                )
+                .yellow()
+                .bold()
+            );
+        } else {
+            crate::mprintln!(
+                "{}",
+                format!(
+                    "[?] Possible wildcard DNS — 1/3 probes resolved for *.{} -> {}. Filtering subset matches only.",
+                    domain,
+                    union.join(", ")
                 )
                 .yellow()
             );
-        } else {
-            crate::mprintln!("{}", "[+] No wildcard DNS detected".green());
         }
-        None
+        Some(union)
     };
 
     crate::mprintln!();

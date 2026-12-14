@@ -190,7 +190,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let host_with_port = if port == 443 || port == 80 {
         host.clone()
     } else {
-        format!("{}:{}", host, port)
+        crate::utils::network::format_host_port(&host, port)
     };
 
     let client = build_http_client(Duration::from_secs(timeout_secs))

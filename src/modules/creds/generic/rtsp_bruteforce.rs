@@ -129,7 +129,7 @@ async fn describe_status(
 ) -> Option<u16> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let mut stream = crate::utils::creds_helper::connect_with_timeout(&addr, timeout)
         .await
         .ok()?;
@@ -177,7 +177,7 @@ async fn probe(
     use base64::Engine as _;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let mut stream = match crate::utils::creds_helper::connect_with_timeout(&addr, timeout).await {
         Ok(s) => s,
         Err(e) => {

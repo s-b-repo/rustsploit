@@ -122,14 +122,18 @@ impl Workspace {
 
     /// Load a workspace from disk (or create empty).
     /// Updates name and data together so they stay consistent.
-    /// On I/O failure, starts with empty data for the new workspace
-    /// rather than leaving stale data from the old one.
-    async fn load(&self, name: &str) {
+    ///
+    /// Returns `Err` when the workspace could not be read — a corrupt or
+    /// unreadable file must be distinguishable from "that workspace is empty".
+    /// On failure the in-memory `name`/`data` pair is left COMPLETELY
+    /// untouched, so the caller (`switch`) can keep the previously active
+    /// workspace instead of reporting a successful switch into an empty one.
+    async fn load(&self, name: &str) -> Result<()> {
         // Serialize against concurrent saves: `save()` snapshots (name, data)
         // and writes them to `file_path(name)`. If a save interleaves with
         // this load's name/data swap, the old workspace's data can be written
         // into the NEW workspace's file.
-        let _save_guard = self.save_mutex.lock().await;
+        let save_guard = self.save_mutex.lock().await;
         let path = self.file_path(name);
         let data = if path.exists() {
             match tokio::fs::read_to_string(&path).await {
@@ -144,7 +148,12 @@ impl Workspace {
                         if let Err(e) = tokio::fs::copy(&path, &backup).await {
                             eprintln!("[!] Failed to backup corrupted workspace '{}': {}", name, e);
                         }
-                        WorkspaceData::default()
+                        drop(save_guard);
+                        return Err(anyhow!(
+                            "workspace '{}' is corrupted ({}); kept the current workspace",
+                            name,
+                            e
+                        ));
                     }
                 },
                 Err(e) => {
@@ -159,7 +168,12 @@ impl Workspace {
                     if let Err(e) = tokio::fs::rename(&path, &backup).await {
                         eprintln!("[!] Rename failed: {}", e);
                     }
-                    WorkspaceData::default()
+                    drop(save_guard);
+                    return Err(anyhow!(
+                        "could not read workspace '{}' ({}); kept the current workspace",
+                        name,
+                        e
+                    ));
                 }
             }
         } else {
@@ -178,6 +192,8 @@ impl Workspace {
             *name_g = name.to_string();
             *data_g = data;
         }
+        drop(save_guard);
+        Ok(())
     }
 
     /// Save current workspace to disk.
@@ -185,8 +201,27 @@ impl Workspace {
     /// cannot land their saves out of order. The snapshot is taken under
     /// the read lock *while holding* the save mutex, guaranteeing the
     /// on-disk file always matches a real in-memory state.
+    ///
+    /// Callers that already hold `save_mutex` (i.e. `mutate_and_save`, which
+    /// holds it across the in-memory mutation too) must call
+    /// `save_locked` instead — re-locking a `tokio::sync::Mutex` from the
+    /// same task deadlocks.
     async fn save(&self) -> Result<()> {
-        let _save_guard = self.save_mutex.lock().await;
+        let save_guard = self.save_mutex.lock().await;
+        self.save_locked().await?;
+        drop(save_guard);
+        Ok(())
+    }
+
+    /// Persist the current (name, data) pair. Assumes the caller holds
+    /// `save_mutex` for the whole mutate+persist window.
+    ///
+    /// P1-7: the temp file is created with `O_EXCL` + mode `0o600` + `O_NOFOLLOW`
+    /// via `utils::persistence::atomic_write`, so (a) the file is never visible
+    /// at a world-readable mode (no truncate-then-chmod window), and (b) a
+    /// symlink or stale temp file raced into place can't redirect or clobber
+    /// the write — the open fails instead of truncating a file it doesn't own.
+    async fn save_locked(&self) -> Result<()> {
         // Snapshot name and data while holding BOTH locks (name before data,
         // the same order `load()` acquires its write locks). Reading them under
         // two separate lock acquisitions let a concurrent `switch()`/`load()`
@@ -198,37 +233,11 @@ impl Workspace {
             (name_g.clone(), data_g.clone())
         };
         let path = self.file_path(&name);
-        let tmp = path.with_extension("json.tmp");
         let json = serde_json::to_string_pretty(&data_snapshot)
             .map_err(|e| anyhow::anyhow!("Failed to serialize workspace data: {e}"))?;
-        // P1-7: open the temp file atomically with mode 0o600 + O_NOFOLLOW so
-        // (a) the file is never visible at world-readable mode (no
-        // truncate-then-chmod window), and (b) a symlink raced into place
-        // between create and write can't redirect the write to a privileged
-        // path.
-        use tokio::fs::OpenOptions;
-        use tokio::io::AsyncWriteExt;
-        let mut opts = OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        #[cfg(unix)]
-        {
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts
-            .open(&tmp)
+        crate::utils::persistence::atomic_write(&path, json.as_bytes())
             .await
-            .map_err(|e| anyhow::anyhow!("Failed to open workspace tmp file: {e}"))?;
-        file.write_all(json.as_bytes())
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to write workspace tmp file: {e}"))?;
-        file.flush()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to flush workspace tmp file: {e}"))?;
-        drop(file);
-        tokio::fs::rename(&tmp, &path)
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to save workspace: {e}"))?;
-        Ok(())
+            .map_err(|e| anyhow::anyhow!("Failed to save workspace '{}': {e}", name))
     }
 
     /// Get current workspace name.
@@ -237,10 +246,19 @@ impl Workspace {
     }
 
     /// Switch to a different workspace.
+    ///
+    /// The outgoing workspace is persisted first; if THAT fails there is
+    /// nothing to switch away from and the error is returned with the current
+    /// workspace untouched.
+    ///
+    /// `load()` now fails on a corrupt / unreadable workspace instead of
+    /// silently substituting empty data, so a broken file no longer reports
+    /// "Switched to X" while the operator is still viewing the previous
+    /// workspace (bug 2.50). On failure the in-memory name/data pair is left
+    /// exactly as it was, so the caller keeps working in the old workspace.
     pub async fn switch(&self, name: &str) -> Result<()> {
         self.save().await?;
-        self.load(name).await;
-        Ok(())
+        self.load(name).await
     }
 
     /// List available workspaces.
@@ -294,113 +312,190 @@ impl Workspace {
         names
     }
 
-    /// Add or update a host.
-    ///
-    /// `ip` may be a bare IPv4/IPv6 address or a hostname (the same shapes
-    /// that `extract_ip_from_target` produces). Anything that fails both an
-    /// IpAddr parse and the conservative hostname charset (alphanum + `.-_`)
-    /// is rejected so junk like `not_an_ip` cannot land in the tracked-host
-    /// list.
     /// Canonicalise a host key. An IP literal is normalised to its canonical
     /// form (so `192.168.001.1` and `::1` vs `0:0:0:0:0:0:0:1` collapse to one
-    /// host/service entry instead of duplicating); a hostname is returned
-    /// unchanged. Used by every host-keyed mutator so add/find/delete agree.
+    /// host/service entry instead of duplicating); a hostname is lower-cased
+    /// (so `EXAMPLE.COM` and `example.com` are one host, not two). Used by
+    /// every host-keyed mutator so add/find/delete agree.
     fn normalize_host_key(host: &str) -> String {
-        host.parse::<std::net::IpAddr>()
-            .map(|a| a.to_string())
-            .unwrap_or_else(|_| host.to_string())
+        match host.parse::<std::net::IpAddr>() {
+            Ok(addr) => addr.to_string(),
+            Err(_) => host.to_ascii_lowercase(),
+        }
     }
 
-    /// Add (or refresh) a host entry.
+    /// Centralised input validation for every host-keyed mutator.
+    ///
+    /// Returns the canonical key on success, or `None` when the value is not
+    /// usable as a host key: empty / over-long / control-character-bearing, or
+    /// neither a parseable `IpAddr` nor a dotted hostname (alphanum + `.-_`).
+    /// Rejecting here keeps junk like `not_an_ip` out of the tracked-host
+    /// list, and keeps the shape check in ONE place instead of copying it
+    /// into each mutator.
+    fn valid_host_key(host: &str) -> Option<String> {
+        if host.is_empty() || host.len() > 256 || host.chars().any(|c| c.is_control()) {
+            return None;
+        }
+        if host.parse::<std::net::IpAddr>().is_ok() {
+            return Some(Self::normalize_host_key(host));
+        }
+        if host.contains('.')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        {
+            Some(Self::normalize_host_key(host))
+        } else {
+            None
+        }
+    }
+
+    /// Apply `mutate` to the in-memory state and persist it — ATOMICALLY.
+    ///
+    /// `save_mutex` is held across BOTH the in-memory mutation and the disk
+    /// write. Previously each half took its own locks, so a workspace switch
+    /// (`load`, same mutex) landing in between silently discarded the mutation
+    /// while the caller still reported success — engagement data lost with no
+    /// error surfaced (bug 2.11). Holding the mutex for the whole window
+    /// closes that hole: `load()` and every mutator now serialise on one lock.
+    ///
+    /// `mutate` returns `Ok(true)` when it changed state (→ persist),
+    /// `Ok(false)` when there was nothing to do (→ no disk write), and `Err`
+    /// when the write is rejected before it lands (e.g. unknown host).
+    ///
+    /// If the disk write fails after the in-memory mutation, the state is
+    /// rolled back to the snapshot taken before `mutate` ran, and the error is
+    /// returned — so the caller can report the failure AND the operator never
+    /// sees a phantom entry that exists in memory but nowhere on disk.
+    async fn mutate_and_save<F>(&self, op: &str, mutate: F) -> Result<bool>
+    where
+        F: FnOnce(&mut WorkspaceData) -> Result<bool>,
+    {
+        // Boundless guard (not `let _ =`) so the audit sees it bound, and so
+        // the save mutex is held until this function returns.
+        let save_guard = self.save_mutex.lock().await;
+        let snapshot = { let data = self.data.read().await; data.clone() };
+        let changed = {
+            let mut data = self.data.write().await;
+            mutate(&mut data)
+        };
+        let result = match changed {
+            Ok(true) => match self.save_locked().await {
+                Ok(()) => Ok(true),
+                Err(e) => {
+                    // Roll the mutation back: reporting failure while leaving
+                    // the entry in memory makes the next save persist it anyway.
+                    let mut data = self.data.write().await;
+                    *data = snapshot;
+                    drop(data);
+                    Err(e.context(format!("workspace {op} could not be persisted")))
+                }
+            },
+            unchanged => unchanged,
+        };
+        drop(save_guard);
+        result
+    }
+
+    /// Add or update a host.
     ///
     /// Returns `false` when the entry was REJECTED — an empty / over-long /
     /// control-character-bearing key, or a value that is neither a parseable
-    /// `IpAddr` nor a dotted hostname. Returned rather than swallowed so the
-    /// WS `add_host` RPC and the MCP `add_host` tool can answer `INVALID_INPUT`
-    /// instead of an unconditional `{"added": ip}` for a host that was never
-    /// stored (which made `list_hosts` contradict the success report).
+    /// `IpAddr` nor a dotted hostname — or when the write could not be
+    /// persisted (it is rolled back first). Returned rather than swallowed so
+    /// the WS `add_host` RPC and the MCP `add_host` tool can answer
+    /// `INVALID_INPUT` instead of an unconditional `{"added": ip}` for a host
+    /// that was never stored (which made `list_hosts` contradict the success
+    /// report).
     pub async fn add_host(&self, ip: &str, hostname: Option<&str>, os_guess: Option<&str>) -> bool {
-        // Input validation
-        if ip.is_empty() || ip.len() > 256 {
-            return false;
-        }
-        if ip.chars().any(|c| c.is_control()) {
-            return false;
-        }
-        let is_ip = ip.parse::<std::net::IpAddr>().is_ok();
-        let is_hostname = !is_ip
-            && ip.contains('.')
-            && ip
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_');
-        if !is_ip && !is_hostname {
-            tracing::debug!(
-                ip,
-                "workspace add_host rejected: not a valid IP or hostname shape"
-            );
-            return false;
-        }
-        let ip = Self::normalize_host_key(ip);
-        let ip = ip.as_str();
+        let key = match Self::valid_host_key(ip) {
+            Some(key) => key,
+            None => {
+                tracing::debug!(
+                    ip,
+                    "workspace add_host rejected: not a valid IP or hostname shape"
+                );
+                return false;
+            }
+        };
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
+        match self
+            .mutate_and_save("host", |data| {
+                if let Some(existing) = data.hosts.iter_mut().find(|h| h.ip == key) {
+                    existing.last_seen = now;
+                    if let Some(hn) = hostname {
+                        existing.hostname = Some(crate::utils::scrub_stored_text(hn));
+                    }
+                    if let Some(os) = os_guess {
+                        existing.os_guess = Some(crate::utils::scrub_stored_text(os));
+                    }
+                } else {
+                    data.hosts.push(HostEntry {
+                        ip: key.clone(),
+                        hostname: hostname.map(crate::utils::scrub_stored_text),
+                        os_guess: os_guess.map(crate::utils::scrub_stored_text),
+                        first_seen: now.clone(),
+                        last_seen: now,
+                        notes: Vec::new(),
+                    });
+                }
+                Ok(true)
+            })
+            .await
         {
-            let mut data = self.data.write().await;
-            if let Some(existing) = data.hosts.iter_mut().find(|h| h.ip == ip) {
-                existing.last_seen = now;
-                if let Some(hn) = hostname {
-                    existing.hostname = Some(crate::utils::scrub_stored_text(hn));
-                }
-                if let Some(os) = os_guess {
-                    existing.os_guess = Some(crate::utils::scrub_stored_text(os));
-                }
-            } else {
-                data.hosts.push(HostEntry {
-                    ip: ip.to_string(),
-                    hostname: hostname.map(crate::utils::scrub_stored_text),
-                    os_guess: os_guess.map(crate::utils::scrub_stored_text),
-                    first_seen: now.clone(),
-                    last_seen: now,
-                    notes: Vec::new(),
-                });
+            Ok(_) => true,
+            Err(e) => {
+                // Surfaced (not logged-and-forgotten): the caller reports
+                // failure because the host is NOT on disk.
+                crate::meprintln!("[!] {}", e);
+                false
             }
         }
-        // Keep the bool contract ("host accepted"); a *persist* failure is
-        // logged so it is never silently dropped.
-        if let Err(e) = self.save().await {
-            tracing::error!("host accepted in memory but not persisted: {}", e);
-        }
-        true
-    }
-
-    /// Is this host tracked? Used to reject orphan service rows.
-    async fn host_exists(&self, host: &str) -> bool {
-        self.data.read().await.hosts.iter().any(|h| h.ip == host)
     }
 
     /// Add a note to a host.
+    ///
+    /// `false` means either the host is not tracked or the note could not be
+    /// persisted (rolled back first) — the caller must not report success.
     pub async fn add_note(&self, ip: &str, note: &str) -> bool {
-        let ip = Self::normalize_host_key(ip);
-        let ip = ip.as_str();
-        let found = {
-            let mut data = self.data.write().await;
-            if let Some(host) = data.hosts.iter_mut().find(|h| h.ip == ip) {
-                host.notes.push(crate::utils::scrub_stored_text(note));
-                true
-            } else {
-                false
+        let key = match Self::valid_host_key(ip) {
+            Some(key) => key,
+            None => {
+                tracing::debug!("workspace add_note rejected: invalid host key");
+                return false;
             }
         };
-        if found {
-            self.save().await;
+        let note = crate::utils::scrub_stored_text(note);
+        let found = self
+            .mutate_and_save("note", move |data| {
+                match data.hosts.iter_mut().find(|h| h.ip == key) {
+                    Some(host) => {
+                        host.notes.push(note);
+                        Ok(true)
+                    }
+                    None => Ok(false),
+                }
+            })
+            .await;
+        match found {
+            Ok(added) => added,
+            Err(e) => {
+                crate::meprintln!("[!] {}", e);
+                false
+            }
         }
-        found
     }
 
     /// Add or update a service. Updates service_name and version if the
     /// host:port/protocol already exists.
-    /// Register a service. Returns Err when the owning host is not tracked or
-    /// the workspace could not be persisted — the shell needs both to avoid
-    /// printing "[+] Service added." over a failed write.
+    ///
+    /// Returns Err when the owning host is not tracked or the workspace could
+    /// not be persisted — the shell needs both to avoid printing
+    /// "[+] Service added." over a failed write.
+    ///
+    /// The host check AND the insert run inside ONE `data.write()` guard, so a
+    /// concurrent `delete_host` can no longer slip between them and leave an
+    /// orphan service row that `hosts delete` never cleans up (bug 2.49).
     pub async fn add_service(
         &self,
         host: &str,
@@ -409,28 +504,34 @@ impl Workspace {
         service_name: &str,
         version: Option<&str>,
     ) -> Result<()> {
-        let host_key = Self::normalize_host_key(host);
         // A service without its parent host is an orphan row: `hosts delete`
         // would never clean it up and `hosts` never lists it.
-        if !self.host_exists(&host_key).await {
-            return Err(anyhow::anyhow!(
-                "host '{}' is not tracked — run 'hosts add {}' first",
-                host_key,
-                host_key
-            ));
-        }
-        let host = host_key.as_str();
+        let host_key = match Self::valid_host_key(host) {
+            Some(key) => key,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "'{}' is not a valid tracked host (not an IP or a dotted hostname)",
+                    host
+                ));
+            }
+        };
         // Scrub the protocol ONCE up front and compare against the scrubbed
         // value: the entry stores the scrubbed protocol, so dedup must match on
         // the scrubbed form too (else a control-char protocol inserts a dup).
         let protocol = crate::utils::scrub_stored_text(protocol);
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        {
-            let mut data = self.data.write().await;
+        self.mutate_and_save("service", move |data| {
+            if !data.hosts.iter().any(|h| h.ip == host_key) {
+                return Err(anyhow::anyhow!(
+                    "host '{}' is not tracked — run 'hosts add {}' first",
+                    host_key,
+                    host_key
+                ));
+            }
             if let Some(existing) = data
                 .services
                 .iter_mut()
-                .find(|s| s.host == host && s.port == port && s.protocol == protocol)
+                .find(|s| s.host == host_key && s.port == port && s.protocol == protocol)
             {
                 // Update service name and version on re-discovery
                 existing.service_name = crate::utils::scrub_stored_text(service_name);
@@ -439,7 +540,7 @@ impl Workspace {
                 }
             } else {
                 data.services.push(ServiceEntry {
-                    host: host.to_string(),
+                    host: host_key.clone(),
                     port,
                     protocol,
                     service_name: crate::utils::scrub_stored_text(service_name),
@@ -447,57 +548,74 @@ impl Workspace {
                     first_seen: now,
                 });
             }
-        }
-        self.save().await
+            Ok(true)
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Delete a host by IP. Returns true if found and removed.
+    ///
+    /// A persist failure returns `false` (rolled back first) rather than
+    /// reporting removal the caller can still see on disk.
     pub async fn delete_host(&self, ip: &str) -> bool {
-        let ip = Self::normalize_host_key(ip);
-        let ip = ip.as_str();
-        let removed = {
-            let mut data = self.data.write().await;
-            let before = data.hosts.len();
-            data.hosts.retain(|h| h.ip != ip);
-            // Also remove services associated with this host
-            data.services.retain(|s| s.host != ip);
-            data.hosts.len() < before
+        let key = match Self::valid_host_key(ip) {
+            Some(key) => key,
+            None => return false,
         };
-        if removed {
-            // The bool contract stays (found/removed); a *persist* failure is a
-            // separate concern and is logged rather than silently dropped.
-            if let Err(e) = self.save().await {
-                tracing::error!("service deleted in memory but not persisted: {}", e);
+        let removed = self
+            .mutate_and_save("host", move |data| {
+                let before = data.hosts.len();
+                data.hosts.retain(|h| h.ip != key);
+                // Also remove services associated with this host
+                data.services.retain(|s| s.host != key);
+                Ok(data.hosts.len() < before)
+            })
+            .await;
+        match removed {
+            Ok(removed) => removed,
+            Err(e) => {
+                crate::meprintln!("[!] {}", e);
+                false
             }
         }
-        removed
     }
 
     /// Delete a service by host and port. Returns true if found and removed.
-    /// Delete service(s) on `host:port`. `add_service` keys uniqueness on
-    /// host+port+protocol, so tcp/80 and udp/80 are distinct records; pass
-    /// `Some(proto)` to remove just that protocol. `None` preserves the legacy
-    /// behaviour of removing every protocol on the port.
+    ///
+    /// `add_service` keys uniqueness on host+port+protocol, so tcp/80 and
+    /// udp/80 are distinct records; pass `Some(proto)` to remove just that
+    /// protocol. `None` preserves the legacy behaviour of removing every
+    /// protocol on the port.
+    ///
+    /// A persist failure returns `false` (rolled back first) rather than
+    /// reporting removal the caller can still see on disk.
     pub async fn delete_service(&self, host: &str, port: u16, protocol: Option<&str>) -> bool {
-        let host = Self::normalize_host_key(host);
-        let host = host.as_str();
+        let key = match Self::valid_host_key(host) {
+            Some(key) => key,
+            None => return false,
+        };
         // Compare against the scrubbed protocol the entry was stored with.
         let protocol = protocol.map(crate::utils::scrub_stored_text);
-        let removed = {
-            let mut data = self.data.write().await;
-            let before = data.services.len();
-            data.services.retain(|s| {
-                let matches = s.host == host
-                    && s.port == port
-                    && protocol.as_deref().is_none_or(|p| s.protocol == p);
-                !matches
-            });
-            data.services.len() < before
-        };
-        if removed {
-            self.save().await;
+        let removed = self
+            .mutate_and_save("service", move |data| {
+                let before = data.services.len();
+                data.services.retain(|s| {
+                    let matches = s.host == key
+                        && s.port == port
+                        && protocol.as_deref().is_none_or(|p| s.protocol == p);
+                    !matches
+                });
+                Ok(data.services.len() < before)
+            })
+            .await;
+        match removed {
+            Ok(removed) => removed,
+            Err(e) => {
+                crate::meprintln!("[!] {}", e);
+                false
+            }
         }
-        removed
     }
 
     /// Clear the tracked services only, leaving hosts intact.
@@ -505,21 +623,32 @@ impl Workspace {
     /// `clear_hosts` takes services with them, so an operator who wants to
     /// re-enumerate services without losing the host list needs this.
     pub async fn clear_services(&self) -> Result<()> {
-        {
-            let mut data = self.data.write().await;
-            data.services.clear();
-        }
-        self.save().await
+        // A no-op clear (nothing to clear) skips the disk write entirely.
+        self.mutate_and_save("services", |data| {
+            if data.services.is_empty() {
+                Ok(false)
+            } else {
+                data.services.clear();
+                Ok(true)
+            }
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Clear all hosts and services from the current workspace.
     pub async fn clear_hosts(&self) -> Result<()> {
-        {
-            let mut data = self.data.write().await;
-            data.hosts.clear();
-            data.services.clear();
-        }
-        self.save().await
+        self.mutate_and_save("workspace", |data| {
+            if data.hosts.is_empty() && data.services.is_empty() {
+                Ok(false)
+            } else {
+                data.hosts.clear();
+                data.services.clear();
+                Ok(true)
+            }
+        })
+        .await
+        .map(|_| ())
     }
 
     /// Get all hosts.
@@ -538,25 +667,29 @@ impl Workspace {
     }
 
     /// Display hosts table.
+    ///
+    /// Routed through `crate::mprintln!` (not raw `println!`) so the table
+    /// lands in the spool transcript and in API/job output capture like every
+    /// other console line (bug 2.51).
     pub async fn display_hosts(&self) {
         let hosts = self.hosts().await;
         if hosts.is_empty() {
-            println!(
+            crate::mprintln!(
                 "{}",
                 "No hosts tracked. Use 'hosts add <ip>' to add one.".dimmed()
             );
             return;
         }
         let name = self.current_name().await;
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "{}",
             format!("Hosts ({} total) - Workspace: {}", hosts.len(), name)
                 .bold()
                 .underline()
         );
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "  {:<18} {:<25} {:<15} {:<20} {}",
             "IP".bold(),
             "Hostname".bold(),
@@ -564,9 +697,9 @@ impl Workspace {
             "Last Seen".bold(),
             "Notes".bold()
         );
-        println!("  {}", "-".repeat(90).dimmed());
+        crate::mprintln!("  {}", "-".repeat(90).dimmed());
         for h in &hosts {
-            println!(
+            crate::mprintln!(
                 "  {:<18} {:<25} {:<15} {:<20} {}",
                 h.ip.green(),
                 h.hostname.as_deref().unwrap_or("-"),
@@ -575,29 +708,29 @@ impl Workspace {
                 h.notes.len()
             );
         }
-        println!();
+        crate::mprintln!();
     }
 
-    /// Display services table.
+    /// Display services table. Same routing rationale as `display_hosts`.
     pub async fn display_services(&self) {
         let services = self.services().await;
         if services.is_empty() {
-            println!(
+            crate::mprintln!(
                 "{}",
                 "No services tracked. Use 'services add' to add one.".dimmed()
             );
             return;
         }
         let name = self.current_name().await;
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "{}",
             format!("Services ({} total) - Workspace: {}", services.len(), name)
                 .bold()
                 .underline()
         );
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "  {:<18} {:<8} {:<8} {:<15} {}",
             "Host".bold(),
             "Port".bold(),
@@ -605,9 +738,9 @@ impl Workspace {
             "Service".bold(),
             "Version".bold()
         );
-        println!("  {}", "-".repeat(70).dimmed());
+        crate::mprintln!("  {}", "-".repeat(70).dimmed());
         for s in &services {
-            println!(
+            crate::mprintln!(
                 "  {:<18} {:<8} {:<8} {:<15} {}",
                 s.host.green(),
                 s.port,
@@ -616,7 +749,7 @@ impl Workspace {
                 s.version.as_deref().unwrap_or("-")
             );
         }
-        println!();
+        crate::mprintln!();
     }
 }
 
@@ -630,7 +763,12 @@ pub static WORKSPACE: Lazy<Workspace> = Lazy::new(Workspace::new);
 /// `events::emit` itself.
 pub async fn track_host(ip: &str, hostname: Option<&str>, os_guess: Option<&str>) {
     let s = crate::tenant::resolve();
-    s.workspace().add_host(ip, hostname, os_guess).await;
+    // Only announce the host when the write actually landed: a rejected key or
+    // a failed persist must not fake a "host up" event that panel / MCP / WS
+    // subscribers will act on (bug 2.48).
+    if !s.workspace().add_host(ip, hostname, os_guess).await {
+        return;
+    }
     // Typed event so subscribers get machine-readable fields, plus the legacy
     // Finding (human string) for backward compatibility.
     crate::events::emit(crate::events::ModuleEvent::HostUp {
@@ -657,10 +795,20 @@ pub async fn track_service(
     version: Option<&str>,
 ) {
     let s = crate::tenant::resolve();
-    s.workspace()
+    // Only announce the service when the write landed — an untracked host or a
+    // persist failure is surfaced, never a phantom ServiceDetected event.
+    if let Err(e) = s
+        .workspace()
         .add_service(host, port, protocol, service_name, version)
-        .await;
-    let version_str = version.map(|v| format!(" {v}")).unwrap_or_default();
+        .await
+    {
+        crate::meprintln!("[!] {}", e);
+        return;
+    }
+    let version_str = match version {
+        Some(v) => format!(" {v}"),
+        None => String::new(),
+    };
     // Typed event (machine-readable fields) + legacy Finding for compatibility.
     crate::events::emit(crate::events::ModuleEvent::ServiceDetected {
         host: host.to_string(),
@@ -678,7 +826,11 @@ pub async fn track_service(
 
 pub async fn add_note(host: &str, note: &str) {
     let s = crate::tenant::resolve();
-    s.workspace().add_note(host, note).await;
+    // Only announce the note when the write landed — an unknown host or a
+    // persist failure must not fake a note that is not stored (bug 2.48).
+    if !s.workspace().add_note(host, note).await {
+        return;
+    }
     crate::events::emit(crate::events::ModuleEvent::Finding {
         module: emitting_module(),
         target: host.to_string(),

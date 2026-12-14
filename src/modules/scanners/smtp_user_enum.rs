@@ -278,6 +278,40 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
         ctx.rate_limit(addr).await;
     }
 
+    // Catch-all baseline: VRFY a random NONEXISTENT user per target. If the
+    // server answers 250/251 anyway, every VRFY 250 verdict on that host is
+    // meaningless (catch-all domain) and is downgraded to "unknown" below.
+    let mut catch_all_list: Vec<String> = Vec::new();
+    for (raw, addr) in &normalized_targets {
+        let baseline_user = format!("rsprobe{}zzqc", rand::random::<u32>());
+        let addr_owned = addr.clone();
+        let timeout_ms = config.timeout_ms;
+        match tokio::task::spawn_blocking(move || {
+            verify_smtp_user(&addr_owned, &baseline_user, timeout_ms)
+        })
+        .await
+        {
+            Ok(Ok(Some(resp))) => {
+                crate::meprintln!(
+                    "[!] Catch-all VRFY detected on {}: nonexistent baseline user also returned 250 ({}) — VRFY verdicts unreliable there",
+                    raw,
+                    resp.trim()
+                );
+                catch_all_list.push(addr.clone());
+            }
+            Ok(Ok(None)) => {
+                crate::mprintln!("[*] {}: no catch-all (baseline user rejected)", raw);
+            }
+            Ok(Err(e)) => {
+                crate::meprintln!("[!] Catch-all baseline for {} inconclusive: {}", raw, e);
+            }
+            Err(e) => {
+                crate::meprintln!("[!] Catch-all baseline task for {} failed: {}", raw, e);
+            }
+        }
+    }
+    let catch_all_addrs = Arc::new(catch_all_list);
+
     if !use_streaming {
         let usernames = read_lines(&config.username_wordlist)?;
 
@@ -337,6 +371,7 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
             let stats = Arc::clone(&stats);
             let config = config.clone();
             let semaphore = Arc::clone(&semaphore);
+            let catch_all_addrs = Arc::clone(&catch_all_addrs);
 
             let handle = tokio::spawn(async move {
                 while let Ok((raw_target, addr, username)) = rx.recv() {
@@ -365,6 +400,19 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
                     let result = match result {
                         Ok(r) => r,
                         Err(e) => Err(anyhow::anyhow!("Task join error: {}", e)),
+                    };
+
+                    // Catch-all downgrade: a 250 here proves nothing.
+                    let result = if catch_all_addrs.contains(&addr) {
+                        match result {
+                            Ok(Some(_)) => Err(anyhow!(
+                                "Unknown VRFY response for '{}': catch-all baseline (nonexistent user also 250)",
+                                username
+                            )),
+                            other => other,
+                        }
+                    } else {
+                        result
                     };
 
                     match result {
@@ -511,6 +559,7 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
         let stats = Arc::clone(&stats);
         let config = config.clone();
         let semaphore = Arc::clone(&semaphore);
+        let catch_all_addrs = Arc::clone(&catch_all_addrs);
 
         let handle = tokio::spawn(async move {
             while let Ok((raw_target, addr, username)) = rx.recv() {
@@ -539,6 +588,19 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
                 let result = match result {
                     Ok(r) => r,
                     Err(e) => Err(anyhow::anyhow!("Task join error: {}", e)),
+                };
+
+                // Catch-all downgrade: a 250 here proves nothing.
+                let result = if catch_all_addrs.contains(&addr) {
+                    match result {
+                        Ok(Some(_)) => Err(anyhow!(
+                            "Unknown VRFY response for '{}': catch-all baseline (nonexistent user also 250)",
+                            username
+                        )),
+                        other => other,
+                    }
+                } else {
+                    result
                 };
 
                 match result {
@@ -661,6 +723,12 @@ fn verify_smtp_user(addr: &str, username: &str, timeout_ms: u64) -> Result<Optio
         return Err(anyhow!("No 220 banner received"));
     }
 
+    // CRLF injection guard: the username is interpolated into the VRFY line.
+    if username.contains(['\r', '\n']) {
+        return Err(anyhow!(
+            "username contains CR/LF — rejected (protocol injection guard)"
+        ));
+    }
     // Send VRFY command
     let vrfy_cmd = format!("VRFY {}\r\n", username);
     telnet.write(vrfy_cmd.as_bytes())?;

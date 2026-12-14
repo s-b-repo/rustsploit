@@ -69,6 +69,12 @@ pub async fn run_mcp_server() -> anyhow::Result<()> {
         .context("MCP server task failed to join cleanly")?;
 
     eprintln!("[MCP] server stopped: {quit_reason:?}");
+
+    // Hand fd 1 back to the real stdout now that the protocol stream is done,
+    // so any shutdown logging goes to the terminal instead of /dev/null.
+    if let Err(e) = crate::native::io::restore_protocol_stdout() {
+        eprintln!("[MCP] failed to restore stdout on shutdown: {e}");
+    }
     Ok(())
 }
 
@@ -170,7 +176,68 @@ impl ServerHandler for RustsploitHandler {
         request: ReadResourceRequestParams,
         _context: RequestContext<RoleServer>,
     ) -> Result<ReadResourceResult, McpError> {
-        let content = super::resources::read_resource(&request.uri).await;
+        // An unknown URI is a JSON-RPC error, not a successful text blob: a
+        // client that typed `rustsploit:///credential` (missing the "s")
+        // previously got HTTP-200-style success with the text "Unknown
+        // resource", which is indistinguishable from a resource that really
+        // returned that string. MCP specifies `-32002` for this case.
+        //
+        // Bound the read like `call_tool` bounds a tool call: a slow or blocking
+        // resource path must not be able to wedge the connection. The bound used
+        // to be claimed in a comment but never applied, so `resources/read` on a
+        // store whose lock was held (or a huge workspace) hung the session
+        // forever — the same budget as a tool call, since a read performs the
+        // same store walks.
+        let content = match module_timeout() {
+            Some(dur) => match tokio::time::timeout(
+                dur,
+                super::resources::read_resource(&request.uri),
+            )
+            .await
+            {
+                Ok(Ok(Some(content))) => Some(content),
+                Ok(Ok(None)) => None,
+                Ok(Err(reason)) => {
+                    tracing::warn!(
+                        "resource {} could not be serialized: {}",
+                        request.uri,
+                        reason
+                    );
+                    return Err(McpError::internal_error(
+                        format!("Failed to read resource {}: {}", request.uri, reason),
+                        None,
+                    ));
+                }
+                Err(elapsed) => {
+                    tracing::debug!("resource read {} timed out: {}", request.uri, elapsed);
+                    return Err(McpError::internal_error(
+                        format!(
+                            "Resource {} timed out after {} seconds",
+                            request.uri,
+                            dur.as_secs()
+                        ),
+                        None,
+                    ));
+                }
+            },
+            None => super::resources::read_resource(&request.uri)
+                .await
+                .map_err(|reason| {
+                    McpError::internal_error(
+                        format!("Failed to read resource {}: {}", request.uri, reason),
+                        None,
+                    )
+                })?,
+        };
+        let content = match content {
+            Some(content) => content,
+            None => {
+                return Err(McpError::resource_not_found(
+                    format!("Unknown resource URI: {}", request.uri),
+                    None,
+                ));
+            }
+        };
         let contents = ResourceContents::TextResourceContents {
             uri: content.uri,
             mime_type: Some(content.mime_type),

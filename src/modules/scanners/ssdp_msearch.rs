@@ -312,7 +312,7 @@ fn normalize_target(target: &str, port: u16) -> Result<String> {
         format!("[{}]:{}", target.trim_matches(&['[', ']'][..]), port)
     } else {
         // IPv4 or hostname
-        format!("{}:{}", target, port)
+        crate::utils::network::format_host_port(target, port)
     };
     Ok(addr)
 }

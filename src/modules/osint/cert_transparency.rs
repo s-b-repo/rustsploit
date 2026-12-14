@@ -19,6 +19,9 @@ use crate::module_info::{ModuleInfo, ModuleRank};
 const CRT_SH_BASE: &str = "https://crt.sh";
 const DEFAULT_TIMEOUT_SECS: u64 = 30;
 const MAX_RESULTS_DISPLAYED: usize = 500;
+/// Hard caps on findings + workspace writes: a popular domain can return
+/// 100k+ CT names, and an uncapped per-name finding/note fan-out floods the
+/// outcome and rewrites the whole workspace file per note (O(n^2)).
 // Cap the JSON body. crt.sh routinely returns 5–50 MB for popular domains;
 // 64 MiB is generous for legitimate use and forbids gigabyte allocations.
 const MAX_CRTSH_BODY: usize = 64 * 1024 * 1024;
@@ -97,8 +100,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         return Ok(ModuleOutcome::ok());
     }
 
+    let total_before_cap = subdomains.len();
     let mut outcome = ModuleOutcome::ok();
-    for sub in &subdomains {
+    for sub in subdomains.iter().take(MAX_RESULTS_DISPLAYED) {
         outcome.findings.push(Finding {
             target: domain.clone(),
             kind: FindingKind::Note,
@@ -111,6 +115,23 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         });
     }
 
+    if total_before_cap > MAX_RESULTS_DISPLAYED {
+        outcome.findings.push(Finding {
+            target: domain.clone(),
+            kind: FindingKind::Note,
+            message: format!(
+                "cert_transparency: {} subdomain(s) omitted by cap {} — narrow the query/domain for the rest",
+                total_before_cap - MAX_RESULTS_DISPLAYED,
+                MAX_RESULTS_DISPLAYED
+            ),
+            data: Some(serde_json::json!({
+                "vector": "crt.sh",
+                "truncated": true,
+                "total_before_cap": total_before_cap,
+                "cap": MAX_RESULTS_DISPLAYED,
+            })),
+        });
+    }
     let total = subdomains.len();
     crate::mprintln!(
         "{}",
@@ -147,9 +168,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // workspace::add_note for kind=Note, so this is intentional double-write
     // to preserve the existing operator-visible note format. Will be
     // collapsed once the route handles structured `data:` payloads.)
-    for sub in &subdomains {
+    // Workspace writes are capped to the same bound (each note rewrites the
+    // workspace file; uncapped fan-out is quadratic).
+    for sub in subdomains.iter().take(MAX_RESULTS_DISPLAYED) {
         crate::workspace::add_note(&domain, &format!("[cert_transparency] subdomain: {}", sub))
             .await;
+    }
+    if total_before_cap > MAX_RESULTS_DISPLAYED {
+        crate::meprintln!(
+            "[!] cert_transparency: workspace notes capped at {} of {} subdomains",
+            MAX_RESULTS_DISPLAYED,
+            total_before_cap
+        );
     }
 
     Ok(outcome)

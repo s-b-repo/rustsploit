@@ -119,10 +119,19 @@ pub enum Protocol {
     None,
     /// One or more HTTP request blocks with matchers (nuclei `http:`).
     Http(Vec<nuclei::HttpRequest>),
-    /// A DNS query with matchers (nuclei `dns:`).
-    Dns(nuclei::DnsRequest),
-    /// A TCP connect + payload with matchers (nuclei `tcp:`).
-    Tcp(nuclei::TcpRequest),
+    /// One or more DNS queries with matchers (nuclei `dns:` — every block runs).
+    Dns(Vec<nuclei::DnsRequest>),
+    /// One or more TCP payloads with matchers (nuclei `tcp:` — every block runs).
+    Tcp(Vec<nuclei::TcpRequest>),
+    /// A template mixing protocol kinds — every block of every kind runs.
+    Combined {
+        /// HTTP request blocks.
+        http: Vec<nuclei::HttpRequest>,
+        /// DNS query blocks.
+        dns: Vec<nuclei::DnsRequest>,
+        /// TCP payload blocks.
+        tcp: Vec<nuclei::TcpRequest>,
+    },
 }
 
 /// A framework-independent template: metadata + options + protocol.
@@ -217,7 +226,13 @@ impl<'a> ExecutionCtx<'a> {
     pub fn base_url(&self) -> String {
         let port = self.port;
         let scheme = self.scheme;
-        let host = self.host;
+        // Bracket bare IPv6 literals; a `::1` host would otherwise produce
+        // the invalid `https://::1` authority.
+        let host = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.to_string()
+        };
         if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
             format!("{scheme}://{host}")
         } else {

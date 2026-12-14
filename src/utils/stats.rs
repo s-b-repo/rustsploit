@@ -300,13 +300,23 @@ pub fn spawn_reporter(
     start: Instant,
     stop: Arc<AtomicBool>,
 ) -> JoinHandle<()> {
+    // A configured interval of 0 (or tiny) used to busy-loop the reporter,
+    // pinning a core and flooding the console. Clamp to a floor that still
+    // reads as "live" but cannot spin.
+    let interval = cfg.interval.max(Duration::from_millis(250));
     tokio::spawn(async move {
-        while !stop.load(Ordering::Relaxed) {
-            tokio::time::sleep(cfg.interval).await;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            tokio::time::sleep(interval).await;
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
             let s = counters.snapshot();
             crate::mprint!("\r{}", render_live_line(&cfg, &s, start.elapsed()).dimmed());
             if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
-                crate::meprintln!("[!] Flush failed: {}", e);
+                crate::meprintln!("[!] Flush failed: {e:#}");
             }
         }
     })

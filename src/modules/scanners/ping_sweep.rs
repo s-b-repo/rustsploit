@@ -8,7 +8,7 @@
 //! Honours the global `port` option for the TCP probe (falls back to a
 //! built-in port list).
 
-use std::net::{IpAddr, ToSocketAddrs};
+use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -44,7 +44,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .as_single()
         .context("ping_sweep requires a single-host target")?;
     let host = host_only(target);
-    let ip: IpAddr = match resolve(&host) {
+    let ip: IpAddr = match resolve_async(&host).await {
         Ok(ip) => ip,
         Err(e) => {
             crate::meprintln!("[-] {}: resolve failed: {e:#}", host);
@@ -52,7 +52,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     };
 
-    let icmp_ok = icmp_probe(&host, DEFAULT_ICMP_TIMEOUT_SECS).await;
+    // Ping the resolved IP literal, never raw operator input: a target like
+    // `-c5`/`--help` would otherwise be parsed as ping options.
+    let icmp_ok = icmp_probe(&ip.to_string(), DEFAULT_ICMP_TIMEOUT_SECS).await;
     let tcp_ok = if !icmp_ok {
         tcp_fallback(ip).await
     } else {
@@ -88,27 +90,42 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 fn host_only(target: &str) -> String {
-    if let Some(stripped) = target.strip_prefix('[')
+    let trimmed = target.trim();
+    // Bare IPv6 literal FIRST: the rsplit(':') below truncated `2001:db8::1`
+    // to `2001:db8:` (final segment "1" looks like a port).
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return trimmed.to_string();
+    }
+    if let Some(stripped) = trimmed.strip_prefix('[')
         && let Some(end) = stripped.find(']')
     {
         return stripped[..end].to_string();
     }
-    if let Some((before, after)) = target.rsplit_once(':')
+    // host:port only when there is exactly ONE colon (hostname/IPv4 + port).
+    if trimmed.matches(':').count() == 1
+        && let Some((before, after)) = trimmed.rsplit_once(':')
+        && !after.is_empty()
         && after.chars().all(|c| c.is_ascii_digit())
     {
         return before.to_string();
     }
-    target.to_string()
+    trimmed.to_string()
 }
 
-fn resolve(host: &str) -> Result<IpAddr> {
+async fn resolve_async(host: &str) -> Result<IpAddr> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(ip);
     }
-    let lookup = format!("{}:0", host);
-    let mut addrs = lookup
-        .to_socket_addrs()
-        .with_context(|| format!("DNS lookup failed for '{}'", host))?;
+    // Async DNS (tokio::net::lookup_host) — the std ToSocketAddrs call blocked
+    // a runtime thread per probe.
+    let lookup = crate::utils::network::format_host_port(host, 0);
+    let mut addrs = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host(&lookup),
+    )
+    .await
+    .with_context(|| format!("DNS lookup timed out for '{}'", host))?
+    .with_context(|| format!("DNS lookup failed for '{}'", host))?;
     addrs
         .next()
         .map(|a| a.ip())
@@ -116,15 +133,20 @@ fn resolve(host: &str) -> Result<IpAddr> {
 }
 
 async fn icmp_probe(host: &str, timeout_secs: u64) -> bool {
+    // Option-injection guard (Windows ping has no `--` terminator).
+    if host.starts_with('-') {
+        crate::meprintln!("[!] refusing to ping option-like host '{}'", host);
+        return false;
+    }
     #[cfg(target_os = "linux")]
     let timeout_str = timeout_secs.to_string();
     #[cfg(target_os = "linux")]
-    let args = vec!["-c", "1", "-W", timeout_str.as_str(), host];
+    let args = vec!["-c", "1", "-W", timeout_str.as_str(), "--", host];
 
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
     let timeout_str = timeout_secs.to_string();
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
-    let args = vec!["-c", "1", "-t", timeout_str.as_str(), host];
+    let args = vec!["-c", "1", "-t", timeout_str.as_str(), "--", host];
 
     #[cfg(target_os = "windows")]
     let timeout_str = (timeout_secs * 1000).to_string();
@@ -167,3 +189,17 @@ async fn tcp_fallback(ip: IpAddr) -> bool {
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "ping_sweep", native);
+
+#[cfg(test)]
+mod tests {
+    use super::host_only;
+
+    #[test]
+    fn host_only_keeps_bare_ipv6_intact() {
+        assert_eq!(host_only("2001:db8::1"), "2001:db8::1"); // audit-allow: test
+        assert_eq!(host_only("[2001:db8::1]:8443"), "2001:db8::1"); // audit-allow: test
+        assert_eq!(host_only("example.com:8443"), "example.com"); // audit-allow: test
+        assert_eq!(host_only("10.0.0.1:22"), "10.0.0.1"); // audit-allow: test
+        assert_eq!(host_only("example.com"), "example.com"); // audit-allow: test
+    }
+}

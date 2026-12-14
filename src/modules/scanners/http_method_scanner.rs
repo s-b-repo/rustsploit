@@ -383,7 +383,7 @@ fn expand_targets_with_ports(targets: &[String], ports: &[u16]) -> Vec<String> {
             }
         } else {
             for port in ports {
-                let final_url = format!("{}:{}", target, port);
+                let final_url = crate::utils::network::format_host_port(target, *port);
                 if seen.insert(final_url.clone()) {
                     expanded.push(final_url);
                 }

@@ -45,6 +45,13 @@ pub struct BackoffConfig {
     pub retry_503: bool,
     /// If true, log each backoff to the operator.
     pub verbose: bool,
+    /// Overall deadline for the WHOLE retry sequence (first request included).
+    /// `None` keeps the historical behaviour (bounded only by
+    /// `max_retries × max_wait`, which a hostile `Retry-After` chain could pin
+    /// at minutes per call with no way for the operator to cut it short). When
+    /// set, the loop stops retrying once the deadline passes and returns the
+    /// last (throttled) response so the caller can decide.
+    pub deadline: Option<Duration>,
 }
 
 impl Default for BackoffConfig {
@@ -56,6 +63,7 @@ impl Default for BackoffConfig {
             max_retries: 5,
             retry_503: true,
             verbose: true,
+            deadline: None,
         }
     }
 }
@@ -71,6 +79,7 @@ impl BackoffConfig {
             max_retries: 8,
             retry_503: true,
             verbose: true,
+            deadline: None,
         }
     }
 
@@ -85,6 +94,7 @@ impl BackoffConfig {
             max_retries: 1,
             retry_503: false,
             verbose: false,
+            deadline: None,
         }
     }
 }
@@ -144,10 +154,27 @@ where
     Fut: Future<Output = reqwest::Result<Response>>,
 {
     let mut attempt: u32 = 0;
+    // Overall deadline (if configured) and cooperative cancellation: without
+    // either, a hostile Retry-After chain pinned a task for
+    // `max_retries × max_wait` with no way out — the scan looked hung.
+    let deadline = cfg.deadline.map(|d| tokio::time::Instant::now() + d);
     loop {
         let resp = f().await?;
         let status = resp.status();
         if !is_throttle(status, cfg.retry_503) || attempt >= cfg.max_retries {
+            return Ok(resp);
+        }
+        let expired = deadline.is_some_and(|d| tokio::time::Instant::now() >= d);
+        if expired || crate::context::is_cancelled() {
+            // Hand the throttled response back instead of sleeping again: the
+            // caller sees the 429 and can decide (skip the host, surface the
+            // limit) rather than the task disappearing into another sleep.
+            crate::meprintln!(
+                "[~] throttle {}: stopping retries ({}), returning last response {}",
+                label,
+                if expired { "deadline reached" } else { "cancelled" },
+                status.as_u16()
+            );
             return Ok(resp);
         }
 
@@ -194,21 +221,21 @@ mod tests {
 
     #[test]
     fn parse_retry_after_seconds() {
-        assert_eq!(parse_retry_after("30"), Some(Duration::from_secs(30)));
-        assert_eq!(parse_retry_after("  0  "), Some(Duration::from_secs(0)));
+        assert_eq!(parse_retry_after("30"), Some(Duration::from_secs(30))); // audit-allow: test
+        assert_eq!(parse_retry_after("  0  "), Some(Duration::from_secs(0))); // audit-allow: test
     }
 
     #[test]
     fn parse_retry_after_garbage_is_none() {
-        assert_eq!(parse_retry_after("not a number, not a date"), None);
+        assert_eq!(parse_retry_after("not a number, not a date"), None); // audit-allow: test
     }
 
     #[test]
     fn is_throttle_classification() {
-        assert!(is_throttle(StatusCode::TOO_MANY_REQUESTS, false));
-        assert!(is_throttle(StatusCode::SERVICE_UNAVAILABLE, true));
-        assert!(!is_throttle(StatusCode::SERVICE_UNAVAILABLE, false));
-        assert!(!is_throttle(StatusCode::OK, true));
-        assert!(!is_throttle(StatusCode::INTERNAL_SERVER_ERROR, true));
+        assert!(is_throttle(StatusCode::TOO_MANY_REQUESTS, false)); // audit-allow: test
+        assert!(is_throttle(StatusCode::SERVICE_UNAVAILABLE, true)); // audit-allow: test
+        assert!(!is_throttle(StatusCode::SERVICE_UNAVAILABLE, false)); // audit-allow: test
+        assert!(!is_throttle(StatusCode::OK, true)); // audit-allow: test
+        assert!(!is_throttle(StatusCode::INTERNAL_SERVER_ERROR, true)); // audit-allow: test
     }
 }

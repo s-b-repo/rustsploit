@@ -9,7 +9,7 @@
 // this helper — modules see one host per `run()` invocation.
 
 use std::future::Future;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv6Addr};
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
@@ -19,8 +19,8 @@ use crate::module::{Finding, FindingKind, ModuleOutcome};
 use crate::utils::{
     BruteforceConfig, LoginResult, STREAMING_THRESHOLD, cfg_prompt_default,
     cfg_prompt_existing_file, cfg_prompt_int_range, cfg_prompt_yes_no, file_size,
-    generate_combos_mode, generate_mask_passwords, load_credential_file, load_lines,
-    normalize_target, parse_combo_mode, run_bruteforce, run_bruteforce_streaming,
+    generate_combos_mode, generate_mask_passwords, is_mac_addr, load_credential_file,
+    load_lines, normalize_target, parse_combo_mode, run_bruteforce, run_bruteforce_streaming,
 };
 
 /// Per-host bruteforce concurrency cap when running inside a mass-scan fan-out.
@@ -102,6 +102,9 @@ where
         .global_options()
         .try_get("port")
         .and_then(|v| v.trim().parse::<u16>().ok())
+        // Port 0 is not a usable service port: `setg port 0` must fall back
+        // to the module default instead of probing port 0 on every host.
+        .filter(|p| *p != 0)
         .unwrap_or(cfg.default_port);
     let (host, port) = parse_host_port(target, effective_port)?;
 
@@ -126,7 +129,19 @@ where
     // what made bruteforce mass-scans look stuck/broken. If the module has no
     // defaults, a wordlist is still required.
     let have_defaults = !cfg.defaults.is_empty();
-    let username_path: Option<String> = if cfg.password_only {
+    // Hydra `-C` exclusive mode: `setg credential_file_only y` makes the
+    // credential file the ONLY credential source. This flag used to be read
+    // AFTER the wordlist prompts, so a file-only run still prompted for
+    // (and failed on a missing) username/password wordlist before the
+    // credential file was ever read. Determine the mode up front and skip
+    // the wordlist prompts entirely in file-only mode.
+    let cred_file_only = opt_bool("credential_file_only");
+    if cred_file_only && opt_str("credential_file").is_none() {
+        return Err(anyhow!(
+            "credential_file_only is set but no credential_file is configured — setg credential_file <path>"
+        ));
+    }
+    let username_path: Option<String> = if cfg.password_only || cred_file_only {
         None
     } else {
         match cfg_prompt_existing_file("username_wordlist", "Username wordlist").await {
@@ -141,7 +156,9 @@ where
             Err(e) => return Err(e),
         }
     };
-    let password_path: Option<String> =
+    let password_path: Option<String> = if cred_file_only {
+        None
+    } else {
         match cfg_prompt_existing_file("password_wordlist", "Password wordlist").await {
             Ok(p) => Some(p),
             Err(e) if have_defaults => {
@@ -152,7 +169,8 @@ where
                 None
             }
             Err(e) => return Err(e),
-        };
+        }
+    };
     // `cartesian` = full cross-product (every user × every password);
     // `paired` = user[i] with pass[i]. (cred-file mode is not implemented here.)
     let combo_input =
@@ -184,7 +202,6 @@ where
     // Hydra `-C` exclusive mode: when `setg credential_file_only y`, the combo
     // file replaces the user/pass lists, so the password wordlist (and its
     // streaming path) is ignored entirely.
-    let cred_file_only = opt_bool("credential_file_only");
     let stream_passwords = !cred_file_only
         && password_path
             .as_deref()
@@ -208,8 +225,10 @@ where
         return Err(anyhow!("Username wordlist is empty"));
     }
     // An empty password set is only an error when there are no built-in defaults
-    // to fall back on; otherwise defaults-only is a valid run.
-    if !stream_passwords && passwords.is_empty() && !have_defaults {
+    // to fall back on; otherwise defaults-only is a valid run. In
+    // credential-file-only mode the passwords legitimately come from the
+    // combo file, never from a wordlist.
+    if !stream_passwords && passwords.is_empty() && !have_defaults && !cred_file_only {
         return Err(anyhow!(
             "Password wordlist is empty and module has no built-in defaults"
         ));
@@ -262,6 +281,12 @@ where
                 );
                 if cred_file_only {
                     // Exact hydra -C: the file is the ONLY credential source.
+                    if pairs.is_empty() {
+                        return Err(anyhow!(
+                            "credential_file '{}' contained no credential pairs",
+                            cred_file
+                        ));
+                    }
                     defaults = pairs;
                 } else {
                     defaults.extend(pairs);
@@ -431,6 +456,13 @@ pub fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16)> {
             .unwrap_or(default_port);
         return Ok((host, port));
     }
+    // A bare IPv6 literal (`::1`, `2001:db8::1`) and a Bluetooth device
+    // address (`AA:BB:CC:DD:EE:FF`) both contain colons but carry no port:
+    // the last-colon split below turned `::1` into host `:` + port `1`, and
+    // ate the final octet of every numeric-ending MAC.
+    if trimmed.parse::<Ipv6Addr>().is_ok() || is_mac_addr(trimmed) {
+        return Ok((trimmed.to_string(), default_port));
+    }
     // host:port (only when port is digits — avoids splitting v6 hosts).
     if let Some((before, after)) = trimmed.rsplit_once(':')
         && after.chars().all(|c| c.is_ascii_digit())
@@ -446,6 +478,16 @@ pub fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16)> {
 }
 
 async fn is_port_open(host: &str, port: u16) -> bool {
+    // Use the globally-configured timeout for precheck, clamped to 2-10s
+    // to keep the precheck from dominating batch-scan wall time. Computed
+    // first: the DNS branch needs it too — an unbounded lookup used to hang
+    // the precheck forever (only the connect was timed).
+    let precheck_timeout = crate::tenant::resolve()
+        .global_options()
+        .try_get("timeout")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|t| Duration::from_secs(t.clamp(2, 10)))
+        .unwrap_or(Duration::from_secs(2));
     let ip: IpAddr = match host.parse() {
         Ok(ip) => ip,
         Err(e) => {
@@ -458,26 +500,28 @@ async fn is_port_open(host: &str, port: u16) -> bool {
             } else {
                 format!("{}:{}", host, port)
             };
-            match tokio::net::lookup_host(&lookup).await {
-                Ok(mut iter) => match iter.next() {
+            match tokio::time::timeout(precheck_timeout, tokio::net::lookup_host(&lookup)).await {
+                Ok(Ok(mut iter)) => match iter.next() {
                     Some(sa) => sa.ip(),
-                    None => return false,
+                    None => {
+                        tracing::debug!("DNS lookup for {host} returned no addresses");
+                        return false;
+                    }
                 },
-                Err(e) => {
+                Ok(Err(e)) => {
                     tracing::warn!("DNS lookup for {host} failed: {e}");
+                    return false;
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "DNS lookup for {host} timed out after {}s: {e}",
+                        precheck_timeout.as_secs()
+                    );
                     return false;
                 }
             }
         }
     };
-    // Use the globally-configured timeout for precheck, clamped to 2-10s
-    // to keep the precheck from dominating batch-scan wall time.
-    let precheck_timeout = crate::tenant::resolve()
-        .global_options()
-        .try_get("timeout")
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|t| Duration::from_secs(t.clamp(2, 10)))
-        .unwrap_or(Duration::from_secs(2));
     crate::utils::tcp_port_open(ip, port, precheck_timeout).await
 }
 
@@ -552,5 +596,52 @@ fn opt_u64(key: &str) -> u64 {
             tracing::debug!("{key} is not a valid u64 ('{}'): {e}; using 0", raw.trim());
             0
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A bare IPv6 literal must never be split into host + port: `::1` used
+    /// to become host `:` with port `1`.
+    #[test]
+    fn parse_host_port_keeps_bare_ipv6_intact() {
+        let (host, port) = parse_host_port("::1", 23).expect("should parse"); // audit-allow: test
+        assert_eq!(host, "::1"); // audit-allow: test
+        assert_eq!(port, 23); // audit-allow: test
+        let (host, port) = parse_host_port("2001:db8::1", 443).expect("should parse"); // audit-allow: test
+        assert_eq!(host, "2001:db8::1"); // audit-allow: test
+        assert_eq!(port, 443); // audit-allow: test
+    }
+
+    /// A bracketed IPv6 with a port still splits correctly.
+    #[test]
+    fn parse_host_port_splits_bracketed_ipv6_with_port() {
+        let (host, port) = parse_host_port("[2001:db8::1]:8443", 23).expect("should parse"); // audit-allow: test
+        assert_eq!(host, "2001:db8::1"); // audit-allow: test
+        assert_eq!(port, 8443); // audit-allow: test
+    }
+
+    /// A MAC-shaped target must not be split at all — the last-colon split
+    /// ate the final octet of every numeric-ending MAC.
+    #[test]
+    fn parse_host_port_keeps_mac_shaped_targets_intact() {
+        for mac in ["AA:BB:CC:DD:EE:FF", "aa:bb:cc:dd:ee:11"] {
+            let (host, port) = parse_host_port(mac, 22).expect("should parse"); // audit-allow: test
+            assert_eq!(host, mac, "MAC {mac} was mangled into {host}"); // audit-allow: test
+            assert_eq!(port, 22); // audit-allow: test
+        }
+    }
+
+    /// Ordinary host:port pairs are unaffected.
+    #[test]
+    fn parse_host_port_still_splits_host_and_port() {
+        let (host, port) = parse_host_port("10.0.0.1:22", 23).expect("should parse"); // audit-allow: test
+        assert_eq!(host, "10.0.0.1"); // audit-allow: test
+        assert_eq!(port, 22); // audit-allow: test
+        let (host, port) = parse_host_port("example.com", 8080).expect("should parse"); // audit-allow: test
+        assert_eq!(host, "example.com"); // audit-allow: test
+        assert_eq!(port, 8080); // audit-allow: test
     }
 }

@@ -290,7 +290,7 @@ async fn cert_sha1_for(host: &str, port: u16) -> Option<String> {
         .with_no_client_auth();
     let connector = TlsConnector::from(Arc::new(config));
 
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let tcp = crate::utils::network::tcp_connect_str(&addr, Duration::from_secs(TIMEOUT_SECS))
         .await
         .ok()?;

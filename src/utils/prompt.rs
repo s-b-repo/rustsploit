@@ -34,10 +34,12 @@ use super::sanitize::{sanitize_string_input, validate_safe_file_path};
 /// The blocking `stdin().read_line()` call runs on a dedicated OS thread
 /// so the tokio runtime is free to drive other tasks.
 async fn read_safe_input() -> Result<Option<String>> {
-    std::io::stdout()
-        .flush()
-        .context("Failed to flush stdout")?;
+    // The stdout flush lives INSIDE the blocking closure: running it on the
+    // async executor parked a worker for the duration of the write (a full
+    // pipe buffer on `| head`-style consumers) right before a blocking stdin
+    // read already off-thread.
     let raw = tokio::task::spawn_blocking(|| -> std::io::Result<Option<String>> {
+        std::io::stdout().flush()?;
         let mut s = String::new();
         let n = std::io::stdin().read_line(&mut s)?;
         if n == 0 { Ok(None) } else { Ok(Some(s)) }

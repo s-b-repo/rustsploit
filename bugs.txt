@@ -152,3 +152,49 @@ Proceed with the full-internet sweep? (y/n) [n]: y
 
 
 
+
+--- 2026-12-11 audit round (src/modules/exploits/) ---
+
+FIXED
+1. webapps/geoserver/wfs_xml_injection_cve_2026_120705.rs — per-path early
+   `return` made the /ows fallback candidate dead code (only reachable on
+   transport error). Now continues to the next candidate path.
+2. webapps/wordpress/wp_core_upgrade_race_cve_2026_119977.rs —
+   version_is_affected() reported every release on an unlisted branch
+   (7.2/8.0+) as affected; >= 7.1.4 is fixed (matches the band table).
+3. webapps/api_attack_suite.rs — parse_raw_request split an IPv6 Host header
+   on the first colon (host "[" + dropped port) and base_url() built
+   http://[ ; bracket-aware now, with the module's first unit tests.
+4. webapps/git_exposure_rce.rs — `|| status == 200` tautology inside
+   `if status == 200` made ANY 200 response an "upload/RCE vector".
+5. webapps/wp_storychief_rce_cve_2025_7441.rs — `&search_paths[..3]`
+   silently dropped the 4th (directory-listing) candidate.
+6. windows/ldap_anon_spray.rs — `&password[..3]` panicked on a wordlist
+   entry whose byte 3 is mid-character (multi-byte UTF-8); char-safe mask.
+7. webapps/github_secret_scanner.rs (x2), webapps/payfast_ipn_forgery.rs,
+   webapps/adult_platform_api_scanner.rs — same byte-slice panic class on
+   remote-controlled text; char-safe truncation.
+8. webapps/ioncube_loader_scanner.rs, webapps/varnish_styx_smuggling.rs —
+   normalize_target() keeps host:port, so build_base_url received
+   "host:port" and appended the prompted port -> http://host:port:port.
+   Split host/port first (parse_host_port).
+9. utils/sanitize.rs build_base_url() now bracket-wraps bare IPv6 hosts.
+10. frameworks/jenkins/jenkins_2_441_lfi.rs — Target::parse strips the URL
+    scheme, so the module built a scheme-less URL that reqwest rejects;
+    re-add http://.
+
+FIXED — SYSTEMIC (123 modules)
+11. `let base = format!("{}://{}:{}", scheme, normalized, port)` with
+    `normalized = normalize_target(target)` (which PRESERVES host:port —
+    `set target 192.168.1.1:8080` is a documented target form) built
+    http://host:port:port for every operator that put a port in the target.
+    Migrated all 123 sites to parse_host_port(target, DEFAULT) +
+    cfg_prompt_port(.., target_port) + sanitize::build_base_url(&scheme,
+    &host, port) (default-port omission, IPv6 bracketing).
+    Plus 2 hand-migrated shape variants (jsonpath_plus_rce, highcms_sqli)
+    and 1 multi-line prompt (apache_camel). avtech and
+    php_unrestricted_upload/wp_sensitive/adult_platform already handled it.
+
+ALSO FIXED (compile blocker in another session's in-progress work)
+12. src/bluetooth/chain.rs:374 — `c == *t` compared `&str` with `str` (E0277);
+    dereferenced per the compiler suggestion so the shared build compiles.

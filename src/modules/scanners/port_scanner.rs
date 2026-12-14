@@ -840,8 +840,95 @@ async fn scan_tcp(
     }
 }
 
+/// Ports where TLS is typical: probe the handshake BEFORE claiming HTTPS.
+const TLS_TYPICAL_PORTS: &[u16] = &[443, 8443, 993, 995, 465, 9443, 10443];
+
+/// Send a minimal TLS ClientHello and report whether the peer answered with
+/// a TLS record (ServerHello 0x16 or Alert 0x15). Plaintext servers answer
+/// with HTTP errors/garbage or nothing — none of which is TLS evidence.
+async fn probe_tls_handshake(stream: &mut TcpStream) -> bool {
+    // Build a minimal ClientHello: record(5) + handshake hdr(4) + ver(2) +
+    // random(32) + session-id-len(1)+0 + cipher-len(2)=2 + cipher 002f +
+    // compression-len(1)=1 + compression 00 + extensions-len(2)=0.
+    let mut hello: Vec<u8> = Vec::with_capacity(49);
+    hello.extend_from_slice(&[0x01, 0x00, 0x00, 0x2b]); // handshake ClientHello, len 43
+    hello.extend_from_slice(&[0x03, 0x03]); // TLS 1.2 client version
+    let mut random_bytes = [0u8; 32];
+    for b in random_bytes.iter_mut() {
+        *b = rand::random::<u8>();
+    }
+    hello.extend_from_slice(&random_bytes);
+    hello.push(0x00); // session id: empty
+    hello.extend_from_slice(&[0x00, 0x02, 0x00, 0x2f]); // one cipher suite
+    hello.extend_from_slice(&[0x01, 0x00]); // null compression
+    hello.extend_from_slice(&[0x00, 0x00]); // extensions: none
+    let mut record: Vec<u8> = Vec::with_capacity(5 + hello.len());
+    record.extend_from_slice(&[0x16, 0x03, 0x01]); // handshake record, TLS 1.0 framing
+    record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    record.extend_from_slice(&hello);
+    if let Err(e) = stream.write_all(&record).await {
+        tracing::debug!("tls probe write failed: {e:#}");
+        return false;
+    }
+    let mut buf = [0u8; 64];
+    match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => matches!(buf.first(), Some(0x16) | Some(0x15)),
+        Ok(Ok(_)) => false,
+        Ok(Err(e)) => {
+            tracing::debug!("tls probe read failed: {e:#}");
+            false
+        }
+        Err(e) => {
+            tracing::debug!("tls probe read timed out: {e:#}");
+            false
+        }
+    }
+}
+
+/// HTTP GET probe used for http-typical ports and as a generic fallback on
+/// any port that gives no passive banner.
+async fn probe_http_banner(stream: &mut TcpStream) -> Option<(String, String)> {
+    let mut buf = [0u8; 2048];
+    if let Err(e) = stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .await
+    {
+        tracing::debug!("http probe write failed: {e:#}");
+        return None;
+    }
+    match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => {
+            let response = String::from_utf8_lossy(&buf[..n]).to_string();
+            if response.starts_with("HTTP/") {
+                if let Some(server) = extract_http_server(&response) {
+                    return Some((response.trim().to_string(), format!("HTTP ({})", server)));
+                }
+                return Some((response.trim().to_string(), "HTTP".into()));
+            }
+            None
+        }
+        Ok(Ok(_)) => None,
+        Ok(Err(e)) => {
+            tracing::debug!("http probe read failed: {e:#}");
+            None
+        }
+        Err(e) => {
+            tracing::debug!("http probe read timed out: {e:#}");
+            None
+        }
+    }
+}
+
 /// Enhanced banner grabbing with service-specific probes
 async fn grab_banner(stream: &mut TcpStream, port: u16) -> (String, String) {
+    // TLS-typical ports: handshake-probe BEFORE claiming HTTPS. A failed
+    // probe means "unknown", never an assumed HTTPS label.
+    if TLS_TYPICAL_PORTS.contains(&port)
+        && probe_tls_handshake(stream).await
+    {
+        return ("".into(), "HTTPS".into());
+    }
+
     let mut buf = [0u8; 2048];
 
     // Try to read initial banner (works for FTP, SMTP, POP3, etc.)
@@ -854,84 +941,41 @@ async fn grab_banner(stream: &mut TcpStream, port: u16) -> (String, String) {
         _ => {}
     }
 
-    // Service-specific probes
-    match port {
-        80 | 8080 => {
-            // HTTP probe. A failed write or read is logged at debug level — an
-            // unanswered probe is a real signal for the caller's time budget,
-            // so it must not be silently skipped.
-            match stream
-                .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
-                .await
-            {
-                Ok(()) => match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
-                    Err(e) => tracing::debug!("http banner read timed out: {e:#}"),
-                    Ok(Err(e)) => tracing::debug!("http banner read failed: {e:#}"),
-                    Ok(Ok(n)) if n > 0 => {
-                        let response = String::from_utf8_lossy(&buf[..n]);
-                        if let Some(server) = extract_http_server(&response) {
-                            return (response.trim().to_string(), format!("HTTP ({})", server));
-                        }
-                        return (response.trim().to_string(), "HTTP".into());
-                    }
-                    Ok(Ok(_)) => {}
-                },
-                Err(e) => tracing::debug!("http probe write failed: {e:#}"),
-            }
-        }
-        443 => {
-            // HTTPS - can't easily probe without TLS, just return empty
-            return ("".into(), "HTTPS".into());
-        }
-        22 => {
-            // SSH - read SSH banner
-            match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
-                Err(e) => tracing::debug!("ssh banner read timed out: {e:#}"),
-                Ok(Err(e)) => tracing::debug!("ssh banner read failed: {e:#}"),
-                Ok(Ok(n)) if n > 0 => {
-                    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                    return (banner, "SSH".into());
-                }
-                Ok(Ok(_)) => {}
-            }
-        }
-        _ => {
-            // Try reading again for other services
-            match timeout(Duration::from_secs(1), stream.read(&mut buf)).await {
-                Err(e) => tracing::debug!("banner read timed out: {e:#}"),
-                Ok(Err(e)) => tracing::debug!("banner read failed: {e:#}"),
-                Ok(Ok(n)) if n > 0 => {
-                    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
-                    let service = detect_service_from_banner(&banner, port);
-                    return (banner, service);
-                }
-                Ok(Ok(_)) => {}
-            }
-        }
+    // HTTP probe: http-typical ports first, then as a fallback on ANY port
+    // that stayed silent (web services listen on far more than 80/8080).
+    if let Some(found) = probe_http_banner(stream).await {
+        return found;
+    }
+
+    if TLS_TYPICAL_PORTS.contains(&port) {
+        // Neither TLS nor HTTP answered: do not claim HTTPS by port number.
+        return ("".into(), "unknown".into());
     }
 
     ("".into(), "".into())
 }
 
 fn detect_service_from_banner(banner: &str, port: u16) -> String {
-    let banner_lower = banner.to_lowercase();
-
-    if banner_lower.contains("ssh") {
+    // Anchored patterns only: a substring match anywhere in a banner (an
+    // HTML page mentioning "http", a login prompt mentioning "ssh") is not
+    // service evidence.
+    let trimmed = banner.trim();
+    if trimmed.starts_with("SSH-") {
         "SSH".into()
-    } else if banner_lower.contains("ftp") {
-        "FTP".into()
-    } else if banner_lower.contains("smtp") {
-        "SMTP".into()
-    } else if banner_lower.contains("pop3") {
-        "POP3".into()
-    } else if banner_lower.contains("imap") {
-        "IMAP".into()
-    } else if banner_lower.contains("http") {
+    } else if trimmed.starts_with("HTTP/") {
         "HTTP".into()
-    } else if banner_lower.contains("mysql") {
+    } else if trimmed.starts_with("+OK") && (port == 110 || port == 995) {
+        "POP3".into()
+    } else if trimmed.starts_with("* OK") && (port == 143 || port == 993) {
+        "IMAP".into()
+    } else if trimmed.starts_with("220") && port == 21 {
+        "FTP".into()
+    } else if trimmed.starts_with("220") && (port == 25 || port == 587 || port == 465) {
+        "SMTP".into()
+    } else if (port == 3306 || port == 3307) && banner.to_ascii_lowercase().contains("mysql") {
         "MySQL".into()
     } else {
-        get_service_name(port).to_string()
+        "unknown".into()
     }
 }
 

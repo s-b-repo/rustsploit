@@ -150,6 +150,11 @@ pub struct Job {
     /// Module loops can poll `crate::context::is_cancelled()` to terminate
     /// gracefully when `kill` is invoked.
     cancel_token: CancellationToken,
+    /// `true` from spawn until the task body has fully returned. Lets the
+    /// `kill()` supervisor confirm the task actually stopped — and with it
+    /// that the concurrency slot may be released — without holding the jobs
+    /// write lock across an await.
+    task_alive: Arc<std::sync::atomic::AtomicBool>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
 
@@ -192,15 +197,24 @@ impl JobManager {
         self.event_tx.subscribe()
     }
 
-    pub fn running_count(&self) -> usize {
+    /// Number of jobs whose task is still alive — i.e. how many concurrency
+    /// slots are in use. A job whose handle has been taken or whose task has
+    /// finished does not occupy a slot.
+    fn live_handles(&self) -> usize {
         self.jobs
             .read()
-            .map(|jobs| {
-                jobs.values()
-                    .filter(|j| j.handle.as_ref().map(|h| !h.is_finished()).unwrap_or(false))
-                    .count()
-            })
-            .unwrap_or(0)
+            .unwrap_or_else(|e| e.into_inner())
+            .values()
+            .filter(|j| j.handle.as_ref().is_some_and(|h| !h.is_finished()))
+            .count()
+    }
+
+    pub fn running_count(&self) -> usize {
+        // A poisoned lock must not read as "zero jobs running": the spawn
+        // guard would then let `max_running` be exceeded without limit, which
+        // is exactly the failure the counter exists to prevent. Recover the
+        // guard instead of reporting a healthy-looking zero.
+        self.live_handles()
     }
 
     pub fn get_max_running(&self) -> u32 {
@@ -242,6 +256,42 @@ impl JobManager {
         self.record_terminal(id, JobStatus::Failed(msg));
     }
 
+    /// Prune jobs that finished longer than [`FINISHED_JOB_RETENTION_SECS`] ago.
+    /// Running jobs (no `finished_at`) and freshly-finished ones are kept.
+    fn prune_retention(jobs: &mut HashMap<u32, Job>) {
+        let now = std::time::Instant::now();
+        jobs.retain(|_, j| match j.finished_at {
+            None => true,
+            Some(at) => now.duration_since(at).as_secs() < FINISHED_JOB_RETENTION_SECS,
+        });
+    }
+
+    /// Fold a finished-but-unrecorded task into its durable terminal status and
+    /// stamp `finished_at` so retention can prune it. Never overwrites a
+    /// status the task (or `kill()`) already recorded — see `record_terminal`.
+    fn refresh_terminal(jobs: &mut HashMap<u32, Job>) {
+        let now = std::time::Instant::now();
+        for job in jobs.values_mut() {
+            if let Some(ref handle) = job.handle
+                && handle.is_finished()
+                && matches!(job.status, JobStatus::Running)
+            {
+                job.status = JobStatus::Completed;
+            }
+            let terminal = matches!(
+                job.status,
+                JobStatus::Completed | JobStatus::Failed(_) | JobStatus::Cancelled
+            ) || job
+                .handle
+                .as_ref()
+                .map(|h| h.is_finished())
+                .unwrap_or(false);
+            if terminal && job.finished_at.is_none() {
+                job.finished_at = Some(now);
+            }
+        }
+    }
+
     pub fn spawn(
         &self,
         module: String,
@@ -256,7 +306,7 @@ impl JobManager {
 
         let running = jobs
             .values()
-            .filter(|j| j.handle.as_ref().map(|h| !h.is_finished()).unwrap_or(false))
+            .filter(|j| j.handle.as_ref().is_some_and(|h| !h.is_finished()))
             .count();
         let max = self.max_running.load(Ordering::Relaxed) as usize;
         if running >= max {
@@ -308,6 +358,12 @@ impl JobManager {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let cancel_token = CancellationToken::new();
         let cancel_token_for_task = cancel_token.clone();
+        // Flipped to `false` by the task itself once its body has fully
+        // returned, so `kill` can CONFIRM the task stopped before releasing
+        // the concurrency slot (it used to free the slot at cancel time and
+        // let the task run on through its grace window).
+        let task_alive = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let task_alive_for_task = task_alive.clone();
         let progress = JobProgress::new();
         let prog_clone = progress.clone();
         let mod_clone = module.clone();
@@ -330,6 +386,20 @@ impl JobManager {
             .ok()
             .or_else(crate::context::current_tenant_id);
 
+        // Broadcast `Started` BEFORE the task can possibly finish. `spawn`
+        // handed back after the insert previously emitted `Started` after a
+        // fast job had already broadcast `Completed`, so a subscriber that
+        // only ever saw {Completed} had a job that sprang into existence
+        // already-finished. `broadcast` preserves send order, and the jobs
+        // write lock is still held here, so no terminal event can interleave.
+        if let Err(e) = event_tx.send(JobEvent::Started {
+            id,
+            module: evt_module,
+            target: evt_target,
+        }) {
+            tracing::debug!("No WS subscribers for job started event: {}", e);
+        }
+
         let handle = tokio::spawn(async move {
             let mut rx = cancel_rx;
             prog_clone.push_line(format!("[*] Starting {} against {}", mod_clone, tgt_clone));
@@ -344,7 +414,23 @@ impl JobManager {
                 let t = tgt_clone.clone();
                 let token = cancel_token_for_task;
                 AssertUnwindSafe(async move {
-                    let effective_cfg = config.unwrap_or_default();
+                    // A background job has no foreground worker to poll it, so
+                    // it MUST run in api_mode: that is what makes
+                    // `cfg_prompt_*` resolve from global options / defaults
+                    // instead of blocking on stdin — which would otherwise race
+                    // the interactive shell's readline and corrupt its input.
+                    // A caller that supplies a config without api_mode set (it
+                    // is a plain `Default`) used to silently hang the shell.
+                    let effective_cfg = match config {
+                        Some(mut cfg) => {
+                            cfg.api_mode = true;
+                            cfg
+                        }
+                        None => crate::config::ModuleConfig {
+                            api_mode: true,
+                            ..Default::default()
+                        },
+                    };
                     let (result, _ctx) = crate::context::run_with_context_target_and_cancel(
                         effective_cfg,
                         t.clone(),
@@ -399,17 +485,34 @@ impl JobManager {
                 let counters = scan_counters.clone();
                 tokio::spawn(async move {
                     use std::sync::atomic::Ordering::Relaxed;
+                    // `drain_stdout`/`drain_stderr` hand back whatever bytes
+                    // accumulated since the previous drain, and a drain
+                    // boundary has no relationship to line boundaries: the old
+                    // `chunk.lines()` loop cut a single console line into two
+                    // fragments whenever the 400 ms tick landed mid-line, and
+                    // the remainder arrived as a second, bogus line. Buffer
+                    // each stream's tail until its newline turns up so only
+                    // complete lines are pushed, and keep one buffer per stream
+                    // so draining stdout can never reorder or merge into the
+                    // stderr stream's own tail.
+                    let mut pending_out = String::new();
+                    let mut pending_err = String::new();
                     loop {
                         let stop = tokio::select! {
                             _ = tokio::time::sleep(std::time::Duration::from_millis(400)) => false,
                             _ = stop_rx.changed() => true,
                         };
                         let chunk = buf.drain_stdout();
-                        for line in chunk.lines() {
-                            prog.push_line(line.to_string());
+                        pending_out.push_str(&chunk);
+                        while let Some(nl) = pending_out.find('\n') {
+                            let line: String = pending_out.drain(..=nl).collect();
+                            prog.push_line(line.trim_end_matches(['\n', '\r']).to_string());
                         }
                         let err_chunk = buf.drain_stderr();
-                        for line in err_chunk.lines() {
+                        pending_err.push_str(&err_chunk);
+                        while let Some(nl) = pending_err.find('\n') {
+                            let line: String = pending_err.drain(..=nl).collect();
+                            let line = line.trim_end_matches(['\n', '\r']).to_string();
                             prog.push_line(format!("[stderr] {}", line));
                         }
                         // Mirror the scheduler's live scan counters into the job.
@@ -420,6 +523,17 @@ impl JobManager {
                         prog.fail_count
                             .store(counters.failed.load(Relaxed), Relaxed);
                         if stop {
+                            // Nothing more will be written to either stream, so
+                            // a trailing partial line (no final newline) is now
+                            // as complete as it will ever get — dropping it
+                            // silently truncated the last line of the run.
+                            if !pending_out.is_empty() {
+                                prog.push_line(std::mem::take(&mut pending_out));
+                            }
+                            if !pending_err.is_empty() {
+                                let line = std::mem::take(&mut pending_err);
+                                prog.push_line(format!("[stderr] {}", line));
+                            }
                             break;
                         }
                     }
@@ -505,6 +619,8 @@ impl JobManager {
             if let Err(e) = drainer.await {
                 tracing::warn!("job output drainer join failed: {e}");
             }
+            // The task is done: release the slot (see `kill` for the reader).
+            task_alive_for_task.store(false, std::sync::atomic::Ordering::SeqCst);
         });
 
         jobs.insert(
@@ -519,24 +635,26 @@ impl JobManager {
                 finished_at: None,
                 cancel_tx,
                 cancel_token,
+                task_alive,
                 handle: Some(handle),
             },
         );
         drop(jobs);
 
-        if let Err(e) = self.event_tx.send(JobEvent::Started {
-            id,
-            module: evt_module,
-            target: evt_target,
-        }) {
-            tracing::debug!("No WS subscribers for job started event: {}", e);
-        }
+        // `Started` was already broadcast BEFORE the task was spawned (see
+        // above). Re-sending it here re-ordered the event stream: a fast job
+        // that broadcast `Completed` from inside its task produced
+        // {Started, Completed, Started} — a subscriber watching for
+        // "start" before "finish" saw the job resurrect itself after it had
+        // already finished. `broadcast` preserves send order, so exactly one
+        // `Started`, emitted before `Completed` can possibly be sent, is the
+        // only ordering that holds for every job.
 
         Ok((id, progress))
     }
 
     pub fn kill(&self, id: u32) -> bool {
-        let handle_and_tx = {
+        let supervision = {
             let mut jobs = match self.jobs.write() {
                 Ok(j) => j,
                 Err(e) => {
@@ -573,21 +691,49 @@ impl JobManager {
             if job.finished_at.is_none() {
                 job.finished_at = Some(std::time::Instant::now());
             }
-            job.handle.take()
+            // The JoinHandle STAYS in the job. `running_count()` (and the
+            // `spawn` admission check) count a job whose task is still alive,
+            // so taking the handle out here released the concurrency slot
+            // while the module task could keep running through its whole
+            // grace window — `max_running` was exceeded by exactly the number
+            // of jobs in that window, which is the very limit the counter
+            // exists to enforce. Freeing the slot now has to wait until the
+            // task has actually stopped, which the supervisor below
+            // confirms via `task_alive`.
+            job.handle
+                .as_ref()
+                .map(|h| (h.abort_handle(), job.task_alive.clone()))
         };
-        if let Some(handle) = handle_and_tx {
-            let abort_handle = handle.abort_handle();
-            // Fire-and-forget cleanup: give the job 2s to honour the
-            // cooperative cancel before we hard-abort. We log via tracing
-            // so a panic in the cleanup task isn't silently swallowed.
+        if let Some((abort_handle, task_alive)) = supervision {
+            // Report the true state: the operator asked to stop the job, but
+            // the task is still unwinding and its slot stays occupied until
+            // it has exited (or been hard-aborted).
+            crate::meprintln!(
+                "[!] Job {} is stopping — its slot stays in use until the task exits.",
+                id
+            );
+            // Supervise the shutdown: give the job its 2s grace to honour the
+            // cooperative cancel, then hard-abort. Logged via tracing so a
+            // panic in the supervisor itself isn't silently swallowed.
             tokio::spawn(async move {
-                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
-                if !handle.is_finished() {
-                    tracing::warn!(
-                        "Job {} did not exit within 2s grace — hard-aborting. Network connections, temp files, or global state may leak.",
-                        id
-                    );
-                    abort_handle.abort();
+                let deadline =
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                loop {
+                    if !task_alive.load(std::sync::atomic::Ordering::SeqCst) {
+                        // The task is gone: `is_finished()` is true for every
+                        // slot-accounting path, so the slot is released here
+                        // and nowhere earlier.
+                        return;
+                    }
+                    if tokio::time::Instant::now() >= deadline {
+                        tracing::warn!(
+                            "Job {} did not exit within 2s grace — hard-aborting. Network connections, temp files, or global state may leak.",
+                            id
+                        );
+                        abort_handle.abort();
+                        return;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
             });
         }
@@ -597,34 +743,8 @@ impl JobManager {
     pub fn list(&self) -> Vec<(u32, String, String, String, String)> {
         let mut result = Vec::new();
         let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
-        let now = std::time::Instant::now();
-        for job in jobs.values_mut() {
-            // Fallback only: a finished handle whose task never recorded a
-            // terminal status (e.g. hard-aborted before mark_*). Never
-            // overwrites a recorded Completed/Failed/Cancelled — the task
-            // (mark_completed/mark_failed) and kill() (Cancelled) own those.
-            if let Some(ref handle) = job.handle
-                && handle.is_finished()
-                && matches!(job.status, JobStatus::Running)
-            {
-                job.status = JobStatus::Completed;
-            }
-            let terminal = matches!(
-                job.status,
-                JobStatus::Completed | JobStatus::Failed(_) | JobStatus::Cancelled
-            ) || job
-                .handle
-                .as_ref()
-                .map(|h| h.is_finished())
-                .unwrap_or(false);
-            if terminal && job.finished_at.is_none() {
-                job.finished_at = Some(now);
-            }
-        }
-        jobs.retain(|_, job| match job.finished_at {
-            None => true,
-            Some(at) => now.duration_since(at).as_secs() < FINISHED_JOB_RETENTION_SECS,
-        });
+        Self::refresh_terminal(&mut jobs);
+        Self::prune_retention(&mut jobs);
         let mut ids: Vec<_> = jobs.keys().collect();
         ids.sort();
         for &id in &ids {
@@ -646,26 +766,15 @@ impl JobManager {
         id: u32,
     ) -> Option<(String, String, String, String, Arc<JobProgress>)> {
         let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
+        // Same retention rule `list()` applies: a job that finished longer
+        // than FINISHED_JOB_RETENTION_SECS ago is gone. Answering detail
+        // requests for it anyway kept dead jobs addressable forever through
+        // the API — an id that `list()` had already dropped still returned
+        // full output, so the table looked pruned while its contents were
+        // still reachable.
+        Self::refresh_terminal(&mut jobs);
+        Self::prune_retention(&mut jobs);
         let job = jobs.get_mut(&id)?;
-        // Fallback only: a finished handle whose task never recorded a terminal
-        // status. Never overwrites a recorded Completed/Failed/Cancelled.
-        if let Some(ref handle) = job.handle
-            && handle.is_finished()
-            && matches!(job.status, JobStatus::Running)
-        {
-            job.status = JobStatus::Completed;
-        }
-        let terminal = matches!(
-            job.status,
-            JobStatus::Completed | JobStatus::Failed(_) | JobStatus::Cancelled
-        ) || job
-            .handle
-            .as_ref()
-            .map(|h| h.is_finished())
-            .unwrap_or(false);
-        if terminal && job.finished_at.is_none() {
-            job.finished_at = Some(std::time::Instant::now());
-        }
         Some((
             job.module.clone(),
             job.target.clone(),
@@ -676,11 +785,14 @@ impl JobManager {
     }
 
     pub fn get_progress(&self, id: u32) -> Option<Arc<JobProgress>> {
-        self.jobs
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&id)
-            .map(|j| j.progress.clone())
+        // Write lock (not read): the same retention prune `list()` and
+        // `get_detail()` run has to happen here too, otherwise an output
+        // poll for a long-finished job kept returning its ring buffer after
+        // every lister had already dropped the job.
+        let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
+        Self::refresh_terminal(&mut jobs);
+        Self::prune_retention(&mut jobs);
+        jobs.get(&id).map(|j| j.progress.clone())
     }
 
     /// Drop every job that has already finished, regardless of how long ago.

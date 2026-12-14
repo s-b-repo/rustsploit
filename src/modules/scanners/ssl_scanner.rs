@@ -242,32 +242,51 @@ fn get_cn(parts: &[(String, String)]) -> Option<String> {
 /// UTCTime: YYMMDDHHMMSSZ
 /// GeneralizedTime: YYYYMMDDHHMMSSZ
 fn parse_asn1_time(tag: u8, data: &[u8]) -> Option<chrono::NaiveDateTime> {
-    let s = std::str::from_utf8(data).ok()?;
-    let s = s.trim_end_matches('Z');
+    // Parse on BYTES, never &str slicing: peer-controlled cert bytes with
+    // multibyte UTF-8 make s[0..2] panic on a char boundary.
+    fn field(data: &[u8], start: usize, len: usize) -> Option<u32> {
+        let slice = data.get(start..start.checked_add(len)?)?;
+        let text = std::str::from_utf8(slice).ok()?;
+        text.parse::<u32>().ok()
+    }
+    let digits: &[u8] = match data.last() {
+        Some(b'Z') => data.get(..data.len() - 1)?,
+        _ => data,
+    };
     if tag == 0x17 {
         // UTCTime: YYMMDDHHMMSS
-        if s.len() >= 12 {
-            let year: i32 = s[0..2].parse().ok()?;
-            let year = if year >= 50 { 1900 + year } else { 2000 + year };
-            let month: u32 = s[2..4].parse().ok()?;
-            let day: u32 = s[4..6].parse().ok()?;
-            let hour: u32 = s[6..8].parse().ok()?;
-            let min: u32 = s[8..10].parse().ok()?;
-            let sec: u32 = s[10..12].parse().ok()?;
-            return chrono::NaiveDate::from_ymd_opt(year, month, day)
-                .and_then(|d| d.and_hms_opt(hour, min, sec));
+        if digits.len() >= 12 {
+            let yy = field(digits, 0, 2)? as i32;
+            let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            return chrono::NaiveDate::from_ymd_opt(
+                year,
+                field(digits, 2, 2)?,
+                field(digits, 4, 2)?,
+            )
+            .and_then(|d| {
+                d.and_hms_opt(
+                    field(digits, 6, 2)?,
+                    field(digits, 8, 2)?,
+                    field(digits, 10, 2)?,
+                )
+            });
         }
     } else if tag == 0x18 {
         // GeneralizedTime: YYYYMMDDHHMMSS
-        if s.len() >= 14 {
-            let year: i32 = s[0..4].parse().ok()?;
-            let month: u32 = s[4..6].parse().ok()?;
-            let day: u32 = s[6..8].parse().ok()?;
-            let hour: u32 = s[8..10].parse().ok()?;
-            let min: u32 = s[10..12].parse().ok()?;
-            let sec: u32 = s[12..14].parse().ok()?;
-            return chrono::NaiveDate::from_ymd_opt(year, month, day)
-                .and_then(|d| d.and_hms_opt(hour, min, sec));
+        if digits.len() >= 14 {
+            let year = field(digits, 0, 4)? as i32;
+            return chrono::NaiveDate::from_ymd_opt(
+                year,
+                field(digits, 4, 2)?,
+                field(digits, 6, 2)?,
+            )
+            .and_then(|d| {
+                d.and_hms_opt(
+                    field(digits, 8, 2)?,
+                    field(digits, 10, 2)?,
+                    field(digits, 12, 2)?,
+                )
+            });
         }
     }
     None
@@ -554,7 +573,7 @@ async fn scan_target(host: &str, port: u16, timeout_secs: u64) -> Result<SslScan
     let connector = TlsConnector::from(Arc::new(config));
 
     // TCP connect with timeout — also honors `setg src_port`.
-    let addr = format!("{}:{}", host, port);
+    let addr = crate::utils::network::format_host_port(host, port);
     let tcp_stream =
         crate::utils::network::tcp_connect_str(&addr, Duration::from_secs(timeout_secs))
             .await
@@ -932,7 +951,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
                 // Emit a Banner finding for the TLS connection info
                 outcome.findings.push(Finding {
-                    target: format!("{}:{}", result.host, result.port),
+                    target: crate::utils::network::format_host_port(&result.host, result.port),
                     kind: FindingKind::Banner,
                     message: format!(
                         "SSL/TLS service: {} cipher={}",
@@ -950,7 +969,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 // Emit certificate details as a Banner finding
                 if let Some(ref ci) = result.cert_info {
                     outcome.findings.push(Finding {
-                        target: format!("{}:{}", result.host, result.port),
+                        target: crate::utils::network::format_host_port(&result.host, result.port),
                         kind: FindingKind::Banner,
                         message: format!(
                             "Certificate: subject={} issuer={} self_signed={}",
@@ -976,7 +995,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 // Emit Note findings for each issue (misconfigurations/weaknesses)
                 for issue in &result.issues {
                     outcome.findings.push(Finding {
-                        target: format!("{}:{}", result.host, result.port),
+                        target: crate::utils::network::format_host_port(&result.host, result.port),
                         kind: FindingKind::Note,
                         message: format!("SSL issue: {}", issue),
                         data: Some(serde_json::json!({
@@ -1092,3 +1111,19 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "ssl_scanner", native);
+
+#[cfg(test)]
+mod tests {
+    use super::parse_asn1_time;
+
+    #[test]
+    fn asn1_time_parses_bytes_safely() {
+        let utc = parse_asn1_time(0x17, b"240615120000Z");
+        assert!(utc.is_some()); // audit-allow: test
+        let generalized = parse_asn1_time(0x18, b"20240615120000Z");
+        assert!(generalized.is_some()); // audit-allow: test
+        // Multibyte garbage must return None, never panic on slicing.
+        assert!(parse_asn1_time(0x17, "åß∂ƒ©˙∆˚¬Z".as_bytes()).is_none()); // audit-allow: test
+        assert!(parse_asn1_time(0x18, &[0xff, 0xfe, 0x00, 0x01]).is_none()); // audit-allow: test
+    }
+}

@@ -385,6 +385,70 @@ fn extract_staff_names(text: &str) -> Vec<String> {
     names
 }
 
+
+/// Sanitize a server-supplied filename for local download: basename only,
+/// query/fragment stripped, path separators and control/unsafe characters
+/// neutralized, `.`/`..`/empty rejected. A hostile server URL such as
+/// `../../etc/cron.d/x` must never escape the output directory.
+fn sanitize_download_filename(raw_url_or_name: &str) -> Option<String> {
+    let last_segment = raw_url_or_name.rsplit('/').next().unwrap_or("");
+    let last_segment = last_segment.rsplit('\\').next().unwrap_or(last_segment);
+    let name_part = last_segment
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .replace("%20", "_");
+    if name_part.is_empty() || name_part == "." || name_part == ".." {
+        return None;
+    }
+    let cleaned: String = name_part
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+/// Join `filename` under `output_dir`, never overwriting: if the target
+/// exists, suffix ` (1)`, ` (2)`, ... before the extension.
+fn unique_download_path(output_dir: &str, filename: &str) -> std::path::PathBuf {
+    let dir = std::path::Path::new(output_dir);
+    let candidate = dir.join(filename);
+    if !candidate.exists() {
+        return candidate;
+    }
+    let stem = std::path::Path::new(filename)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("download");
+    let ext = std::path::Path::new(filename)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    for n in 1..1000u32 {
+        let name = if ext.is_empty() {
+            format!("{stem} ({n})")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let candidate = dir.join(name);
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dir.join(filename)
+}
+
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
@@ -902,39 +966,60 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         ctx.rate_limit(&normalized).await;
                         match client.get(doc_url).send().await {
                             Ok(dl_resp) if dl_resp.status().is_success() => {
-                                let filename = doc_url
-                                    .rsplit('/')
-                                    .next()
-                                    .unwrap_or("unknown")
-                                    .replace("%20", "_");
-                                let filepath = format!("{}/{}", output_dir, filename);
-                                if let Ok(bytes) = crate::utils::safe_io::read_http_body_capped(
+                                let Some(filename) = sanitize_download_filename(doc_url) else {
+                                    crate::meprintln!(
+                                        "    [!] Skipping download with unsafe filename from {}",
+                                        doc_url
+                                    );
+                                    continue;
+                                };
+                                let filepath = unique_download_path(&output_dir, &filename);
+                                match crate::utils::safe_io::read_http_body_capped(
                                     dl_resp,
                                     crate::utils::safe_io::DEFAULT_BODY_CAP,
                                 )
                                 .await
                                 {
-                                    total_bytes = total_bytes.saturating_sub(content_length)
-                                        + bytes.len() as u64;
-                                    if let Err(e) = std::fs::write(&filepath, &bytes) {
-                                        crate::mprintln!(
-                                            "{}",
-                                            format!("    [-] Write error: {}", e).red()
-                                        );
-                                    } else {
-                                        crate::mprintln!(
-                                            "{}",
-                                            format!(
-                                                "    [+] Saved: {} ({} bytes)",
-                                                filepath,
-                                                bytes.len()
-                                            )
-                                            .green()
+                                    Ok(bytes) => {
+                                        total_bytes = total_bytes.saturating_sub(content_length)
+                                            + bytes.len() as u64;
+                                        if let Err(e) = std::fs::write(&filepath, &bytes) {
+                                            crate::meprintln!(
+                                                "    [!] Write error for {}: {}",
+                                                filepath.display(),
+                                                e
+                                            );
+                                        } else {
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!(
+                                                    "    [+] Saved: {} ({} bytes)",
+                                                    filepath.display(),
+                                                    bytes.len()
+                                                )
+                                                .green()
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        crate::meprintln!(
+                                            "    [!] Download body read failed for {}: {}",
+                                            doc_url,
+                                            e
                                         );
                                     }
                                 }
                             }
-                            _ => {}
+                            Ok(dl_resp) => {
+                                crate::meprintln!(
+                                    "    [!] Download GET for {} returned HTTP {} — skipped",
+                                    doc_url,
+                                    dl_resp.status()
+                                );
+                            }
+                            Err(e) => {
+                                crate::meprintln!("    [!] Download GET for {} failed: {}", doc_url, e);
+                            }
                         }
                     }
                 } else {
@@ -995,31 +1080,62 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         ctx.rate_limit(&normalized).await;
                         match client.get(&file_url).send().await {
                             Ok(dl_resp) if dl_resp.status().is_success() => {
-                                let filepath = format!("{}/{}", output_dir, filename);
-                                if let Ok(bytes) = crate::utils::safe_io::read_http_body_capped(
+                                let Some(safe_name) = sanitize_download_filename(filename) else {
+                                    crate::meprintln!(
+                                        "    [!] Skipping download with unsafe filename '{}'",
+                                        filename
+                                    );
+                                    continue;
+                                };
+                                let filepath = unique_download_path(&output_dir, &safe_name);
+                                match crate::utils::safe_io::read_http_body_capped(
                                     dl_resp,
                                     crate::utils::safe_io::DEFAULT_BODY_CAP,
                                 )
                                 .await
                                 {
-                                    if let Err(e) = std::fs::write(&filepath, &bytes) {
-                                        crate::mprintln!(
-                                            "{}",
-                                            format!("    [-] Write error: {}", e).red()
-                                        );
-                                    } else {
-                                        crate::mprintln!(
-                                            "{}",
-                                            format!("    [+] Saved: {}", filepath).green()
+                                    Ok(bytes) => {
+                                        if let Err(e) = std::fs::write(&filepath, &bytes) {
+                                            crate::meprintln!(
+                                                "    [!] Write error for {}: {}",
+                                                filepath.display(),
+                                                e
+                                            );
+                                        } else {
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!("    [+] Saved: {}", filepath.display()).green()
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        crate::meprintln!(
+                                            "    [!] Download body read failed for {}: {}",
+                                            file_url,
+                                            e
                                         );
                                     }
                                 }
                             }
-                            _ => {}
+                            Ok(dl_resp) => {
+                                crate::meprintln!(
+                                    "    [!] Download GET for {} returned HTTP {} — skipped",
+                                    file_url,
+                                    dl_resp.status()
+                                );
+                            }
+                            Err(e) => {
+                                crate::meprintln!("    [!] Download GET for {} failed: {}", file_url, e);
+                            }
                         }
                     }
                 }
-                _ => {}
+                Ok(resp) => {
+                    crate::mprintln!("{}", format!("[*] {}: {}", file_url, resp.status()).dimmed());
+                }
+                Err(e) => {
+                    crate::mprintln!("{}", format!("[-] {}: {}", file_url, e).dimmed());
+                }
             }
         }
     }
@@ -1377,3 +1493,18 @@ crate::register_native_module!(
     "sharepoint_doc_harvest",
     native
 );
+
+#[cfg(test)]
+mod tests {
+    use super::sanitize_download_filename;
+
+    #[test]
+    fn traversal_filenames_are_neutralized() {
+        assert_eq!(sanitize_download_filename("../../etc/cron.d/x").as_deref(), Some("x")); // audit-allow: test
+        assert_eq!(sanitize_download_filename("https://h/a/b/report.pdf?x=1").as_deref(), Some("report.pdf")); // audit-allow: test
+        assert_eq!(sanitize_download_filename("..\\..\\evil.exe").as_deref(), Some("evil.exe")); // audit-allow: test
+        assert_eq!(sanitize_download_filename(".."), None); // audit-allow: test
+        assert_eq!(sanitize_download_filename(""), None); // audit-allow: test
+        assert_eq!(sanitize_download_filename("/"), None); // audit-allow: test
+    }
+}

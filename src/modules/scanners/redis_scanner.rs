@@ -156,7 +156,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
 
     let timeout_dur = Duration::from_secs(timeout_secs);
-    let addr = format!("{}:{}", target, port);
+    let addr = crate::utils::network::format_host_port(target, port);
 
     crate::mprintln!();
     crate::mprintln!("{}", format!("[*] Connecting to {}...", addr).bold());

@@ -171,6 +171,27 @@ pub fn all_modules() -> Vec<&'static str> {
     out
 }
 
+/// The class tags whose rows recommend `module`.
+///
+/// The attack chain uses this to decide whether a module can reach a device
+/// at all. `Capabilities::target_kind` cannot answer that question: BLE and
+/// BR/EDR modules are both registered `radio`, so a `TargetKind::Radio` check
+/// lets a BNEP exploit be handed a LE-only device. A class tag *can* answer
+/// it — `classic-bnep-reachable` is only ever emitted for a Classic device —
+/// so the chain asks "does this device carry a tag that selected this
+/// module?" instead of inferring transport from the target kind.
+///
+/// Returns an empty slice for a module the matrix never mentions.
+pub fn selecting_classes(module: &str) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    for row in MATRIX {
+        if row.modules.contains(&module) && !out.contains(&row.class_tag) {
+            out.push(row.class_tag);
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

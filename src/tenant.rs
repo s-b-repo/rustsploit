@@ -28,29 +28,33 @@ pub struct TenantData {
     pub loot_store: LootStore,
     pub global_options: GlobalOptions,
     pub job_manager: JobManager,
+    /// The tenant's on-disk root. Retained so shared utilities (the sweep
+    /// accountability log) can place their files next to the stores they
+    /// describe without re-deriving the path.
+    pub base_dir: PathBuf,
 }
 
 impl TenantData {
-    fn new(base_dir: PathBuf) -> Self {
+    /// Build a tenant's stores under `base_dir`, creating the directory
+    /// (0700) first. A creation failure is PROPAGATED (with context) instead
+    /// of `eprintln!`-and-continue: constructing stores under a path that
+    /// could not be produced made every later save fail opaquely while the
+    /// tenant looked healthy.
+    fn new(base_dir: PathBuf) -> anyhow::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
-        if let Err(e) = std::fs::DirBuilder::new()
+        std::fs::DirBuilder::new()
             .mode(0o700)
             .recursive(true)
             .create(&base_dir)
-        {
-            eprintln!(
-                "[!] Failed to create tenant directory {}: {}",
-                base_dir.display(),
-                e
-            );
-        }
-        Self {
+            .with_context(|| format!("creating tenant directory {}", base_dir.display()))?;
+        Ok(Self {
             workspace: Workspace::with_base_dir(base_dir.clone()),
             cred_store: CredStore::with_base_dir(base_dir.clone()),
             loot_store: LootStore::with_base_dir(base_dir.clone()),
+            base_dir: base_dir.clone(),
             global_options: GlobalOptions::with_base_dir(base_dir),
             job_manager: JobManager::new(),
-        }
+        })
     }
 
     /// A throwaway, isolated store for a tenant whose registration was
@@ -60,18 +64,82 @@ impl TenantData {
     /// which would leak this caller's loot/creds/options into shared storage
     /// visible outside their isolation boundary. Nothing written here is ever
     /// registered in the registry, so it is unreachable from other tenants.
-    fn ephemeral_rejected(tenant_id: &str) -> Self {
-        let dir = std::env::temp_dir().join(format!(
-            "rustsploit-rejected-tenant-{}",
-            sanitize_tenant_name(tenant_id)
-        ));
+    ///
+    /// Returns a SHARED `Arc` memoized per rejected identity: a fresh store
+    /// per `resolve()` made every call land in a different directory (loot
+    /// written a moment earlier was invisible to the next call) and let an
+    /// unbounded number of stores bypass `MAX_TENANTS`. The memo is capped and
+    /// lives outside the real registry, so eviction and limits still apply.
+    fn ephemeral_rejected(tenant_id: &str) -> Arc<Self> {
+        static EPHEMERAL: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<TenantData>>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+        let key = sanitize_tenant_name(tenant_id);
+        {
+            let guard = EPHEMERAL.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&key) {
+                return existing.clone();
+            }
+        }
+        let dir = ephemeral_rejected_dir(&key);
         tracing::warn!(
             "tenant '{}' rejected by registry — using isolated ephemeral store at {} \
              (writes will NOT persist to the real tenant store)",
             tenant_id,
             dir.display()
         );
-        Self::new(dir)
+        let data = Arc::new(Self::new(dir.clone()).unwrap_or_else(|e| {
+            // Already in the degraded rejected-tenant path (no Result channel
+            // out of `resolve()`); log and build anyway — writes will fail
+            // loudly per-store rather than silently vanishing.
+            tracing::error!("ephemeral tenant store creation failed: {e:#}");
+            Self {
+                workspace: Workspace::with_base_dir(dir.clone()),
+                cred_store: CredStore::with_base_dir(dir.clone()),
+                loot_store: LootStore::with_base_dir(dir.clone()),
+                base_dir: dir.clone(),
+                global_options: GlobalOptions::with_base_dir(dir),
+                job_manager: JobManager::new(),
+            }
+        }));
+        let mut guard = EPHEMERAL.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_TENANTS {
+            // Drop idle entries so a flapping rejected tenant cannot grow the
+            // memo without bound.
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        guard.entry(key).or_insert_with(|| data.clone()).clone()
+    }
+}
+
+/// Directory for a rejected tenant's ephemeral store.
+///
+/// The path is predictable (`/tmp/rustsploit-rejected-tenant-<name>`), so a
+/// local attacker could pre-plant a SYMLINK at that exact path and redirect
+/// every subsequent store (loot, credentials, options) into a directory of
+/// their choosing. If the target path exists as a symlink, fall back to a
+/// unique per-process directory instead of following it.
+fn ephemeral_rejected_dir(sanitized_name: &str) -> PathBuf {
+    let base = std::env::temp_dir();
+    let preferred = base.join(format!("rustsploit-rejected-tenant-{}", sanitized_name));
+    match std::fs::symlink_metadata(&preferred) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            let unique = base.join(format!(
+                "rustsploit-rejected-tenant-{}-{}-{}",
+                sanitized_name,
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_nanos())
+                    .unwrap_or(0)
+            ));
+            tracing::warn!(
+                "ephemeral tenant path {} is a symlink — using unique path {} instead",
+                preferred.display(),
+                unique.display()
+            );
+            unique
+        }
+        _ => preferred,
     }
 }
 
@@ -91,54 +159,85 @@ impl TenantRegistry {
         if sanitized.is_empty() {
             anyhow::bail!("tenant name is empty after sanitization");
         }
+        // Defence-in-depth against the sanitiser's lossiness: it DROPS
+        // characters, so two distinct client names ("alice.east" and
+        // "aliceeast", or a >64-char name) would otherwise collapse onto one
+        // registry key and one store — tenants reading each other's data.
+        // Enrollment validates the charset upstream; enforcing canonicity
+        // here means a name that survives to the registry is guaranteed to
+        // sanitize to itself, so the mapping is injective.
+        if sanitized != tenant_id {
+            tracing::error!(
+                "tenant id '{}' is not canonical (sanitizes to '{}') — refusing registration",
+                tenant_id,
+                sanitized
+            );
+            anyhow::bail!("tenant name must be 1-64 [a-zA-Z0-9_-] (got '{tenant_id}')");
+        }
         {
             let tenants = self.tenants.read().unwrap_or_else(|e| e.into_inner());
             if let Some(data) = tenants.get(&sanitized) {
                 return Ok(data.clone());
             }
         }
-        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(data) = tenants.get(&sanitized) {
-            return Ok(data.clone());
-        }
-        // Evict tenants with no active references (Arc strong_count == 1 means only the registry holds it)
-        if tenants.len() >= MAX_TENANTS {
-            let before = tenants.len();
-            tenants.retain(|name, data| {
-                // Keep a tenant that still has a live reference OR a running
-                // background job. Without the job check, a tenant whose WS
-                // connection has dropped (Arc count back to 1) but whose
-                // detached job is still running would be evicted — orphaning the
-                // job (invisible to list()/kill()) and re-routing its loot/
-                // findings into a freshly-created store on the next resolve().
-                let active = Arc::strong_count(data) > 1 || data.job_manager.running_count() > 0;
-                if !active {
-                    tracing::info!("Evicting idle tenant '{}' to make room", name);
+        // Capacity check + idle eviction happen under the write lock, but the
+        // DISK I/O (creating the tenant's directories) must NOT: holding the
+        // registry write lock across `TenantData::new` made a slow first
+        // registration stall every other tenant's `resolve()`. The lock is
+        // released here and re-acquired to insert.
+        {
+            let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+            if let Some(data) = tenants.get(&sanitized) {
+                return Ok(data.clone());
+            }
+            // Evict tenants with no active references (Arc strong_count == 1 means only the registry holds it)
+            if tenants.len() >= MAX_TENANTS {
+                let before = tenants.len();
+                tenants.retain(|name, data| {
+                    // Keep a tenant that still has a live reference OR a running
+                    // background job. Without the job check, a tenant whose WS
+                    // connection has dropped (Arc count back to 1) but whose
+                    // detached job is still running would be evicted — orphaning the
+                    // job (invisible to list()/kill()) and re-routing its loot/
+                    // findings into a freshly-created store on the next resolve().
+                    let active = Arc::strong_count(data) > 1 || data.job_manager.running_count() > 0;
+                    if !active {
+                        tracing::info!("Evicting idle tenant '{}' to make room", name);
+                    }
+                    active
+                });
+                let evicted = before - tenants.len();
+                if evicted > 0 {
+                    tracing::info!(
+                        "Evicted {} idle tenant(s), {} remaining",
+                        evicted,
+                        tenants.len()
+                    );
                 }
-                active
-            });
-            let evicted = before - tenants.len();
-            if evicted > 0 {
-                tracing::info!(
-                    "Evicted {} idle tenant(s), {} remaining",
-                    evicted,
-                    tenants.len()
+            }
+            if tenants.len() >= MAX_TENANTS {
+                tracing::error!(
+                    "Tenant cap ({}) reached — rejecting new tenant '{}' (all tenants active)",
+                    MAX_TENANTS,
+                    tenant_id
+                );
+                anyhow::bail!(
+                    "server at capacity ({} active tenants) — connection refused",
+                    MAX_TENANTS
                 );
             }
         }
-        if tenants.len() >= MAX_TENANTS {
-            tracing::error!(
-                "Tenant cap ({}) reached — rejecting new tenant '{}' (all tenants active)",
-                MAX_TENANTS,
-                tenant_id
-            );
-            anyhow::bail!(
-                "server at capacity ({} active tenants) — connection refused",
-                MAX_TENANTS
-            );
-        }
+        // Disk I/O outside the registry write lock; a failure here propagates to the
+        // caller (the PQ handshake layer refuses the connection) instead of
+        // silently building a tenant over a directory that does not exist.
         let base_dir = tenant_base_dir_sanitized(&sanitized);
-        let data = Arc::new(TenantData::new(base_dir));
+        let data = Arc::new(TenantData::new(base_dir)?);
+        let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
+        // Prefer a racing winner's Arc so every caller shares ONE store; our
+        // freshly-created directories simply go unused.
+        if let Some(existing) = tenants.get(&sanitized) {
+            return Ok(existing.clone());
+        }
         tenants.insert(sanitized, data.clone());
         tracing::info!("Created tenant store for '{}'", tenant_id);
         Ok(data)
@@ -217,6 +316,17 @@ impl Stores {
         }
     }
 
+    /// The active tenant's on-disk root (or the process-global `~/.rustsploit`
+    /// in shell mode). Used for per-tenant artifacts like the sweep log.
+    pub fn base_dir(&self) -> PathBuf {
+        match &self.tenant {
+            Some(t) => t.base_dir.clone(),
+            None => home::home_dir()
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join(".rustsploit"),
+        }
+    }
+
     pub fn job_manager(&self) -> &JobManager {
         match &self.tenant {
             Some(t) => &t.job_manager,
@@ -251,7 +361,7 @@ pub fn resolve() -> Stores {
                 id,
                 e
             );
-            Arc::new(TenantData::ephemeral_rejected(&id))
+            TenantData::ephemeral_rejected(&id)
         }
     });
     Stores { tenant }
@@ -298,11 +408,32 @@ mod tests {
     }
 
     /// The sanitiser drops characters, so two distinct names can map to the
-    /// same key. Registration validates the charset upstream; this test
-    /// documents that the sanitiser is NOT the charset validator.
+    /// same key. Registration validates the charset upstream AND the registry
+    /// refuses non-canonical names, so the mapping is injective in practice.
     #[test]
     fn tenant_name_charset_is_validated_upstream_not_here() {
-        // "a.b" -> "ab" and "ab" -> "ab" collide.
+        // "a.b" -> "ab" and "ab" -> "ab" collide under the sanitiser alone.
         assert_eq!(sanitize_tenant_name("a.b"), sanitize_tenant_name("ab")); // audit-allow: test
+    }
+
+    /// A non-canonical tenant name must be REFUSED by the registry rather
+    /// than silently merged onto another tenant's store.
+    #[test]
+    fn registry_rejects_non_canonical_tenant_names() {
+        let registry = TenantRegistry::new();
+        // "a.b" sanitises to "ab": registering it would merge it with "ab".
+        assert!(registry.get_or_create("a.b").is_err()); // audit-allow: test
+        // A canonical name registers fine and keeps its exact identity.
+        let data = match registry.get_or_create("alice-east_1") {
+            Ok(d) => d,
+            Err(e) => panic!("canonical tenant name rejected: {e}"), // audit-allow: test
+        };
+        assert_eq!(data.base_dir.ends_with("alice-east_1"), true); // audit-allow: test
+        // A second resolve returns the SAME store (one Arc), not a fresh one.
+        let again = match registry.get_or_create("alice-east_1") {
+            Ok(d) => d,
+            Err(e) => panic!("canonical tenant name rejected on re-resolve: {e}"), // audit-allow: test
+        };
+        assert!(Arc::ptr_eq(&data, &again)); // audit-allow: test
     }
 }

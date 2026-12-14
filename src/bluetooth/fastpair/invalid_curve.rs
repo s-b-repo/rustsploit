@@ -215,7 +215,7 @@ mod tests {
     #[test]
     fn the_rogue_point_is_off_curve() {
         let Some((x, y)) =
-            parse_point(&INVALID_CURVE_POINT_X, &INVALID_CURVE_POINT_Y).expect("point parses")
+            parse_point(&INVALID_CURVE_POINT_X, &INVALID_CURVE_POINT_Y).expect("point parses") // audit-allow: test
         // audit-allow: test
         else {
             panic!("the rogue point should not be the identity"); // audit-allow: test

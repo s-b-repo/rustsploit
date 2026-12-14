@@ -83,49 +83,77 @@ pub async fn ble_scan(ctx: &crate::module::ModuleCtx) -> Result<Vec<BtDevice>> {
         }
     }
 
-    tokio::select! {
-        _ = tokio::time::sleep(Duration::from_secs(scan_secs)) => {}
-        _ = ctx.cancel.cancelled() => {
-            crate::meprintln!("[!] Scan cancelled before the window elapsed.");
+    // Collect results in an inner scope so the scan is stopped on **every**
+    // path out of it: previously an early `?` (e.g. listing peripherals
+    // failing) returned with the scan still running, leaving the adapter
+    // discovering (and draining battery / swallowing later scans) forever.
+    let collected: Result<Vec<BtDevice>> = async {
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_secs(scan_secs)) => {}
+            _ = ctx.cancel.cancelled() => {
+                crate::meprintln!("[!] Scan cancelled before the window elapsed.");
+            }
         }
-    }
 
-    let peripherals = central
-        .peripherals()
+        let peripherals = match tokio::time::timeout(
+            Duration::from_secs(10),
+            central.peripherals(),
+        )
         .await
-        .map_err(|e| anyhow::anyhow!("listing discovered peripherals failed: {e}"))?;
-
-    // Read every peripheral's properties **while the scan is still running**.
-    // BlueZ only publishes `org.bluez.Device1.RSSI` for devices it is
-    // actively hearing, and it drops the property when the scan stops — the
-    // previous order (peripherals -> stop_scan -> properties) therefore
-    // returned `RSSI: ?` for every device even though the radio had a
-    // perfectly good reading.
-    let mut found = Vec::new();
-    for p in peripherals {
-        let props = match p.properties().await {
-            Ok(Some(props)) => props,
-            Ok(None) => continue,
+        {
+            Ok(Ok(p)) => p,
+            Ok(Err(e)) => {
+                return Err(anyhow::anyhow!(
+                    "listing discovered peripherals failed: {e}"
+                ));
+            }
             Err(e) => {
-                tracing::debug!("reading peripheral properties: {e:#}");
-                continue;
+                return Err(anyhow::anyhow!(
+                    "listing discovered peripherals timed out after 10s: {e}"
+                ));
             }
         };
-        let mac = props.address.to_string();
-        if let Some(want) = target.as_deref()
-            && !mac.eq_ignore_ascii_case(want)
-        {
-            continue;
-        }
-        let mut dev = classify_advert(&mac, &props);
-        dev.le = true;
-        found.push(dev);
-    }
 
-    if let Err(e) = central.stop_scan().await {
-        tracing::debug!("stop_scan failed: {e:#}");
+        // Read every peripheral's properties **while the scan is still running**.
+        // BlueZ only publishes `org.bluez.Device1.RSSI` for devices it is
+        // actively hearing, and it drops the property when the scan stops — the
+        // previous order (peripherals -> stop_scan -> properties) therefore
+        // returned `RSSI: ?` for every device even though the radio had a
+        // perfectly good reading.
+        let mut found = Vec::new();
+        for p in peripherals {
+            let props = match tokio::time::timeout(Duration::from_secs(5), p.properties()).await {
+                Ok(Ok(Some(props))) => props,
+                Ok(Ok(None)) => continue,
+                Ok(Err(e)) => {
+                    tracing::debug!("reading peripheral properties: {e:#}");
+                    continue;
+                }
+                Err(e) => {
+                    tracing::debug!("reading peripheral properties timed out after 5s: {e:#}");
+                    continue;
+                }
+            };
+            let mac = props.address.to_string();
+            if let Some(want) = target.as_deref()
+                && !mac.eq_ignore_ascii_case(want)
+            {
+                continue;
+            }
+            let mut dev = classify_advert(&mac, &props);
+            dev.le = true;
+            found.push(dev);
+        }
+        Ok(found)
     }
-    Ok(found)
+    .await;
+
+    match tokio::time::timeout(Duration::from_secs(5), central.stop_scan()).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => tracing::debug!("stop_scan failed: {e:#}"),
+        Err(e) => tracing::debug!("stop_scan timed out after 5s: {e:#}"),
+    }
+    collected
 }
 
 /// Classify one advertisement set into a [`BtDevice`].

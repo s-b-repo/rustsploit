@@ -29,6 +29,23 @@ use crate::module::{
 // LIMITS
 // ============================================================
 
+/// Factory-default host cap for a random/full-internet sweep.
+///
+/// The full-sweep auto-bump (a bare `random` / `0.0.0.0` target with no
+/// operator-set cap) only fires when the effective cap is STILL exactly this
+/// factory value. A programmatic caller that passes a different cap (e.g.
+/// 20_000) must have it honoured rather than silently overridden to the full
+/// public-IPv4 count — which is why the bump test is an equality against this
+/// constant, not a `>=` comparison (bug 1.12).
+const DEFAULT_MAX_RANDOM_HOSTS: usize = 10_000;
+
+/// Factory-default concurrency, surfaced in the "rejected stored value"
+/// warnings (bug 1.28) so the operator knows what was used instead.
+const DEFAULT_CONCURRENCY: usize = 50;
+
+/// Factory-default per-target timeout in seconds (same warning purpose).
+const DEFAULT_TIMEOUT_SECS: u64 = 60;
+
 #[derive(Debug, Clone, Copy)]
 pub struct SchedulerLimits {
     /// Max concurrent in-flight tasks.
@@ -50,9 +67,9 @@ pub struct SchedulerLimits {
 impl Default for SchedulerLimits {
     fn default() -> Self {
         Self {
-            concurrency: 50,
-            timeout_secs: 60,
-            max_random_hosts: 10_000,
+            concurrency: DEFAULT_CONCURRENCY,
+            timeout_secs: DEFAULT_TIMEOUT_SECS,
+            max_random_hosts: DEFAULT_MAX_RANDOM_HOSTS,
             precheck_port: None,
             ipv6_max_hosts: 1u128 << 32,
             warn_threshold: 65_536,
@@ -79,45 +96,105 @@ fn effective_concurrency(requested: usize) -> usize {
     requested.clamp(1, tokio::sync::Semaphore::MAX_PERMITS)
 }
 
+/// Sanitise a caller-supplied `SchedulerLimits` at scheduler entry (I2).
+///
+/// `SchedulerLimits::from_global_options()` clamps `concurrency` to at least
+/// one permit and `timeout_secs` to at least one second, but every other
+/// caller (tests, the API, future call sites) can hand the scheduler a
+/// zero-value struct: `concurrency = 0` builds a zero-permit semaphore that
+/// never grants (every mass scan hangs forever with no output and no error,
+/// escapable only by the cancel token) and `timeout_secs = 0` turns each host
+/// into an instant-deadline failure. Clamp the same fields here so the whole
+/// scheduler — not just the global-options path — is safe.
+fn sanitise_limits(mut limits: SchedulerLimits) -> SchedulerLimits {
+    limits.concurrency = effective_concurrency(limits.concurrency);
+    limits.timeout_secs = limits.timeout_secs.clamp(1, 86_400);
+    limits
+}
+
+/// Whether a `Target::Random` sweep should auto-bump its host cap from the
+/// factory default to the full public-IPv4 count (bug 1.12).
+///
+/// The bump means "the operator never set a cap, and a full-internet sweep
+/// target was entered, so scan every reachable public host". Bumping on
+/// merely "current >= default" silently destroyed an explicitly-passed
+/// programmatic cap (e.g. 20_000) — `SchedulerLimits::default()` writes
+/// 10_000, so any non-default value is a deliberate choice and must survive.
+/// An explicit `setg max_random_hosts` is honoured regardless of its value.
+fn should_auto_bump_random_cap(current: usize, operator_set: bool) -> bool {
+    !operator_set && current == DEFAULT_MAX_RANDOM_HOSTS
+}
+
 impl SchedulerLimits {
     /// Pull defaults from the active tenant's `global_options`.
     pub fn from_global_options() -> Self {
         let mut l = Self::default();
         let scope = crate::tenant::resolve();
         let opts = scope.global_options();
-        if let Some(v) = opts
-            .try_get("concurrency")
-            .or_else(|| opts.try_get("threads"))
-            .and_then(|v| v.parse().ok())
-        {
-            // A zero-permit semaphore never grants, so `concurrency = 0` hangs
-            // every mass scan forever with no output and no error. Enforce a
-            // floor of 1 permit. There is deliberately NO upper ceiling here:
-            // mass scanning is a legitimate research workflow and the operator
-            // picks the concurrency that fits their target set.
-            l.concurrency = effective_concurrency(v);
+        if let Some(v) = opts.try_get("concurrency").or_else(|| opts.try_get("threads")) {
+            // An unparseable stored value used to silently fall back to the
+            // default: the operator typed `setg concurrency turbo`, saw no
+            // error, and ran at 50 threads forever. Surface the rejection
+            // (bug 1.28).
+            match v.parse::<usize>() {
+                Ok(n) => {
+                    // A zero-permit semaphore never grants, so `concurrency = 0`
+                    // hangs every mass scan forever with no output and no
+                    // error. Enforce a floor of 1 permit. There is deliberately
+                    // NO upper ceiling here: mass scanning is a legitimate
+                    // research workflow and the operator picks the concurrency
+                    // that fits their target set.
+                    l.concurrency = effective_concurrency(n);
+                }
+                Err(e) => crate::meprintln!(
+                    "[!] Ignoring invalid `setg concurrency` value '{}': {e} — using default {}.",
+                    v,
+                    DEFAULT_CONCURRENCY
+                ),
+            }
         }
         if let Some(v) = opts
             .try_get("module_timeout")
             .or_else(|| opts.try_get("timeout"))
-            .and_then(|v| v.parse::<u64>().ok())
         {
-            // Floor of 1 second, mirroring `effective_concurrency`: `setg
-            // timeout 0` turned every api-mode single-target run and every
-            // mass-scan host into an immediate `Duration::from_secs(0)`
-            // deadline, each retried once (the "timed out" message is
-            // classified as transient), so a sweep burned two instant
-            // failures per host and produced nothing — with no diagnostic
-            // saying the value was rejected.
-            l.timeout_secs = v.clamp(1, 86_400);
+            // Same swallow-and-default shape as concurrency above (bug 1.28):
+            // `setg timeout 0` turned every api-mode single-target run and
+            // every mass-scan host into an immediate `Duration::from_secs(0)`
+            // deadline, each retried once (the "timed out" message is classified
+            // as transient), so a sweep burned two instant failures per host and
+            // produced nothing — with no diagnostic saying the value was
+            // rejected.
+            match v.parse::<u64>() {
+                Ok(n) => l.timeout_secs = n.clamp(1, 86_400),
+                Err(e) => crate::meprintln!(
+                    "[!] Ignoring invalid `setg timeout` value '{}': {e} — using default {}s.",
+                    v,
+                    DEFAULT_TIMEOUT_SECS
+                ),
+            }
         }
-        if let Some(v) = opts
-            .try_get("max_random_hosts")
-            .and_then(|v| v.parse().ok())
-        {
-            l.max_random_hosts = v;
+        if let Some(v) = opts.try_get("max_random_hosts") {
+            match v.parse::<usize>() {
+                Ok(n) => l.max_random_hosts = n,
+                Err(e) => crate::meprintln!(
+                    "[!] Ignoring invalid `setg max_random_hosts` value '{}': {e} — using default {}.",
+                    v,
+                    DEFAULT_MAX_RANDOM_HOSTS
+                ),
+            }
         }
-        l.precheck_port = opts.try_get("port").and_then(|v| v.parse().ok());
+        if let Some(v) = opts.try_get("port") {
+            match v.trim().parse::<u16>() {
+                Ok(p) => l.precheck_port = Some(p),
+                // A bad `setg port` would otherwise be silently ignored and
+                // the operator would never know why the precheck used a
+                // different port (bug 1.28).
+                Err(e) => crate::meprintln!(
+                    "[!] Ignoring invalid `setg port` value '{}': {e} — no precheck port configured.",
+                    v.trim()
+                ),
+            }
+        }
         if let Some(v) = opts.try_get("honeypot_detection") {
             l.honeypot_detection = !matches!(
                 v.to_lowercase().as_str(),
@@ -157,10 +234,26 @@ struct ScanStats {
     /// scan whose step is 10_000 hosts) the count-based step alone can mean
     /// many minutes between lines, so elapsed time also triggers emission.
     last_emit_ms: AtomicU64,
+    /// Optional process-visible mirror of `considered`. The sweep-log entry
+    /// written by `run_with_limits_shared` (outside this fan-out) reports the
+    /// hosts examined, which lives inside this struct; mirroring it out keeps
+    /// the log honest without widening `ScanStats`'s visibility.
+    hosts_seen: Option<Arc<AtomicUsize>>,
+    /// Second, upstream mirror for `Target::Multi` sub-runs (bug 1.36): a
+    /// sub-target's own counter feeds ITS sweep-log entry, while this one
+    /// keeps the top-level multi sweep's entry honest. Without it
+    /// `fanout_multi` discarded its mirror entirely and every multi sweep
+    /// logged "0 hosts examined".
+    hosts_seen_parent: Option<Arc<AtomicUsize>>,
 }
 
 /// Minimum wall-clock gap before the stale-progress rescue emits a line.
 const PROGRESS_STALE_MS: u64 = 15_000;
+
+/// Concurrency ceiling applied to modules that declare themselves unsuitable
+/// for high concurrency (`safe_for_high_concurrency: false`) when the operator
+/// has not set `setg concurrency` explicitly.
+const GENTLE_DEFAULT_CONCURRENCY: usize = 8;
 
 /// Millis since the Unix epoch; 0 when the clock is before the epoch (which
 /// only degrades progress pacing, never correctness).
@@ -182,6 +275,22 @@ struct StatsSnapshot {
 }
 
 impl ScanStats {
+    /// Build stats that mirror their host count into one or two shared
+    /// counters, so callers outside the fan-out (the sweep log) can report
+    /// what was examined. A `Target::Multi` sub-run supplies both its own
+    /// counter (for its own sweep-log entry) and the top-level counter (for
+    /// the parent multi sweep's entry).
+    fn with_hosts_mirror(
+        hosts_seen: Arc<AtomicUsize>,
+        hosts_seen_parent: Option<Arc<AtomicUsize>>,
+    ) -> Self {
+        Self {
+            hosts_seen: Some(hosts_seen),
+            hosts_seen_parent,
+            ..ScanStats::default()
+        }
+    }
+
     async fn record(&self, outcome: Result<ModuleOutcome>) -> bool {
         match outcome {
             Ok(out) => {
@@ -214,6 +323,9 @@ impl ScanStats {
     /// final summary. Called from every fan-out spawned task.
     async fn record_and_report(&self, outcome: Result<ModuleOutcome>, target: &str) -> bool {
         // Print findings live before they're locked away in the Mutex.
+        if let Err(ref e) = outcome {
+            tracing::debug!("record_and_report: host {target} errored ({e:#}); record() will count it");
+        }
         if let Ok(ref out) = outcome {
             for f in &out.findings {
                 let prefix = match f.kind {
@@ -251,6 +363,13 @@ impl ScanStats {
     /// never reach the module.
     fn tick(&self, step: usize) -> Option<usize> {
         let n = self.considered.fetch_add(1, Ordering::Relaxed) + 1;
+        if let Some(ref mirror) = self.hosts_seen {
+            mirror.fetch_add(1, Ordering::Relaxed);
+        }
+        // Keep the enclosing multi sweep's counter in step (bug 1.36).
+        if let Some(ref mirror) = self.hosts_seen_parent {
+            mirror.fetch_add(1, Ordering::Relaxed);
+        }
         if n == 1 || step == 0 || n.is_multiple_of(step) {
             self.last_emit_ms.store(unix_millis(), Ordering::Release);
             return Some(n);
@@ -346,22 +465,58 @@ pub async fn run_with_limits(
     limits: SchedulerLimits,
     module_path: &str,
 ) -> Result<ModuleOutcome> {
-    run_with_limits_shared(module, target, options, verbose, limits, None, module_path).await
+    run_with_limits_shared(
+        module,
+        target,
+        options,
+        verbose,
+        limits,
+        None,
+        None,
+        module_path,
+    )
+    .await
 }
 
 /// Internal entry that accepts an optional parent-shared semaphore so a
 /// `fanout_multi` invocation can prevent its sub-targets' fan-outs from
 /// each opening their own concurrency budget. When `shared_sem` is `None`
 /// (top-level call), each fan-out function creates its own.
-async fn run_with_limits_shared(
+///
+/// `parent_hosts_seen` carries the enclosing `Target::Multi` sweep's examined
+/// host counter (bug 1.36): the sub-run keeps its own counter for its own
+/// sweep-log entry while mirroring into the parent's, so the top-level multi
+/// entry stops reporting zero hosts examined.
+fn run_with_limits_shared(
     module: Arc<dyn Module>,
     target: Target,
     options: ModuleOptions,
     verbose: bool,
-    limits: SchedulerLimits,
+    mut limits: SchedulerLimits,
     shared_sem: Option<Arc<Semaphore>>,
+    parent_hosts_seen: Option<Arc<AtomicUsize>>,
     module_path_arg: &str,
-) -> Result<ModuleOutcome> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<ModuleOutcome>> + Send + '_>> {
+    // A recursive async fn (`fanout_multi` -> this -> `fanout_multi`) cannot
+    // have its future's Send-ness proven through the cycle: rustc evaluates
+    // the cyclic auto-trait check inductively and reports the outermost
+    // spawn as non-Send with no actionable frame. Returning a boxed
+    // `dyn Future + Send` breaks the type cycle at the recursion point — the
+    // trait object's declared Send makes the cyclic check co-inductive and
+    // the bound is enforced HERE, at the coercion, where any real offender
+    // would be named precisely.
+    Box::pin(async move {
+    // Sanitise the caller's limits before anything reads them (I2). This is
+    // recursive (via `fanout_multi`), so it re-clamps on every sub-call —
+    // idempotent, and it means a sub-target built from raw global options
+    // can't smuggle a zero-permit semaphore back in.
+    limits = sanitise_limits(limits);
+    // Only the top-level call owns the module's lifecycle: `pre_check` and
+    // `cleanup` run once per OPERATOR RUN, not once per sub-target. The
+    // function is recursive through `fanout_multi`, so gating on the presence
+    // of a shared semaphore (the marker of a sub-call) is what keeps a Multi
+    // target from firing them N+1 times (bug 1.4).
+    let is_sub_call = shared_sem.is_some();
     let cancel = match crate::context::cancellation_token() {
         Some(t) => t,
         None => tokio_util::sync::CancellationToken::new(),
@@ -379,9 +534,6 @@ async fn run_with_limits_shared(
     // mass-scan host (single-target runs scope the real config and were
     // unaffected, which made the inconsistency hard to spot).
     let module_config = crate::config::get_module_config();
-    // Snapshot the active output buffer too, so spawned per-host tasks can
-    // re-scope it (a task-local, exactly like `module_config`).
-    let out_buf = crate::output::OUTPUT_BUFFER.try_with(|b| b.clone()).ok();
 
     // A module that drives the LOCAL Bluetooth radio — or that works purely
     // on local state — has no network host to attack: its target is a device
@@ -396,7 +548,7 @@ async fn run_with_limits_shared(
     //
     // This is enforced here, in the scheduler, so the shell, the CLI, the
     // API and the MCP server all behave identically.
-    let target_kind = module.capabilities().target_kind;
+    let target_kind = module.capabilities().effective_target_kind();
     let target = match target_kind {
         crate::module::TargetKind::Network => target,
         crate::module::TargetKind::Radio => {
@@ -458,6 +610,43 @@ async fn run_with_limits_shared(
         .map(|s| s.to_string())
         .unwrap_or_else(|| "mass-scan".to_string());
 
+    // Capability pre-flight, before anything is dispatched:
+    //
+    // * `requires_root` — refuse once, here, instead of failing identically
+    //   on every host (a mass fan-out would otherwise emit thousands of the
+    //   same "permission denied" for raw-socket modules).
+    // * `safe_for_high_concurrency: false` — a module that declares itself
+    //   fragile gets a gentle concurrency default unless the operator set
+    //   `setg concurrency` explicitly.
+    let caps = module.capabilities();
+    if caps.requires_root && !crate::utils::is_root() {
+        anyhow::bail!(
+            "'{}' requires root (raw sockets / ICMP) — re-run as root (sudo).",
+            module.info().name
+        );
+    }
+    if !caps.safe_for_high_concurrency
+        && !crate::tenant::resolve()
+            .global_options()
+            .try_get("concurrency")
+            .is_some()
+    {
+        // Gentle default for self-declared fragile modules; the operator can
+        // always override with `setg concurrency <n>`.
+        let gentle = limits.concurrency.min(GENTLE_DEFAULT_CONCURRENCY);
+        if gentle < limits.concurrency {
+            crate::mprintln!(
+                "{}",
+                format!(
+                    "[*] '{}' declares itself unsuitable for high concurrency — defaulting to {} concurrent tasks (`setg concurrency <n>` to override).",
+                    module.info().name, gentle
+                )
+                .dimmed()
+            );
+        }
+        limits.concurrency = gentle;
+    }
+
     // Refresh the rate limiter from the current options at the start of each
     // top-level scan (not for `fanout_multi` sub-targets, which pass a shared
     // semaphore) so a `setg target_rps` / `setg module_rps` changed since the
@@ -469,17 +658,21 @@ async fn run_with_limits_shared(
 
     // Pre-flight: validate options once before fan-out so the operator
     // sees one error instead of N identical errors across N hosts.
-    let mut precheck_ctx = ModuleCtx::new(target.clone());
-    precheck_ctx.options = options.clone();
-    precheck_ctx.cancel = cancel.clone();
-    precheck_ctx.tenant_id = tenant_id.clone();
-    precheck_ctx.verbose = verbose;
-    precheck_ctx.module_path = module_path.clone();
-    if let Err(e) = module.pre_check(&precheck_ctx).await {
-        crate::meprintln!("[!] Pre-flight check failed: {e:#}");
-        return Err(e);
+    // Top-level only (bug 1.4): under `fanout_multi` this fired once per
+    // sub-target, so a comma-list of three hosts pre-checked four times.
+    if !is_sub_call {
+        let mut precheck_ctx = ModuleCtx::new(target.clone());
+        precheck_ctx.options = options.clone();
+        precheck_ctx.cancel = cancel.clone();
+        precheck_ctx.tenant_id = tenant_id.clone();
+        precheck_ctx.verbose = verbose;
+        precheck_ctx.module_path = module_path.clone();
+        if let Err(e) = module.pre_check(&precheck_ctx).await {
+            crate::meprintln!("[!] Pre-flight check failed: {e:#}");
+            return Err(e);
+        }
+        drop(precheck_ctx);
     }
-    drop(precheck_ctx);
 
     // If no explicit `setg port` was given, fall back to the module's
     // declared default_port so mass-scan pre-checks can skip hosts that
@@ -500,24 +693,84 @@ async fn run_with_limits_shared(
         // always honoured. The advisory + confirmation gate still runs.
         if matches!(target, Target::Random) {
             let current = l.max_random_hosts;
-            // Auto-bump when the operator never changed the default (10_000).
-            // If they explicitly set any other value — even 10_000 itself —
-            // honour it. We detect "operator explicitly set" by checking
-            // whether the key exists in persistent global_options; if absent,
-            // the value came from the factory default.
+            // Auto-bump only when the operator never changed the default
+            // (10_000) AND the value is still exactly that default. An explicit
+            // `setg max_random_hosts` is detected by the key existing in
+            // persistent global_options; a caller-supplied non-default
+            // `SchedulerLimits` (e.g. a programmatic 20_000) is detected by the
+            // value itself. Both are honoured (bug 1.12).
             let operator_set = crate::tenant::resolve()
                 .global_options()
                 .try_get("max_random_hosts")
                 .is_some();
-            if !operator_set && current >= 10_000 {
+            if should_auto_bump_random_cap(current, operator_set) {
                 l.max_random_hosts = crate::utils::cyclic::total_public_ipv4_count() as usize;
             }
         }
         l
     };
 
+    // Plan mode (`--plan`): harvest the module's options exactly as a mass
+    // scan does, print what WOULD run, and dispatch nothing. This reuses the
+    // prompt-harvest phase the fan-outs already call, so a plan sees the same
+    // resolved options the real run would.
+    if crate::config::GLOBAL_CONFIG.plan_mode() {
+        if should_pre_batch_prompt(&crate::config::get_module_config()) {
+            pre_batch_prompt(
+                &module,
+                &options,
+                cancel.clone(),
+                tenant_id.clone(),
+                &module_path,
+            )
+            .await?;
+        }
+        print_scan_plan(&module, &target, &limits).await;
+        let mut outcome = ModuleOutcome::ok();
+        outcome.findings.push(Finding {
+            target: target.as_legacy_str(),
+            kind: FindingKind::Note,
+            message: "Dry-run plan only — no hosts were dispatched (--plan)".to_string(),
+            data: None,
+        });
+        return Ok(outcome);
+    }
+
     // Mass-scan fan-out is universal: every module gets fanned out per host
     // for Cidr/Multi/File/Random, sees `Target::Single` inside `run()`.
+    //
+    // Accountability trail: every mass sweep is logged (start + finish) to the
+    // tenant's `sweeps.log`, with host/finding counts and wall-clock, so an
+    // engagement can be reconstructed afterwards instead of living in
+    // console scrollback. See `utils::sweeplog`.
+    let sweep_started = std::time::Instant::now();
+    // Clones for the cleanup hook, taken BEFORE the fan-out match below moves
+    // the originals. The old code handed cleanup a fresh-token `ModuleCtx`
+    // with default options, so a cleanup that read `ctx.options` (or needed to
+    // observe cancellation) silently saw the wrong state (bug 1.39).
+    let cleanup_options = options.clone();
+    let cleanup_cancel = cancel.clone();
+    let sweep_is_mass = target.is_mass();
+    // This run's OWN examined-host counter (for its sweep-log entries). A
+    // `Target::Multi` sub-run additionally mirrors every host into the
+    // parent's counter via `hosts_seen_parent`, so each sweep-log entry stays
+    // honest about its own scope (bug 1.36).
+    let hosts_seen = Arc::new(AtomicUsize::new(0));
+    // Labels captured before `target`/`module_path` are moved into the
+    // fan-out, so the finish entry can describe the same sweep.
+    let sweep_module_label = module_path.clone();
+    let sweep_target_label = target.as_legacy_str();
+    if sweep_is_mass {
+        crate::utils::sweeplog::record(
+            "start",
+            &sweep_module_label,
+            &sweep_target_label,
+            0,
+            0,
+            None,
+        )
+        .await;
+    }
     let outcome = match target.clone() {
         Target::Single(_) => {
             fanout_single(
@@ -530,7 +783,8 @@ async fn run_with_limits_shared(
                     limits,
                     module_path: module_path.clone(),
                     config: module_config.clone(),
-                    out_buf: out_buf.clone(),
+                    hosts_seen: hosts_seen.clone(),
+                    hosts_seen_parent: parent_hosts_seen.clone(),
                 },
                 verbose,
             )
@@ -547,7 +801,8 @@ async fn run_with_limits_shared(
                     limits,
                     module_path: module_path.clone(),
                     config: module_config.clone(),
-                    out_buf: out_buf.clone(),
+                    hosts_seen: hosts_seen.clone(),
+                    hosts_seen_parent: parent_hosts_seen.clone(),
                 },
                 shared_sem.clone(),
             )
@@ -564,7 +819,8 @@ async fn run_with_limits_shared(
                     limits,
                     module_path: module_path.clone(),
                     config: module_config.clone(),
-                    out_buf: out_buf.clone(),
+                    hosts_seen: hosts_seen.clone(),
+                    hosts_seen_parent: parent_hosts_seen.clone(),
                 },
                 shared_sem.clone(),
             )
@@ -581,7 +837,8 @@ async fn run_with_limits_shared(
                     limits,
                     module_path: module_path.clone(),
                     config: module_config.clone(),
-                    out_buf: out_buf.clone(),
+                    hosts_seen: hosts_seen.clone(),
+                    hosts_seen_parent: parent_hosts_seen.clone(),
                 },
                 verbose,
             )
@@ -601,7 +858,8 @@ async fn run_with_limits_shared(
                     module_path: module_path.clone(),
                     shared_sem: shared_sem.clone(),
                     config: module_config.clone(),
-                    out_buf: out_buf.clone(),
+                    hosts_seen: hosts_seen.clone(),
+                    hosts_seen_parent: parent_hosts_seen.clone(),
                 })
                 .await
             } else {
@@ -614,7 +872,8 @@ async fn run_with_limits_shared(
                     module_path: module_path.clone(),
                     shared_sem: shared_sem.clone(),
                     config: module_config.clone(),
-                    out_buf: out_buf.clone(),
+                    hosts_seen: hosts_seen.clone(),
+                    hosts_seen_parent: parent_hosts_seen.clone(),
                 })
                 .await
             }
@@ -630,7 +889,8 @@ async fn run_with_limits_shared(
                 module_path: module_path.clone(),
                 shared_sem: shared_sem.clone(),
                 config: module_config.clone(),
-                out_buf: out_buf.clone(),
+                hosts_seen: hosts_seen.clone(),
+                hosts_seen_parent: parent_hosts_seen.clone(),
             })
             .await
         }
@@ -638,7 +898,14 @@ async fn run_with_limits_shared(
 
     // Cleanup runs whether the fan-out succeeded or failed so modules
     // can release resources (connections, temp files) unconditionally.
-    {
+    //
+    // Top-level only (bug 1.4): under `fanout_multi` this fired once per
+    // sub-target. It also gets the RUN'S cancel token and resolved options
+    // rather than a fresh-token, default-options context (bug 1.39), so a
+    // module that reads `ctx.options` during cleanup sees the same values it
+    // just ran with, and it is wrapped in a timeout so a hanging cleanup hook
+    // cannot wedge the whole dispatch path.
+    if !is_sub_call {
         let fallback = ModuleOutcome::fail();
         let out = match outcome {
             Ok(ref o) => o,
@@ -648,15 +915,48 @@ async fn run_with_limits_shared(
             }
         };
         let mut cleanup_ctx = ModuleCtx::new(Target::Single(cleanup_target));
+        cleanup_ctx.options = cleanup_options;
+        cleanup_ctx.cancel = cleanup_cancel;
         cleanup_ctx.tenant_id = tenant_id;
         cleanup_ctx.verbose = verbose;
         cleanup_ctx.module_path = module_path;
-        if let Err(e) = module.cleanup(&cleanup_ctx, out).await {
-            crate::meprintln!("[!] Cleanup hook failed: {e:#}");
+        cleanup_ctx.batch_mode = crate::utils::is_batch_mode();
+        cleanup_ctx.prompt_cache = Some(crate::context::new_prompt_cache());
+        let cleanup_deadline = Duration::from_secs(limits.timeout_secs.max(5));
+        let cleanup_res =
+            tokio::time::timeout(cleanup_deadline, module.cleanup(&cleanup_ctx, out)).await;
+        if let Err(elapsed) = cleanup_res {
+            // `timeout`'s only error variant IS Elapsed; bind it and surface it
+            // rather than matching on the (private-constructor) type.
+            crate::meprintln!(
+                "[!] Cleanup hook timed out after {}s ({elapsed}) — module resources may not be released.",
+                cleanup_deadline.as_secs()
+            );
         }
     }
 
+    // Close the sweep-log entry: hosts examined, findings produced, wall time.
+    if sweep_is_mass {
+        let findings = match &outcome {
+            Ok(o) => o.findings.len(),
+            Err(e) => {
+                tracing::debug!("sweep-log finish: fan-out errored, logging 0 findings: {e:#}");
+                0
+            }
+        };
+        crate::utils::sweeplog::record(
+            "finish",
+            &sweep_module_label,
+            &sweep_target_label,
+            hosts_seen.load(Ordering::Relaxed),
+            findings,
+            Some(sweep_started),
+        )
+        .await;
+    }
+
     outcome
+    })
 }
 
 /// Resolve a `&dyn Module` back to its registered `category/name` path.
@@ -766,19 +1066,16 @@ struct FanoutParams {
     /// cross `tokio::spawn`, so without it each host loses api_mode and any
     /// API-supplied custom_prompts and silently falls back to process globals.
     config: crate::config::ModuleConfig,
-    /// Snapshot of the active `OUTPUT_BUFFER`, for the same reason.
-    ///
-    /// `OUTPUT_BUFFER` is also a `tokio::task_local` — implemented as a
-    /// thread-local that `TaskLocalFuture` installs per poll — so it is NOT
-    /// inherited across `tokio::spawn` either. Without this snapshot,
-    /// `mprintln!` inside a spawned per-host task takes the `is_err()` branch
-    /// and writes to the real stdout / process-global spool, so a background
-    /// job's `get_output()` contained only its framing lines: every
-    /// `[+] ip: finding` line and every `[*] Progress:` line went to the
-    /// server's console and to `results_sink` (auto-saving a file for a run
-    /// that deliberately disabled it). `utils/bruteforce` already re-scopes
-    /// this explicitly; the scheduler now does the same.
-    out_buf: Option<crate::output::OutputBuffer>,
+    /// Mirror of this fan-out's examined-host count, so the caller outside
+    /// the fan-out (the sweep log) can report it.
+    hosts_seen: Arc<AtomicUsize>,
+    /// Upstream mirror: the enclosing `Target::Multi` sweep's counter, when
+    /// this run IS a multi sub-target. Keeps the top-level sweep-log entry
+    /// honest instead of always zero (bug 1.36).
+    hosts_seen_parent: Option<Arc<AtomicUsize>>,
+    // (The `OUTPUT_BUFFER` snapshot that used to live here is gone:
+    // `utils::spawn::spawn_scoped_joinset` captures the parent's task-locals
+    // itself, so no fan-out has to hand-roll the re-scope any more.)
 }
 
 async fn fanout_single(params: FanoutParams, verbose: bool) -> Result<ModuleOutcome> {
@@ -791,26 +1088,53 @@ async fn fanout_single(params: FanoutParams, verbose: bool) -> Result<ModuleOutc
         limits,
         module_path,
         config: _,
-        out_buf: _,
+        hosts_seen: _,
+        hosts_seen_parent: _,
     } = params;
     let host = target.as_single().unwrap_or("").to_string();
     // The honeypot probe is a TCP port scan. It is meaningless for a module
     // that drives the local radio or works on local state: its "target" is a
-    // device address (or nothing), so every one of the 30 lookups would be a
+    // device address (or nothing), so every one of the port lookups would be a
     // DNS miss against a name that does not exist.
     let honeypot_probe =
-        limits.honeypot_detection && module.capabilities().target_kind.is_network();
-    if honeypot_probe && crate::utils::network::quick_honeypot_check(&host).await {
-        crate::mprintln!(
-            "{}",
-            format!(
-                "[!] Target {} appears to be a honeypot (11+ common ports open) — skipping",
-                host
-            )
-            .red()
-            .bold()
-        );
-        return Ok(ModuleOutcome::ok());
+        limits.honeypot_detection && module.capabilities().effective_target_kind().is_network();
+    if honeypot_probe {
+        let verdict = crate::utils::network::honeypot_verdict(&host).await;
+        if verdict.is_honeypot {
+            crate::mprintln!(
+                "{}",
+                format!(
+                    "[!] Target {} appears to be a honeypot ({}) — skipping",
+                    host, verdict.reason
+                )
+                .red()
+                .bold()
+            );
+            // Report the skip distinctly (bug 1.34): a plain
+            // `ModuleOutcome::ok()` made "operator chose a honeypot" look like
+            // a clean scan of nothing. Surface it as a failed run carrying a
+            // Note finding so the shell, the API event and the background job
+            // can all tell "nothing ran" from "ran and found nothing". The note
+            // is routed below so it shows up in workspace/events too.
+            let outcome = ModuleOutcome {
+                success: false,
+                findings: vec![Finding {
+                    target: host.clone(),
+                    kind: FindingKind::Note,
+                    message: format!(
+                        "Honeypot suspected ({}) — target skipped by scheduler",
+                        verdict.reason
+                    ),
+                    data: None,
+                }],
+            };
+            if let Some(c) = crate::context::scan_counters() {
+                c.total.fetch_add(1, Ordering::Relaxed);
+                c.failed.fetch_add(1, Ordering::Relaxed);
+            }
+            route_findings(&outcome, module.as_ref()).await;
+            return Ok(outcome);
+        }
     }
     let mut ctx = ModuleCtx::new(target);
     ctx.options = options;
@@ -852,12 +1176,16 @@ async fn fanout_single(params: FanoutParams, verbose: bool) -> Result<ModuleOutc
         module.run(&ctx).await?
     };
     // Publish single-target progress to the job's scan counters (if any).
+    // `fetch_add`, not `store` (bug 1.35): under `fanout_multi` each sub-target
+    // ran one host and stored 1, so the last sub-target's value won and the
+    // job reported one host examined no matter how many ran. Adding keeps the
+    // aggregate across sub-targets (and is identical for a single run).
     if let Some(c) = crate::context::scan_counters() {
-        c.total.store(1, Ordering::Relaxed);
+        c.total.fetch_add(1, Ordering::Relaxed);
         if outcome.success {
-            c.succeeded.store(1, Ordering::Relaxed);
+            c.succeeded.fetch_add(1, Ordering::Relaxed);
         } else {
-            c.failed.store(1, Ordering::Relaxed);
+            c.failed.fetch_add(1, Ordering::Relaxed);
         }
     }
     route_findings(&outcome, module.as_ref()).await;
@@ -877,7 +1205,8 @@ async fn fanout_cidr(
         limits,
         module_path,
         config: module_config,
-        out_buf,
+        hosts_seen,
+        hosts_seen_parent,
     } = params;
     let cidr = match &target {
         Target::Cidr(s) => s.clone(),
@@ -890,15 +1219,16 @@ async fn fanout_cidr(
 
     if host_count <= 1 {
         let single = Target::Single(network.network().to_string());
-        return Box::pin(run_with_limits_shared(
+        return run_with_limits_shared(
             module,
             single,
             options,
             false,
             limits,
             shared_sem,
+            hosts_seen_parent,
             &module_path,
-        ))
+        )
         .await;
     }
     if network.is_ipv6() && host_count > limits.ipv6_max_hosts {
@@ -941,8 +1271,11 @@ async fn fanout_cidr(
     }
 
     // --- Pre-batch interactive prompt phase ---
+    // Only when a human is at an interactive console (bugs 1.19 / I27): the
+    // harvest runs the whole module against 0.0.0.1, and in API/piped mode its
+    // prompts would consume piped stdin or block until the 300s timeout.
     let cfg = crate::config::get_module_config();
-    if !cfg.api_mode {
+    if should_pre_batch_prompt(&cfg) {
         pre_batch_prompt(
             &module,
             &options,
@@ -954,7 +1287,10 @@ async fn fanout_cidr(
     }
 
     let batch_guard = crate::context::enter_batch_mode();
-    let stats = Arc::new(ScanStats::default());
+    let stats = Arc::new(ScanStats::with_hosts_mirror(
+        hosts_seen.clone(),
+        hosts_seen_parent,
+    ));
     // When the parent (e.g. `fanout_multi`) supplies a shared semaphore,
     // use it so cross-target runs share one concurrency budget; otherwise
     // create a fresh one sized to the configured concurrency.
@@ -966,10 +1302,60 @@ async fn fanout_cidr(
     // Optional: hand the CIDR to masscan/zmap first, then run the module
     // only against live hosts. Speedup is dramatic on sparse ranges.
     let prescan_choice = crate::prescan::Prescan::from_global_options();
-    let live_hosts: Option<Vec<String>> = if prescan_choice.is_enabled() {
+    let live_hosts: Option<Vec<std::net::IpAddr>> = if prescan_choice.is_enabled() {
         match crate::prescan::discover_live(&network, prescan_choice).await {
-            Ok(ips) if !ips.is_empty() => Some(ips),
-            Ok(_) => None,
+            // A prescan that COMPLETED is authoritative: an empty live list
+            // means no host in the range is live, so the module must NOT blind
+            // its way through the whole CIDR afterwards (bug 1.16). Only a
+            // prescan that never finished (killed at its wall clock, or whose
+            // output was cut short) falls back to per-IP fan-out — trusting a
+            // partial list would silently scan only the hosts it happened to
+            // see before the cut.
+            Ok(crate::prescan::CaptureResult::Completed(ips)) => {
+                // Parse each reported host and surface the ones we cannot use
+                // instead of dropping them silently through `filter_map`.
+                let mut parsed: Vec<std::net::IpAddr> = Vec::with_capacity(ips.len());
+                let mut unparseable: Vec<String> = Vec::new();
+                for entry in ips {
+                    match entry.parse::<std::net::IpAddr>() {
+                        Ok(ip) => parsed.push(ip),
+                        Err(e) => {
+                            tracing::debug!(
+                                "prescan entry '{entry}' is not an IP literal: {e}"
+                            );
+                            unparseable.push(entry);
+                        }
+                    }
+                }
+                if !unparseable.is_empty() {
+                    crate::meprintln!(
+                        "[!] prescan returned {} non-IP host entr{} ({}) — ignoring {}.",
+                        unparseable.len(),
+                        if unparseable.len() == 1 { "y" } else { "ies" },
+                        unparseable.join(", "),
+                        if unparseable.len() == 1 { "it" } else { "them" }
+                    );
+                }
+                if parsed.is_empty() {
+                    crate::mprintln!(
+                        "{}",
+                        format!(
+                            "[*] Prescan found no live hosts in {} — skipping module fan-out.",
+                            network
+                        )
+                        .yellow()
+                    );
+                }
+                Some(parsed)
+            }
+            Ok(crate::prescan::CaptureResult::TimedOut
+                | crate::prescan::CaptureResult::Truncated) => {
+                crate::meprintln!(
+                    "[!] prescan did not finish for {} — falling back to per-IP fan-out.",
+                    network
+                );
+                None
+            }
             Err(e) => {
                 crate::meprintln!("[!] prescan failed: {e:#}. Falling back to per-IP fan-out.");
                 None
@@ -1002,7 +1388,7 @@ async fn fanout_cidr(
     );
 
     let ip_iter: Box<dyn Iterator<Item = std::net::IpAddr> + Send> = match live_hosts {
-        Some(ips) => Box::new(ips.into_iter().filter_map(|s| s.parse().ok())),
+        Some(ips) => Box::new(ips.into_iter()),
         None => Box::new(network.iter()),
     };
 
@@ -1028,6 +1414,17 @@ async fn fanout_cidr(
         // Count every host the fan-out looks at as "considered" (even when
         // skipped here in the producer before spawning), so progress's
         // examined/total denominator stays accurate under exclusions/resume.
+        //
+        // I21: a /30 is the smallest prefix that still has a distinct network
+        // ID and broadcast ID (a /31 is an RFC-3021 point-to-point link and a
+        // /32 is a single host — every address there is usable). Probing the
+        // two non-host IDs of a /30 wastes half of that subnet's sweep, and the
+        // skipped pairs still count as "considered" so progress reaches 100%.
+        if is_cidr_network_or_broadcast(ip, &network) {
+            stats.considered.fetch_add(1, Ordering::Relaxed);
+            stats.skipped.fetch_add(1, Ordering::Relaxed);
+            continue;
+        }
         if exclusions.contains(ip) {
             stats.considered.fetch_add(1, Ordering::Relaxed);
             stats.skipped.fetch_add(1, Ordering::Relaxed);
@@ -1045,10 +1442,33 @@ async fn fanout_cidr(
         // is saturated this await can block for a long time, and without the
         // race a Ctrl-C would not stop the dispatcher from enqueuing more hosts
         // until a permit happened to free up. `biased` checks cancel first.
-        let permit = tokio::select! {
+        // `politeness::tick()` paces host dispatch (no-op unless
+        // `setg politeness <pps>` is set), bounding the probe rate aimed at a
+        // target network.
+        if cancel.is_cancelled() {
+            break;
+        }
+        crate::utils::politeness::tick().await;
+        let permit = match tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            p = sem.clone().acquire_owned() => p.context("Semaphore closed")?,
+            p = sem.clone().acquire_owned() => p,
+        } {
+            Ok(p) => p,
+            // A closed semaphore is the enclosing multi-run's budget being
+            // dropped out from under us. Degrade gracefully (I22): stop
+            // dispatching but still drain the in-flight tasks and print the
+            // summary. The old `?` here returned before `drain_joinset` and
+            // `finalize`, so the run lost its summary, its findings routing and
+            // its checkpoint finalisation.
+            Err(e) => {
+                crate::meprintln!(
+                    "[!] Concurrency semaphore closed while dispatching {}: {e} — \
+                     holding the current hosts and finishing.",
+                    network
+                );
+                break;
+            }
         };
         let module_clone = module.clone();
         let opts = options.clone();
@@ -1059,24 +1479,16 @@ async fn fanout_cidr(
         let mp = module_path.clone();
         let cp_clone = checkpoint.clone();
         let cfg_clone = module_config.clone();
-        let host_out_buf = out_buf.clone();
-
-        joinset.spawn(async move {
+        crate::utils::spawn::spawn_scoped_joinset(&mut joinset, async move {
             let _permit = permit;
             let ip_str = ip.to_string();
-            // Snapshot the parent OUTPUT_BUFFER for THIS task. `OUTPUT_BUFFER`
-            // is a `tokio::task_local`, which is not inherited across
-            // `tokio::spawn`, so `mprintln!` inside this task would otherwise
-            // take the `try_with` error branch and write to the real stdout /
-            // process-global spool — losing every per-host finding line and
-            // progress line from a job's captured output (and firing
-            // `results_sink` for an API run that disabled auto-save).
-            let host_buf = host_out_buf;
             // Re-scope the run context inside this spawned task: tokio
             // task-locals do not propagate across tokio::spawn. The config
             // snapshot carries api_mode + API-supplied custom_prompts so a
             // mass scan driven over the API behaves like its single-target
-            // equivalent.
+            // equivalent. (OUTPUT_BUFFER / tenant are re-established by the
+            // `spawn_scoped_joinset` wrapper, which snapshots them from this
+            // loop instead of each task hand-rolling the re-scope.)
             let run_ctx = std::sync::Arc::new(crate::context::RunContext {
                 config: cfg_clone,
                 target: Some(ip_str.clone()),
@@ -1120,19 +1532,23 @@ async fn fanout_cidr(
                             Some(Duration::from_secs(limits.timeout_secs)),
                         )
                         .await;
-                        stats_clone.record_and_report(outcome, &ip_str).await;
-                        record_checkpoint(&cp_clone, &ip_str).await;
+                        let host_errored = stats_clone.record_and_report(outcome, &ip_str).await;
+                        // I10: checkpoint only hosts we are DONE with — a
+                        // precheck-skipped host (recorded above) or a host the
+                        // module ran successfully on. A host that ERRORED is not
+                        // recorded, so a resumed scan retries it instead of
+                        // permanently skipping it.
+                        if !host_errored {
+                            record_checkpoint(&cp_clone, &ip_str).await;
+                        }
                     })
                     .await
             };
-            match host_buf {
-                Some(b) => crate::output::OUTPUT_BUFFER.scope(b, inner).await,
-                None => inner.await,
-            }
+            inner.await
         });
     }
 
-    drain_joinset(&mut joinset).await;
+    drain_joinset(&mut joinset, &stats).await;
     let completed_cleanly = !cancel.is_cancelled() && !stats.abort.load(Ordering::Relaxed);
     finalize_checkpoint(&checkpoint, completed_cleanly).await;
     let outcome = finalize(
@@ -1160,13 +1576,19 @@ async fn fanout_file(
         limits,
         module_path,
         config: module_config,
-        out_buf,
+        hosts_seen,
+        hosts_seen_parent,
     } = params;
     let path = match &target {
         Target::File(p) => p.clone(),
         _ => anyhow::bail!("internal error: fanout_file called with non-File target"),
     };
-    let content = crate::utils::safe_read_to_string_async(path.to_str().unwrap_or(""), None)
+    // Pass the path itself, NOT `path.to_str().unwrap_or("")` (bug 1.40): a
+    // non-UTF-8 target file made the lossy converted string come back empty and
+    // the operator saw a misleading "Failed to stat file ''" with no clue which
+    // file could not be read. `PathBuf: AsRef<Path>` needs no conversion, and
+    // `Path::display()` is already lossy for the error text.
+    let content = crate::utils::safe_read_to_string_async(&path, None)
         .await
         .with_context(|| format!("Failed to read target file '{}'", path.display()))?;
     let targets: Vec<String> = content
@@ -1199,8 +1621,9 @@ async fn fanout_file(
     }
 
     // --- Pre-batch interactive prompt phase ---
+    // Interactive-console only (bugs 1.19 / I27), same as every other fan-out.
     let cfg = crate::config::get_module_config();
-    if !cfg.api_mode {
+    if should_pre_batch_prompt(&cfg) {
         pre_batch_prompt(
             &module,
             &options,
@@ -1212,7 +1635,10 @@ async fn fanout_file(
     }
 
     let batch_guard = crate::context::enter_batch_mode();
-    let stats = Arc::new(ScanStats::default());
+    let stats = Arc::new(ScanStats::with_hosts_mirror(
+        hosts_seen.clone(),
+        hosts_seen_parent,
+    ));
     let sem = shared_sem.unwrap_or_else(|| Arc::new(Semaphore::new(limits.concurrency)));
     let prompt_cache = crate::context::new_prompt_cache();
     // Checkpoint key includes the file path so different host lists
@@ -1234,12 +1660,17 @@ async fn fanout_file(
             break;
         }
         // Count producer-side skips as considered too (accurate progress).
-        if let Ok(ip) = host.parse::<std::net::IpAddr>()
-            && exclusions.contains(ip)
-        {
-            stats.considered.fetch_add(1, Ordering::Relaxed);
-            stats.skipped.fetch_add(1, Ordering::Relaxed);
-            continue;
+        match host.parse::<std::net::IpAddr>() {
+            Ok(ip) if exclusions.contains(ip) => {
+                stats.considered.fetch_add(1, Ordering::Relaxed);
+                stats.skipped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                // Hostname entry: cannot IP-filter cheaply; dispatched below.
+                tracing::trace!("file target '{host}' is not an IP literal ({e}); dispatching unverified");
+            }
         }
         if let Some(cp) = checkpoint.as_ref()
             && cp.already_processed(&host).await
@@ -1252,10 +1683,29 @@ async fn fanout_file(
         // is saturated this await can block for a long time, and without the
         // race a Ctrl-C would not stop the dispatcher from enqueuing more hosts
         // until a permit happened to free up. `biased` checks cancel first.
-        let permit = tokio::select! {
+        // `politeness::tick()` paces host dispatch (no-op unless
+        // `setg politeness <pps>` is set), bounding the probe rate aimed at a
+        // target network.
+        if cancel.is_cancelled() {
+            break;
+        }
+        crate::utils::politeness::tick().await;
+        let permit = match tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            p = sem.clone().acquire_owned() => p.context("Semaphore closed")?,
+            p = sem.clone().acquire_owned() => p,
+        } {
+            Ok(p) => p,
+            // Closed semaphore (the multi-run parent dropped its budget): stop
+            // dispatching but drain and finalise rather than `?`-ing past them
+            // (I22).
+            Err(e) => {
+                crate::meprintln!(
+                    "[!] Concurrency semaphore closed while dispatching the file target list: {e} — \
+                     holding the current hosts and finishing."
+                );
+                break;
+            }
         };
         let module_clone = module.clone();
         let opts = options.clone();
@@ -1266,10 +1716,7 @@ async fn fanout_file(
         let mp = module_path.clone();
         let cp_clone = checkpoint.clone();
         let cfg_clone = module_config.clone();
-        let host_out_buf = out_buf.clone();
-
-        joinset.spawn(async move {
-            let host_buf = host_out_buf;
+        crate::utils::spawn::spawn_scoped_joinset(&mut joinset, async move {
             // Load-bearing: holds the owned semaphore permit for the task's
             // whole lifetime so concurrency stays bounded; the slot is freed
             // when this task ends. This is NOT a silent discard of an error.
@@ -1331,19 +1778,21 @@ async fn fanout_file(
                         Some(Duration::from_secs(limits.timeout_secs)),
                     )
                     .await;
-                    stats_clone.record_and_report(outcome, &host).await;
-                    record_checkpoint(&cp_clone, &host).await;
+                    let host_errored = stats_clone.record_and_report(outcome, &host).await;
+                    // I10: checkpoint only hosts that are DONE — precheck-skipped
+                    // (recorded above) or run successfully. An errored host is
+                    // left unrecorded so a resumed scan retries it.
+                    if !host_errored {
+                        record_checkpoint(&cp_clone, &host).await;
+                    }
                 })
                 .await
                 };
-            match host_buf {
-                Some(b) => crate::output::OUTPUT_BUFFER.scope(b, inner).await,
-                None => inner.await,
-            }
+            inner.await
         });
     }
 
-    drain_joinset(&mut joinset).await;
+    drain_joinset(&mut joinset, &stats).await;
     let completed_cleanly = !cancel.is_cancelled();
     finalize_checkpoint(&checkpoint, completed_cleanly).await;
     let outcome = finalize("File Target Scan", &stats, count, completed_cleanly).await;
@@ -1362,8 +1811,14 @@ async fn fanout_multi(params: FanoutParams, verbose: bool) -> Result<ModuleOutco
         limits,
         module_path,
         config: _,
-        out_buf: _,
+        hosts_seen,
+        hosts_seen_parent,
     } = params;
+    // Label for this run's own checkpoint, captured before `target` is
+    // consumed (the sub-targets fan out through their own checkpoints; this
+    // one records the multi-level progress so a crash mid-run resumes at the
+    // right sub-target even when every sub-target is a single host).
+    let target_label = target.as_legacy_str();
     let parts = match target {
         Target::Multi(p) => p,
         _ => anyhow::bail!("internal error: fanout_multi called with non-Multi target"),
@@ -1375,7 +1830,7 @@ async fn fanout_multi(params: FanoutParams, verbose: bool) -> Result<ModuleOutco
     crate::mprintln!(
         "{}",
         format!(
-            "[*] Multi-target detected: {} targets — running '{}' against each",
+            "[*] Multi-target detected: {} targets — running '{}' against each concurrently",
             total,
             module.info().name
         )
@@ -1385,7 +1840,28 @@ async fn fanout_multi(params: FanoutParams, verbose: bool) -> Result<ModuleOutco
     // total in-flight task count never exceeds `limits.concurrency`,
     // regardless of how many CIDR/file/random sub-targets run.
     let shared_sem = Arc::new(Semaphore::new(limits.concurrency));
-    let mut combined = ModuleOutcome::ok();
+    // Checkpoint the multi-target run as a whole: the sub-targets each open
+    // their own checkpoint when they fan out, but a Multi of only *single*
+    // targets recorded nothing, so a crash mid-run restarted from target 1
+    // with no resume marker. Recording each completed sub-target here closes
+    // that hole (and makes the run visible to `--list-checkpoints`).
+    let multi_label = target_label.clone();
+    let checkpoint = open_checkpoint(&module_path, &multi_label).await;
+    let combined = Arc::new(tokio::sync::Mutex::new(ModuleOutcome::ok()));
+    // Per-host ticks happen inside the sub-targets' own fan-outs; the
+    // multi-level stats exist only so a panicking sub-target task is counted
+    // as a failure rather than vanishing (see `drain_joinset`).
+    let stats = Arc::new(ScanStats::with_hosts_mirror(hosts_seen.clone(), None));
+
+    // Concurrent dispatch (bug 1.5): the comma-list used to run each sub-target
+    // serially in a `for ... .await` loop, so a list of ten hosts took ten
+    // times the latency of its slowest member. Every sub-target is now spawned
+    // onto a JoinSet and they all progress at once, bounded by the ONE shared
+    // semaphore. A Single sub-target takes a permit for its whole lifetime so
+    // concurrent singles stay within the operator's concurrency budget (a mass
+    // sub-target already draws every one of its host permits from the same
+    // semaphore, so it takes none here).
+    let mut joinset = tokio::task::JoinSet::<()>::new();
     for (i, sub) in parts.into_iter().enumerate() {
         if cancel.is_cancelled() {
             break;
@@ -1396,30 +1872,78 @@ async fn fanout_multi(params: FanoutParams, verbose: bool) -> Result<ModuleOutco
                 .cyan()
                 .bold()
         );
-        match Box::pin(run_with_limits_shared(
-            module.clone(),
-            sub,
-            options.clone(),
-            verbose,
-            limits,
-            Some(shared_sem.clone()),
-            &module_path,
-        ))
-        .await
-        {
-            Ok(out) => {
-                if !out.success {
-                    combined.success = false;
+        let sub_label = sub.as_legacy_str();
+        let bound_single = matches!(sub, Target::Single(_));
+        let module_clone = module.clone();
+        let opts = options.clone();
+        let sem_clone = shared_sem.clone();
+        let mp_clone = module_path.clone();
+        let cp_clone = checkpoint.clone();
+        let combined_clone = combined.clone();
+        // Mirror each sub-target's examined hosts into THIS run's counter so
+        // the top-level multi sweep-log entry reports real host counts instead
+        // of always zero (bug 1.36).
+        let parent_seen = Some(hosts_seen.clone());
+        crate::utils::spawn::spawn_scoped_joinset(&mut joinset, async move {
+            // Held for the whole sub-run (released when the task ends).
+            let _single_permit = if bound_single {
+                match Arc::clone(&sem_clone).acquire_owned().await {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        crate::meprintln!(
+                            "[!] Concurrency semaphore closed before target '{}': {e} — \
+                             not dispatched.",
+                            sub_label
+                        );
+                        None
+                    }
                 }
-                combined.findings.extend(out.findings);
+            } else {
+                None
+            };
+            let res = run_with_limits_shared(
+                module_clone,
+                sub,
+                opts,
+                verbose,
+                limits,
+                Some(sem_clone),
+                parent_seen,
+                &mp_clone,
+            )
+            .await;
+            // Aggregate without holding the lock across the checkpoint write.
+            let (ok_success, findings) = match res {
+                Ok(out) => (out.success, out.findings),
+                Err(e) => {
+                    crate::meprintln!("{}", format!("[!] Sub-target failed: {:?}", e).red());
+                    (false, Vec::new())
+                }
+            };
+            {
+                let mut guard = combined_clone.lock().await;
+                if !ok_success {
+                    guard.success = false;
+                }
+                guard.findings.extend(findings);
             }
-            Err(e) => {
-                combined.success = false;
-                crate::meprintln!("{}", format!("[!] Sub-target failed: {:?}", e).red());
-            }
-        }
+            record_checkpoint(&cp_clone, &sub_label).await;
+        });
     }
-    Ok(combined)
+
+    drain_joinset(&mut joinset, &stats).await;
+    // Propagate the hosts examined by (possibly nested) sub-targets into the
+    // enclosing sweep's counter. Leaf fan-outs already mirror directly; a
+    // nested Multi's children only tick that inner multi's own counter, so
+    // without this the outer multi's entry would still under-report.
+    let own_seen = hosts_seen.load(Ordering::Relaxed);
+    if let Some(parent) = hosts_seen_parent.as_ref() {
+        parent.fetch_add(own_seen, Ordering::Relaxed);
+    }
+    let multi_clean = !cancel.is_cancelled();
+    finalize_checkpoint(&checkpoint, multi_clean).await;
+    let mut guard = combined.lock().await;
+    Ok(std::mem::take(&mut *guard))
 }
 
 /// Parameters for a random full-internet sweep. Bundled into one struct so
@@ -1434,9 +1958,10 @@ struct RandomSweep {
     module_path: String,
     shared_sem: Option<Arc<Semaphore>>,
     config: crate::config::ModuleConfig,
-    /// Parent `OUTPUT_BUFFER` snapshot — a task-local, so it must be re-scoped
-    /// inside each spawned per-host task (see `FanoutParams::out_buf`).
-    out_buf: Option<crate::output::OutputBuffer>,
+    /// Mirror of the examined-host count for the sweep log.
+    hosts_seen: Arc<AtomicUsize>,
+    /// Upstream mirror: the enclosing `Target::Multi` sweep's counter (1.36).
+    hosts_seen_parent: Option<Arc<AtomicUsize>>,
 }
 
 async fn fanout_random(
@@ -1449,7 +1974,8 @@ async fn fanout_random(
         module_path,
         shared_sem,
         config: module_config,
-        out_buf,
+        hosts_seen,
+        hosts_seen_parent,
     }: RandomSweep,
 ) -> Result<ModuleOutcome> {
     // Full-internet sweep advisory + interactive confirmation FIRST. Declining
@@ -1473,9 +1999,10 @@ async fn fanout_random(
 
     // --- Pre-batch interactive prompt phase ---
     // Run module prompts ONCE before batch mode so the user can configure
-    // interactively. Answers are cached and reused for all targets.
+    // interactively. Answers are cached and reused for all targets. Only with a
+    // human at an interactive console (bugs 1.19 / I27).
     let cfg = crate::config::get_module_config();
-    if !cfg.api_mode {
+    if should_pre_batch_prompt(&cfg) {
         pre_batch_prompt(
             &module,
             &options,
@@ -1487,7 +2014,10 @@ async fn fanout_random(
     }
 
     let batch_guard = crate::context::enter_batch_mode();
-    let stats = Arc::new(ScanStats::default());
+    let stats = Arc::new(ScanStats::with_hosts_mirror(
+        hosts_seen.clone(),
+        hosts_seen_parent,
+    ));
     let sem = shared_sem.unwrap_or_else(|| Arc::new(Semaphore::new(limits.concurrency)));
     let prompt_cache = crate::context::new_prompt_cache();
     // Pluggable per-tenant exclusion list. Operators control via
@@ -1537,6 +2067,13 @@ async fn fanout_random(
         // against the host budget (they were never valid targets). `None` means
         // the entire address space has been enumerated.
         let ip = 'pick: loop {
+            // Check the cancel token INSIDE the pick loop too (I23): a sweep
+            // whose exclusions swallow most of the permutation can iterate this
+            // loop for a long time without ever reaching the outer loop's
+            // cancellation check, so a Ctrl-C appeared to be ignored.
+            if cancel.is_cancelled() || stats.abort.load(Ordering::Relaxed) {
+                break 'pick None;
+            }
             match cyclic.next() {
                 Some(addr) => {
                     if crate::utils::cyclic::is_reserved_ipv4(addr) {
@@ -1555,10 +2092,14 @@ async fn fanout_random(
         let ip_str = ip.to_string();
         // Checkpoint skips do NOT consume the host budget: the budget counts
         // hosts actually dispatched this run, so a resumed sweep still makes
-        // a full `max_random_hosts` of fresh progress.
+        // a full `max_random_hosts` of fresh progress. They DO count as
+        // "considered" (bug 1.37) — the CIDR/file fan-outs already counted
+        // their producer-side skips, so progress in a resumed random sweep no
+        // longer stalls below 100% while it re-walks already-processed IPs.
         if let Some(cp) = checkpoint.as_ref()
             && cp.already_processed(&ip_str).await
         {
+            stats.considered.fetch_add(1, Ordering::Relaxed);
             stats.skipped.fetch_add(1, Ordering::Relaxed);
             continue;
         }
@@ -1567,10 +2108,28 @@ async fn fanout_random(
         // is saturated this await can block for a long time, and without the
         // race a Ctrl-C would not stop the dispatcher from enqueuing more hosts
         // until a permit happened to free up. `biased` checks cancel first.
-        let permit = tokio::select! {
+        // `politeness::tick()` paces host dispatch (no-op unless
+        // `setg politeness <pps>` is set), bounding the probe rate aimed at a
+        // target network.
+        if cancel.is_cancelled() {
+            break;
+        }
+        crate::utils::politeness::tick().await;
+        let permit = match tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            p = sem.clone().acquire_owned() => p.context("Semaphore closed")?,
+            p = sem.clone().acquire_owned() => p,
+        } {
+            Ok(p) => p,
+            // Closed semaphore (multi-run parent dropped the budget): stop
+            // dispatching but still drain + finalise (I22).
+            Err(e) => {
+                crate::meprintln!(
+                    "[!] Concurrency semaphore closed mid-sweep: {e} — \
+                     letting in-flight hosts finish and reporting."
+                );
+                break;
+            }
         };
         let module_clone = module.clone();
         let opts = options.clone();
@@ -1584,10 +2143,7 @@ async fn fanout_random(
         let mp = module_path.clone();
         let cp_clone = checkpoint.clone();
         let cfg_clone = module_config.clone();
-        let host_out_buf = out_buf.clone();
-
-        joinset.spawn(async move {
-            let host_buf = host_out_buf;
+        crate::utils::spawn::spawn_scoped_joinset(&mut joinset, async move {
             // Load-bearing: holds the owned semaphore permit for the task's
             // whole lifetime so concurrency stays bounded; the slot is freed
             // when this task ends. This is NOT a silent discard of an error.
@@ -1644,7 +2200,12 @@ async fn fanout_random(
                     .await;
                     let ip_s = ip.to_string();
                     let was_err = stats_clone.record_and_report(outcome, &ip_s).await;
-                    record_checkpoint(&cp_clone, &ip_s).await;
+                    // I10: checkpoint only the hosts that are DONE — precheck-
+                    // skipped (recorded above) or run successfully. An errored
+                    // host is left out so a resumed sweep retries it.
+                    if !was_err {
+                        record_checkpoint(&cp_clone, &ip_s).await;
+                    }
                     if was_err {
                         let n = module_err_clone.fetch_add(1, Ordering::Relaxed) + 1;
                         let ok_so_far = stats_clone.success.load(Ordering::Relaxed);
@@ -1662,14 +2223,11 @@ async fn fanout_random(
                 })
                 .await
             };
-            match host_buf {
-                Some(b) => crate::output::OUTPUT_BUFFER.scope(b, inner).await,
-                None => inner.await,
-            }
+            inner.await
         });
     }
 
-    drain_joinset(&mut joinset).await;
+    drain_joinset(&mut joinset, &stats).await;
     let completed_cleanly = !cancel.is_cancelled() && !stats.abort.load(Ordering::Relaxed);
     finalize_checkpoint(&checkpoint, completed_cleanly).await;
     // Denominator is the host budget, not the post-precheck count, so
@@ -1729,6 +2287,25 @@ fn exclusion_set_for_sweep() -> Arc<crate::exclusions::ExclusionSet> {
     exclusion_set
 }
 
+/// How many dispatched hosts to walk between sequential resume-marker writes.
+/// Flushing every host would hammer the filesystem for a billion-address sweep;
+/// 5_000 keeps at most 5_000 hosts of lost work on a crash.
+const SEQ_MARKER_FLUSH_EVERY: usize = 5_000;
+
+/// Checkpoint id for a sequential sweep, keyed by the REQUESTED start address
+/// (bug 1.15).
+///
+/// The old key was just `<module>/sequential`, so two sweeps beginning at
+/// different addresses shared one marker file and each resumed from the other's
+/// high-water mark. Keying by the request (rather than the post-clamp or
+/// post-resume address) keeps a resumed run pointing at the same marker.
+fn sequential_scan_id(module_path: &str, start: u32) -> String {
+    crate::checkpoint::auto_scan_id(
+        module_path,
+        &format!("sequential/{}", std::net::Ipv4Addr::from(start)),
+    )
+}
+
 /// Sequential public-IPv4 sweep from `start` (clamped to the first public
 /// address) up to the last public address (223.255.255.255), in order. Honors
 /// the exclusion list, the service-port precheck, honeypot detection, and a
@@ -1749,9 +2326,10 @@ struct SequentialSweep {
     /// Config snapshot scoped into each spawned per-host task (task-locals
     /// don't cross `tokio::spawn`).
     config: crate::config::ModuleConfig,
-    /// Parent `OUTPUT_BUFFER` snapshot — same task-local rationale as
-    /// `config`. See `FanoutParams::out_buf`.
-    out_buf: Option<crate::output::OutputBuffer>,
+    /// Mirror of the examined-host count for the sweep log.
+    hosts_seen: Arc<AtomicUsize>,
+    /// Upstream mirror: the enclosing `Target::Multi` sweep's counter (1.36).
+    hosts_seen_parent: Option<Arc<AtomicUsize>>,
 }
 
 async fn fanout_sequential(
@@ -1765,30 +2343,62 @@ async fn fanout_sequential(
         module_path,
         shared_sem,
         config: module_config,
-        out_buf,
+        hosts_seen,
+        hosts_seen_parent,
     }: SequentialSweep,
 ) -> Result<ModuleOutcome> {
     const LAST_PUBLIC: u32 = 0xDFFF_FFFF; // 223.255.255.255 (end of Class A-C)
 
     let cfg = crate::config::get_module_config();
 
-    // Optional operator cap. Unbounded unless `max_random_hosts` is explicitly set.
-    let cap: Option<usize> = match crate::tenant::resolve()
-        .global_options()
-        .try_get("max_random_hosts")
-    {
-        Some(v) => match v.trim().parse::<usize>() {
-            Ok(n) => Some(n),
-            Err(e) => {
-                crate::meprintln!(
-                    "[!] invalid max_random_hosts '{}' ({e}) — running unbounded.",
-                    v.trim()
-                );
-                None
-            }
-        },
-        None => None,
+    // Host cap for this sweep. A caller-supplied value in the limits struct
+    // takes precedence: `limits.max_random_hosts` is loaded from the operator's
+    // global options by `from_global_options`, but this fan-out used to derive
+    // the cap ONLY from the tenant global, so a programmatic cap handed in by
+    // the shell/API/MCP caller was silently ignored (bug 1.14). When the limits
+    // value is still the factory default, fall back to the persisted option —
+    // and an UNPARSEABLE persisted value must never degrade to an unbounded
+    // sweep (bug 1.13): clamp it to the factory default instead, with a
+    // visible warning.
+    let cap: Option<usize> = if limits.max_random_hosts != DEFAULT_MAX_RANDOM_HOSTS {
+        Some(limits.max_random_hosts)
+    } else {
+        match crate::tenant::resolve()
+            .global_options()
+            .try_get("max_random_hosts")
+        {
+            Some(v) => match v.trim().parse::<usize>() {
+                Ok(n) => Some(n),
+                Err(e) => {
+                    crate::meprintln!(
+                        "[!] invalid max_random_hosts '{}' ({e}) — refusing an UNBOUNDED sweep; falling back to the default cap of {}.",
+                        v.trim(),
+                        DEFAULT_MAX_RANDOM_HOSTS
+                    );
+                    Some(DEFAULT_MAX_RANDOM_HOSTS)
+                }
+            },
+            None => None,
+        }
     };
+
+    // A zero cap dispatches nothing at all: the loop broke on its first
+    // iteration and the sweep reported a clean success having examined zero
+    // hosts — a silent no-op (bug 1.26). Report it instead.
+    if let Some(0) = cap {
+        anyhow::bail!(
+            "max_random_hosts is 0 — a sequential sweep with a zero host cap cannot scan anything. Set `setg max_random_hosts <n>` (n > 0) or unset it for an unbounded sweep."
+        );
+    }
+    // A start past the last public address can never dispatch anything either
+    // (bug 1.26, same silent-no-op shape).
+    if start > LAST_PUBLIC {
+        anyhow::bail!(
+            "Sequential sweep start {} is past the last public IPv4 address ({}) — nothing to scan.",
+            std::net::Ipv4Addr::from(start),
+            std::net::Ipv4Addr::from(LAST_PUBLIC)
+        );
+    }
 
     // Full-internet sweep advisory + interactive confirmation FIRST. Declining
     // must abort before anything is touched (the resume marker, and the
@@ -1797,8 +2407,9 @@ async fn fanout_sequential(
         anyhow::bail!("Full-internet sweep declined by operator");
     }
 
-    // Pre-batch interactive prompt phase (after confirmation).
-    if !cfg.api_mode {
+    // Pre-batch interactive prompt phase (after confirmation). Interactive-console
+    // only (bugs 1.19 / I27), same as every other fan-out.
+    if should_pre_batch_prompt(&cfg) {
         pre_batch_prompt(
             &module,
             &options,
@@ -1810,7 +2421,10 @@ async fn fanout_sequential(
     }
 
     let batch_guard = crate::context::enter_batch_mode();
-    let stats = Arc::new(ScanStats::default());
+    let stats = Arc::new(ScanStats::with_hosts_mirror(
+        hosts_seen.clone(),
+        hosts_seen_parent,
+    ));
     let sem = shared_sem.unwrap_or_else(|| Arc::new(Semaphore::new(limits.concurrency)));
     let prompt_cache = crate::context::new_prompt_cache();
     // Honour `setg block_internal off` exactly as `fanout_random` does. The
@@ -1824,7 +2438,13 @@ async fn fanout_sequential(
     // High-water-mark resume: the per-IP set used by random/CIDR does not scale
     // to billions of addresses, so sequential stores the last dispatched IP and
     // resumes from `hi + 1`.
-    let scan_id = crate::checkpoint::auto_scan_id(&module_path, "sequential");
+    //
+    // The marker is keyed by the REQUESTED start address as well as the module
+    // path (bug 1.15): the old key omitted the start, so `seq:1.0.0.0` and
+    // `seq:2.0.0.0` shared one marker file and each resumed from the other's
+    // high-water mark. Keyed by the request (not the post-clamp/post-resume
+    // value) so a resumed run still finds the same marker.
+    let scan_id = sequential_scan_id(&module_path, start);
     let mut start_ip = start.max(crate::module::FIRST_PUBLIC_IPV4);
     if let Some(hi) = crate::checkpoint::read_seq_marker(&scan_id).await {
         let resume = hi.saturating_add(1);
@@ -1881,7 +2501,11 @@ async fn fanout_sequential(
     let mut joinset = tokio::task::JoinSet::<()>::new();
     let mut dispatched: usize = 0;
     let mut ip = start_ip;
-    let mut last_dispatched = start_ip;
+    // The last IP actually DISPATCHED, or `None` before the first dispatch.
+    // Pre-seeding this with `start_ip` (the old bug) meant cancelling before
+    // the first dispatch wrote a marker one PAST the start, so the first host
+    // was permanently skipped on every resume (bug 1.15).
+    let mut last_dispatched: Option<u32> = None;
 
     loop {
         if ip > LAST_PUBLIC || cancel.is_cancelled() || stats.abort.load(Ordering::Relaxed) {
@@ -1892,8 +2516,18 @@ async fn fanout_sequential(
         {
             break;
         }
+        // Pace dispatch (no-op unless `setg politeness <pps>` is set).
+        crate::utils::politeness::tick().await;
         let addr = std::net::Ipv4Addr::from(ip);
-        if exclusions.contains(std::net::IpAddr::V4(addr)) {
+        // Skip reserved/documentation addresses exactly as the random sweep
+        // does (I11 — parity), plus operator exclusions. Both count as
+        // "considered" (bug 1.37): they were invisible to progress before, so a
+        // sweep spent mostly inside excluded ranges never reached 100%.
+        if crate::utils::cyclic::is_reserved_ipv4(addr)
+            || exclusions.contains(std::net::IpAddr::V4(addr))
+        {
+            stats.considered.fetch_add(1, Ordering::Relaxed);
+            stats.skipped.fetch_add(1, Ordering::Relaxed);
             match ip.checked_add(1) {
                 Some(n) => {
                     ip = n;
@@ -1904,10 +2538,21 @@ async fn fanout_sequential(
         }
 
         // Race permit acquisition against cancellation (see `fanout_random`).
-        let permit = tokio::select! {
+        let permit = match tokio::select! {
             biased;
             _ = cancel.cancelled() => break,
-            p = sem.clone().acquire_owned() => p.context("Semaphore closed")?,
+            p = sem.clone().acquire_owned() => p,
+        } {
+            Ok(p) => p,
+            // Closed semaphore (multi-run parent dropped the budget): stop
+            // dispatching but still drain + finalise + write the marker (I22).
+            Err(e) => {
+                crate::meprintln!(
+                    "[!] Concurrency semaphore closed mid-sweep: {e} — \
+                     letting in-flight hosts finish and reporting."
+                );
+                break;
+            }
         };
 
         let module_clone = module.clone();
@@ -1922,10 +2567,8 @@ async fn fanout_sequential(
         let mp = module_path.clone();
         let timeout_secs = limits.timeout_secs;
         let cfg_clone = module_config.clone();
-        let host_out_buf = out_buf.clone();
 
-        joinset.spawn(async move {
-            let host_buf = host_out_buf;
+        crate::utils::spawn::spawn_scoped_joinset(&mut joinset, async move {
             // Load-bearing: holds the permit for the task's lifetime.
             let _permit = permit;
             // Re-scope the run context inside this spawned task: tokio
@@ -1994,14 +2637,21 @@ async fn fanout_sequential(
                 })
                 .await
             };
-            match host_buf {
-                Some(b) => crate::output::OUTPUT_BUFFER.scope(b, inner).await,
-                None => inner.await,
-            }
+            inner.await
         });
 
         dispatched += 1;
-        last_dispatched = ip;
+        last_dispatched = Some(ip);
+
+        // Flush the resume marker periodically (I6), not only at graceful exit:
+        // a multi-hour sweep that was SIGKILLed or crashed lost every host
+        // dispatched since the start line and re-walked the whole range.
+        if last_dispatched.is_some()
+            && dispatched.is_multiple_of(SEQ_MARKER_FLUSH_EVERY)
+            && let Some(v) = last_dispatched
+        {
+            crate::checkpoint::write_seq_marker(&scan_id, v).await;
+        }
 
         match ip.checked_add(1) {
             Some(n) => ip = n,
@@ -2009,7 +2659,7 @@ async fn fanout_sequential(
         }
     }
 
-    drain_joinset(&mut joinset).await;
+    drain_joinset(&mut joinset, &stats).await;
     // A capped sweep is COMPLETE when it has dispatched exactly the cap the
     // operator asked for (`setg max_random_hosts`) — that is the intended end of
     // the run, not a failure. `reached_end` alone only tested the address-space
@@ -2022,9 +2672,12 @@ async fn fanout_sequential(
         reached_end && !cancel.is_cancelled() && !stats.abort.load(Ordering::Relaxed);
     if completed_cleanly {
         crate::checkpoint::clear_seq_marker(&scan_id).await;
-    } else {
-        // Save where we stopped so the next run resumes.
-        crate::checkpoint::write_seq_marker(&scan_id, last_dispatched).await;
+    } else if let Some(v) = last_dispatched {
+        // Save where we stopped so the next run resumes. When NOTHING was
+        // dispatched the marker is deliberately left untouched (bug 1.15):
+        // writing `start_ip` there made a cancel-before-first-dispatch skip the
+        // first host on every subsequent resume.
+        crate::checkpoint::write_seq_marker(&scan_id, v).await;
     }
     let outcome = finalize(
         "Sequential Mass Scan",
@@ -2042,6 +2695,30 @@ async fn fanout_sequential(
 // PRE-BATCH PROMPT COLLECTION
 // ============================================================
 
+/// Should the pre-batch prompt harvest run for this sweep? (bugs 1.19 / I27)
+///
+/// `pre_batch_prompt` executes the WHOLE module against the placeholder host
+/// `0.0.0.1` purely to drive its `cfg_prompt_*` calls so a human can answer
+/// them once. That is only meaningful when there IS a human: an API/MCP or
+/// background run (`api_mode`) and a piped/scripted run (stdin is not a TTY)
+/// never have their module prompts answered from the keyboard — `cfg_prompt_*`
+/// returns defaults there — yet the harvest still ran the full module against
+/// 0.0.0.1, where its prompts then consumed the piped stdin as answers or
+/// blocked a `spawn_blocking` reader until the 300s timeout, hanging the scan.
+/// Gate every fan-out site on both conditions.
+fn should_pre_batch_prompt(cfg: &crate::config::ModuleConfig) -> bool {
+    !cfg.api_mode && std::io::stdin().is_terminal()
+}
+
+/// Serialises the interactive prompt harvest. `fanout_multi` now dispatches its
+/// sub-targets concurrently (bug 1.5), so two mass sub-targets could otherwise
+/// interleave their `cfg_prompt_*` questions and the operator would answer one
+/// module's questions against another's. Held for the whole harvest (the
+/// module dry-run included), which restores the old one-target-at-a-time
+/// prompting order. Uncontended in API/piped mode, where the harvest never runs.
+static PROMPT_HARVEST_LOCK: std::sync::LazyLock<tokio::sync::Mutex<()>> =
+    std::sync::LazyLock::new(|| tokio::sync::Mutex::new(()));
+
 /// Runs the module once against a dummy target BEFORE batch mode activates.
 /// This lets `cfg_prompt_*` functions prompt interactively (since batch mode
 /// is not yet active). Answers are stored in global options so that once
@@ -2057,6 +2734,7 @@ async fn pre_batch_prompt(
     tenant_id: Option<String>,
     module_path: &str,
 ) -> Result<()> {
+    let harvest_guard = PROMPT_HARVEST_LOCK.lock().await;
     crate::mprintln!(
         "{}",
         "[*] Mass scan mode — configuring module options (answers apply to ALL targets)"
@@ -2124,6 +2802,7 @@ async fn pre_batch_prompt(
     }
 
     crate::mprintln!();
+    drop(harvest_guard);
     Ok(())
 }
 
@@ -2175,7 +2854,11 @@ async fn full_sweep_advisory_and_confirm(
         Some(n) => format!("{n} hosts"),
         None => "unbounded (entire public IPv4 space)".to_string(),
     };
-    let excl = crate::exclusions::shared().networks().len();
+    // Report the EFFECTIVE exclusion count (bug 1.38): `shared().networks()`
+    // ignores `setg block_internal off`, so an operator who disabled internal
+    // blocking was told the default RFC1918/bogon count while the sweep
+    // actually ran with none of those exclusions applied.
+    let excl = exclusion_set_for_sweep().networks().len();
 
     crate::mprintln!(
         "{}",
@@ -2218,10 +2901,34 @@ async fn full_sweep_advisory_and_confirm(
 
     // Only a human at an interactive console is asked to confirm. API/MCP runs
     // (api_mode) and piped/scripted CLI runs (stdin not a TTY) proceed — they
-    // opted in by passing the target and there is no keyboard to answer.
+    // opted in by passing the target and there is no keyboard to answer —
+    // except that an unattended API run needs an explicit, persisted opt-in:
+    // a full-Internet sweep is the single most abusive operation the
+    // framework can perform, and a hostile or misconfigured API caller
+    // should not be able to trigger one silently. `setg
+    // allow_internet_sweep y` is that opt-in; it is also recorded in the
+    // sweep log so the decision is auditable.
     let cfg = crate::config::get_module_config();
     let interactive_console = !cfg.api_mode && std::io::stdin().is_terminal();
     if !interactive_console {
+        if cfg.api_mode {
+            let allowed = crate::tenant::resolve()
+                .global_options()
+                .try_get("allow_internet_sweep")
+                .map(|v| crate::options::OptionSpec::parse_bool(&v))
+                .unwrap_or(false);
+            if !allowed {
+                crate::meprintln!(
+                    "{}",
+                    "[!] Full-internet sweep refused in API/piped mode: set `setg allow_internet_sweep y` to permit it (the decision is recorded in the sweep log).".red()
+                );
+                return Ok(false);
+            }
+            crate::mprintln!(
+                "{}",
+                "[*] Full-internet sweep permitted by `setg allow_internet_sweep y` — logged.".yellow()
+            );
+        }
         return Ok(true);
     }
     let proceed =
@@ -2235,6 +2942,73 @@ async fn full_sweep_advisory_and_confirm(
     Ok(proceed)
 }
 
+/// Print what a run WOULD do, then dispatch nothing (`--plan`).
+///
+/// Everything shown is resolved from the same sources the real run uses:
+/// limits (with the module's default port / gentle-concurrency fallback),
+/// the target shape, and the precheck settings. Host counts are exact for
+/// CIDR/file/multi targets and the operator's cap for sweeps.
+async fn print_scan_plan(
+    module: &Arc<dyn Module>,
+    target: &Target,
+    limits: &SchedulerLimits,
+) {
+    let host_shape = match target {
+        Target::Single(s) => format!("single host '{s}'"),
+        Target::Cidr(c) => match crate::utils::parse_subnet(c) {
+            Ok(net) => format!(
+                "CIDR {} — {} host(s)",
+                c,
+                crate::utils::subnet_host_count(&net)
+            ),
+            Err(e) => format!("CIDR {} — unparseable ({e})", c),
+        },
+        Target::File(p) => {
+            let count = std::fs::read_to_string(p)
+                .map(|c| c.lines().filter(|l| !l.trim().is_empty()).count())
+                .unwrap_or(0);
+            format!("file '{}' — {} target(s)", p.display(), count)
+        }
+        Target::Multi(parts) => {
+            format!("{} target(s)", parts.len())
+        }
+        Target::Random => {
+            if limits.max_random_hosts >= 1_000_000 {
+                "full-internet sweep (entire public IPv4 space)".to_string()
+            } else {
+                format!("random sweep — up to {} host(s)", limits.max_random_hosts)
+            }
+        }
+        Target::Sequential(_) => format!(
+            "in-order sweep — up to {} host(s)",
+            limits.max_random_hosts
+        ),
+    };
+
+    let caps = module.capabilities();
+    crate::mprintln!();
+    crate::mprintln!("{}", "=== Execution plan (dry run) ===".cyan().bold());
+    crate::mprintln!("  {:<20}{}", "module:", module.info().name);
+    crate::mprintln!("  {:<20}{}", "default port:", module.info().default_port.map(|p| p.to_string()).unwrap_or_else(|| "none (every host is probed)".to_string()));
+    crate::mprintln!("  {:<20}{}", "target kind:", format!("{:?}", caps.effective_target_kind()));
+    crate::mprintln!("  {:<20}{}", "interactive:", caps.interactive);
+    crate::mprintln!("  {:<20}{}", "non-destructive:", caps.check_only);
+    crate::mprintln!("  {:<20}{}", "high concurrency ok:", caps.safe_for_high_concurrency);
+    crate::mprintln!("  {:<20}{}", "requires root:", caps.requires_root);
+    crate::mprintln!("  {:<20}{}", "scope:", host_shape);
+    crate::mprintln!("  {:<20}{}", "precheck port:", limits.precheck_port.map(|p| p.to_string()).unwrap_or_else(|| "none".to_string()));
+    crate::mprintln!("  {:<20}{}   {}", "concurrency:", limits.concurrency, "(setg concurrency <n>)".dimmed());
+    crate::mprintln!("  {:<20}{}s   {}", "per-host timeout:", limits.timeout_secs, "(setg timeout <n>)".dimmed());
+    crate::mprintln!("  {:<20}{}", "honeypot precheck:", limits.honeypot_detection);
+    crate::mprintln!("  {:<20}{:?}", "max host attempts:", MAX_HOST_ATTEMPTS);
+    crate::mprintln!();
+    crate::mprintln!(
+        "{}",
+        "[*] Plan only — nothing was dispatched. Re-run without --plan to execute.".green()
+    );
+    crate::mprintln!();
+}
+
 // ============================================================
 // HELPERS
 // ============================================================
@@ -2244,12 +3018,45 @@ async fn full_sweep_advisory_and_confirm(
 /// when the semaphore is shared (a sibling sub-target via `fanout_multi`
 /// might still hold permits). The `JoinSet` tracks *this* fanout's spawns
 /// only.
-async fn drain_joinset(joinset: &mut tokio::task::JoinSet<()>) {
+/// True when `ip` is the network ID or the broadcast ID of `network` and those
+/// two addresses are NOT usable hosts (I21).
+///
+/// Only a /30 qualifies: it is the smallest IPv4 prefix whose network and
+/// broadcast IDs are distinct addresses that are nevertheless not hosts. A
+/// /31 is an RFC-3021 point-to-point link and a /32 is a single host — every
+/// address in both is usable, and `fanout_cidr` already short-circuits
+/// one-address ranges before checking. Longer prefixes keep their .0/.255
+/// hosts out via the reserved/exclusion filters that `fanout_random` already
+/// applies, and probing them costs a vanishing share of the sweep.
+fn is_cidr_network_or_broadcast(ip: std::net::IpAddr, network: &ipnetwork::IpNetwork) -> bool {
+    if let (std::net::IpAddr::V4(v4), ipnetwork::IpNetwork::V4(net)) = (&ip, network) {
+        let v4 = *v4;
+        return net.prefix() == 30 && (v4 == net.network() || v4 == net.broadcast());
+    }
+    false
+}
+
+/// Wait for every task currently in the per-fanout `JoinSet` to finish,
+/// counting a panicking host task as a FAILED host (bug 1.17).
+///
+/// A panicked per-host task used to be logged at `tracing::debug` and counted
+/// as neither success nor failure, so a fan-out in which every host task
+/// panicked still reported `success: true` and "0 failures" to the operator,
+/// the exit code and the background job. Count it and warn on stderr so the
+/// failure is impossible to miss.
+async fn drain_joinset(joinset: &mut tokio::task::JoinSet<()>, stats: &ScanStats) {
     while let Some(res) = joinset.join_next().await {
-        if let Err(e) = res
-            && !e.is_cancelled()
-        {
-            tracing::debug!("spawned task panicked: {e:#}");
+        match res {
+            Ok(()) => {}
+            Err(e) if e.is_cancelled() => {
+                // Cancellation is the normal Ctrl-C shutdown path, not a host
+                // failure.
+                tracing::trace!("spawned task cancelled: {e}");
+            }
+            Err(e) => {
+                stats.failed.fetch_add(1, Ordering::Relaxed);
+                crate::meprintln!("[!] Scanned host task panicked: {e:#}");
+            }
         }
     }
 }
@@ -2261,7 +3068,26 @@ async fn open_checkpoint(
     module_path: &str,
     target_label: &str,
 ) -> Option<Arc<crate::checkpoint::CheckpointWriter>> {
-    let scan_id = crate::checkpoint::auto_scan_id(module_path, target_label);
+    // `--resume <SCAN_ID>` (when given) overrides the derived id for this
+    // run; otherwise the deterministic `(module, target)` id resumes
+    // implicitly.
+    let derived = crate::checkpoint::auto_scan_id(module_path, target_label);
+    let scan_id = match crate::checkpoint::requested_scan_id() {
+        Some(requested) => {
+            if requested != derived {
+                crate::mprintln!(
+                    "{}",
+                    format!(
+                        "[*] Resuming explicit scan id '{}' (this run's derived id would be '{}').",
+                        requested, derived
+                    )
+                    .cyan()
+                );
+            }
+            requested.to_string()
+        }
+        None => derived,
+    };
     match crate::checkpoint::CheckpointWriter::open(&scan_id, module_path, target_label) {
         Ok(cp) => {
             let prior = cp.count().await;
@@ -2330,10 +3156,16 @@ async fn finalize(
     // Publish the final per-target breakdown to the job's scan counters (if this
     // run is a backgrounded job that scoped them) so `jobs`/get_detail reports
     // real total/succeeded/failed instead of always-zero.
+    //
+    // `fetch_add`, not `store` (bug 1.35): under `fanout_multi` every sub-target
+    // ran `finalize` and stored ITS OWN totals, so the last sub-target's
+    // numbers won and a multi run reported one host examined no matter how many
+    // it had covered. Adding aggregates across sub-targets (and is identical
+    // for a single, non-multi run, where exactly one `finalize` executes).
     if let Some(c) = crate::context::scan_counters() {
-        c.total.store(total as u64, Ordering::Relaxed);
-        c.succeeded.store(s.success as u64, Ordering::Relaxed);
-        c.failed.store(s.failed as u64, Ordering::Relaxed);
+        c.total.fetch_add(total as u64, Ordering::Relaxed);
+        c.succeeded.fetch_add(s.success as u64, Ordering::Relaxed);
+        c.failed.fetch_add(s.failed as u64, Ordering::Relaxed);
     }
     crate::mprintln!("\n{}", format!("=== {} Summary ===", label).cyan().bold());
     crate::mprintln!("  Hosts examined:  {} / {}", s.considered, total);
@@ -2357,7 +3189,13 @@ async fn finalize(
     // find anything? `success`/`ok` only means a host did not error — it is
     // not a hit. Surface findings explicitly so a scan that ran cleanly but
     // found nothing reads as "0 findings", not "N successful".
-    let findings: Vec<Finding> = stats.findings.lock().await.iter().cloned().collect();
+    // Drain the findings instead of cloning them (I13): the old
+    // `lock().iter().cloned().collect()` copied every finding — on a big sweep
+    // that is a second full copy of the results purely to print them.
+    let findings: Vec<Finding> = {
+        let mut guard = stats.findings.lock().await;
+        std::mem::take(&mut *guard)
+    };
     if s.hits > 0 {
         crate::mprintln!(
             "  {}",
@@ -2435,21 +3273,47 @@ async fn route_findings(outcome: &ModuleOutcome, module: &dyn Module) {
                         data.get("username").and_then(|v| v.as_str()),
                         data.get("password").and_then(|v| v.as_str()),
                     ) {
-                        let port = data.get("port").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
                         let service = data
                             .get("service")
                             .and_then(|v| v.as_str())
                             .unwrap_or("unknown");
-                        crate::cred_store::store_credential(crate::cred_store::NewCred {
-                            host: &f.target,
-                            port,
-                            service,
-                            username: user,
-                            secret: pass,
-                            cred_type: crate::cred_store::CredType::Password,
-                            source_module: &module_name,
-                        })
-                        .await;
+                        // Validate the port instead of truncating it with
+                        // `as u16` (bug 1.29): `port: 70000` used to collide
+                        // with 4464, silently misfiling a credential under a
+                        // port the service never listens on. An out-of-range
+                        // port is reported and the structured store is skipped
+                        // (the loot entry above still records the finding).
+                        let port_raw = data.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
+                        match u16::try_from(port_raw) {
+                            Ok(port) => {
+                                match crate::cred_store::store_credential(
+                                    crate::cred_store::NewCred {
+                                        host: &f.target,
+                                        port,
+                                        service,
+                                        username: user,
+                                        secret: pass,
+                                        cred_type: crate::cred_store::CredType::Password,
+                                        source_module: &module_name,
+                                    },
+                                )
+                                .await
+                                {
+                                    Some(id) => tracing::debug!(
+                                        target = %f.target,
+                                        "stored structured credential {id}"
+                                    ),
+                                    None => crate::meprintln!(
+                                        "[!] Failed to store structured credential for {} (credential was still saved to loot).",
+                                        f.target
+                                    ),
+                                }
+                            }
+                            Err(e) => crate::meprintln!(
+                                "[!] Credential finding for {} has out-of-range port {port_raw} ({e}) — refusing to truncate it; the credential was saved to loot but not to the structured store.",
+                                f.target
+                            ),
+                        }
                     }
                 }
             }

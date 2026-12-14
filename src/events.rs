@@ -138,10 +138,19 @@ pub fn subscribe() -> broadcast::Receiver<TenantEvent> {
 }
 
 /// Emit a structured event. Automatically tags with the current tenant
-/// context (from `CURRENT_TENANT` task-local or `RunContext::tenant_id`).
+/// context.
+///
+/// The precedence mirrors `tenant::resolve()` exactly — `CURRENT_TENANT`
+/// (the task-local the API/WS dispatchers scope per request) first, then the
+/// `RunContext::tenant_id` fallback. The previous order was inverted relative
+/// to the resolver, so an event could be attributed to a different tenant than
+/// the stores the producing code read/wrote, which both mis-routed the event
+/// and (for a subscriber filtering on `tenant_id`) leaked it across tenants.
 pub fn emit(event: ModuleEvent) {
-    let tenant_id = crate::context::current_tenant_id()
-        .or_else(|| crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()).ok());
+    let tenant_id = crate::tenant::CURRENT_TENANT
+        .try_with(|t| t.clone())
+        .ok()
+        .or_else(crate::context::current_tenant_id);
     if let Err(e) = bus().send(TenantEvent { tenant_id, event }) {
         tracing::trace!("Event bus: no active subscribers ({})", e);
     }

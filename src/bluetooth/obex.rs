@@ -18,7 +18,7 @@
 //! `0b01`) is a byte-sequence header WITH a 2-byte length prefix like any other
 //! (IrOBEX §2.1); only the inline SetPath flags byte carries no length.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow};
 use tokio::sync::Mutex;
@@ -31,12 +31,28 @@ pub mod opcode {
     pub const PUT: u8 = 0x02;
     pub const GET: u8 = 0x03;
     pub const SETPATH: u8 = 0x05;
+    /// Response codes, with the Final bit (0x80) stripped. On the wire a
+    /// successful response is 0xA0 and a Continue is 0x90 — matching the
+    /// bare constants without masking the Final bit rejected every real
+    /// peer (8.24).
     pub const CONTINUE: u8 = 0x10;
     pub const OK: u8 = 0x20;
     pub const FORBIDDEN: u8 = 0x40;
     pub const NOT_FOUND: u8 = 0x44;
     pub const SERVICE_UNAVAILABLE: u8 = 0x4F;
     pub const INTERNAL_ERROR: u8 = 0x50;
+    /// The Final bit: the top bit of every request/response opcode octet.
+    pub const FINAL: u8 = 0x80;
+
+    /// The response/request code with the Final bit masked off.
+    pub fn response_code(op: u8) -> u8 {
+        op & !FINAL
+    }
+
+    /// Whether the Final bit is set on an opcode octet.
+    pub fn is_final(op: u8) -> bool {
+        op & FINAL != 0
+    }
 }
 
 /// Header identifiers, per IrOBEX 1.2 Table 2.1 (HI byte + opcode).
@@ -87,11 +103,15 @@ impl ObexResponse {
     /// The CONNECT response's parameter block (`version | flags | max MTU`),
     /// when the response is a CONNECT continuation/success.
     pub fn body_bytes(&self) -> Option<&[u8]> {
-        // A CONNECT response is either a Success (0xA0, whose low 7 bits are
-        // the CONNECT command code 0x00) or a Continue (0x90, low bits =
-        // CONNECT | final-bit). Both carry the parameter block.
-        let cmd = self.opcode & 0x7F;
-        if cmd != 0x00 || self.session_parameters.len() < 4 {
+        // A CONNECT response is Success (0xA0 on the wire) or Continue
+        // (0x90); mask the Final bit and match the response code. Only a
+        // response parsed as a CONNECT response (`parse_connect_response`)
+        // carries the parameter block at all.
+        let code = opcode::response_code(self.opcode);
+        if code != opcode::OK && code != opcode::CONTINUE {
+            return None;
+        }
+        if self.session_parameters.len() < 4 {
             return None;
         }
         Some(&self.session_parameters)
@@ -202,7 +222,22 @@ pub fn build_setpath_req(name: Option<&str>, flags: u8) -> Vec<u8> {
 pub fn build_put_req(name: &str, total_len: u32) -> Vec<u8> {
     let mut payload = Vec::with_capacity(48);
     push_header(&mut payload, hid::NAME, name.as_bytes());
-    push_header(&mut payload, hid::LENGTH, &total_len.to_be_bytes());
+    // Length (0xC3) is a 4-byte quantity header: HI + raw u32, NO 2-byte
+    // length prefix (8.26). Framing it as a byte-sequence header made the
+    // peer read the quantity's top two bytes as a bogus header length.
+    push_quantity_header(&mut payload, hid::LENGTH, total_len);
+    pdu(opcode::PUT, &payload)
+}
+
+/// Build a complete PUT of an empty object: Name + Length(0) quantity +
+/// an empty End-of-Body header, in a single final PUT packet (8.30). The
+/// previous `put_file` loop simply never ran for an empty body and
+/// reported success without sending anything.
+pub fn build_put_empty_req(name: &str) -> Vec<u8> {
+    let mut payload = Vec::with_capacity(48);
+    push_header(&mut payload, hid::NAME, name.as_bytes());
+    push_quantity_header(&mut payload, hid::LENGTH, 0);
+    push_header(&mut payload, hid::END_OF_BODY, &[]);
     pdu(opcode::PUT, &payload)
 }
 
@@ -231,6 +266,14 @@ fn push_header(out: &mut Vec<u8>, id: u8, value: &[u8]) {
     out.extend_from_slice(value);
 }
 
+/// Append a 4-byte quantity header (HI high bits `0b11`: Count, Length,
+/// Connection ID, ...): the identifier byte followed by the raw big-endian
+/// u32 — no length field (IrOBEX §2.1, 8.26).
+fn push_quantity_header(out: &mut Vec<u8>, id: u8, value: u32) {
+    out.push(id);
+    out.extend_from_slice(&value.to_be_bytes());
+}
+
 /// Build a request PDU: `opcode(1) | packet length(2, INCLUDING these 3 bytes)
 /// | payload`. The packet length is the TOTAL packet size (IrOBEX 2.1).
 fn pdu(opcode: u8, payload: &[u8]) -> Vec<u8> {
@@ -243,16 +286,43 @@ fn pdu(opcode: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Parse a response to a non-CONNECT request (PUT/GET/SETPATH/...): the
+/// body is a header sequence starting immediately after the packet header.
+///
+/// A CONNECT response cannot be told apart from any other Success/Continue
+/// response by its bytes alone — its first four body octets are session
+/// parameters, not a header — so CONNECT replies must go through
+/// [`parse_connect_response`]. The previous parser tried to detect CONNECT
+/// replies by comparing the opcode octet against the CONNECT *request*
+/// opcode (0x80), which no response ever carries, so the session
+/// parameters (and with them MTU negotiation) were silently dropped.
 pub fn parse_response(data: &[u8]) -> Result<ObexResponse> {
+    parse_response_inner(data, false)
+}
+
+/// Parse a CONNECT response: `version | flags | MaxPacketSize` session
+/// parameters first, then any headers.
+pub fn parse_connect_response(data: &[u8]) -> Result<ObexResponse> {
+    parse_response_inner(data, true)
+}
+
+fn parse_response_inner(data: &[u8], connect: bool) -> Result<ObexResponse> {
     if data.len() < 3 {
         return Err(anyhow!("OBEX response too short: {} bytes", data.len()));
     }
-    let op = data[0];
+    let op = match data.first() {
+        Some(v) => *v,
+        None => return Err(anyhow!("OBEX response missing opcode")),
+    };
     // The packet length includes the 3-byte opcode+length header, so the
     // headers occupy data[3..len]. Treating it as the body length asked for
     // 3 bytes more than the packet contains, so every well-formed response
     // failed with "OBEX response body truncated".
-    let len = u16::from_be_bytes([data[1], data[2]]) as usize;
+    let len_bytes = match data.get(1..3) {
+        Some(b) => b,
+        None => return Err(anyhow!("OBEX response truncated: missing length")),
+    };
+    let len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
     if len < 3 {
         return Err(anyhow!(
             "OBEX response declares a sub-header length ({len})"
@@ -270,44 +340,86 @@ pub fn parse_response(data: &[u8]) -> Result<ObexResponse> {
     // A CONNECT response carries `version | flags | MaxPacketSize` before any
     // header. Split it off so the MTU can be negotiated, and so the header
     // walk does not try to parse those fixed octets as a header.
-    let (session_parameters, body) = if op == opcode::CONNECT || op & 0x7F == 0x80 {
-        // `split_at` on a length clamped to the buffer is the sanctioned form,
-        // but the audit matrix flags the call; `get` two checked slices instead.
-        let take = 4.min(body.len());
-        let params = body.get(..take).unwrap_or(&[]).to_vec();
-        let rest = body.get(take..).unwrap_or(&[]);
-        (params.to_vec(), rest)
+    let (session_parameters, body) = if connect {
+        if body.len() < 4 {
+            return Err(anyhow!(
+                "OBEX CONNECT response missing session parameters: {} bytes",
+                body.len()
+            ));
+        }
+        let params = match body.get(..4) {
+            Some(p) => p.to_vec(),
+            None => return Err(anyhow!("OBEX CONNECT response truncated")),
+        };
+        let rest = match body.get(4..) {
+            Some(r) => r,
+            None => return Err(anyhow!("OBEX CONNECT response truncated")),
+        };
+        (params, rest)
     } else {
         (Vec::new(), body)
     };
     let mut headers = Vec::new();
     let mut i = 0usize;
     while i < body.len() {
-        let id = body[i];
-        // `Count` / `Connection ID` are 4-byte quantities carried inline with
-        // NO 2-byte length prefix (IrOBEX §2.1). Reading them as a value
-        // header mis-parses the bytes that follow.
-        // End-of-Body (0x49, HI high bits 0b01) is a byte-sequence header WITH
-        // a 2-byte length prefix, so it falls through to the general header
-        // decode below like any other value header.
-        if id == hid::COUNT || id == hid::CONNECTION_ID {
-            if i + 4 > body.len() {
-                return Err(anyhow!("OBEX: truncated 4-byte quantity at offset {i}"));
-            }
-            headers.push((id, body[i + 1..i + 5].to_vec()));
-            i += 5;
+        let id = match body.get(i) {
+            Some(v) => *v,
+            None => return Err(anyhow!("OBEX: header offset {i} beyond body")),
+        };
+        // Quantity headers (HI high bits 0b11: Count 0xC0, Length 0xC3,
+        // Connection ID 0xCB, ...) are a raw 4-byte big-endian value with
+        // NO 2-byte length prefix (IrOBEX §2.1). Reading them as byte
+        // sequences mis-parses everything that follows (8.26), and the
+        // old `i + 4` guard let a header ending exactly at i+4 slice
+        // i+1..i+5 out of bounds (8.27).
+        if id & 0xC0 == 0xC0 {
+            let end = match i.checked_add(5) {
+                Some(e) => e,
+                None => return Err(anyhow!("OBEX: quantity header offset overflow")),
+            };
+            let value = match body.get(i + 1..end) {
+                Some(v) => v.to_vec(),
+                None => {
+                    return Err(anyhow!(
+                        "OBEX: truncated 4-byte quantity header 0x{id:02X} at offset {i}"
+                    ));
+                }
+            };
+            headers.push((id, value));
+            i = end;
             continue;
         }
-        if i + 2 >= body.len() {
-            return Err(anyhow!("OBEX: truncated header length at offset {i}"));
+        // Byte-sequence / text / unicode headers: HI(1) | length(2 BE) |
+        // value, where the length counts its own 2 bytes plus the HI byte,
+        // so the value ends at `i + hlen` — not `i + 3 + hlen`, which
+        // over-read by 3 (8.25).
+        let len_slice = match body.get(i + 1..i + 3) {
+            Some(s) => s,
+            None => return Err(anyhow!("OBEX: truncated header length at offset {i}")),
+        };
+        let len_arr: [u8; 2] = match <[u8; 2]>::try_from(len_slice) {
+            Ok(a) => a,
+            Err(e) => return Err(anyhow!("OBEX: header length conversion: {e}")),
+        };
+        let hlen = u16::from_be_bytes(len_arr) as usize;
+        if hlen < 3 {
+            return Err(anyhow!(
+                "OBEX: header 0x{id:02X} declares length {hlen} smaller than its own 3 header bytes"
+            ));
         }
-        let hlen = u16::from_be_bytes([body[i + 1], body[i + 2]]) as usize;
-        let v_start = i + 3;
-        let v_end = v_start + hlen;
-        if v_end > body.len() {
-            return Err(anyhow!("OBEX: header payload truncated"));
-        }
-        headers.push((id, body[v_start..v_end].to_vec()));
+        let v_start = match i.checked_add(3) {
+            Some(v) => v,
+            None => return Err(anyhow!("OBEX: header offset overflow")),
+        };
+        let v_end = match i.checked_add(hlen) {
+            Some(v) => v,
+            None => return Err(anyhow!("OBEX: header length overflow")),
+        };
+        let value = match body.get(v_start..v_end) {
+            Some(v) => v.to_vec(),
+            None => return Err(anyhow!("OBEX: header payload truncated")),
+        };
+        headers.push((id, value));
         i = v_end;
     }
     Ok(ObexResponse {
@@ -319,13 +431,18 @@ pub fn parse_response(data: &[u8]) -> Result<ObexResponse> {
 
 impl ObexResponse {
     pub fn success(&self) -> bool {
-        matches!(self.opcode, opcode::OK)
+        // Real success responses carry the Final bit: 0xA0, not 0x20 (8.24).
+        opcode::response_code(self.opcode) == opcode::OK
     }
     pub fn continue_(&self) -> bool {
-        self.opcode == opcode::CONTINUE
+        opcode::response_code(self.opcode) == opcode::CONTINUE
+    }
+    /// Whether the Final bit is set on this response's opcode octet.
+    pub fn is_final(&self) -> bool {
+        opcode::is_final(self.opcode)
     }
     pub fn status_name(&self) -> &'static str {
-        match self.opcode {
+        match opcode::response_code(self.opcode) {
             opcode::OK => "OK",
             opcode::CONTINUE => "Continue",
             opcode::FORBIDDEN => "Forbidden",
@@ -385,6 +502,26 @@ pub const OBEX_MIN_PACKET: u16 = 255;
 /// The client's default maximum OBEX packet length.
 pub const DEFAULT_MAX_PACKET_LEN: u16 = 1024;
 
+/// Bounds for a single GET (8.28): an endless stream of Continue responses
+/// must not accumulate without limit, in bytes or in time.
+pub const MAX_GET_BYTES: usize = 64 * 1024 * 1024;
+pub const GET_OVERALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+/// Append one GET chunk, refusing to grow past `MAX_GET_BYTES`.
+fn append_get_chunk(all: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
+    let new_len = all
+        .len()
+        .checked_add(chunk.len())
+        .ok_or_else(|| anyhow!("OBEX GET size overflow"))?;
+    if new_len > MAX_GET_BYTES {
+        return Err(anyhow!(
+            "OBEX GET exceeds the {MAX_GET_BYTES}-byte cap; refusing unbounded download"
+        ));
+    }
+    all.extend_from_slice(chunk);
+    Ok(())
+}
+
 pub struct ObexClient {
     rfcomm: Mutex<RfcommSession>,
     max_packet_len: u16,
@@ -428,13 +565,15 @@ impl ObexClient {
         target: Option<&[u8]>,
         requested_mtu: u16,
     ) -> Result<Self> {
+        // Never advertise (or buffer for) a packet below the OBEX minimum.
+        let requested_mtu = requested_mtu.max(OBEX_MIN_PACKET);
         let rfcomm = RfcommSession::connect(bdaddr, server_channel).await?;
         let mut me = Self {
             rfcomm: Mutex::new(rfcomm),
             max_packet_len: requested_mtu,
         };
         let connect_pdu = build_connect_req_with_target(requested_mtu, target);
-        let resp = me.exchange(&connect_pdu).await?;
+        let resp = me.exchange_connect(&connect_pdu).await?;
         // The CONNECT response body is `OBEX version | flags | MaxPacketSize(2
         // BE)`. Only take the size when the response actually carries one.
         if let Some(body) = resp.body_bytes()
@@ -448,18 +587,96 @@ impl ObexClient {
                     me.max_packet_len,
                     peer_mtu
                 );
+            } else {
+                tracing::warn!(
+                    "OBEX peer offered max packet length {peer_mtu} below the {OBEX_MIN_PACKET}-byte minimum; keeping requested {requested_mtu}"
+                );
             }
         }
         Ok(me)
     }
 
     async fn exchange(&self, pdu: &[u8]) -> Result<ObexResponse> {
-        let mut buf = vec![0u8; 4096];
+        self.exchange_inner(pdu, false).await
+    }
+
+    async fn exchange_connect(&self, pdu: &[u8]) -> Result<ObexResponse> {
+        self.exchange_inner(pdu, true).await
+    }
+
+    /// Send one request PDU and read exactly one response packet.
+    ///
+    /// The receive buffer is sized by the *negotiated* maximum packet
+    /// length (8.29) — previously a fixed 4096 regardless of what was
+    /// negotiated — and a peer packet declaring more than that maximum is
+    /// rejected rather than truncated. The read loops across RFCOMM
+    /// frames/calls until the declared packet length is satisfied, so a
+    /// packet split over several RFCOMM frames is not cut in half.
+    async fn exchange_inner(&self, pdu: &[u8], connect: bool) -> Result<ObexResponse> {
+        let max_len = self.max_packet_len as usize;
+        if max_len < 3 {
+            anyhow::bail!("OBEX negotiated packet length {max_len} below the 3-byte packet header");
+        }
         let mut rfcomm = self.rfcomm.lock().await;
         rfcomm.send(pdu).await?;
-        let n = rfcomm.recv(&mut buf, Duration::from_secs(10)).await?;
-        let resp = parse_response(&buf[..n])?;
-        if !resp.success() && resp.opcode != opcode::CONTINUE {
+        let mut buf = vec![0u8; max_len];
+        let mut got = 0usize;
+        let mut declared: Option<usize> = None;
+        while declared.map_or(true, |d| got < d) {
+            let spare = match buf.get_mut(got..) {
+                Some(s) => s,
+                None => anyhow::bail!("OBEX receive offset {got} beyond buffer"),
+            };
+            if spare.is_empty() {
+                anyhow::bail!(
+                    "OBEX peer packet exceeds the negotiated maximum of {max_len} bytes"
+                );
+            }
+            let n = rfcomm.recv(spare, Duration::from_secs(10)).await?;
+            if n == 0 {
+                anyhow::bail!(
+                    "OBEX: connection closed or timed out after {got} response bytes"
+                );
+            }
+            got = match got.checked_add(n) {
+                Some(v) => v,
+                None => anyhow::bail!("OBEX receive size overflow"),
+            };
+            if got >= 3 && declared.is_none() {
+                let hi = match buf.get(1) {
+                    Some(v) => *v,
+                    None => anyhow::bail!("OBEX response missing length byte"),
+                };
+                let lo = match buf.get(2) {
+                    Some(v) => *v,
+                    None => anyhow::bail!("OBEX response missing length byte"),
+                };
+                let d = u16::from_be_bytes([hi, lo]) as usize;
+                if d < 3 {
+                    anyhow::bail!("OBEX response declares a sub-header length ({d})");
+                }
+                if d > max_len {
+                    anyhow::bail!(
+                        "OBEX peer packet of {d} bytes exceeds the negotiated maximum of {max_len} bytes"
+                    );
+                }
+                declared = Some(d);
+            }
+        }
+        let declared_len = match declared {
+            Some(d) => d,
+            None => anyhow::bail!("OBEX response incomplete after {got} bytes"),
+        };
+        let raw = match buf.get(..declared_len) {
+            Some(r) => r,
+            None => anyhow::bail!("OBEX response truncated"),
+        };
+        let resp = if connect {
+            parse_connect_response(raw)?
+        } else {
+            parse_response(raw)?
+        };
+        if !resp.success() && !resp.continue_() {
             anyhow::bail!(
                 "OBEX request failed: opcode 0x{:02X} ({})",
                 resp.opcode,
@@ -478,7 +695,21 @@ impl ObexClient {
     }
 
     pub async fn put_file(&mut self, name: &str, body: &[u8]) -> Result<()> {
-        let header = build_put_req(name, body.len() as u32);
+        let total_len = match u32::try_from(body.len()) {
+            Ok(v) => v,
+            Err(e) => return Err(anyhow!("OBEX put body of {} bytes exceeds u32: {e}", body.len())),
+        };
+        // An empty object is still a real PUT (Length 0 + empty
+        // End-of-Body), not a silent no-op (8.30).
+        if body.is_empty() {
+            let req = build_put_empty_req(name);
+            let resp = self.exchange(&req).await?;
+            if !resp.success() {
+                anyhow::bail!("OBEX empty Put final ack not OK: opcode 0x{:02X}", resp.opcode);
+            }
+            return Ok(());
+        }
+        let header = build_put_req(name, total_len);
         let chunk = (self.max_packet_len as usize).saturating_sub(header.len() + 3);
         if chunk == 0 {
             anyhow::bail!("OBEX max_packet too small for any body fragment");
@@ -514,19 +745,30 @@ impl ObexClient {
     }
 
     pub async fn get_file(&mut self, name: &str) -> Result<Vec<u8>> {
+        let deadline = Instant::now()
+            .checked_add(GET_OVERALL_TIMEOUT)
+            .ok_or_else(|| anyhow!("OBEX GET deadline overflow"))?;
         let req = build_get_req(Some(name), None);
         let mut all = Vec::new();
         let resp = self.exchange(&req).await?;
-        all.extend_from_slice(&resp.body_payload());
+        append_get_chunk(&mut all, &resp.body_payload())?;
         if resp.success() {
             return Ok(all);
         }
         loop {
-            let ack = pdu(opcode::GET, &[]);
+            if Instant::now() >= deadline {
+                anyhow::bail!(
+                    "OBEX GET of {name:?} exceeded the {GET_OVERALL_TIMEOUT:?} overall deadline after {} bytes",
+                    all.len()
+                );
+            }
+            // Continuation GET requests carry the Final bit (IrOBEX §3.3);
+            // the matching response is masked back to Continue/Success.
+            let ack = pdu(opcode::GET | opcode::FINAL, &[]);
             let resp = self.exchange(&ack).await?;
             let more = resp.body_payload();
             let done = resp.success();
-            all.extend_from_slice(&more);
+            append_get_chunk(&mut all, &more)?;
             if done {
                 return Ok(all);
             }
@@ -544,7 +786,10 @@ impl ObexClient {
             let len = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
             let v_start = i + 2;
             if v_start + len > body.len() {
-                break;
+                anyhow::bail!(
+                    "OBEX folder listing entry at {i} declares {len} bytes beyond the {}-byte body",
+                    body.len()
+                );
             }
             let v = &body[v_start..v_start + len];
             let mut listing = ObexListing::default();
@@ -552,11 +797,12 @@ impl ObexClient {
             while j + 2 < v.len() {
                 let tag = v[j];
                 let tlen = v[j + 1] as usize;
-                let tv = if j + 2 + tlen <= v.len() {
-                    &v[j + 2..j + 2 + tlen]
-                } else {
-                    &v[j + 2..]
-                };
+                if j + 2 + tlen > v.len() {
+                    anyhow::bail!(
+                        "OBEX folder listing tag 0x{tag:02X} declares {tlen} bytes beyond its entry"
+                    );
+                }
+                let tv = &v[j + 2..j + 2 + tlen];
                 match tag {
                     0x01 => {
                         listing.name = String::from_utf8_lossy(tv)
@@ -648,16 +894,17 @@ mod tests {
         assert_eq!(body.get(3..hlen), Some(&b"hello.txt"[..])); // audit-allow: test
         let next = hlen;
         assert_eq!(body[next], hid::LENGTH); // audit-allow: test
-        let llen = u16::from_be_bytes([body[next + 1], body[next + 2]]) as usize;
-        // A 4-byte quantity header is 3 header bytes + 4 value bytes.
-        assert_eq!(llen, 7); // audit-allow: test
+        // Length (0xC3) is a quantity header: HI + raw u32, NO 2-byte
+        // length prefix, so the total is 1 + 4 = 5 bytes (8.26). The old
+        // test expected the length-prefixed form (llen == 7).
         let declared_len = u32::from_be_bytes([
+            body[next + 1],
+            body[next + 2],
             body[next + 3],
             body[next + 4],
-            body[next + 5],
-            body[next + 6],
         ]);
         assert_eq!(declared_len, 42); // audit-allow: test
+        assert_eq!(body.len(), next + 5); // audit-allow: test
     }
 
     /// The CONNECT response carries the peer's `MaxPacketSize`; it must reach
@@ -665,9 +912,13 @@ mod tests {
     /// discarded and replaced by a hardcoded 1024.
     #[test]
     fn connect_response_exposes_the_negotiated_mtu() {
-        // opcode | total length (3 + 4 params) | version | flags | max MTU
-        let pdu = vec![opcode::CONNECT, 0x00, 0x07, 0x10, 0x00, 0x04, 0x00];
-        let resp = parse_response(&pdu).expect("parse"); // audit-allow: test
+        // A real CONNECT success response: opcode 0xA0 (Success | Final),
+        // total length (3 + 4 params) | version | flags | max MTU. The old
+        // test used the CONNECT *request* opcode (0x80) as the response,
+        // which concealed that no real response was ever recognised.
+        let pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x07, 0x10, 0x00, 0x04, 0x00];
+        let resp = parse_connect_response(&pdu).expect("parse"); // audit-allow: test
+        assert!(resp.success()); // audit-allow: test
         let body = resp.body_bytes().expect("CONNECT response has parameters"); // audit-allow: test
         assert_eq!(body.len(), 4); // audit-allow: test
         let peer = u16::from_be_bytes([body[2], body[3]]); // audit-allow: test
@@ -675,26 +926,89 @@ mod tests {
         assert_eq!(peer.min(1024), 1024); // audit-allow: test
         // A smaller peer MTU must win.
         assert_eq!(1024u16.min(0x0200), 0x0200); // audit-allow: test
+        // A plain (non-connect) parse of the same bytes does not invent
+        // session parameters.
+        let plain = parse_response(&pdu).expect("plain parse may fail or carry no params"); // audit-allow: test
+        assert!(plain.body_bytes().is_none() || plain.session_parameters.is_empty()); // audit-allow: test
     }
 
     #[test]
     fn parse_ok_response() {
-        // Total packet length: 3 (opcode+len) + 7 (header) = 10.
-        let mut pdu = vec![opcode::OK, 0x00, 0x0A];
-        pdu.extend_from_slice(&[hid::LENGTH, 0x00, 0x04, 0x00, 0x00, 0x00, 0x2A]);
+        // Success with Final bit (0xA0). The Length header is a quantity:
+        // HI + 4 raw bytes. Total packet length: 3 + 5 = 8.
+        let mut pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x08];
+        pdu.extend_from_slice(&[hid::LENGTH, 0x00, 0x00, 0x00, 0x2A]);
         let resp = parse_response(&pdu).expect("parse"); // audit-allow: test
-        assert_eq!(resp.opcode, opcode::OK); // audit-allow: test
+        assert_eq!(resp.opcode, opcode::OK | opcode::FINAL); // audit-allow: test
+        assert!(resp.success()); // audit-allow: test
         assert_eq!(resp.headers.len(), 1); // audit-allow: test
         assert_eq!(resp.headers[0].0, hid::LENGTH); // audit-allow: test
+        assert_eq!(resp.headers[0].1, vec![0x00, 0x00, 0x00, 0x2A]); // audit-allow: test
     }
 
     #[test]
     fn parse_end_of_body_header() {
-        // Total packet length: 3 + 4 (header incl. its own 3 header bytes).
-        let mut pdu = vec![opcode::OK, 0x00, 0x07];
-        pdu.extend_from_slice(&[hid::END_OF_BODY, 0x00, 0x01, 0xFF]);
+        // End-of-Body is length-prefixed: HI | length(=3+1) | value.
+        // Total packet length: 3 + 4 = 7.
+        let mut pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x07];
+        pdu.extend_from_slice(&[hid::END_OF_BODY, 0x00, 0x04, 0xFF]);
         let resp = parse_response(&pdu).expect("parse"); // audit-allow: test
-        assert_eq!(resp.opcode, opcode::OK); // audit-allow: test
+        assert!(resp.success()); // audit-allow: test
         assert_eq!(resp.headers[0].0, hid::END_OF_BODY); // audit-allow: test
+        assert_eq!(resp.headers[0].1, vec![0xFF]); // audit-allow: test
+    }
+
+    #[test]
+    fn final_bit_is_masked_when_matching_response_codes() {
+        // Continue with Final bit (0x90) is a continuation, not a failure.
+        let cont = parse_response(&[opcode::CONTINUE | opcode::FINAL, 0x00, 0x03]).expect("parse"); // audit-allow: test
+        assert!(cont.continue_()); // audit-allow: test
+        assert!(!cont.success()); // audit-allow: test
+        assert_eq!(cont.status_name(), "Continue"); // audit-allow: test
+        assert!(cont.is_final()); // audit-allow: test
+        // Bare codes (no Final bit) match too.
+        let ok = parse_response(&[opcode::OK, 0x00, 0x03]).expect("parse"); // audit-allow: test
+        assert!(ok.success()); // audit-allow: test
+        assert!(!ok.is_final()); // audit-allow: test
+    }
+
+    #[test]
+    fn truncated_quantity_header_errors_instead_of_panicking() {
+        // Length quantity with only 3 of 4 value bytes: the old guard
+        // (`i + 4 > len`) let this slice i+1..i+5 out of bounds.
+        let pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x07, hid::LENGTH, 0x00, 0x00, 0x00];
+        assert!(parse_response(&pdu).is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn length_prefixed_header_bounds_are_exact() {
+        // NAME (0x01) with length 5 = 3 header bytes + 2 value bytes.
+        // Total packet: 3 + 5 = 8. The old `i + 3 + hlen` arithmetic
+        // over-read this by 3 bytes.
+        let mut pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x08];
+        pdu.extend_from_slice(&[hid::NAME, 0x00, 0x05, b'a', b'b']);
+        let resp = parse_response(&pdu).expect("parse"); // audit-allow: test
+        assert_eq!(resp.headers[0].1, b"ab".to_vec()); // audit-allow: test
+        // A length smaller than the 3 header bytes is malformed.
+        let mut bad = vec![opcode::OK | opcode::FINAL, 0x00, 0x06];
+        bad.extend_from_slice(&[hid::NAME, 0x00, 0x02]);
+        assert!(parse_response(&bad).is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn empty_put_request_is_a_real_final_put() {
+        let req = build_put_empty_req("empty.txt");
+        assert_eq!(req[0], opcode::PUT); // audit-allow: test
+        let resp = parse_response(&req).expect("parse empty put"); // audit-allow: test
+        assert!(resp.headers.iter().any(|(id, v)| *id == hid::LENGTH && v == &vec![0, 0, 0, 0])); // audit-allow: test
+        assert!(resp.headers.iter().any(|(id, v)| *id == hid::END_OF_BODY && v.is_empty())); // audit-allow: test
+    }
+
+    #[test]
+    fn get_chunk_cap_is_enforced() {
+        let mut all = Vec::new();
+        let full = vec![0u8; MAX_GET_BYTES];
+        append_get_chunk(&mut all, &full).expect("at cap"); // audit-allow: test
+        assert!(append_get_chunk(&mut all, &[0u8]).is_err()); // audit-allow: test
     }
 }
