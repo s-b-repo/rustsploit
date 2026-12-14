@@ -72,7 +72,7 @@ rusqlite = { version = "0.40", optional = true, features = ["bundled"] }
 
 
 # Bluetooth
-btleplug = { version = "0.12", optional = true }
+btleplug = { version = "0.13", optional = true }
 # Classic (BR/EDR) support: BlueZ D-Bus. libc is already a non-optional dep.
 zbus = { version = "4", default-features = false, features = ["tokio"], optional = true }
 
