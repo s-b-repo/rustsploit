@@ -166,7 +166,7 @@ done <<< "$DEAD_OUT"
 DEP_OUT=""
 if [ "$RUN_CARGO" = "1" ] && command -v cargo-machete >/dev/null 2>&1; then
     DEP_OUT=$(cargo machete --with-metadata 2>/dev/null \
-        | grep -vE '^(cargo-machete|Checking|Scanning|Finished|Updating|Downloading)' \
+        | grep -vE '^(cargo-machete|Checking|Scanning|Finished|Updating|Downloading|Analyzing|Done!)' \
         | sed '/^$/d' \
         | awk '{print "unused-dep\t" $0}')
 fi
