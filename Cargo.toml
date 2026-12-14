@@ -67,7 +67,7 @@ telnet = "0.2"
 libc = "0.2"
 
 # Resource limits (safe wrapper for getrlimit/setrlimit)
-rlimit = "0.11"
+rlimit = "0.12"
 rusqlite = { version = "0.40", optional = true, features = ["bundled"] }
 
 
