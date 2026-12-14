@@ -91,7 +91,7 @@ jobs:
           echo "--- release notes ---"
           cat "RELEASE_NOTES_${VERSION}.md"
       - name: Upload the notes
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: release-notes
           path: RELEASE_NOTES_*.md
@@ -193,7 +193,7 @@ jobs:
           cd ..
           ls -la dist/*.tar.gz
       - name: Upload artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: rustsploit-${{ matrix.name }}
           path: dist/rustsploit-${{ needs.notes.outputs.version }}-${{ matrix.name }}.tar.gz
