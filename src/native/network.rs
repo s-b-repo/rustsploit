@@ -104,8 +104,18 @@ pub struct DosLimits {
     pub raised: bool,
 }
 
+/// `rlimit` resource type: Linux exposes it as `__rlimit_resource_t`, BSDs
+/// (incl. macOS) take a plain `c_int`. Alias so the helpers are portable
+/// instead of Linux-only in disguise (`#[cfg(unix)]` promised more).
 #[cfg(unix)]
-fn getrlimit_native(resource: libc::__rlimit_resource_t) -> std::io::Result<(u64, u64)> {
+#[cfg(target_os = "linux")]
+type RlimitResource = libc::__rlimit_resource_t;
+#[cfg(unix)]
+#[cfg(not(target_os = "linux"))]
+type RlimitResource = libc::c_int;
+
+#[cfg(unix)]
+fn getrlimit_native(resource: RlimitResource) -> std::io::Result<(u64, u64)> {
     // SAFETY: `rlimit` is a POD struct of two integers; we zero-initialise
     // it before passing the pointer to `getrlimit(2)`, which fills it in
     // and returns 0 on success.
@@ -119,7 +129,7 @@ fn getrlimit_native(resource: libc::__rlimit_resource_t) -> std::io::Result<(u64
 
 #[cfg(unix)]
 fn setrlimit_native(
-    resource: libc::__rlimit_resource_t,
+    resource: RlimitResource,
     soft: u64,
     hard: u64,
 ) -> std::io::Result<()> {
@@ -560,6 +570,7 @@ pub fn send_one_raw_any(fd: i32, buf: &[u8], dst: &DstAddr) -> std::io::Result<u
 ///
 /// SAFETY: the socket owns a valid fd for the `setsockopt` call; `one` is a
 /// real `c_int` and we pass its real size; `setsockopt` copies the value.
+#[cfg(target_os = "linux")]
 pub fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Socket> {
     use std::os::fd::AsRawFd;
     let socket = socket2::Socket::new(
@@ -596,6 +607,14 @@ pub fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Soc
     Ok(socket)
 }
 
+/// Non-Linux stub: `IPV6_HDRINCL` setsockopt semantics this path depends on
+/// are Linux-specific; dos modules already handle the Err arm by skipping
+/// the v6 reflector, so an honest error is the correct non-linux behavior.
+#[cfg(not(target_os = "linux"))]
+pub fn create_raw_socket_v6(_send_buf_size: usize) -> anyhow::Result<socket2::Socket> {
+    anyhow::bail!("raw IPv6 sockets with IPV6_HDRINCL require Linux")
+}
+
 /// Send a batch of raw IPv4 packets in one `sendmmsg(2)` syscall — one
 /// destination per message: `bufs[i][..pkt_len]` is sent to `dsts[i]`. The
 /// message count is `min(bufs.len(), dsts.len())`. Returns
@@ -607,6 +626,7 @@ pub fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Soc
 /// support reflectors/amplifiers that round-robin a different destination per
 /// packet (DNS, NTP, memcached, SSDP, SYN-ACK); for a single fixed destination
 /// pass a slice of the same `sockaddr_in` repeated.
+#[cfg(target_os = "linux")]
 pub fn send_batch_raw(
     fd: i32,
     bufs: &mut [Vec<u8>],
@@ -622,12 +642,25 @@ pub fn send_batch_raw(
     send_batch_raw_with(fd, bufs, pkt_len, dsts, &mut iovecs, &mut msgs)
 }
 
+/// Non-Linux stub: `sendmmsg(2)` is a Linux syscall; callers (dos flood
+/// modules) already treat (0, Some(errno)) as "batch failed, fall back".
+#[cfg(not(target_os = "linux"))]
+pub fn send_batch_raw(
+    _fd: i32,
+    _bufs: &mut [Vec<u8>],
+    _pkt_len: usize,
+    _dsts: &[libc::sockaddr_in],
+) -> (usize, Option<i32>) {
+    (0, Some(libc::ENOSYS))
+}
+
 /// [`send_batch_raw`] with caller-owned scratch buffers.
 ///
 /// `iovecs` and `msgs` are cleared and re-filled on every call, so a flood loop
 /// can allocate them once outside the loop instead of paying two heap
 /// allocations per batch. Both are only borrowed for the duration of the
 /// `sendmmsg(2)` call; callers must not alias them across concurrent batches.
+#[cfg(target_os = "linux")]
 pub fn send_batch_raw_with(
     fd: i32,
     bufs: &mut [Vec<u8>],

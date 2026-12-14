@@ -171,7 +171,11 @@ jobs:
             cross build --release --locked --target ${{ matrix.target }} --no-default-features
           elif [ "${{ runner.os }}" = "macOS" ]; then
             # macOS ships clang + ld64 but not lld; build without the lld link-arg.
-            RUSTFLAGS="-C debuginfo=0" cargo build --release --locked --target ${{ matrix.target }}
+            # The Bluetooth feature is Linux-only (HCI socket / BlueZ D-Bus);
+            # its dependent modules do not compile on macOS, so macOS release
+            # binaries ship without default features (same as the aarch64
+            # cross leg above) rather than not shipping at all.
+            RUSTFLAGS="-C debuginfo=0" cargo build --release --locked --target ${{ matrix.target }} --no-default-features
           else
             # Native Linux keeps clang + lld (installed above); lld's lower link
             # memory avoids an OOM on the fat-LTO release link on a small runner.
