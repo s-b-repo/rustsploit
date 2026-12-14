@@ -275,8 +275,10 @@ jobs:
           set -euo pipefail
           VERSION="${{ needs.notes.outputs.version }}"
           mkdir -p changelogs/releases
-          cp artifacts/release-notes/*.md "changelogs/releases/RELEASE_NOTES_${VERSION}.md"
-          cp artifacts/release-notes/*.md "changelogs/changelog-latest.md"
+          # download-artifact runs with merge-multiple: true, so the notes
+          # land flat in artifacts/ (not artifacts/<artifact-name>/).
+          cp artifacts/RELEASE_NOTES_*.md "changelogs/releases/RELEASE_NOTES_${VERSION}.md"
+          cp artifacts/RELEASE_NOTES_*.md "changelogs/changelog-latest.md"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add changelogs/
