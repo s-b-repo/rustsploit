@@ -607,8 +607,10 @@ pub fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Soc
 /// are Linux-specific; dos modules already handle the Err arm by skipping
 /// the v6 reflector, so an honest error is the correct non-linux behavior.
 #[cfg(not(target_os = "linux"))]
-pub fn create_raw_socket_v6(_send_buf_size: usize) -> anyhow::Result<socket2::Socket> {
-    anyhow::bail!("raw IPv6 sockets with IPV6_HDRINCL require Linux")
+pub fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Socket> {
+    anyhow::bail!(
+        "raw IPv6 sockets with IPV6_HDRINCL require Linux (requested send buffer {send_buf_size} bytes)"
+    )
 }
 
 /// Send a batch of raw IPv4 packets in one `sendmmsg(2)` syscall — one
@@ -642,11 +644,16 @@ pub fn send_batch_raw(
 /// modules) already treat (0, Some(errno)) as "batch failed, fall back".
 #[cfg(not(target_os = "linux"))]
 pub fn send_batch_raw(
-    _fd: i32,
-    _bufs: &mut [Vec<u8>],
-    _pkt_len: usize,
-    _dsts: &[libc::sockaddr_in],
+    fd: i32,
+    bufs: &mut [Vec<u8>],
+    pkt_len: usize,
+    dsts: &[libc::sockaddr_in],
 ) -> (usize, Option<i32>) {
+    tracing::debug!(
+        "send_batch_raw unsupported on this platform (fd={fd}, batch={}, pkt_len={pkt_len}, dsts={})",
+        bufs.len(),
+        dsts.len()
+    );
     (0, Some(libc::ENOSYS))
 }
 
