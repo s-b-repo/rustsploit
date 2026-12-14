@@ -491,6 +491,7 @@ jobs:
               clippy) result="${{ needs.clippy.result }}" ;;
               build) result="${{ needs.build.result }}" ;;
               test) result="${{ needs.test.result }}" ;;
+              test-e2e) result="${{ needs.test-e2e.result }}" ;;
               module-catalog) result="${{ needs.module-catalog.result }}" ;;
               bad-patterns) result="${{ needs.bad-patterns.result }}" ;;
               deadcode) result="${{ needs.deadcode.result }}" ;;
