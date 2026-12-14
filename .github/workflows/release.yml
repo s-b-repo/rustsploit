@@ -123,7 +123,7 @@ jobs:
             archive: tar.gz
             cross: false
           - name: macos-aarch64
-            os: macos-15
+            os: macos-26
             target: aarch64-apple-darwin
             archive: tar.gz
             cross: false
