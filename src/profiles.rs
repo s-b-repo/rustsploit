@@ -252,7 +252,7 @@ mod tests {
     /// `save_profile` / `load_profile` silently dropped the session state the
     /// command palette promises to restore.
     #[test]
-    fn profile_round_trips_module_and_target() -> Result<()> {
+    fn profile_round_trips_module_and_scope() -> Result<()> {
         let path = temp_path("state.toml");
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
