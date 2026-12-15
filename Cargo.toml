@@ -54,9 +54,14 @@ which = "8.0"
 
 # FTP
 suppaftp = { version = "8.0", features = ["tokio-async-native-tls"] }
-# Vendored OpenSSL: builds from source and statically links so no host
-# libssl-dev is required (headless/embedded boxes).
-native-tls = { version = "0.2", features = ["vendored"] }
+# System OpenSSL by default (found via pkg-config; needs libssl-dev, which
+# CI and the documented build deps already install). The vendored from-source
+# build is opt-in via the `vendored-openssl` feature below: measured in
+# isolation, `openssl-sys` with the vendored feature took 83s to build from
+# clean vs 2.6s linked against the system library — and every distinct
+# feature/profile fingerprint paid that C build again (debug, release,
+# --all-features, tests each got their own openssl-src tree).
+native-tls = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 
 # Telnet
@@ -115,8 +120,10 @@ des = { version = "0.9", features = ["zeroize"] }
 zeroize = { version = "1", features = ["derive"] }
 sha1 = "0.11"
 strsim = "0.11"
-# vendored-openssl pairs with native-tls/vendored above — one static OpenSSL for all.
-ssh2 = { version = "0.9.5", features = ["vendored-openssl"] }
+# ssh2 links the same system OpenSSL as native-tls above by default; the
+# `vendored-openssl` feature (below) switches both to one static, from-source
+# OpenSSL for release/cross builds that have no usable system libssl.
+ssh2 = "0.9.5"
 num_cpus = "1.17.0"
 
 # Compile-time module registry — every module self-registers via
@@ -203,6 +210,11 @@ desktop = ["dep:zbus"]
 # Default build unchanged. See docs/perf/io_uring-baseline.md for benchmarks.
 io_uring = ["dep:tokio-uring"]
 db = ["dep:rusqlite"]
+# Static, from-source OpenSSL (openssl-src) instead of the system libssl.
+# Off by default for fast dev/CI builds; the release workflow enables it for
+# every shipped binary so tarballs stay self-contained (and the cross/macOS
+# legs, which have no target system OpenSSL, keep working).
+vendored-openssl = ["native-tls/vendored", "ssh2/vendored-openssl"]
 
 # ============================================
 # Compile-time lint enforcement (per docs/BAD_PATTERNS.md)
