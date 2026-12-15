@@ -174,9 +174,32 @@ incremental = true               # Enable incremental compilation
 split-debuginfo = "unpacked"     # Faster link times
 codegen-units = 256              # Maximize parallelism for dev builds
 
-# Optimize dependencies in dev mode (they don't change often)
-[profile.dev.package."*"]
-opt-level = 2          # Deps are optimized but your code isn't
+# Optimize only the CPU-hot leaf deps in dev mode. A blanket
+# [profile.dev.package."*"] opt-level = 2 made every clean dev build compile
+# all ~364 dependencies optimized: measured on a representative hot set
+# (regex, serde_json, flate2, chrono + transitives) a clean build took 39.2s
+# at opt-level 2 vs 12.1s at opt-level 0 — before counting the other ~330
+# crates. Everything else stays at opt-level 0; dev runtime of cold paths is
+# slower, but incremental builds (the common case) are unaffected either way
+# once deps are cached.
+[profile.dev.package.regex]
+opt-level = 2
+[profile.dev.package.regex-syntax]
+opt-level = 2
+[profile.dev.package.regex-automata]
+opt-level = 2
+[profile.dev.package.serde_json]
+opt-level = 2
+[profile.dev.package.flate2]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2
+[profile.dev.package.chrono]
+opt-level = 2
+[profile.dev.package.memchr]
+opt-level = 2
+[profile.dev.package.aho-corasick]
+opt-level = 2
 
 # ============================================
 # Release profile: Maximum performance

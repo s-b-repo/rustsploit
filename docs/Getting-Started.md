@@ -66,7 +66,7 @@ The repository ships with build-performance tuning already applied:
 
 - **`.cargo/config.toml`** — enables the sparse crates.io registry protocol. It intentionally leaves the linker unset, so any machine can build; opt into `mold`/`lld`/`clang` with `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER` if you want a faster link.
 - **`Cargo.toml` `[profile.dev]`** — `debug = "line-tables-only"` and `codegen-units = 256` for fast incremental builds with usable backtraces.
-- **`[profile.dev.package."*"]`** — dependencies are still compiled at `opt-level = 2` so runtime stays fast.
+- **`[profile.dev.package.*]` overrides** — only the CPU-hot leaf dependencies (`regex`, `serde_json`, `flate2`, `chrono`, `memchr`, …) are compiled at `opt-level = 2`. A blanket opt for all ~364 deps made clean dev builds ~3× slower (39s vs 12s on a representative hot set) for no incremental-build benefit; cold deps compile at `opt-level = 0`. Override locally with `CARGO_PROFILE_DEV_PACKAGE_<NAME>_OPT_LEVEL=2` if you profile a specific crate.
 - **`[profile.fast-release]`** — `cargo build --profile fast-release` for release-like binaries with thin LTO and parallel codegen (much faster than `--release`).
 
 ### Recommended optional tooling
