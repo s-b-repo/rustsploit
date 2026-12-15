@@ -75,9 +75,9 @@ curl http://localhost:8080/health
 
 Run all unit tests (binary crate — tests run via the bin target):
 ```bash
-cargo test --bin rustsploit
+cargo test --lib
 # or a single module/test by name filter:
-cargo test --bin rustsploit cyclic
+cargo test --lib cyclic
 ```
 
 Module-level tests can be added inline:
