@@ -51,7 +51,7 @@ debt. An absolute gate is red on day one and therefore ignored. Each gate
 records the current state and fails only when that state gets *worse*. Baselines
 are expected to shrink; never add to one to make a gate pass.
 
-**Heavy jobs use a larger runner.** The crate has ~690 modules and links
+**Heavy jobs use a larger runner.** The crate has 495 modules and links
 OpenSSL (vendored only in release builds), so a debug build with
 debuginfo OOMs a 7 GB machine. CI sets
 `CARGO_PROFILE_DEV_DEBUG=0` and `RUSTFLAGS="-C debuginfo=0"`, and runs the

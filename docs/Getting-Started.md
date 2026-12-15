@@ -1,6 +1,36 @@
 # Getting Started
 
-Rustsploit is a modular offensive tooling framework for embedded targets, written in Rust and inspired by RouterSploit/Metasploit. It ships an interactive shell, a CLI runner, a WebSocket API server with post-quantum encryption, and an ever-growing library of exploits, scanners, and credential modules.
+Rustsploit is a modular offensive tooling framework for embedded targets, written in Rust and inspired by RouterSploit/Metasploit. It ships an interactive shell, a CLI runner, a WebSocket API server with post-quantum encryption, and an ever-growing library of exploits, scanners, and credential modules (495 registered modules — see the [Module Catalog](Module-Catalog.md)).
+
+---
+
+## Install — pick one
+
+**A. One-liner script (Debian/Ubuntu/Kali, Fedora, Arch, Gentoo).** Installs build deps, Rust if missing, builds `--release --locked`, and installs to `~/.local/bin/rustsploit`:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/s-b-repo/rustsploit/main/scripts/install.sh | sh
+```
+
+**B. Prebuilt release tarball (no compiler needed).** Release binaries statically link OpenSSL, so they run on a bare system:
+
+```bash
+V=0.8.0   # latest: https://github.com/s-b-repo/rustsploit/releases
+curl -fLO https://github.com/s-b-repo/rustsploit/releases/download/v$V/rustsploit-$V-linux-x86_64.tar.gz
+tar xzf rustsploit-$V-linux-x86_64.tar.gz
+sudo install -m755 rustsploit-$V/rustsploit /usr/local/bin/   # or just run ./rustsploit-$V/rustsploit
+rustsploit --version
+```
+
+**C. cargo-only (no clone):**
+
+```bash
+cargo install --locked --git https://github.com/s-b-repo/rustsploit
+```
+
+**D. Manual clone & build** — see [Clone & Build](#clone--build) below. First release build compiles ~360 dependencies with fat LTO; on a small machine use `--profile fast-release` for a much faster build.
+
+All options produce the same `rustsploit` binary. Run it with no arguments for the interactive shell, `--api` for the REST/WebSocket API server, or `--mcp` / `--mcp-http` for AI agents (see [MCP Integration](MCP-Integration.md)).
 
 ---
 
@@ -17,6 +47,11 @@ sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev lib
 > repo's `.cargo/config.toml` deliberately does *not* pin a linker, so the default
 > GNU linker (`cc`) always works. Install `mold` (or `lld`) for a faster link —
 > see [Faster Builds](#faster-builds) below for the one-line override.
+>
+> `libssl-dev` (or your distro's OpenSSL headers) **is** required for default
+> builds — `native-tls` and `ssh2` link the system OpenSSL. No headers
+> available? Build with `--features vendored-openssl` to compile a static
+> OpenSSL from source instead (slower; what the release binaries use).
 
 **Arch Linux:**
 ```bash
@@ -54,9 +89,18 @@ cargo build
 
 For a release-optimized binary:
 ```bash
-cargo build --release
+cargo build --release --locked
 # Binary written to target/release/rustsploit
+install -m755 target/release/rustsploit ~/.local/bin/   # optional: put it on PATH
 ```
+
+No Bluetooth hardware / no `libdbus-1-dev`? Build without the default Bluetooth + desktop features:
+
+```bash
+cargo build --release --no-default-features
+```
+
+No system OpenSSL headers? Add `--features vendored-openssl` (static from-source OpenSSL). Both flags compose: `cargo build --release --locked --no-default-features --features vendored-openssl`.
 
 ---
 
@@ -205,6 +249,28 @@ We recommend **[Mullvad VPN](https://mullvad.net)**:
 - Excellent Linux CLI for headless setups
 
 Connect the VPN on your host before running Rustsploit and all traffic routes through the tunnel automatically.
+
+---
+
+## Troubleshooting
+
+**`could not find system library 'libssl'` / OpenSSL headers missing**
+Install your distro's OpenSSL dev package (`libssl-dev` on Debian/Kali, `openssl-devel` on Fedora, `openssl` on Arch) — or build static with `--features vendored-openssl`.
+
+**`dbus-1 not found` / `btleplug` build errors**
+You're building with the default `bluetooth` feature without `libdbus-1-dev`. Install it, or build with `--no-default-features` (headless boxes don't need Bluetooth).
+
+**Linker OOM / killed during `cargo build`**
+The dev binary is large (495 registered modules in one crate). Free RAM by dropping debuginfo (`CARGO_PROFILE_DEV_DEBUG=0 cargo build`), use `mold`/`lld` (see [Faster Builds](#faster-builds)), or build the `fast-release` profile instead of `--release` (thin LTO links far lighter than fat LTO).
+
+**`rustc 1.85+ required` / edition 2024 errors**
+Your toolchain is too old. `rustup update stable` (Rust is installed per-user via rustup by the commands above; distro `cargo` packages are usually too old).
+
+**Build works but is very slow, first time**
+Expected: ~360 dependencies, and `--release` uses fat LTO + `codegen-units = 1` by design. Options: `cargo build --profile fast-release` (thin LTO, parallel codegen), `mold` for the link step, or just the prebuilt tarball (option B above). Subsequent builds reuse `target/` — don't `cargo clean` between iterations, and watch disk space: stale `target/debug/incremental/*` dirs from old feature combinations can eat tens of GB (delete the hash dirs you no longer use; cargo regenerates what it needs).
+
+**`rustsploit: command not found` after install**
+The binary went to `~/.local/bin` (installer / `cargo install` also uses `~/.cargo/bin`). Add it: `export PATH="$HOME/.local/bin:$HOME/.cargo/bin:$PATH"`.
 
 ---
 

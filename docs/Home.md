@@ -1,6 +1,6 @@
 # Rustsploit Wiki
 
-Documentation hub for Rustsploit — a modular offensive-security framework in Rust. One binary, four interfaces (interactive shell · CLI runner · PQ-encrypted REST/WebSocket API · MCP server), 468 self-registering modules.
+Documentation hub for Rustsploit — a modular offensive-security framework in Rust. One binary, four interfaces (interactive shell · CLI runner · PQ-encrypted REST/WebSocket API · MCP server), 495 self-registering modules.
 
 > ⚠️ Rustsploit is intended for **authorized security testing and research only**. Always obtain explicit written permission before targeting any system you do not own.
 
@@ -27,7 +27,7 @@ Documentation hub for Rustsploit — a modular offensive-security framework in R
 
 | Document | Description |
 |----------|-------------|
-| [Module Catalog](Module-Catalog.md) | All 468 modules by category — auto-generated via `rustsploit --gen-module-catalog`, never hand-edited |
+| [Module Catalog](Module-Catalog.md) | All 495 modules by category — auto-generated via `rustsploit --gen-module-catalog`, never hand-edited |
 | [Module Development](Module-Development.md) | How to author new modules — `Module` trait, lifecycle hooks, registration macro, scheduler contract |
 | [Exploit Modules Guide](Exploit-Modules-Guide.md) | Best practices for exploit modules — mass-scan compat, batch guards, artifacts |
 | [Credential Modules Guide](Credential-Modules-Guide.md) | Best practices for credential modules — `creds_helper`, source port, timeout passthrough |

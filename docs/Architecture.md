@@ -52,7 +52,7 @@ Modules self-register via the `inventory` crate — no `build.rs`, no codegen, n
 2. The parent `mod.rs` declares `pub mod <name>;` so the file is compiled — without this line the `inventory::submit!` never links and the module is silently unreachable.
 3. At startup, `inventory::iter::<ModuleEntry>` walks the registry collected at link time. `module::find` resolves `category/name` or short leaf names; `module::registered` / `module::all_paths` feed listing surfaces.
 
-Current registry: **468 modules** — exploits 352, scanners 73, creds 34, osint 3, plugins 4, post 2. The authoritative list is `docs/Module-Catalog.md`, regenerated from the live registry with `cargo run -- --gen-module-catalog`.
+Current registry: **495 modules** — exploits 376, scanners 76, creds 34, osint 3, plugins 4, post 2. The authoritative list is `docs/Module-Catalog.md`, regenerated from the live registry with `cargo run -- --gen-module-catalog`.
 
 ---
 
