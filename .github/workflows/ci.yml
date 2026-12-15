@@ -224,7 +224,7 @@ jobs:
       - name: Run unit tests
         # This is a binary crate: tests live in `#[cfg(test)]` modules and run
         # through the bin target, not a lib target.
-        run: cargo test --locked --bin rustsploit -- --test-threads=4
+        run: cargo test --locked --lib -- --test-threads=4
 
   # ── Worker: end-to-end tests (drive the built binary) ─────────────────
   # The `tests/` binaries cover the deadlock / hang / fan-out class that unit

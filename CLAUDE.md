@@ -21,10 +21,10 @@ cargo run -- --gen-module-catalog        # regenerate docs/Module-Catalog.md fro
 ```
 
 - Linker: `.cargo/config.toml` leaves it unset so any machine can build (default `cc`). For a faster link set `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=mold` (or `lld`/`clang`) in your environment. System build deps: `build-essential pkg-config libssl-dev libdbus-1-dev cmake`.
-- This is a **binary crate, not a lib** — tests live in `#[cfg(test)]` modules and run via the bin target:
+- This is a **lib + thin bin** (`src/lib.rs` holds the framework, `src/main.rs` is a tokio shim calling `rustsploit::run()`; the binary is still named `rustsploit`) — tests live in `#[cfg(test)]` modules and run via the lib target:
   ```bash
-  cargo test --bin rustsploit            # unit tests
-  cargo test --bin rustsploit cyclic     # single module/test by name filter
+  cargo test --lib                    # unit tests
+  cargo test --lib cyclic             # single module/test by name filter
   cargo test                             # unit + every tests/ integration binary
   cargo fmt && cargo check               # pre-commit hygiene
   ```
@@ -34,8 +34,9 @@ cargo run -- --gen-module-catalog        # regenerate docs/Module-Catalog.md fro
   - **end-to-end** (`tests/`, driving the built binary) — survives internal
     refactors; observes exit codes, messages, and files on disk.
 
-  A bin crate exposes no library surface, so a `tests/` file cannot
-  `use rustsploit::…`; it drives the binary instead.
+  `tests/` files drive the built binary (via `CARGO_BIN_EXE_rustsploit`)
+  rather than linking the lib, so e2e tests survive internal refactors;
+  unit tests beside the code use the lib directly.
   `tests/common/mod.rs` is the shared harness (throwaway `HOME` per run).
 
   **Never invoke `--import-template` from a test** — it writes a module into

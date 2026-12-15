@@ -13,7 +13,7 @@ Contributions are welcome — bug reports, new modules, framework improvements, 
    ```bash
    cargo fmt
    cargo check
-   cargo test --bin rustsploit
+   cargo test --lib
    scripts/audit-bad-patterns.sh --strict
    scripts/check-docs.sh
    ```
