@@ -22,7 +22,8 @@ permissions:
 
 env:
   CARGO_TERM_COLOR: always
-  # The crate has ~690 modules and links a vendored OpenSSL; a debug build
+  # The crate has ~690 modules (only release builds link vendored OpenSSL);
+  # a debug build
   # with debug info on top of that OOMs a 7 GB runner. Strip debuginfo and
   # disable incremental compilation — CI is a correctness gate, not a
   # debugging session.
