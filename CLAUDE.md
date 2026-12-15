@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Rustsploit — a Rust offensive-security framework (RouterSploit/Metasploit-inspired). One binary (`rustsploit`) exposing the same module library through four interfaces: an interactive shell, a CLI runner, a PQ-encrypted REST/WebSocket API, and an MCP server. 468 self-registering modules under `src/modules/{exploits,scanners,creds,osint,post,plugins}` (exploits 352, scanners 73, creds 34, osint 3, plugins 4, post 2).
+Rustsploit — a Rust offensive-security framework (RouterSploit/Metasploit-inspired). One binary (`rustsploit`) exposing the same module library through four interfaces: an interactive shell, a CLI runner, a PQ-encrypted REST/WebSocket API, and an MCP server. 495 self-registering modules under `src/modules/{exploits,scanners,creds,osint,post,plugins}` (exploits 376, scanners 76, creds 34, osint 3, plugins 4, post 2) — counts from the generated `docs/Module-Catalog.md`.
 
 The framework is **exploitation-only**: the old `check()` / `CheckResult` non-destructive-verification subsystem was removed. Modules run an exploit and report findings; do not reintroduce a check phase.
 
@@ -126,7 +126,7 @@ Workflows live in `.github/workflows/`. All third-party actions are pinned to a 
 
 Notes:
 
-- Heavy compile/test jobs run on a larger runner (`ubuntu-latest-8-cores`). Override with the `RUNNER_HEAVY` repository variable (e.g. `ubuntu-latest`) if the account has no larger runners. The crate has ~690 modules (only release builds link vendored OpenSSL, behind the opt-in `vendored-openssl` feature; dev/CI builds link the system libssl) — a debug build with debuginfo OOMs a 7 GB runner, so CI sets `CARGO_PROFILE_DEV_DEBUG=0` and `RUSTFLAGS="-C debuginfo=0"`.
+- Heavy compile/test jobs run on a larger runner (`ubuntu-latest-8-cores`). Override with the `RUNNER_HEAVY` repository variable (e.g. `ubuntu-latest`) if the account has no larger runners. The crate has 495 modules (only release builds link vendored OpenSSL, behind the opt-in `vendored-openssl` feature; dev/CI builds link the system libssl) — a debug build with debuginfo OOMs a 7 GB runner, so CI sets `CARGO_PROFILE_DEV_DEBUG=0` and `RUSTFLAGS="-C debuginfo=0"`.
 - `fmt` gates only the files a PR touched (the repo is not rustfmt-clean end to end). `fmt-repo` reports the whole-repo drift without blocking.
 - `clippy` runs **without** `-D warnings`: the lint backlog is large and a hard gate would be permanently red. Warnings still surface as inline PR annotations.
 - Release notes come from `scripts/generate-release-notes.sh` (conventional-commit classification + `changelogs/fragments/*.md`). The PR preview and the published notes use the same script, so they cannot diverge.

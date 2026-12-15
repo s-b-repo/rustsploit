@@ -2,7 +2,7 @@
 
 Modular offensive tooling for embedded targets, written in Rust and inspired by RouterSploit/Metasploit. One binary exposes the same module library through **four interfaces** — an interactive shell, a command-line runner, a post-quantum-encrypted REST/WebSocket API, and an MCP server — over an ever-growing library of exploits, scanners, and credential modules for routers, cameras, appliances, and general network services, with **Recog** service fingerprinting and **JARM/JA3** TLS fingerprinting built in.
 
-> **Latest release:** v0.5.1 (2026-07-01) — see [`docs/Changelog.md`](docs/Changelog.md). 468 self-registering native modules, 0-warning build, io_uring connect probes, MCP pentest hardening.
+> **Latest release:** v0.8.0 (2026-12-14) — see [`docs/Changelog.md`](docs/Changelog.md). 495 self-registering native modules, io_uring connect probes, MCP pentest hardening.
 
 
 ![Rustsploit Interactive Shell Demo](https://github.com/s-b-repo/rustsploit/raw/main/preview.png)
@@ -24,7 +24,7 @@ Full documentation lives in the **[Rustsploit Wiki](docs/Home.md)**. Below is a 
 | [API Server](docs/API-Server.md) | REST + WebSocket API, PQ encryption, endpoints, rate limiting |
 | [API Usage Examples](docs/API-Usage-Examples.md) | Practical curl workflows, request/response samples |
 | [MCP Integration](docs/MCP-Integration.md) | 29 MCP tools + 7 resources for AI-assisted pentesting over stdio |
-| [Module Catalog](docs/Module-Catalog.md) | All 468 modules by category — auto-generated from the live registry, never hand-edited |
+| [Module Catalog](docs/Module-Catalog.md) | All 495 modules by category — auto-generated from the live registry, never hand-edited |
 | [Module Development](docs/Module-Development.md) | How to author new modules — trait, lifecycle, registration macro |
 | [Credential Modules Guide](docs/Credential-Modules-Guide.md) | Best practices for brute-force / cred modules |
 | [Exploit Modules Guide](docs/Exploit-Modules-Guide.md) | Best practices for exploit modules |
@@ -70,28 +70,48 @@ Full documentation lives in the **[Rustsploit Wiki](docs/Home.md)**. Below is a 
 
 ## Quick Start
 
-**One command** (Debian/Ubuntu/Kali):
+### One-liner install (Debian/Ubuntu/Kali)
+
+Installs build deps, Rust (via rustup, if missing), builds the release binary, and puts `rustsploit` on your `PATH` (`~/.local/bin`):
 
 ```bash
-sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev libdbus-1-dev cmake && (command -v cargo > /dev/null 2>&1 || (curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y && . "$HOME/.cargo/env")) && git clone https://github.com/s-b-repo/rustsploit.git && cd rustsploit && cargo run
+curl -fsSL https://raw.githubusercontent.com/s-b-repo/rustsploit/main/scripts/install.sh | sh
 ```
-## How to turn Bluetooth OFF (e.g. on FreeBSD without Bluetooth hardware):
 
+Then just run `rustsploit` — it drops you into the interactive shell.
+
+### Manual install
+
+```bash
+# 1. Build dependencies (Debian/Ubuntu/Kali; other distros: docs/Getting-Started.md)
+sudo apt update && sudo apt install -y build-essential pkg-config libssl-dev libdbus-1-dev cmake git
+
+# 2. Rust (skip if `cargo --version` works) — needs Rust 1.85+
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
+
+# 3. Clone, build release, run
+git clone https://github.com/s-b-repo/rustsploit.git && cd rustsploit
+cargo build --release --locked
+./target/release/rustsploit
 ```
-cargo build --no-default-features
+
+### cargo-only install (no clone)
+
+```bash
+cargo install --locked --git https://github.com/s-b-repo/rustsploit
 ```
-## or
+
+> First build compiles ~360 dependencies with fat LTO — expect several minutes on a fast machine, longer on a small one. For a quicker dev build use `cargo build --profile fast-release` instead of `--release`.
+
+### Bluetooth on/off
+
+Bluetooth support (BlueZ/D-Bus) is **on by default**. On a box with no Bluetooth hardware / no `libdbus-1-dev`, drop it:
+
+```bash
+cargo build --release --no-default-features   # no Bluetooth, no libdbus needed
 ```
-cargo run --no-default-features
-```
-## How to turn Bluetooth ON
-```
-cargo build --features bluetooth
-```
-## or
-```
-cargo run --features bluetooth
-```
+
+To rebuild with it later: `cargo build --release --features bluetooth` (or just omit `--no-default-features`).
 
 <details>
 <summary>What each dependency does</summary>
@@ -103,11 +123,11 @@ cargo run --features bluetooth
 | `libssl-dev` | `native-tls`, `ssh2` | OpenSSL headers for TLS and SSH |
 | `libdbus-1-dev` | `btleplug` | D-Bus IPC for Bluetooth scanning |
 | `cmake` | `ssh2` (libssh2-sys) | Builds libssh2 from source |
-
+| `mold` / `lld` *(optional)* | linking | Much faster final link; opt in via `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=mold` |
 
 </details>
 
-For other distros (Arch, Gentoo, Fedora), Docker deployment, and one-liner installs, see **[Getting Started](docs/Getting-Started.md)**.
+No `libssl-dev` available (static/headless builds)? Add `--features vendored-openssl` to any `cargo build` above to compile a static OpenSSL from source instead of linking the system one — slower, but self-contained. For other distros (Arch, Gentoo, Fedora), prebuilt release tarballs, and Docker deployment, see **[Getting Started](docs/Getting-Started.md)**.
 
 ---
 
