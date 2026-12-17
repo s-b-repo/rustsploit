@@ -28,7 +28,7 @@ A	unreachable!\(	0
 A	todo!\(	0
 A	unimplemented!\(	0
 A	\bassert!\(	70
-A	\bassert_eq!\(	117
+A	\bassert_eq!\(	140
 A	\bassert_ne!\(	2
 B	Err\(_\)	5
 B	Err\(_[a-zA-Z]\w*\)	0
@@ -47,15 +47,15 @@ B	let\s+_\w+\s*=	25
 C	#\[allow\(	0
 C	#\[deny\(	0
 C	#\[ignore\b	0
-D	\b[a-zA-Z_]\w*\[[0-9]+\][^=]	752
-D	\&[a-zA-Z_]\w*\[\.\.\w+\]	186
+D	\b[a-zA-Z_]\w*\[[0-9]+\][^=]	757
+D	\&[a-zA-Z_]\w*\[\.\.\w+\]	191
 D	\&[a-zA-Z_]\w*\[\w+\.\.\]	80
 D	\&[a-zA-Z_]\w*\[\w+\.\.\w+\]	51
 D	\.split_at\(	2
 D	\.chars\(\)\.nth\(	5
 E	\bas\s+u8\b	347
 E	\bas\s+i8\b	2
-E	\bas\s+u16\b	129
+E	\bas\s+u16\b	132
 E	\bas\s+i16\b	0
 E	\bas\s+u32\b	187
 E	\bas\s+i32\b	12

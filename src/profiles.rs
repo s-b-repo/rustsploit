@@ -125,7 +125,11 @@ pub async fn apply_profile(path: &Path) -> Result<ProfileContents> {
             "[!] Profile '{}': {} entr{} skipped (not a string/number/bool): {}.",
             path.display(),
             contents.skipped.len(),
-            if contents.skipped.len() == 1 { "y" } else { "ies" },
+            if contents.skipped.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
             contents.skipped.join(", ")
         );
     }
@@ -293,7 +297,7 @@ mod tests {
 
     /// A profile saved with no target must not silently clear one later.
     #[test]
-    fn profile_without_target_leaves_it_absent() -> Result<()> {
+    fn profile_without_scope_leaves_it_absent() -> Result<()> {
         let path = temp_path("notarget.toml");
         let tokio = tokio::runtime::Builder::new_current_thread()
             .enable_all()
