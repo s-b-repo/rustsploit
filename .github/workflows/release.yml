@@ -91,7 +91,7 @@ jobs:
           echo "--- release notes ---"
           cat "RELEASE_NOTES_${VERSION}.md"
       - name: Upload the notes
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: release-notes
           path: RELEASE_NOTES_*.md
@@ -133,7 +133,7 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.tag || github.ref }}
       - name: Install toolchain
-        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
@@ -193,7 +193,7 @@ jobs:
           cd ..
           ls -la dist/*.tar.gz
       - name: Upload artifact
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: rustsploit-${{ matrix.name }}
           path: dist/rustsploit-${{ needs.notes.outputs.version }}-${{ matrix.name }}.tar.gz
@@ -217,7 +217,7 @@ jobs:
           sha256sum ./*.tar.gz > SHA256SUMS
           cat SHA256SUMS
       - name: Upload checksums
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: checksums
           path: artifacts/SHA256SUMS
@@ -240,7 +240,7 @@ jobs:
           path: artifacts
           merge-multiple: true
       - name: Publish
-        uses: softprops/action-gh-release@88b783939ccdbabad21b9a37510aed7fad5f2e60
+        uses: softprops/action-gh-release@76df9a0d4636bcedaa4271df5a97749b18adabf5
         with:
           name: Rustsploit ${{ needs.notes.outputs.version }}
           tag_name: ${{ inputs.tag || github.ref_name }}
