@@ -126,7 +126,7 @@ Workflows live in `.github/workflows/`. All third-party actions are pinned to a 
 
 Notes:
 
-- Heavy compile/test jobs run on a larger runner (`ubuntu-latest-8-cores`). Override with the `RUNNER_HEAVY` repository variable (e.g. `ubuntu-latest`) if the account has no larger runners. The crate has ~690 modules and links a vendored OpenSSL — a debug build with debuginfo OOMs a 7 GB runner, so CI sets `CARGO_PROFILE_DEV_DEBUG=0` and `RUSTFLAGS="-C debuginfo=0"`.
+- Heavy compile/test jobs run on a larger runner (`ubuntu-latest-8-cores`). Override with the `RUNNER_HEAVY` repository variable (e.g. `ubuntu-latest`) if the account has no larger runners. The crate has ~690 modules (only release builds link vendored OpenSSL, behind the opt-in `vendored-openssl` feature; dev/CI builds link the system libssl) — a debug build with debuginfo OOMs a 7 GB runner, so CI sets `CARGO_PROFILE_DEV_DEBUG=0` and `RUSTFLAGS="-C debuginfo=0"`.
 - `fmt` gates only the files a PR touched (the repo is not rustfmt-clean end to end). `fmt-repo` reports the whole-repo drift without blocking.
 - `clippy` runs **without** `-D warnings`: the lint backlog is large and a hard gate would be permanently red. Warnings still surface as inline PR annotations.
 - Release notes come from `scripts/generate-release-notes.sh` (conventional-commit classification + `changelogs/fragments/*.md`). The PR preview and the published notes use the same script, so they cannot diverge.

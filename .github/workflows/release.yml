@@ -156,6 +156,12 @@ jobs:
         # supplies its own sysroot; the Bluetooth feature needs libdbus
         # headers that the cross image does not carry, so that target is
         # built without default features.
+        #
+        # Every leg passes --features vendored-openssl: shipped binaries
+        # statically link a from-source OpenSSL (self-contained tarballs,
+        # and the cross/macOS legs have no usable target system libssl).
+        # Dev/CI builds use the system OpenSSL by default — same crates,
+        # no openssl-src C build (83s vs 2.6s measured for openssl-sys).
         run: |
           set -euo pipefail
           VERSION="${{ needs.notes.outputs.version }}"
@@ -168,18 +174,18 @@ jobs:
             RUSTFLAGS="-C debuginfo=0" \
             CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=gcc \
             CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=aarch64-linux-gnu-gcc \
-            cross build --release --locked --target ${{ matrix.target }} --no-default-features
+            cross build --release --locked --target ${{ matrix.target }} --no-default-features --features vendored-openssl
           elif [ "${{ runner.os }}" = "macOS" ]; then
             # macOS ships clang + ld64 but not lld; build without the lld link-arg.
             # The Bluetooth feature is Linux-only (HCI socket / BlueZ D-Bus);
             # its dependent modules do not compile on macOS, so macOS release
             # binaries ship without default features (same as the aarch64
             # cross leg above) rather than not shipping at all.
-            RUSTFLAGS="-C debuginfo=0" cargo build --release --locked --target ${{ matrix.target }} --no-default-features
+            RUSTFLAGS="-C debuginfo=0" cargo build --release --locked --target ${{ matrix.target }} --no-default-features --features vendored-openssl
           else
             # Native Linux keeps clang + lld (installed above); lld's lower link
             # memory avoids an OOM on the fat-LTO release link on a small runner.
-            cargo build --release --locked --target ${{ matrix.target }}
+            cargo build --release --locked --target ${{ matrix.target }} --features vendored-openssl
           fi
           mkdir -p "dist/rustsploit-${VERSION}"
           cp "target/${{ matrix.target }}/release/rustsploit" "dist/rustsploit-${VERSION}/rustsploit"
