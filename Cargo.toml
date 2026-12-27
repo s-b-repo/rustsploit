@@ -204,25 +204,65 @@ desktop = ["dep:zbus"]
 io_uring = ["dep:tokio-uring"]
 db = ["dep:rusqlite"]
 
-# ============================================
-# Compile-time lint enforcement (per docs/BAD_PATTERNS.md)
-# ============================================
+# ---------------------------------------------------------------------------
+# Machine-enforced quality rules (adopted from s-b-repo/unifur).
+#
+# These are `deny`, not `warn`, and not conventions in a document: a violation
+# fails the build. They line up with docs/BAD_PATTERNS.md and the sections that
+# scripts/audit-bad-patterns.sh enforces.
+#
+# `assert!` is deliberately absent from this list: it asserts an invariant the
+# caller already established. What is denied is reaching for a value that might
+# be absent.
 [lints.rust]
-unused_crate_dependencies = "warn"
-unused_imports = "warn"
+unsafe_op_in_unsafe_fn = "deny"
+unreachable_pub = "warn"       # TEMP(cargo fix): warn so pub->pub(crate) is auto-applied; restore to "deny" after
+non_ascii_idents = "deny"
+# A deprecated/renamed lint is a silent hole: naming one that no longer exists
+# is a warning, not an error, so it would stop being enforced without anyone
+# noticing. Make it an error.
+renamed_and_removed_lints = "deny"
+unused = "allow"               # TEMP(cargo fix): suppress unrelated unused-import/var autofixes; remove after
 
 [lints.clippy]
-unwrap_used = "warn"
-expect_used = "warn"
-unwrap_or_default = "warn"
-dbg_macro = "warn"
-todo = "warn"
-all = "warn"
-pedantic = { level = "allow", priority = -1 }
+# --- panicking escape hatches ---------------------------------------------
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+# `x.unwrap()` after `x.ok_or_else(..)?` is dead code that says so.
+unnecessary_unwrap = "deny"
 
-# Local aws-lc-sys override: build against the vendored copy at
-# ../aws-lc-sys-0.48.0 (outside this repo) while it is being improved.
-# Remove this section (and `cargo update -p aws-lc-sys`) to return to the
-# crates.io release.
-[patch.crates-io]
-aws-lc-sys = { path = "../aws-lc-sys-0.48.0" }
+# --- errors that disappear instead of being reported ----------------------
+# `let _ = f();` and `if let Ok(v) = f() { ... }` are how a failure becomes
+# silence. `let_underscore_must_use` fires on any `#[must_use]` value bound to
+# `_` — every fallible call in the crate, which is the point.
+let_underscore_must_use = "deny"
+# A `match` whose arms are all `_` or all literals: the scrutinee is being
+# re-examined for no reason, and in the `Result` case it usually means an arm
+# that was meant to handle the error.
+redundant_pattern_matching = "deny"
+
+# --- process-level escapes -------------------------------------------------
+# A library/module path that calls `std::process::exit` cannot be tested and
+# cannot be embedded in another binary.
+exit = "deny"
+# `dbg!` is a leftover-debugger print. Module output goes through
+# crate::mprintln!/crate::meprintln!, never a stray `dbg!`.
+dbg_macro = "deny"
+
+# --- suppression -----------------------------------------------------------
+# `audit-bad-patterns.sh --strict --section C` checks for blanket suppressions
+# and for attributes that disable the error-handling and source-hygiene lints.
+
+# --- misc hygiene ----------------------------------------------------------
+# `use foo::*;` makes it impossible to see what a file depends on.
+wildcard_imports = "deny"
+# `mem::forget` leaks whatever it is handed.
+mem_forget = "deny"
+# `#[derive(Default)]` then field-by-field assignment is how a field gets
+# forgotten; `..Default::default()` in a struct literal is the same thing done
+# correctly, and clippy tells the difference.
+field_reassign_with_default = "deny"
