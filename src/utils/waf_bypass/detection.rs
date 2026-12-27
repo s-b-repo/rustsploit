@@ -141,3 +141,56 @@ pub fn detect_waf(headers: &std::collections::HashMap<String, String>, body: &st
     }
     detected
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    #[test]
+    fn status_zero_is_error() {
+        assert_eq!(
+            classify_response(0, "", &HashMap::new()),
+            BypassVerdict::Error { message: "connection failed".into() }
+        ); // audit-allow: test
+    }
+
+    #[test]
+    fn clean_2xx_3xx_is_success() {
+        assert_eq!(classify_response(200, "welcome", &HashMap::new()), BypassVerdict::Success); // audit-allow: test
+        assert_eq!(classify_response(301, "", &HashMap::new()), BypassVerdict::Success); // audit-allow: test
+    }
+
+    #[test]
+    fn blocking_status_is_blocked() {
+        assert!(matches!(
+            classify_response(403, "", &HashMap::new()),
+            BypassVerdict::Blocked { status: 403, .. }
+        )); // audit-allow: test
+    }
+
+    #[test]
+    fn unhandled_4xx_without_signature_is_unknown() {
+        // 404 is not a WAF block code and matches no body/header signature.
+        assert!(matches!(
+            classify_response(404, "", &HashMap::new()),
+            BypassVerdict::Unknown { status: 404 }
+        )); // audit-allow: test
+    }
+
+    #[test]
+    fn detect_waf_clean_page_is_empty() {
+        assert!(detect_waf(&HashMap::new(), "totally normal homepage").is_empty()); // audit-allow: test
+    }
+
+    #[test]
+    fn detect_waf_cloudflare_body_and_header() {
+        let d = detect_waf(&HashMap::new(), "Attention Required! | Cloudflare");
+        assert!(d.contains(&"Cloudflare WAF".to_string()), "body detect got {:?}", d); // audit-allow: test
+
+        let mut hdrs = HashMap::new();
+        hdrs.insert("CF-RAY".to_string(), "7dabc-LAX".to_string());
+        let d2 = detect_waf(&hdrs, "");
+        assert!(d2.contains(&"Cloudflare WAF".to_string()), "header detect got {:?}", d2); // audit-allow: test
+    }
+}

@@ -87,3 +87,47 @@ pub async fn read_http_body_capped(resp: reqwest::Response, max: usize) -> Resul
     }
     Ok(buf)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sync_cap_allows_exactly_max() {
+        let mut c = std::io::Cursor::new(vec![7u8; 100]);
+        let out = read_sync_capped(&mut c, 100).expect("exactly max must succeed"); // audit-allow: test
+        assert_eq!(out.len(), 100); // audit-allow: test
+        assert!(out.iter().all(|&b| b == 7)); // audit-allow: test
+    }
+
+    #[test]
+    fn sync_cap_rejects_one_over() {
+        let mut c = std::io::Cursor::new(vec![0u8; 101]);
+        assert!(read_sync_capped(&mut c, 100).is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn sync_cap_allows_under_and_empty() {
+        let mut c = std::io::Cursor::new(vec![0u8; 50]);
+        assert_eq!(read_sync_capped(&mut c, 100).expect("under cap ok").len(), 50); // audit-allow: test
+        let mut e = std::io::Cursor::new(Vec::<u8>::new());
+        assert_eq!(read_sync_capped(&mut e, 0).expect("empty at cap 0").len(), 0); // audit-allow: test
+    }
+
+    #[test]
+    fn sync_cap_zero_rejects_any_byte() {
+        let mut c = std::io::Cursor::new(vec![1u8; 1]);
+        assert!(read_sync_capped(&mut c, 0).is_err()); // audit-allow: test
+    }
+
+    #[tokio::test]
+    async fn async_cap_boundary() {
+        let data = vec![1u8; 100];
+        let mut r: &[u8] = &data;
+        assert_eq!(read_async_capped(&mut r, 100).await.expect("exactly max ok").len(), 100); // audit-allow: test
+
+        let data2 = vec![1u8; 101];
+        let mut r2: &[u8] = &data2;
+        assert!(read_async_capped(&mut r2, 100).await.is_err()); // audit-allow: test
+    }
+}

@@ -58,3 +58,18 @@ pub const USER_AGENTS: &[&str] = &[
     "Mozilla/5.0 (X11; Arch Linux; Linux x86_64; rv:121.0) Gecko/20100101 Firefox/121.0",
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/111.0.0.0 Safari/537.36",
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_agents_are_well_formed() {
+        assert!(!USER_AGENTS.is_empty()); // audit-allow: test
+        for ua in USER_AGENTS {
+            assert!(ua.starts_with("Mozilla/"), "non-Mozilla UA: {ua}"); // audit-allow: test
+            assert!(ua.len() > 20, "suspiciously short UA: {ua}"); // audit-allow: test
+            assert!(!ua.contains('\n'), "UA has newline: {ua}"); // audit-allow: test
+        }
+    }
+}
