@@ -18,7 +18,7 @@ use tokio_rustls::rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme}
 
 /// Default upper bound on TLS handshake duration. Prevents a slow/malicious
 /// peer from hanging a worker indefinitely.
-pub const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const DEFAULT_TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// A `ServerCertVerifier` that accepts every certificate without validation.
 ///
@@ -107,7 +107,7 @@ impl ServerCertVerifier for NoVerify {
 /// let connector = crate::native::async_tls::make_dangerous_tls_connector();
 /// let tls_stream = connector.connect(server_name, tcp_stream).await?;
 /// ```
-pub fn make_dangerous_tls_connector() -> TlsConnector {
+pub(crate) fn make_dangerous_tls_connector() -> TlsConnector {
     TlsConnector::from(shared_dangerous_config())
 }
 
@@ -133,7 +133,7 @@ fn shared_dangerous_config() -> Arc<ClientConfig> {
 /// enforcing a timeout. Use this whenever the peer is attacker-controlled
 /// (cameras, routers, BMCs, honeypots) so a stalled handshake can't pin a
 /// worker forever.
-pub async fn dangerous_tls_handshake<S>(
+pub(crate) async fn dangerous_tls_handshake<S>(
     server_name: ServerName<'static>,
     stream: S,
     timeout: Duration,
@@ -141,14 +141,14 @@ pub async fn dangerous_tls_handshake<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
+    let peer = server_name.to_str().into_owned();
     let connector = make_dangerous_tls_connector();
     let fut = connector.connect(server_name, stream);
     match tokio::time::timeout(timeout, fut).await {
         Ok(Ok(s)) => Ok(s),
-        Ok(Err(e)) => Err(anyhow::anyhow!("TLS handshake failed: {}", e)),
+        Ok(Err(e)) => Err(anyhow::anyhow!("TLS handshake to {peer} failed: {e}")),
         Err(e) => Err(anyhow::anyhow!(
-            "TLS handshake timed out after {:?}: {e}",
-            timeout
+            "TLS handshake to {peer} timed out after {timeout:?}: {e}"
         )),
     }
 }
