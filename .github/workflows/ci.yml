@@ -302,7 +302,7 @@ jobs:
   # Two layers, both driven by scripts/audit-bad-patterns.sh:
   #
   #  1. AGGREGATE baseline — per-PATTERN counts for the whole tree. Catches
-  #     any net increase in any of the 136 banned patterns.
+  #     any net increase in any of the 190 banned patterns.
   #  2. PER-FILE baseline — per-FILE per-SECTION counts. Catches the case the
   #     aggregate misses: fixing one violation in file A while adding one in
   #     file B nets to zero at the pattern level but is still a regression.
@@ -349,7 +349,7 @@ jobs:
         run: |
           echo "### Bad-pattern audit" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Aggregate (whole tree, all 136 patterns) and per-file" >> "$GITHUB_STEP_SUMMARY"
+          echo "Aggregate (whole tree, all 190 patterns) and per-file" >> "$GITHUB_STEP_SUMMARY"
           echo "(sections A/B/C) baselines both passed." >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
           echo '```' >> "$GITHUB_STEP_SUMMARY"

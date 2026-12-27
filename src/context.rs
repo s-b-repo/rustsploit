@@ -80,9 +80,16 @@ pub fn batch_cache() -> &'static PromptCache {
         // contended `try_lock` used to fall through to the store anyway,
         // permanently skipping the clear and leaking the previous batch's
         // answers into this one.
-        if let Ok(mut cache) = BATCH_CACHE.try_lock() {
-            cache.clear();
-            LAST_CACHE_GEN.store(current_gen, std::sync::atomic::Ordering::Release);
+        match BATCH_CACHE.try_lock() {
+            Ok(mut cache) => {
+                cache.clear();
+                LAST_CACHE_GEN.store(current_gen, std::sync::atomic::Ordering::Release);
+            }
+            Err(e) => {
+                tracing::debug!(
+                    "batch prompt cache contended ({e}); skipping clear (watermark not advanced)"
+                );
+            }
         }
     }
     &BATCH_CACHE
@@ -257,7 +264,10 @@ pub fn is_batch_active() -> bool {
         // No RunContext in scope: fall back to the process-global refcount so
         // code outside a run (utilities, prompt helpers driven directly) still
         // sees batch mode.
-        Err(_) => BATCH_REFCOUNT.load(Ordering::Acquire) > 0,
+        Err(e) => {
+            tracing::trace!("no RunContext in scope ({e}); using process-global batch refcount");
+            BATCH_REFCOUNT.load(Ordering::Acquire) > 0
+        }
     }
 }
 
@@ -286,20 +296,43 @@ pub fn cancellation_token() -> Option<tokio_util::sync::CancellationToken> {
 /// ownership) saw `None` while `tenant::resolve()` saw the real tenant —
 /// splitting one request's findings and checkpoint markers across two stores.
 pub fn current_tenant_id() -> Option<String> {
-    if let Ok(Some(tid)) = RUN_CONTEXT.try_with(|ctx| ctx.tenant_id.clone()) {
-        return Some(tid);
+    match RUN_CONTEXT.try_with(|ctx| ctx.tenant_id.clone()) {
+        Ok(Some(tid)) => return Some(tid),
+        Ok(None) => {}
+        Err(e) => {
+            tracing::trace!("no RunContext in scope ({e}); falling back to CURRENT_TENANT");
+        }
     }
-    crate::tenant::CURRENT_TENANT
-        .try_with(|t| t.clone())
-        .ok()
+    crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()).ok()
+}
+
+/// [`current_tenant_id`] with the shell-mode empty-string fallback applied
+/// by callers that key directories/stores by tenant ("" = the default
+/// namespace, as before). Centralizes the CURRENT_TENANT → RunContext
+/// precedence the ws spool/results handlers used to hand-roll five times.
+pub fn current_tenant_id_or_empty() -> String {
+    match crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()) {
+        Ok(t) => t,
+        Err(e) => match current_tenant_id() {
+            Some(id) => id,
+            None => {
+                tracing::trace!("no tenant in scope ({e}); using empty tenant id");
+                String::new()
+            }
+        },
+    }
 }
 
 /// Returns the `category/name` path of the module currently running in
 /// this task. Empty when called outside a `RUN_CONTEXT` scope.
 pub fn current_module_path() -> String {
-    RUN_CONTEXT
-        .try_with(|ctx| ctx.module_path.clone())
-        .unwrap_or_default()
+    match RUN_CONTEXT.try_with(|ctx| ctx.module_path.clone()) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::trace!("no RunContext in scope ({e}); module path is empty");
+            String::new()
+        }
+    }
 }
 
 /// Spawn a tracked tokio task that will be aborted when the current run
@@ -367,7 +400,17 @@ where
 /// Abort every tracked spawn registered during the current run. Called by
 /// the scheduler in `Module::cleanup` and on cancellation paths.
 pub async fn abort_all_spawned() {
-    if let Ok(ctx) = RUN_CONTEXT.try_with(|ctx| ctx.clone()) {
+    let run_ctx = match RUN_CONTEXT.try_with(|ctx| ctx.clone()) {
+        Ok(ctx) => ctx,
+        Err(e) => {
+            tracing::trace!(
+                "abort_all_spawned with no RunContext in scope ({e}); nothing to abort"
+            );
+            return;
+        }
+    };
+    {
+        let ctx = &run_ctx;
         // Loop until the tracked set STAYS empty. A single swap-drain pass (the
         // old behaviour) let a spawn that raced in after the swap land in the
         // fresh set and survive as an orphan; bounded rounds keep a
@@ -404,7 +447,12 @@ fn inherit_tenant_id(rc: &mut RunContext) {
         rc.tenant_id = crate::tenant::CURRENT_TENANT
             .try_with(|t| t.clone())
             .ok()
-            .or_else(|| RUN_CONTEXT.try_with(|ctx| ctx.tenant_id.clone()).ok().flatten());
+            .or_else(|| {
+                RUN_CONTEXT
+                    .try_with(|ctx| ctx.tenant_id.clone())
+                    .ok()
+                    .flatten()
+            });
     }
 }
 

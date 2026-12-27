@@ -4,7 +4,7 @@
 //! to 8 bytes by the server.
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
@@ -40,12 +40,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("vnc_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "vnc",
             default_port: DEFAULT_PORT,
@@ -120,11 +116,12 @@ async fn probe(host: &str, port: u16, pass: &str, timeout: Duration) -> LoginRes
                 retryable: true,
             };
         }
-        if nsec[0] == 0 {
+        let [sec_count] = nsec;
+        if sec_count == 0 {
             // Failure reason follows (4-byte len + string). Definitive rejection.
             return LoginResult::AuthFailed;
         }
-        let mut sec_types = vec![0u8; nsec[0] as usize];
+        let mut sec_types = vec![0u8; usize::from(sec_count)];
         if let Err(e) = crate::utils::creds_helper::read_exact_with_timeout(
             &mut stream,
             &mut sec_types,
@@ -262,7 +259,11 @@ async fn probe(host: &str, port: u16, pass: &str, timeout: Duration) -> LoginRes
 /// Parse the minor version from an `RFB 003.008\n` banner (digits at [8..11]).
 /// Falls back to 8 (the newest we speak) on any malformed banner.
 fn rfb_minor(banner: &[u8; 12]) -> u32 {
-    match std::str::from_utf8(&banner[8..11]) {
+    let digits: &[u8] = match banner.get(8..11) {
+        Some(b) => b,
+        None => &[],
+    };
+    match std::str::from_utf8(digits) {
         Ok(s) => s.trim().parse::<u32>().unwrap_or(8),
         Err(e) => {
             tracing::debug!("RFB banner minor not UTF-8: {e}");

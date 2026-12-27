@@ -1312,7 +1312,9 @@ async fn run_probe_inner(
         Some(r) => r,
         None => return Ok(None),
     };
-    Ok(select_server_hello(&reassemble_handshake_messages(received)))
+    Ok(select_server_hello(&reassemble_handshake_messages(
+        received,
+    )))
 }
 
 /// Full JARM fingerprint output for a target.
@@ -1806,7 +1808,8 @@ mod tests {
             let hello = build_client_hello(spec);
             // max_fragment_length (0x0001 0x0001 0x01) — jarm.py always sends it.
             let mfl = [0x00, 0x01, 0x00, 0x01, 0x01];
-            assert!( // audit-allow: test
+            assert!(
+                // audit-allow: test
                 find_sub(&hello, &mfl),
                 "probe {:?} is missing max_fragment_length",
                 spec.version
@@ -1819,7 +1822,8 @@ mod tests {
                 &[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01],
             ];
             for lit in constants {
-                assert!( // audit-allow: test
+                assert!(
+                    // audit-allow: test
                     find_sub(&hello, lit),
                     "probe {:?} missing a jarm.py constant extension",
                     spec.version
@@ -1829,7 +1833,8 @@ mod tests {
             let groups = [
                 0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19,
             ];
-            assert!( // audit-allow: test
+            assert!(
+                // audit-allow: test
                 find_sub(&hello, &groups),
                 "probe {:?} missing jarm.py supported_groups",
                 spec.version
@@ -1839,13 +1844,15 @@ mod tests {
                 0x00, 0x0d, 0x00, 0x14, 0x00, 0x12, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03,
                 0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01, 0x02, 0x01,
             ];
-            assert!( // audit-allow: test
+            assert!(
+                // audit-allow: test
                 find_sub(&hello, &sigalgs),
                 "probe {:?} missing jarm.py signature_algorithms",
                 spec.version
             ); // audit-allow: test
             // SNI is always present.
-            assert!( // audit-allow: test
+            assert!(
+                // audit-allow: test
                 find_sub(&hello, &[0x00, 0x00]),
                 "probe {:?} has no server_name extension",
                 spec.version
@@ -1854,7 +1861,8 @@ mod tests {
             let has_grease_ext = hello
                 .windows(4)
                 .any(|w| w[2] == 0x00 && w[3] == 0x00 && w[..2] == GREASE_VALUE);
-            assert_eq!( // audit-allow: test
+            assert_eq!(
+                // audit-allow: test
                 has_grease_ext,
                 spec.grease == Grease::On,
                 "probe {:?} GREASE extension presence is wrong",
@@ -1885,8 +1893,10 @@ mod tests {
                     && w[1] == 0x2b
                     && usize::from(w[2]) * 256 + usize::from(w[3]) == body_len
             });
-            assert_eq!( // audit-allow: test
-                present, expected,
+            assert_eq!(
+                // audit-allow: test
+                present,
+                expected,
                 "probe {:?} supported_versions gating is wrong",
                 spec.version
             ); // audit-allow: test
@@ -1899,7 +1909,8 @@ mod tests {
                 _ => &[&[0x03u8, 0x01], &[0x03, 0x02], &[0x03, 0x03], &[0x03, 0x04]],
             };
             for v in want.iter() {
-                assert!( // audit-allow: test
+                assert!(
+                    // audit-allow: test
                     find_sub(&hello, v),
                     "probe {:?} supported_versions is missing {:02x}{:02x}",
                     spec.version,
@@ -1928,7 +1939,8 @@ mod tests {
             let ordered = spec.ext_order == ExtOrder::Reverse;
             // The forward list only appears when extension_order is FORWARD;
             // otherwise the protocols are reversed (byte-wise the entries swap).
-            assert_eq!( // audit-allow: test
+            assert_eq!(
+                // audit-allow: test
                 find_sub(&hello, list),
                 !ordered,
                 "probe {:?} ALPN list does not match jarm.py",
@@ -1938,7 +1950,8 @@ mod tests {
                 // Reverse the protocol ENTRIES, not the bytes.
                 let forward: Vec<&[u8]> = protocol_list(spec.alpn);
                 let reversed = concat_protocols(&forward.iter().rev().copied().collect::<Vec<_>>());
-                assert!( // audit-allow: test
+                assert!(
+                    // audit-allow: test
                     find_sub(&hello, &reversed),
                     "probe {:?} ALPN list was not reversed per extension_order",
                     spec.version
@@ -1966,7 +1979,8 @@ mod tests {
         // TOP_HALF is the middle (odd) + the bottom half of the REVERSE.
         let top = cipher_mung(CIPHERS_ALL, CipherOrder::TopHalf);
         assert_eq!(top.len(), 35, "TOP_HALF must keep 35 of 69 ciphers"); // audit-allow: test
-        assert_eq!( // audit-allow: test
+        assert_eq!(
+            // audit-allow: test
             top[0],
             *CIPHERS_ALL.get(34).unwrap_or(&[0, 0]),
             "TOP_HALF starts at the middle element"
@@ -2033,8 +2047,10 @@ mod tests {
         };
         let with_h2 = build_jarm_hash(&vec![base("h2"); 10]);
         let with_http11 = build_jarm_hash(&vec![base("http/1.1"); 10]);
-        assert_ne!( // audit-allow: test
-            with_h2, with_http11,
+        assert_ne!(
+            // audit-allow: test
+            with_h2,
+            with_http11,
             "ALPN must affect the extension digest"
         ); // audit-allow: test
         // Same ALPN, same extensions → same hash.
@@ -2072,7 +2088,8 @@ mod tests {
         h.update(material.as_bytes());
         let digest = h.finalize();
         let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-        assert_eq!( // audit-allow: test
+        assert_eq!(
+            // audit-allow: test
             &a[30..],
             hex,
             "extension digest must be sha256 of the raw concatenation"
@@ -2265,8 +2282,10 @@ mod tests {
             records.extend_from_slice(chunk);
         }
         let first_record_len = 5 + split;
-        assert!( // audit-allow: test
-            select_server_hello(&reassemble_handshake_messages(&records[..first_record_len])).is_none()
+        assert!(
+            // audit-allow: test
+            select_server_hello(&reassemble_handshake_messages(&records[..first_record_len]))
+                .is_none()
         );
         let messages = reassemble_handshake_messages(&records);
         assert_eq!(messages.len(), 1); // audit-allow: test

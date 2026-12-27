@@ -206,9 +206,10 @@ impl SdpClient {
         // bytes. PSM is LITTLE endian (it was written big-endian, which made
         // every SDP connect fail with -EINVAL once the kernel byte-swapped it).
         let mut sa = [0u8; 13];
-        sa[0] = libc::AF_BLUETOOTH as u8;
-        sa[2] = (PSM_SDP & 0xFF) as u8;
-        sa[3] = (PSM_SDP >> 8) as u8;
+        sa[0] = u8::try_from(libc::AF_BLUETOOTH).unwrap_or(0);
+        let [psm_lo, psm_hi] = PSM_SDP.to_le_bytes();
+        sa[2] = psm_lo;
+        sa[3] = psm_hi;
         for (i, b) in reverse.iter().enumerate() {
             sa[4 + i] = *b;
         }
@@ -222,8 +223,13 @@ impl SdpClient {
                 "setting SDP socket non-blocking for {bdaddr_display}: {e}"
             ));
         }
-        let rc =
-            unsafe { libc::connect(fd, sa.as_ptr() as *const libc::sockaddr, sa.len() as u32) };
+        let rc = unsafe {
+            libc::connect(
+                fd,
+                sa.as_ptr().cast::<libc::sockaddr>(),
+                u32::try_from(sa.len()).unwrap_or(0),
+            )
+        };
         if rc != 0 {
             let connect_err = std::io::Error::last_os_error();
             let aborted = match connect_err.raw_os_error() {
@@ -355,7 +361,7 @@ impl SdpClient {
                 return Err(anyhow!("SDP connection closed during write"));
             }
             off = off
-                .checked_add(n as usize)
+                .checked_add(usize::try_from(n).unwrap_or(0))
                 .ok_or_else(|| anyhow!("SDP write offset overflow"))?;
         }
         Ok(())
@@ -368,7 +374,7 @@ impl SdpClient {
         // Validate PDU-ID/transaction-ID up front (8.14) so a mismatched or
         // error PDU is rejected before its body is consumed as if valid.
         validate_sdp_response_header(&header, expected_tid)?;
-        let param_len = u16::from_be_bytes([header[3], header[4]]) as usize;
+        let param_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
         let mut body = vec![0u8; param_len];
         read_exact_timeout(self.fd, &mut body, deadline)?;
         let mut full = header.to_vec();
@@ -391,7 +397,7 @@ impl std::fmt::Debug for SdpClient {
 
 /// Clamp a poll duration to `i32` milliseconds instead of wrapping.
 fn poll_timeout_ms(remaining: Duration) -> i32 {
-    remaining.as_millis().min(i32::MAX as u128) as i32
+    i32::try_from(remaining.as_millis()).unwrap_or(i32::MAX)
 }
 
 fn set_nonblocking(fd: i32, nonblocking: bool) -> Result<()> {
@@ -454,7 +460,7 @@ fn finish_connect(fd: i32, bdaddr_display: &str, timeout: Duration) -> Result<()
         }
     }
     let mut so_error: libc::c_int = 0;
-    let mut so_len = std::mem::size_of::<libc::c_int>() as u32;
+    let mut so_len = u32::try_from(std::mem::size_of::<libc::c_int>()).unwrap_or(0);
     let rc = unsafe {
         libc::getsockopt(
             fd,
@@ -500,7 +506,7 @@ fn set_socket_timeouts(fd: i32, timeout: Duration) -> Result<()> {
                 libc::SOL_SOCKET,
                 opt,
                 &tv as *const libc::timeval as *const libc::c_void,
-                std::mem::size_of::<libc::timeval>() as u32,
+                u32::try_from(std::mem::size_of::<libc::timeval>()).unwrap_or(0),
             )
         };
         if rc != 0 {
@@ -597,7 +603,7 @@ fn read_exact_timeout(fd: i32, buf: &mut [u8], deadline: Instant) -> Result<()> 
             return Err(anyhow!("SDP connection closed"));
         }
         got = got
-            .checked_add(n as usize)
+            .checked_add(usize::try_from(n).unwrap_or(0))
             .ok_or_else(|| anyhow!("SDP read offset overflow"))?;
     }
     Ok(())
@@ -624,7 +630,7 @@ fn service_search_params() -> Vec<u8> {
     pattern.push((13 << 3) | 0); // UUID, 16 octets, fixed size
     pattern.extend_from_slice(&uuid128_bytes(0x0000_1002)); // PublicBrowseRoot
     params.push((16 << 3) | 6); // sequence, 1-byte length
-    params.push(pattern.len() as u8);
+    params.push(u8::try_from(pattern.len()).unwrap_or(0));
     params.extend_from_slice(&pattern);
 
     // MaxServiceRecordCount: u16, big-endian, fixed size. The peer still
@@ -640,7 +646,7 @@ fn service_search_params() -> Vec<u8> {
     ranges.extend_from_slice(&0x0000u32.to_be_bytes()); // start
     ranges.extend_from_slice(&0xFFFFu32.to_be_bytes()); // end
     params.push((16 << 3) | 6); // sequence, 1-byte length
-    params.push(ranges.len() as u8);
+    params.push(u8::try_from(ranges.len()).unwrap_or(0));
     params.extend_from_slice(&ranges);
 
     // MaximumAttributeByteCount: u16, big-endian, fixed size.
@@ -697,17 +703,19 @@ fn build_search_attribute_request(tid: u16, continuation: Option<&[u8]>) -> Vec<
     }
     // The PDU length field is u16: a (never expected in practice) giant
     // continuation token must be surfaced and clamped, not wrapped.
-    if params.len() > u16::MAX as usize {
+    if params.len() > usize::from(u16::MAX) {
         tracing::error!(
             "SDP request params of {} bytes exceed the u16 PDU length; truncating",
             params.len()
         );
-        params.truncate(u16::MAX as usize);
+        params.truncate(usize::from(u16::MAX));
     }
     let mut pdu = Vec::with_capacity(5 + params.len());
     pdu.push(SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_REQUEST);
     pdu.extend_from_slice(&tid.to_be_bytes());
-    pdu.extend_from_slice(&(params.len() as u16).to_be_bytes());
+    // Length clamped to u16::MAX immediately above.
+    let params_len = u16::try_from(params.len()).unwrap_or(u16::MAX);
+    pdu.extend_from_slice(&params_len.to_be_bytes());
     pdu.extend_from_slice(&params);
     pdu
 }
@@ -723,7 +731,7 @@ pub fn build_service_search_attribute_request_continued(continuation: &[u8]) -> 
 }
 
 fn uuid128_bytes(short: u16) -> [u8; 16] {
-    let full = ((short as u128) << 96) | 0x0000_1000_8000_0080_5f9b_34fb;
+    let full = (u128::from(short) << 96) | 0x0000_1000_8000_0080_5f9b_34fb;
     full.to_be_bytes()
 }
 
@@ -775,7 +783,7 @@ pub fn parse_sdp_response_full(pdu: &[u8]) -> Result<(Vec<SdpRecord>, Vec<u8>)> 
         Some(b) => b,
         None => return Err(anyhow!("SDP response missing param length")),
     };
-    let param_len = u16::from_be_bytes([len_bytes[0], len_bytes[1]]) as usize;
+    let param_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
     let params_end = 5usize
         .checked_add(param_len)
         .ok_or_else(|| anyhow!("SDP response param length overflow"))?;
@@ -926,16 +934,14 @@ fn data_element_extent(data: &[u8]) -> Result<(usize, usize)> {
     let (len, header_len) = match size_index {
         0 => (0usize, 0usize),
         1 | 6 => {
-            let n = *rest
-                .first()
-                .ok_or_else(|| anyhow!("SDP size byte missing"))? as usize;
+            let n = usize::from(*rest.first().ok_or_else(|| anyhow!("SDP size byte missing"))?);
             (n, 1)
         }
         2 | 7 => {
             if rest.len() < 2 {
                 return Err(anyhow!("SDP 16-bit size truncated"));
             }
-            (u16::from_be_bytes([rest[0], rest[1]]) as usize, 2)
+            (usize::from(u16::from_be_bytes([rest[0], rest[1]])), 2)
         }
         3 => {
             if rest.len() < 4 {
@@ -1246,7 +1252,7 @@ mod tests {
             seq.extend_from_slice(&stack);
         }
         let mut outer = vec![hdr(16) | 6];
-        outer.push(seq.len() as u8);
+        outer.push(u8::try_from(seq.len()).unwrap_or(0));
         outer.extend_from_slice(&seq);
         let parsed = parse_data_element(&outer).expect("parse"); // audit-allow: test
         assert_eq!(parsed.rfcomm_channel(), Some(5)); // audit-allow: test
@@ -1278,13 +1284,13 @@ mod tests {
             let mut uuid_seq = vec![hdr(16) | 6, 3];
             uuid_seq.extend_from_slice(&[hdr(11), (uuid >> 8) as u8, (uuid & 0xFF) as u8]);
             record_content.extend_from_slice(&uuid_seq);
-            let mut record = vec![hdr(16) | 6, record_content.len() as u8];
+            let mut record = vec![hdr(16) | 6, u8::try_from(record_content.len()).unwrap_or(0)];
             record.extend_from_slice(&record_content);
             lists_content.extend_from_slice(&record);
         }
         // The lists sequence — a 2-byte length, so size index 7.
         let mut lists = vec![hdr(16) | 7];
-        lists.extend_from_slice(&(lists_content.len() as u16).to_be_bytes());
+        lists.extend_from_slice(&u16::try_from(lists_content.len()).unwrap_or(0).to_be_bytes());
         lists.extend_from_slice(&lists_content);
 
         let mut params = lists;
@@ -1296,7 +1302,9 @@ mod tests {
 
         // 0x05 = ServiceSearchAttributeResponse (0x07 is ServiceAttributeResponse).
         let mut pdu = vec![SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_RESPONSE, 0x00, 0x01];
-        pdu.extend_from_slice(&(params.len() as u16).to_be_bytes());
+        // Length clamped to u16::MAX immediately above.
+    let params_len = u16::try_from(params.len()).unwrap_or(u16::MAX);
+    pdu.extend_from_slice(&params_len.to_be_bytes());
         pdu.extend_from_slice(&params);
         pdu
     }
@@ -1322,7 +1330,7 @@ mod tests {
         let req = build_service_search_attribute_request_continued(&continuation);
         assert_eq!(req[0], 0x04); // audit-allow: test
         // The continuation state is the last data element.
-        let param_len = u16::from_be_bytes([req[3], req[4]]) as usize;
+        let param_len = usize::from(u16::from_be_bytes([req[3], req[4]]));
         assert_eq!( // audit-allow: test
             // audit-allow: test
             &req[5 + param_len - 3..5 + param_len],
@@ -1378,7 +1386,7 @@ mod tests {
         for level in 0..depth {
             let pos = level * 3;
             data[pos] = hdr(16) | 7;
-            let remaining = (total - (pos + 3)) as u16;
+            let remaining = u16::try_from(total - (pos + 3)).unwrap_or(0);
             data[pos + 1] = (remaining >> 8) as u8;
             data[pos + 2] = (remaining & 0xFF) as u8; // audit-allow: test
         }

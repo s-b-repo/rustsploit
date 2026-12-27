@@ -156,6 +156,73 @@ pub async fn ble_scan(ctx: &crate::module::ModuleCtx) -> Result<Vec<BtDevice>> {
     collected
 }
 
+/// Unified discovery pass: BLE advertisements plus the BlueZ Classic snapshot.
+///
+/// The BLE pass is authoritative for Fast Pair / LE classification (including
+/// the `0xFE2C`/`0xFCF1` service-data parsing). The Classic pass adds BR/EDR
+/// devices BlueZ knows or just discovered, so the attack chain can plan
+/// transport-specific modules for them.
+///
+/// A failure in one pass is reported but does not discard the other — a box
+/// with no BlueZ service can still scan LE. When both passes come back empty
+/// and the BLE pass itself failed, that error is returned: it carries the
+/// actionable "start BlueZ / power on the controller" guidance, which a plain
+/// "nothing found" would hide.
+pub async fn full_scan(ctx: &crate::module::ModuleCtx) -> Result<Vec<BtDevice>> {
+    let mut devices: Vec<BtDevice> = Vec::new();
+    let mut ble_error: Option<anyhow::Error> = None;
+
+    match ble_scan(ctx).await {
+        Ok(found) => {
+            crate::mprintln!("[+] BLE pass: {} device(s).", found.len());
+            merge(&mut devices, found);
+        }
+        Err(e) => {
+            crate::meprintln!("[!] BLE pass failed: {e:#}");
+            ble_error = Some(e);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    match classic_scan_pass(ctx).await {
+        Ok(found) if !found.is_empty() => {
+            crate::mprintln!("[+] Classic pass: {} device(s).", found.len());
+            merge(&mut devices, found);
+        }
+        Ok(_) => crate::mprintln!("[*] Classic pass: no devices."),
+        Err(e) => crate::meprintln!("[!] Classic pass failed: {e:#}"),
+    }
+
+    if devices.is_empty()
+        && let Some(e) = ble_error
+    {
+        return Err(e);
+    }
+    Ok(devices)
+}
+
+/// One Classic inquiry window plus the BlueZ device snapshot it produced.
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+async fn classic_scan_pass(ctx: &crate::module::ModuleCtx) -> Result<Vec<BtDevice>> {
+    use crate::bluetooth::classic;
+
+    let conn = classic::connect_system_bus().await?;
+    match classic::start_discovery(&conn).await {
+        Ok(()) => {
+            let secs = adapter::scan_duration().await;
+            crate::mprintln!("[*] Classic discovery running for {secs}s ...");
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_secs(secs)) => {}
+                _ = ctx.cancel.cancelled() => {}
+            }
+            classic::stop_discovery(&conn).await;
+        }
+        Err(e) => crate::meprintln!("[!] StartDiscovery failed: {e:#}"),
+    }
+    let devices = classic::list_devices(&conn).await?;
+    Ok(devices.into_iter().map(Into::into).collect())
+}
+
 /// Classify one advertisement set into a [`BtDevice`].
 ///
 /// Exposed to the crate so the fingerprint module can build a device identity

@@ -1,7 +1,7 @@
 //! MQTT v3.1.1 CONNECT credential probe.
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
@@ -37,12 +37,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("mqtt_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "mqtt",
             default_port: DEFAULT_PORT,
@@ -77,7 +73,10 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     // MQTT length-prefixed strings cap at 65535 bytes. An oversized
     // credential must be skipped outright: clamping the length field while
     // appending all bytes desyncs the CONNECT packet and misreads CONNACK.
-    if user.len() > u16::MAX as usize || pass.len() > u16::MAX as usize || client_id.len() > u16::MAX as usize {
+    if user.len() > usize::from(u16::MAX)
+        || pass.len() > usize::from(u16::MAX)
+        || client_id.len() > usize::from(u16::MAX)
+    {
         return LoginResult::Error {
             message: "credential exceeds MQTT 65535-byte string limit — skipped".to_string(),
             retryable: false,
@@ -119,13 +118,14 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             retryable: true,
         };
     }
-    if buf[0] != 0x20 {
+    let [packet_type, _remaining_len, _session_present, return_code] = buf;
+    if packet_type != 0x20 {
         return LoginResult::Error {
-            message: format!("not a CONNACK (type 0x{:02x})", buf[0]),
+            message: format!("not a CONNACK (type 0x{packet_type:02x})"),
             retryable: false,
         };
     }
-    match buf[3] {
+    match return_code {
         0 => LoginResult::Success,
         4 | 5 => LoginResult::AuthFailed, // bad credentials / not authorized
         other => LoginResult::Error {
@@ -137,20 +137,22 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
 
 fn push_str(buf: &mut Vec<u8>, s: &str) {
     let bytes = s.as_bytes();
-    // Callers pre-validate length; truncate defensively so the length field
-    // and the bytes appended can never disagree.
-    let (len_bytes, body) = match bytes.get(..u16::MAX as usize) {
-        Some(fitting) => (fitting.len(), fitting),
-        None => (bytes.len(), bytes),
+    // Truncate defensively to the u16 length-field limit so the length and
+    // the bytes appended can never disagree. (`get(..65535)` yields the
+    // fitting prefix for over-long input and None for shorter input, whose
+    // full body then fits by construction.)
+    let body: &[u8] = match bytes.get(..usize::from(u16::MAX)) {
+        Some(fitting) => fitting,
+        None => bytes,
     };
-    let len = u16::try_from(len_bytes).unwrap_or(u16::MAX);
+    let len = u16::try_from(body.len()).unwrap_or(u16::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(body);
 }
 
 fn encode_remaining_length(buf: &mut Vec<u8>, mut value: usize) {
     loop {
-        let mut byte = (value & 0x7f) as u8;
+        let mut byte = u8::try_from(value & 0x7f).unwrap_or(0);
         value >>= 7;
         if value > 0 {
             byte |= 0x80;

@@ -21,46 +21,57 @@ pub fn info() -> crate::module_info::ModuleInfo {
     }
 }
 
-fn display_banner() {
-    if crate::utils::is_batch_mode() {
-        return;
+/// Report a successful LIST (shared by the plain-FTP and FTPS paths, which
+/// used to carry two copies of this block).
+fn report_entries(entries: &[String], verbose: bool) {
+    crate::mprintln!(
+        "{}",
+        "[+] LIST command successful - Read Access Confirmed".green()
+    );
+    if verbose {
+        crate::mprintln!(
+            "{}",
+            format!("[VERBOSE] LIST returned {} entries", entries.len()).dimmed()
+        );
+        for entry in entries.iter().take(20) {
+            crate::mprintln!("{}", format!("[VERBOSE]   {}", entry).dimmed());
+        }
+        if entries.len() > 20 {
+            crate::mprintln!(
+                "{}",
+                format!("[VERBOSE]   ... and {} more entries", entries.len() - 20).dimmed()
+            );
+        }
     }
-    crate::mprintln!(
-        "{}",
-        "╔═══════════════════════════════════════════════════════════╗".cyan()
-    );
-    crate::mprintln!(
-        "{}",
-        "║   FTP Anonymous Login Checker                             ║".cyan()
-    );
-    crate::mprintln!(
-        "{}",
-        "║   Supports IPv4/IPv6 & Mass Scanning (Hose Mode)          ║".cyan()
-    );
-    crate::mprintln!(
-        "{}",
-        "╚═══════════════════════════════════════════════════════════╝".cyan()
-    );
-    crate::mprintln!();
 }
 
-/// Format IPv4 or IPv6 addresses with port
-fn format_addr(target: &str, port: u16) -> String {
-    if (target.starts_with('[') && target.contains("]:"))
-        || (target.matches(':').count() == 1 && !target.contains('['))
+/// Persist the anonymous credential and build its finding (shared by both
+/// transports). Stores exactly what was sent on the wire ("anonymous").
+async fn anon_finding(domain: &str, port: u16, tls: bool) -> Finding {
+    if crate::cred_store::store_credential(crate::cred_store::NewCred {
+        host: domain,
+        port,
+        service: "ftp",
+        username: "anonymous",
+        secret: "anonymous",
+        cred_type: crate::cred_store::CredType::Password,
+        source_module: "creds/generic/ftp_anonymous",
+    })
+    .await
+    .is_none()
     {
-        target.to_string()
-    } else {
-        let clean = if target.starts_with('[') && target.ends_with(']') {
-            &target[1..target.len() - 1]
-        } else {
-            target
-        };
-        if clean.contains(':') {
-            format!("[{}]:{}", clean, port)
-        } else {
-            format!("{}:{}", clean, port)
-        }
+        crate::meprintln!("[!] Failed to store credential");
+    }
+    let proto = if tls { "FTPS" } else { "FTP" };
+    Finding {
+        target: domain.to_string(),
+        kind: FindingKind::Credential,
+        message: format!("{} anonymous login at {}:{}", proto, domain, port),
+        data: Some(serde_json::json!({
+            "service": "ftp", "host": domain, "port": port,
+            "username": "anonymous", "password": "anonymous",
+            "tls": tls,
+        })),
     }
 }
 
@@ -70,27 +81,27 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("ftp_anonymous requires a single-host target")?;
-    display_banner();
     let mut outcome = ModuleOutcome::ok();
 
     // --- Standard Single Target Logic ---
     let verbose = cfg_prompt_yes_no("verbose", "Verbose output?", false).await?;
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
 
-    // Resolve the host/port once: honour `setg port` and a `host:port` target
-    // (the old code hardcoded 21 and split the target by naive `:`/`]` peeling,
-    // which reduced a bare IPv6 literal like `::1` to an EMPTY host — the
-    // credential then landed in the store under host "" and in a finding with
-    // an empty target). parse_host_port brackets IPv6 correctly.
-    let effective_port = match crate::tenant::resolve()
-        .global_options()
-        .try_get("port")
-        .and_then(|v| v.trim().parse::<u16>().ok())
-    {
-        Some(p) => p,
-        None => 21,
-    };
-    let (host, port) = crate::utils::creds_helper::parse_host_port(target, effective_port)?;
-    let addr = format_addr(target, port);
+    // Resolve the host/port once via the shared creds resolver: honour
+    // per-request/`setg port` and a `host:port` target (the old code
+    // hardcoded 21 and split the target by naive `:`/`]` peeling, which
+    // reduced a bare IPv6 literal like `::1` to an EMPTY host — the
+    // credential then landed in the store under host "" and in a finding
+    // with an empty target). parse_host_port brackets IPv6 correctly, and
+    // format_host_port formats the PARSED host (the old format_addr was fed
+    // the raw target string, mishandling already-ported targets).
+    let (host, port) = crate::utils::creds_helper::parse_host_port(
+        target,
+        crate::utils::creds_helper::effective_port(21),
+    )?;
+    let addr = crate::utils::network::format_host_port(&host, port);
     let domain = host.as_str();
 
     crate::mprintln!("{}", format!("[*] Target: {}", target).cyan());
@@ -129,68 +140,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 if result.is_ok() {
                     crate::mprintln!("{}", "[+] Anonymous login successful (FTP)".green().bold());
                     match ftp.list(None).await {
-                        Ok(entries) => {
-                            crate::mprintln!(
-                                "{}",
-                                "[+] LIST command successful - Read Access Confirmed".green()
-                            );
-                            if verbose {
-                                crate::mprintln!(
-                                    "{}",
-                                    format!("[VERBOSE] LIST returned {} entries", entries.len())
-                                        .dimmed()
-                                );
-                                for entry in entries.iter().take(20) {
-                                    crate::mprintln!(
-                                        "{}",
-                                        format!("[VERBOSE]   {}", entry).dimmed()
-                                    );
-                                }
-                                if entries.len() > 20 {
-                                    crate::mprintln!(
-                                        "{}",
-                                        format!(
-                                            "[VERBOSE]   ... and {} more entries",
-                                            entries.len() - 20
-                                        )
-                                        .dimmed()
-                                    );
-                                }
-                            }
-                        }
+                        Ok(entries) => report_entries(&entries, verbose),
                         Err(e) => crate::mprintln!(
                             "{}",
                             format!("[-] Login worked but LIST failed: {}", e).yellow()
                         ),
                     }
-                    // Persist credential to framework credential store
-                    if crate::cred_store::store_credential(crate::cred_store::NewCred {
-                        host: domain,
-                        port,
-                        service: "ftp",
-                        username: "anonymous",
-                        // Store what was actually put on the wire. The old code
-                        // persisted "anonymous@" — a password this module never
-                        // sends — so a later `creds validate` re-ran and failed.
-                        secret: "anonymous",
-                        cred_type: crate::cred_store::CredType::Password,
-                        source_module: "creds/generic/ftp_anonymous",
-                    })
-                    .await
-                    .is_none()
-                    {
-                        crate::meprintln!("[!] Failed to store credential");
-                    }
-                    outcome.findings.push(Finding {
-                        target: domain.to_string(),
-                        kind: FindingKind::Credential,
-                        message: format!("FTP anonymous login at {}:{}", domain, port),
-                        data: Some(serde_json::json!({
-                            "service": "ftp", "host": domain, "port": port,
-                            "username": "anonymous", "password": "anonymous",
-                            "tls": false,
-                        })),
-                    });
+                    outcome
+                        .findings
+                        .push(anon_finding(domain, port, false).await);
                     if let Err(e) = ftp.quit().await {
                         crate::meprintln!("[!] FTP quit failed: {}", e);
                     }
@@ -309,58 +267,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         Ok(_) => {
             crate::mprintln!("{}", "[+] Anonymous login successful (FTPS)".green().bold());
             match ftps.list(None).await {
-                Ok(entries) => {
-                    crate::mprintln!(
-                        "{}",
-                        "[+] LIST command successful - Read Access Confirmed".green()
-                    );
-                    if verbose {
-                        crate::mprintln!(
-                            "{}",
-                            format!("[VERBOSE] LIST returned {} entries", entries.len()).dimmed()
-                        );
-                        for entry in entries.iter().take(20) {
-                            crate::mprintln!("{}", format!("[VERBOSE]   {}", entry).dimmed());
-                        }
-                        if entries.len() > 20 {
-                            crate::mprintln!(
-                                "{}",
-                                format!("[VERBOSE]   ... and {} more entries", entries.len() - 20)
-                                    .dimmed()
-                            );
-                        }
-                    }
-                }
+                Ok(entries) => report_entries(&entries, verbose),
                 Err(e) => crate::mprintln!(
                     "{}",
                     format!("[-] Login worked but LIST failed: {}", e).yellow()
                 ),
             }
-            // Persist credential to framework credential store
-            if crate::cred_store::store_credential(crate::cred_store::NewCred {
-                host: domain,
-                port,
-                service: "ftp",
-                username: "anonymous",
-                secret: "anonymous",
-                cred_type: crate::cred_store::CredType::Password,
-                source_module: "creds/generic/ftp_anonymous",
-            })
-            .await
-            .is_none()
-            {
-                crate::meprintln!("[!] Failed to store credential");
-            }
-            outcome.findings.push(Finding {
-                target: domain.to_string(),
-                kind: FindingKind::Credential,
-                message: format!("FTPS anonymous login at {}:{}", domain, port),
-                data: Some(serde_json::json!({
-                    "service": "ftp", "host": domain, "port": port,
-                    "username": "anonymous", "password": "anonymous",
-                    "tls": true,
-                })),
-            });
+            outcome
+                .findings
+                .push(anon_finding(domain, port, true).await);
             if let Err(e) = ftps.quit().await {
                 crate::meprintln!("[!] FTP quit failed: {}", e);
             }

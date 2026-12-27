@@ -21,7 +21,7 @@ pub struct Cli {
     /// the process can only serve one, so accepting both silently
     /// precedence-ordered them (MCP was ignored). Declared on BOTH sides so
     /// clap names whichever flag the operator typed second in its error.
-    #[arg(long, conflicts_with = "mcp")]
+    #[arg(long, conflicts_with_all = ["mcp", "mcp_http"])]
     pub api: bool,
 
     /// Path to PQ authorized keys file (default: ~/.rustsploit/pq_authorized_keys)
@@ -92,13 +92,34 @@ pub struct Cli {
     #[arg(short = 'r', long = "resource")]
     pub resource: Option<String>,
 
+    /// Load a TOML run configuration profile (`__module`, `__target`, options,
+    /// `[options]`, `[prompts]`) for this run without persisting changes to
+    /// `~/.rustsploit/global_options.json`.
+    #[arg(long, value_name = "FILE")]
+    pub config: Option<String>,
+
     /// Path to PQ host key file (default: ~/.rustsploit/pq_host_key)
     #[arg(long, requires = "api")]
     pub pq_host_key: Option<String>,
 
     /// Launch MCP (Model Context Protocol) server over stdio
-    #[arg(long, conflicts_with = "api")]
+    #[arg(long, conflicts_with_all = ["api", "mcp_http"])]
     pub mcp: bool,
+
+    /// Launch the MCP server over Streamable HTTP instead of stdio, for
+    /// remote/cloud agents that cannot spawn this binary. Value is
+    /// HOST:PORT (or a bare PORT); a bare `--mcp-http` binds 127.0.0.1:8080.
+    /// The endpoint is `http://HOST:PORT/mcp`. NOTE: this transport has no
+    /// authentication — binding beyond loopback exposes module execution to
+    /// anyone who can reach the port.
+    #[arg(
+        long,
+        value_name = "HOST:PORT",
+        num_args = 0..=1,
+        default_missing_value = "127.0.0.1:8080",
+        conflicts_with_all = ["api", "mcp"]
+    )]
+    pub mcp_http: Option<String>,
 
     /// Enable strict TLS verification for all modules. Without this flag, the
     /// framework's `permissive()` HTTP client builder accepts self-signed

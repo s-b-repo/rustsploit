@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "rustsploit": {
+      "command": "cargo",
+      "args": ["run", "--quiet", "--", "--mcp"],
+      "env": {}
+    }
+  }
+}

@@ -45,6 +45,19 @@
 # every pattern; the gate then fails only when a count INCREASES, so the
 # pipeline is green now and blocks new violations from then on.
 #
+# Wave 5 (external-audit patterns adapted to this tree): debug_assert /
+# process::abort|exit / #[should_panic] and chained-unwrap combos (A);
+# crate-level #![allow/deny], cfg_attr-evasion and allow(clippy::) (C);
+# variable indexing, unguarded slicing without `&`, chained index and
+# `while true` (D); u128/i128 casts, unsafe impl/extern and the FFI surface
+# (libc::, #[repr(C)], #[link, c_void/CString/CStr) (E); blocking_lock and
+# bare thread::sleep (F); raw pointers / ptr:: / from_raw_parts / NonNull /
+# as_ptr-family / unchecked_ / mmap / pointer arithmetic / world-writable
+# modes (N). Probes evaluated against this tree and deliberately NOT gated
+# (counts and reasons in docs/BAD_PATTERNS.md): .ok(), .unwrap_or(_else),
+# `_ => {}` / `_ => Err(` arms, loop{}, wildcard imports, /tmp/ paths,
+# copy_from_slice, wrapping_add, OnceLock/LazyLock, HashMap, clone/into.
+#
 set -u
 
 ROOT="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -146,6 +159,12 @@ A=(  # Panicking error handling
     '\.expect_err\('  '\.unwrap_err\('
     'panic!\('  'unreachable!\('  'todo!\('  'unimplemented!\('
     '\bassert!\('  '\bassert_eq!\('  '\bassert_ne!\('
+    '\bdebug_assert!\('  '\bdebug_assert_eq!\('  '\bdebug_assert_ne!\('
+    '\bprocess::(abort|exit)\('  '#\[should_panic'
+    '\.join\([^)]*\)\.unwrap\(\)'  '\.pop\(\)\.unwrap\(\)'
+    '\.to_str\(\)\.unwrap\(\)'
+    'from_utf8\([^)]*\)\.unwrap\(\)'
+    '\.remove\([^)]*\)\.unwrap\(\)'
 )
 B=(  # Silent error swallowing
     'Err\(_\)'  'Err\(_[a-zA-Z]\w*\)'  'if let Err\(_'
@@ -160,6 +179,9 @@ B=(  # Silent error swallowing
 )
 C=(  # Lint suppression
     '#\[allow\('  '#\[deny\('  '#\[ignore\b'
+    '#!\[allow\('  '#!\[deny\('
+    '#!?\[cfg_attr\([^)]*allow\('
+    'allow\(clippy::'
 )
 D=(  # Panic vectors (index/slice)
     '\b[a-zA-Z_]\w*\[[0-9]+\][^=]'
@@ -167,6 +189,12 @@ D=(  # Panic vectors (index/slice)
     '\&[a-zA-Z_]\w*\[\w+\.\.\]'
     '\&[a-zA-Z_]\w*\[\w+\.\.\w+\]'
     '\.split_at\('  '\.chars\(\)\.nth\('
+    '\b[a-zA-Z_]\w*\[[a-zA-Z_]\w*\]'
+    '\b[a-zA-Z_]\w*\[\.\.\w+\]'
+    '\b[a-zA-Z_]\w*\[\w+\.\.\]'
+    '\b[a-zA-Z_]\w*\[\w+\.\.\w+\]'
+    '\]\[[a-zA-Z_]\w*\]'  '\)\[[a-zA-Z_]\w*\]'
+    '\bwhile\s+true\b'
 )
 E=(  # Numeric / unsafe
     '\bas\s+u8\b'  '\bas\s+i8\b'
@@ -178,11 +206,16 @@ E=(  # Numeric / unsafe
     '\bas\s+\*const\b'  '\bas\s+\*mut\b'
     '\btransmute\('  '\bextern\s+"C"'
     '\bunsafe\s*\{'  '\bunsafe\s+fn\b'
+    '\bas\s+u128\b'  '\bas\s+i128\b'
+    '\bunsafe\s+impl\b'  '\bunsafe\s+extern\b'
+    'libc::'  '#\[repr\(C\)\]'  '#\[link'
+    '\bc_void\b'  '\bCString\b'  '\bCStr\b'
 )
 F=(  # Async / blocking
     'std::thread::sleep'  'std::process::Command'
     'std::fs::File'  'std::fs::read\b'  'std::fs::write\b'
     'std::net::TcpStream'  'std::net::UdpSocket'  'std::io::stdin'
+    '\.blocking_lock\('  'thread::sleep\('
 )
 G=(  # Logging
     '\bdbg!\('
@@ -202,7 +235,8 @@ J=(  # Style / secrets
     '== ""'  '\.len\(\) == 0'  '\.len\(\) > 0'
     'String::from\(format!'
     '\.clone\(\)\s*\.clone'  '\.to_string\(\)\s*\.to_string'
-    'XXXXXX|TODO|FIXME|HACK\b'
+    'XXXXXX|TODO|FIXME|HACK\b'  '\bXXX\b'
+    '\.to_owned\(\)\s*\.to_owned'
     'Bearer\s+[A-Za-z0-9_.-]{40,}'
     'sk-[A-Za-z0-9]{20,}'  'AKIA[A-Z0-9]{16}'
     '"admin"\s*,\s*"admin"'  '"root"\s*,\s*"root"'
@@ -232,7 +266,14 @@ N=(  # UB / concurrency
     '\bstatic\s+mut\b'  'std::mem::transmute'  'std::mem::forget'
     'std::mem::uninitialized'  'std::mem::zeroed'
     'std::ptr::read'  'std::ptr::write'
-    'Result<\(\), String>'  'Result<.*,\s*String>'
+    'Result<[^,]*,\s*String>'
+    '\bManuallyDrop\b'  '\bMaybeUninit\b'  '\bzeroed\(\)'
+    '\bptr::'  '\*\s*(mut|const)\s'  'from_raw_parts'
+    '\bNonNull\b'  '\.as_ptr\(\)'  '\.as_mut_ptr\(\)'  '\.as_raw_fd\(\)'
+    'Box::from_raw'  'into_raw\('  'copy_nonoverlapping'
+    'from_utf8_unchecked'  '\bunchecked_'
+    'Mmap(Mut)?::map'  'munmap|mprotect|msync|madvise'
+    '\.offset\('  '\.mode\(0o777\)'
 )
 O=(  # Performance
     '\.iter\(\)\.count\(\)'  '\.collect::<\(\)>\(\)'

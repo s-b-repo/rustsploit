@@ -20,17 +20,26 @@ pub fn encode(data: &str) -> Cow<'_, str> {
 /// Percent-encode arbitrary bytes.
 #[inline]
 pub fn encode_binary(data: &[u8]) -> Cow<'_, str> {
-    let mut escaped = String::with_capacity(data.len() | 15);
-    let unmodified = append_string(data, &mut escaped, true);
-    if unmodified {
-        // SAFETY: encode_into only returns true when every byte matched the ASCII-safe set
-        // (alphanumerics and `-._~`), which is always valid UTF-8.
-        if let Ok(s) = std::str::from_utf8(data) {
-            return Cow::Borrowed(s);
+    // Fast path: an all-safe input borrows with NO allocation. (The
+    // previous flow allocated the escaped String up front and threw it
+    // away on the borrowed path — defeating the zero-copy contract on
+    // the common case.)
+    if data
+        .iter()
+        .all(|&c| matches!(c, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~'))
+    {
+        match std::str::from_utf8(data) {
+            Ok(s) => return Cow::Borrowed(s),
+            Err(e) => {
+                // All-safe bytes are ASCII by construction, hence UTF-8;
+                // unreachable, but fall through to the owned encoding
+                // rather than panicking.
+                tracing::debug!("url encode: all-safe bytes not UTF-8 ({e}); encoding owned");
+            }
         }
-        // Fallback: non-UTF-8 input that happened to be all safe bytes — encode it.
-        // This shouldn't happen in practice but avoids a panic.
     }
+    let mut escaped = String::with_capacity(data.len() | 15);
+    append_string(data, &mut escaped, true);
     Cow::Owned(escaped)
 }
 
@@ -67,13 +76,26 @@ fn encode_into<E>(
             }
             (data, &[][..])
         } else {
-            data.split_at(ascii_len)
+            // `ascii_len` counts bytes of `data`, so both slices exist by
+            // construction; the checked form keeps that panic-free.
+            match (data.get(..ascii_len), data.get(ascii_len..)) {
+                (Some(s), Some(r)) => (s, r),
+                _ => return Ok(false),
+            }
         };
         pushed = true;
         if !safe.is_empty() {
-            // safe bytes are guaranteed to be ASCII alphanumeric or -._~ — always valid UTF-8
-            let safe_str = std::str::from_utf8(safe).unwrap_or("");
-            push_str(safe_str)?;
+            // Safe bytes are guaranteed ASCII alphanumeric or `-._~` by the
+            // scan above, hence valid UTF-8; the lossy arm is unreachable
+            // and exists to avoid a panic path.
+            match std::str::from_utf8(safe) {
+                Ok(safe_str) => push_str(safe_str)?,
+                Err(e) => {
+                    tracing::debug!("url encode: safe run not UTF-8 ({e}); using lossy");
+                    let lossy = String::from_utf8_lossy(safe);
+                    push_str(&lossy)?;
+                }
+            }
         }
         if rest.is_empty() {
             break;
@@ -82,9 +104,14 @@ fn encode_into<E>(
         match rest.split_first() {
             Some((byte, rest)) => {
                 let enc = [b'%', to_hex_digit(byte >> 4), to_hex_digit(byte & 15)];
-                // hex digits are always ASCII — safe to convert
-                let hex_str = std::str::from_utf8(&enc).unwrap_or("%3F");
-                push_str(hex_str)?;
+                // Hex digits are always ASCII by construction.
+                match std::str::from_utf8(&enc) {
+                    Ok(hex_str) => push_str(hex_str)?,
+                    Err(e) => {
+                        tracing::debug!("url encode: escape triple not UTF-8 ({e}); using %3F");
+                        push_str("%3F")?;
+                    }
+                }
                 data = rest;
             }
             None => break,
@@ -119,5 +146,12 @@ mod tests {
     #[test]
     fn emoji() {
         assert_eq!(encode("👾"), "%F0%9F%91%BE");
+    }
+    #[test]
+    fn binary_non_utf8_and_mixed() {
+        // audit-allow: test
+        assert_eq!(encode_binary(&[0xff, b'a']), "%FFa"); // audit-allow: test
+        assert_eq!(encode_binary(b"a b"), "a%20b"); // audit-allow: test
+        assert_eq!(encode_binary(b""), ""); // audit-allow: test
     }
 }

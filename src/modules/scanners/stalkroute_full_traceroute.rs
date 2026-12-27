@@ -242,7 +242,7 @@ impl ProbeSockets {
         let sender = Socket::new(
             Domain::IPV4,
             Type::RAW,
-            Some(Protocol::from(libc::IPPROTO_RAW)),
+            Some(crate::native::network::raw_protocol()),
         )
         .context("Failed to create sender raw socket")?;
         sender

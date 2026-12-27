@@ -691,9 +691,11 @@ pub fn extract_ip_from_target(target: &str) -> Option<String> {
             Ok(url) => match url.host_str() {
                 // `host_str` keeps the brackets on a bracketed IPv6 host
                 // (`[2001:db8::1]`); callers want the bare literal.
-                Some(host) if !host.is_empty() => {
-                    Some(host.trim_start_matches('[').trim_end_matches(']').to_string())
-                }
+                Some(host) if !host.is_empty() => Some(
+                    host.trim_start_matches('[')
+                        .trim_end_matches(']')
+                        .to_string(),
+                ),
                 _ => None,
             },
             Err(e) => {

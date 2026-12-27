@@ -1,6 +1,6 @@
 [package]
 name = "rustsploit"
-version = "0.8.0"
+version = "0.8.5"
 edition = "2024"
 rust-version = "1.85"
 description = "Modular offensive tooling framework for embedded targets"
@@ -32,7 +32,7 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "coo
 h2 = "0.4"
 http = "1.4"
 bytes = "1.11.1"
-tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["aws_lc_rs", "logging", "tls12"] }
 url = "2.5"
 quick-xml = "0.41"
 data-encoding = "2.10"
@@ -57,7 +57,7 @@ suppaftp = { version = "8.0", features = ["tokio-async-native-tls"] }
 # Vendored OpenSSL: builds from source and statically links so no host
 # libssl-dev is required (headless/embedded boxes).
 native-tls = { version = "0.2", features = ["vendored"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "logging", "std", "tls12"] }
 
 # Telnet
 crossbeam-channel = "0.5"
@@ -153,7 +153,7 @@ sha2 = "0.11"
 p256 = { version = "0.13", features = ["ecdh", "expose-field"], optional = true }
 hex = "0.4"
 
-rmcp = { version = "1.7.0", features = ["server", "transport-io", "transport-async-rw"] }
+rmcp = { version = "1.7.0", features = ["server", "transport-io", "transport-async-rw", "transport-streamable-http-server"] }
 serde_yaml_ng = "0.10.0"
 # (ratatui 0.29 transitive advisories cleared when the TUI was replaced with rustyline.)
 
@@ -219,3 +219,10 @@ dbg_macro = "warn"
 todo = "warn"
 all = "warn"
 pedantic = { level = "allow", priority = -1 }
+
+# Local aws-lc-sys override: build against the vendored copy at
+# ../aws-lc-sys-0.48.0 (outside this repo) while it is being improved.
+# Remove this section (and `cargo update -p aws-lc-sys`) to return to the
+# crates.io release.
+[patch.crates-io]
+aws-lc-sys = { path = "../aws-lc-sys-0.48.0" }

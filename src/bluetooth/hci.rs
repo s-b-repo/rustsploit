@@ -115,7 +115,7 @@ impl HciSocket {
         }
         // sockaddr_hci { family: AF_BLUETOOTH, dev, channel }
         let mut sa = [0u8; 6];
-        sa[0] = libc::AF_BLUETOOTH as u8;
+        sa[0] = u8::try_from(libc::AF_BLUETOOTH).unwrap_or(0);
         sa[1] = 0;
         sa[2..4].copy_from_slice(&dev_id.to_le_bytes());
         sa[4..6].copy_from_slice(&channel.to_le_bytes());
@@ -142,8 +142,7 @@ impl HciSocket {
     pub fn command(&mut self, opcode: u16, params: &[u8], timeout: Duration) -> Result<HciEvent> {
         let mut pkt = Vec::with_capacity(3 + params.len());
         pkt.push(HCI_COMMAND_PKT);
-        pkt.push((opcode & 0xFF) as u8);
-        pkt.push((opcode >> 8) as u8);
+        pkt.extend_from_slice(&opcode.to_le_bytes());
         // The HCI command packet's parameter-length field is ONE octet and
         // has no multi-octet form, so a longer parameter list cannot be
         // encoded at all: `params.len() as u8` truncated the high bits while
@@ -242,18 +241,19 @@ impl HciSocket {
     /// carry the packet boundary flags (PB = 0b10 for "first automatically
     /// flushable"), which the kernel expects.
     pub fn write_acl(&mut self, handle: u16, pb: u8, data: &[u8]) -> Result<usize> {
-        if data.len() > u16::MAX as usize {
+        if data.len() > usize::from(u16::MAX) {
             return Err(anyhow!(
                 "ACL payload of {} bytes exceeds the 16-bit length field",
                 data.len()
             ));
         }
         // PB occupies bits 12-13 of the handle field.
-        let handle_field = (handle & 0x0FFF) | ((pb as u16 & 0x3) << 12);
+        let handle_field = (handle & 0x0FFF) | ((u16::from(pb) & 0x3) << 12);
         let mut pkt = Vec::with_capacity(4 + data.len());
-        pkt.push(handle_field.to_le_bytes()[0]);
-        pkt.push(handle_field.to_le_bytes()[1]);
-        pkt.extend_from_slice(&(data.len() as u16).to_le_bytes());
+        pkt.extend_from_slice(&handle_field.to_le_bytes());
+        // Length checked against u16::MAX immediately above.
+        let data_len = u16::try_from(data.len()).unwrap_or(u16::MAX);
+        pkt.extend_from_slice(&data_len.to_le_bytes());
         pkt.extend_from_slice(data);
         self.write_all(&pkt)?;
         Ok(data.len())
@@ -282,7 +282,7 @@ impl HciSocket {
                     let mut hdr = [0u8; 4];
                     self.read_exact_bounded(&mut hdr, deadline)?;
                     let handle = u16::from_le_bytes([hdr[0], hdr[1]]) & 0x0FFF;
-                    let len = u16::from_le_bytes([hdr[2], hdr[3]]) as usize;
+                    let len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
                     let mut payload = vec![0u8; len];
                     self.read_exact_bounded(&mut payload, deadline)?;
                     return Ok((handle, payload));
@@ -291,7 +291,7 @@ impl HciSocket {
                     // Skip the event: header(2) + body.
                     let mut header = [0u8; 2];
                     self.read_exact_bounded(&mut header, deadline)?;
-                    let mut body = vec![0u8; header[1] as usize];
+                    let mut body = vec![0u8; usize::from(header[1])];
                     self.read_exact_bounded(&mut body, deadline)?;
                 }
                 HCI_SCO_PKT => {
@@ -328,7 +328,10 @@ impl HciSocket {
                 }
                 return Err(anyhow!("writing HCI command: {err}"));
             }
-            written += n as usize;
+            // Clamp to the buffer: a kernel honours the requested count, but
+            // the slice index below must never depend on that promise.
+            let n = usize::try_from(n).unwrap_or(0);
+            written = written.saturating_add(n).min(buf.len());
         }
         Ok(())
     }
@@ -378,7 +381,10 @@ impl HciSocket {
             if n == 0 {
                 return Err(anyhow!("HCI socket closed"));
             }
-            got += n as usize;
+            // Clamp to the buffer: a kernel honours the requested count, but
+            // the slice index below must never depend on that promise.
+            let n = usize::try_from(n).unwrap_or(0);
+            got = got.saturating_add(n).min(buf.len());
         }
         Ok(())
     }
@@ -416,7 +422,7 @@ impl HciSocket {
                 EVT_INQUIRY_COMPLETE => return Ok(found),
                 _ => continue,
             }
-            if found.len() >= max_responses as usize {
+            if found.len() >= usize::from(max_responses) {
                 if let Err(e) = self.command(HCI_OP_INQUIRY_CANCEL, &[], Duration::from_secs(2)) {
                     tracing::debug!("inquiry cancel failed: {e:#}");
                 }
@@ -437,8 +443,9 @@ impl HciSocket {
         for (i, b) in bdaddr.iter().enumerate() {
             params[i] = *b;
         }
-        params[6] = packet_type as u8;
-        params[7] = (packet_type >> 8) as u8;
+        let [pt_lo, pt_hi] = packet_type.to_le_bytes();
+        params[6] = pt_lo;
+        params[7] = pt_hi;
         // pscan modes 0, clock offset 0, allow role switch 1.
         params[12] = 0x01;
         // Command Status arrives first, then Connection Complete.
@@ -657,7 +664,7 @@ impl HciSocket {
         for (i, b) in bdaddr.iter().enumerate() {
             params[i] = *b;
         }
-        params[6] = pin_bytes.len() as u8;
+        params[6] = u8::try_from(pin_bytes.len()).unwrap_or(0);
         params[7..7 + pin_bytes.len()].copy_from_slice(pin_bytes);
         self.command(HCI_OP_PIN_CODE_REPLY, &params, Duration::from_secs(3))
             .map(|_| ())
@@ -787,10 +794,11 @@ impl HciSocket {
         // own_addr(1)=0 public filter(1)=0x00 all.
         let interval = (interval_ms * 16 / 10).clamp(0x20, 0xFF);
         let mut params = [0u8; 15];
-        params[0] = interval as u8;
-        params[1] = (interval >> 8) as u8;
-        params[2] = interval as u8;
-        params[3] = (interval >> 8) as u8;
+        let [in_lo, in_hi] = interval.to_le_bytes();
+        params[0] = in_lo;
+        params[1] = in_hi;
+        params[2] = in_lo;
+        params[3] = in_hi;
         params[4] = 0x00; // ADV_IND — connectable, scannable
         sock.command(HCI_OP_LE_SET_ADV_PARAMS, &params, Duration::from_secs(2))?;
         // Advertising data (must be ≤31 bytes).
@@ -802,7 +810,7 @@ impl HciSocket {
         }
         let mut data = [0u8; 31];
         data[..adv_data.len()].copy_from_slice(adv_data);
-        let mut data_cmd = vec![adv_data.len() as u8];
+        let mut data_cmd = vec![u8::try_from(adv_data.len()).unwrap_or(0)];
         data_cmd.extend_from_slice(&data);
         sock.command(HCI_OP_LE_SET_ADV_DATA, &data_cmd, Duration::from_secs(2))?;
         // Scan response: empty.
@@ -887,9 +895,9 @@ fn parse_inquiry_results(params: &[u8], stride: usize) -> Vec<InquiryResult> {
             addr.copy_from_slice(addr_slice);
         }
         // Class_of_Device is 3 octets, little-endian (LSB first) on the HCI wire.
-        let cod = (rec[9] as u32) | ((rec[10] as u32) << 8) | ((rec[11] as u32) << 16);
+        let cod = u32::from(rec[9]) | (u32::from(rec[10]) << 8) | (u32::from(rec[11]) << 16);
         let rssi = if stride >= 15 {
-            Some(rec[14] as i8)
+            Some(i8::from_ne_bytes([rec[14]]))
         } else {
             None
         };
@@ -911,11 +919,11 @@ fn parse_ext_inquiry_result(params: &[u8]) -> Option<InquiryResult> {
     let mut addr = [0u8; 6];
     addr.copy_from_slice(&params[1..7]);
     // Class_of_Device is 3 octets, little-endian (LSB first) on the HCI wire.
-    let cod = (params[9] as u32) | ((params[10] as u32) << 8) | ((params[11] as u32) << 16);
+    let cod = u32::from(params[9]) | (u32::from(params[10]) << 8) | (u32::from(params[11]) << 16);
     Some(InquiryResult {
         bdaddr: addr,
         class_of_device: cod,
-        rssi: Some(params[14] as i8),
+        rssi: Some(i8::from_ne_bytes([params[14]])),
         clock_offset: Some(u16::from_le_bytes([params[12], params[13]])),
     })
 }
@@ -1084,7 +1092,13 @@ impl L2capChannel {
         }
         let sa = sockaddr_l2_bytes(&reverse, psm, cid, addr_type);
         let rc =
-            unsafe { libc::connect(fd, sa.as_ptr() as *const libc::sockaddr, sa.len() as u32) };
+            unsafe {
+            libc::connect(
+                fd,
+                sa.as_ptr().cast::<libc::sockaddr>(),
+                u32::try_from(sa.len()).unwrap_or(0),
+            )
+        };
         if rc != 0 {
             let err = std::io::Error::last_os_error();
             unsafe { libc::close(fd) };
@@ -1098,14 +1112,14 @@ impl L2capChannel {
     /// Send one L2CAP Basic Mode frame (raw SDU — the kernel adds the CID
     /// header for connection-oriented channels).
     pub fn send(&mut self, data: &[u8]) -> Result<usize> {
-        let n = unsafe { libc::write(self.fd, data.as_ptr() as *const c_void, data.len()) };
+        let n = unsafe { libc::write(self.fd, data.as_ptr().cast::<c_void>(), data.len()) };
         if n < 0 {
             return Err(anyhow!(
                 "writing L2CAP frame: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        Ok(n as usize)
+        Ok(usize::try_from(n).unwrap_or(0).min(data.len()))
     }
 
     /// Receive up to `buf.len()` bytes with a timeout.
@@ -1125,14 +1139,20 @@ impl L2capChannel {
         if rc == 0 {
             return Ok(0);
         }
-        let n = unsafe { libc::read(self.fd, buf.as_ptr() as *mut c_void, buf.len()) };
+        let n = unsafe {
+            libc::read(
+                self.fd,
+                buf.as_ptr().cast_mut().cast::<c_void>(),
+                buf.len(),
+            )
+        };
         if n < 0 {
             return Err(anyhow!(
                 "reading L2CAP socket: {}",
                 std::io::Error::last_os_error()
             ));
         }
-        Ok(n as usize)
+        Ok(usize::try_from(n).unwrap_or(0).min(buf.len()))
     }
 }
 
@@ -1210,7 +1230,7 @@ pub fn build_adv_data(
         if data.len() > 29 {
             anyhow::bail!("manufacturer data too long for one advert");
         }
-        out.push(2 + 2 + data.len() as u8);
+        out.push(2 + 2 + u8::try_from(data.len()).unwrap_or(0));
         out.push(0xFF);
         out.extend_from_slice(&company.to_le_bytes());
         out.extend_from_slice(data);
@@ -1220,7 +1240,7 @@ pub fn build_adv_data(
         if bytes.len() > 29 {
             anyhow::bail!("local name too long for one advert");
         }
-        out.push(1 + bytes.len() as u8);
+        out.push(1 + u8::try_from(bytes.len()).unwrap_or(0));
         out.push(0x09);
         out.extend_from_slice(bytes);
     }

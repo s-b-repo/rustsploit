@@ -6,7 +6,7 @@
 //! `telnet_hose` — keeps both modules consistent.
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::LoginResult;
@@ -42,12 +42,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("telnet_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "telnet",
             default_port: DEFAULT_PORT,

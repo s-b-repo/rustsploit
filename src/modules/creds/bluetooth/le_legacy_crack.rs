@@ -45,8 +45,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Bounded + off-runtime read: a multi-GB capture must not be slurped
     // synchronously inside the async runtime.
     const MAX_CAPTURE_BYTES: u64 = 256 * 1024 * 1024;
-    let capture_meta = std::fs::metadata(&path)
-        .map_err(|e| anyhow::anyhow!("stat {path}: {e}"))?;
+    let capture_meta = std::fs::metadata(&path).map_err(|e| anyhow::anyhow!("stat {path}: {e}"))?;
     if capture_meta.len() > MAX_CAPTURE_BYTES {
         anyhow::bail!(
             "capture {path} is {} bytes, exceeds {} byte cap — refusing unbounded read",
@@ -208,7 +207,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 let as_responder = crypto_extra::smp_c1(
                     tk, random, &preq, &pres, addr.rat, &addr.ra, addr.iat, &addr.ia,
                 )?;
-                if (computed_matches(as_initiator, *confirm) || computed_matches(as_responder, *confirm))
+                if (computed_matches(as_initiator, *confirm)
+                    || computed_matches(as_responder, *confirm))
                     && !matched_confirms.contains(confirm)
                 {
                     matched_confirms.push(*confirm);
@@ -264,7 +264,6 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
 /// True when a computed c1 equals the captured confirm (named so the
 /// re-check reads as its own step).
@@ -288,10 +287,15 @@ fn tk_from_wordlist_entry(entry: &str) -> Option<[u8; 16]> {
             return Some(tk);
         }
         Err(e) => {
-            tracing::trace!("wordlist entry '{entry}' is not a decimal passkey ({e}); trying hex form");
+            tracing::trace!(
+                "wordlist entry '{entry}' is not a decimal passkey ({e}); trying hex form"
+            );
         }
     }
-    let hex_part = entry.strip_prefix("0x").or_else(|| entry.strip_prefix("0X")).unwrap_or(entry);
+    let hex_part = entry
+        .strip_prefix("0x")
+        .or_else(|| entry.strip_prefix("0X"))
+        .unwrap_or(entry);
     if hex_part.len() == 32 && hex_part.chars().all(|c| c.is_ascii_hexdigit()) {
         let mut tk = [0u8; 16];
         for i in 0..16 {
@@ -309,7 +313,10 @@ fn fixed16(data: &[u8]) -> Option<[u8; 16]> {
         return None;
     }
     let mut out = [0u8; 16];
-    out.copy_from_slice(&data[..16]);
+    match data.get(..16) {
+        Some(prefix) => out.copy_from_slice(prefix),
+        None => return None,
+    }
     Some(out)
 }
 

@@ -1,6 +1,6 @@
 # Rustsploit Wiki
 
-Documentation hub for Rustsploit — a modular offensive-security framework in Rust. One binary, four interfaces (interactive shell · CLI runner · PQ-encrypted REST/WebSocket API · MCP server), 468 self-registering modules.
+Documentation hub for Rustsploit — a modular offensive-security framework in Rust. One binary, four interfaces (interactive shell · CLI runner · PQ-encrypted REST/WebSocket API · MCP server), 504 self-registering modules.
 
 > ⚠️ Rustsploit is intended for **authorized security testing and research only**. Always obtain explicit written permission before targeting any system you do not own.
 
@@ -27,7 +27,7 @@ Documentation hub for Rustsploit — a modular offensive-security framework in R
 
 | Document | Description |
 |----------|-------------|
-| [Module Catalog](Module-Catalog.md) | All 468 modules by category — auto-generated via `rustsploit --gen-module-catalog`, never hand-edited |
+| [Module Catalog](Module-Catalog.md) | All 504 modules by category — auto-generated via `rustsploit --gen-module-catalog`, never hand-edited |
 | [Module Development](Module-Development.md) | How to author new modules — `Module` trait, lifecycle hooks, registration macro, scheduler contract |
 | [Exploit Modules Guide](Exploit-Modules-Guide.md) | Best practices for exploit modules — mass-scan compat, batch guards, artifacts |
 | [Credential Modules Guide](Credential-Modules-Guide.md) | Best practices for credential modules — `creds_helper`, source port, timeout passthrough |
@@ -38,7 +38,7 @@ Documentation hub for Rustsploit — a modular offensive-security framework in R
 
 | Document | Description |
 |----------|-------------|
-| [Bad Patterns](BAD_PATTERNS.md) | Banned code patterns — 136-regex matrix enforced by `scripts/audit-bad-patterns.sh` |
+| [Bad Patterns](BAD_PATTERNS.md) | Banned code patterns — 190-regex matrix enforced by `scripts/audit-bad-patterns.sh` |
 | [Security & Validation](Security-Validation.md) | Input validation constants, security patterns, honeypot detection |
 | [Testing & QA](Testing-QA.md) | Build checks (0 errors, 0 warnings), smoke tests, wordlist validation, docs gate |
 | [Utilities & Helpers](Utilities-Helpers.md) | Network wrappers, `cfg_prompt_*`, `creds_helper`, Recog, TLS fingerprinting, wordlists |

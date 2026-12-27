@@ -41,24 +41,40 @@ pub fn load_profile(path: &Path) -> Result<ProfileContents> {
 
     let mut contents = ProfileContents::default();
     for (key, value) in &table {
-        let val_str = match value {
-            toml::Value::String(s) => s.clone(),
-            toml::Value::Integer(i) => i.to_string(),
-            toml::Value::Float(f) => f.to_string(),
-            toml::Value::Boolean(b) => b.to_string(),
-            other => {
-                // Non-scalar values cannot be a global option. Record the key
-                // so the caller can TELL the operator which entry was skipped
-                // instead of silently converging profile and live state.
-                contents.skipped.push(key.clone());
-                tracing::debug!(
-                    "profile '{}': key '{}' holds a non-scalar value ({:?}) and was skipped",
-                    path.display(),
-                    key,
-                    other
-                );
-                continue;
+        // Support instant config profiles structured with `[options]` or
+        // `[prompts]` sections while remaining 100% compatible with flat
+        // `save_profile`/`load_profile` TOML files.
+        if matches!(key.as_str(), "options" | "prompts")
+            && let toml::Value::Table(sub) = value
+        {
+            for (sub_key, sub_val) in sub {
+                if let Some(val_str) = toml_scalar_to_string(sub_val) {
+                    contents.options.insert(sub_key.clone(), val_str);
+                } else {
+                    let full_key = format!("{key}.{sub_key}");
+                    contents.skipped.push(full_key.clone());
+                    tracing::debug!(
+                        "profile '{}': key '{}' holds a non-scalar value ({:?}) and was skipped",
+                        path.display(),
+                        full_key,
+                        sub_val
+                    );
+                }
             }
+            continue;
+        }
+        let Some(val_str) = toml_scalar_to_string(value) else {
+            // Non-scalar values cannot be a global option. Record the key
+            // so the caller can TELL the operator which entry was skipped
+            // instead of silently converging profile and live state.
+            contents.skipped.push(key.clone());
+            tracing::debug!(
+                "profile '{}': key '{}' holds a non-scalar value ({:?}) and was skipped",
+                path.display(),
+                key,
+                value
+            );
+            continue;
         };
         // Reserved session-state keys are split out; everything else is an
         // option.
@@ -71,6 +87,89 @@ pub fn load_profile(path: &Path) -> Result<ProfileContents> {
         }
     }
     Ok(contents)
+}
+
+fn toml_scalar_to_string(value: &toml::Value) -> Option<String> {
+    match value {
+        toml::Value::String(s) => Some(s.clone()),
+        toml::Value::Integer(i) => Some(i.to_string()),
+        toml::Value::Float(f) => Some(f.to_string()),
+        toml::Value::Boolean(b) => Some(b.to_string()),
+        _ => None,
+    }
+}
+
+/// Convert a parsed profile into an ephemeral [`crate::config::ModuleConfig`]
+/// overlay without touching `~/.rustsploit/global_options.json`.
+///
+/// Framework option keys are canonicalised (`RPORT` -> `port`, `THREADS` ->
+/// `concurrency`) and validated against [`crate::options`] so typos or bad
+/// values fail loudly before any module runs.
+pub fn profile_to_module_config(
+    contents: &ProfileContents,
+    mut base: crate::config::ModuleConfig,
+) -> Result<crate::config::ModuleConfig> {
+    let mut explicit_module_timeout: Option<u64> = None;
+    let mut explicit_timeout: Option<u64> = None;
+
+    for (raw_key, raw_value) in &contents.options {
+        let key = crate::options::canonical_key(raw_key);
+        if key.is_empty() || key.starts_with("__") {
+            return Err(anyhow::anyhow!(
+                "invalid option key '{}' in config profile",
+                raw_key
+            ));
+        }
+        let value = raw_value.trim();
+        if let Some(spec) = crate::options::find(&key) {
+            // `source_port = 0` explicitly clears the source port binding.
+            if !(key == "source_port" && value == "0") {
+                crate::options::validate(spec, value)
+                    .with_context(|| format!("invalid config profile option '{raw_key}'"))?;
+            }
+            if key == "module_timeout"
+                && let Ok(n) = value.parse::<u64>()
+            {
+                explicit_module_timeout = Some(n.clamp(1, 86_400));
+            } else if key == "timeout"
+                && let Ok(n) = value.parse::<u64>()
+            {
+                explicit_timeout = Some(n.clamp(1, 86_400));
+            }
+        }
+        base.custom_prompts.insert(key, value.to_string());
+    }
+
+    if let Some(secs) = explicit_module_timeout.or(explicit_timeout) {
+        base.timeout_secs = Some(secs);
+    }
+    Ok(base)
+}
+
+/// Load a TOML config profile for a single run (CLI `--config`, shell
+/// `run --config <file>`, or `set config <file>`) without modifying persisted
+/// global options.
+pub fn load_run_config(
+    path: &Path,
+    base: crate::config::ModuleConfig,
+) -> Result<(ProfileContents, crate::config::ModuleConfig)> {
+    let contents = load_profile(path)?;
+    if !contents.skipped.is_empty() {
+        crate::meprintln!(
+            "[!] Config profile '{}': {} entr{} skipped (not a string/number/bool): {}.",
+            path.display(),
+            contents.skipped.len(),
+            if contents.skipped.len() == 1 {
+                "y"
+            } else {
+                "ies"
+            },
+            contents.skipped.join(", ")
+        );
+    }
+    let cfg = profile_to_module_config(&contents, base)
+        .with_context(|| format!("Invalid config profile '{}'", path.display()))?;
+    Ok((contents, cfg))
 }
 
 /// Put every global option back to `snapshot` (set the ones that were there,
@@ -349,6 +448,87 @@ mod tests {
                 )?;
                 Ok(())
             }
+        }
+    }
+
+    #[test]
+    fn run_config_supports_sections_and_canonicalizes_keys() -> Result<()> {
+        let path = temp_path("run-config.toml");
+        let toml_src = "\
+__module = \"scanners/port_scanner\"
+__target = \"10.0.0.1\"
+timeout = 25
+
+[options]
+RPORT = 8443
+THREADS = 12
+source_port = 0
+
+[prompts]
+custom_key = \"hello\"
+bad_nested = [1, 2]
+";
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .context("build runtime")?;
+        rt.block_on(crate::utils::persistence::atomic_write(
+            &path,
+            toml_src.as_bytes(),
+        ))
+        .context("write run-config")?;
+        let (contents, cfg) = load_run_config(&path, crate::config::ModuleConfig::default())?;
+        check_eq(
+            contents.module.as_deref(),
+            Some("scanners/port_scanner"),
+            "module",
+        )?;
+        check_eq(contents.target.as_deref(), Some("10.0.0.1"), "target")?;
+        check_eq(cfg.timeout_secs, Some(25), "timeout_secs")?;
+        check_eq(
+            cfg.custom_prompts.get("port").map(String::as_str),
+            Some("8443"),
+            "RPORT canonicalized to port",
+        )?;
+        check_eq(
+            cfg.custom_prompts.get("concurrency").map(String::as_str),
+            Some("12"),
+            "THREADS canonicalized to concurrency",
+        )?;
+        check_eq(
+            cfg.custom_prompts.get("source_port").map(String::as_str),
+            Some("0"),
+            "source_port=0 allowed",
+        )?;
+        check_eq(
+            cfg.custom_prompts.get("custom_key").map(String::as_str),
+            Some("hello"),
+            "prompt key preserved",
+        )?;
+        check_eq(
+            contents.skipped,
+            vec!["prompts.bad_nested".to_string()],
+            "non-scalar section entry recorded",
+        )?;
+        check(
+            std::fs::remove_file(&path).is_ok(),
+            "temp run-config should be removable",
+        )?;
+        Ok(())
+    }
+
+    #[test]
+    fn run_config_rejects_invalid_framework_option() -> Result<()> {
+        let mut contents = ProfileContents::default();
+        contents
+            .options
+            .insert("port".to_string(), "not-a-port".to_string());
+        match profile_to_module_config(&contents, crate::config::ModuleConfig::default()) {
+            Ok(_) => Err(anyhow::anyhow!("invalid port should be rejected")),
+            Err(e) => check(
+                e.to_string().contains("port"),
+                &format!("unexpected error: {e}"),
+            ),
         }
     }
 }

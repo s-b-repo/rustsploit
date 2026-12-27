@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use axum::{
     Router,
     body::Bytes,
@@ -53,10 +53,23 @@ pub(crate) fn is_blocked_target(target: &str) -> bool {
 
     let lower = target.to_lowercase();
 
-    // Try proper URL parsing first — handles @, port, scheme correctly
+    // Block file:// scheme unconditionally before any host extraction.
+    if lower.starts_with("file://") {
+        return true;
+    }
+
+    // Try proper URL parsing first — handles @, port, scheme, and obfuscated
+    // IPv4 forms (decimal, hex, octal, short) correctly.
     let host_no_port = if let Ok(parsed) = url::Url::parse(&lower) {
-        // Percent-decode the host and check it
-        parsed.host_str().map(|h| percent_decode_host(h))
+        // Percent-decode the host and strip IPv6 brackets before parsing.
+        parsed.host_str().map(|h| {
+            let decoded = percent_decode_host(h);
+            decoded
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&decoded)
+                .to_string()
+        })
     } else {
         None
     };
@@ -85,15 +98,17 @@ pub(crate) fn is_blocked_target(target: &str) -> bool {
                 &lower
             }
         });
-    // Strip userinfo (everything before @)
-    let host_part = if let Some(at_pos) = host_part.find('@') {
-        &host_part[at_pos + 1..]
-    } else {
-        host_part
+    // Cut off path / backslash / query / fragment before userinfo parsing so
+    // `host\@other` cannot hide the real host before the backslash.
+    let host_part = host_part
+        .split(['/', '\\', '?', '#'])
+        .next()
+        .unwrap_or(host_part);
+    // Strip userinfo (everything before the LAST `@`, per RFC 3986).
+    let host_part = match host_part.rsplit_once('@') {
+        Some((_, after)) => after,
+        None => host_part,
     };
-    let host_part = host_part.split('/').next().unwrap_or(host_part);
-    let host_part = host_part.split('?').next().unwrap_or(host_part);
-    let host_part = host_part.split('#').next().unwrap_or(host_part);
 
     // Strip port from host
     let bare_host: &str = if host_part.starts_with('[') {
@@ -119,10 +134,29 @@ pub(crate) fn is_blocked_target(target: &str) -> bool {
     if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
         return is_blocked_ip(ip);
     }
-
-    // Block file:// scheme entirely
-    if lower.starts_with("file://") {
-        return true;
+    // Normalize non-canonical bare IPv4 literals (e.g. `127.1`, `0177.0.0.1`,
+    // `0x7f000001`, `2130706433`) via the URL host parser.
+    match url::Url::parse(&format!("http://{decoded}")) {
+        Ok(parsed) => {
+            if let Some(norm) = parsed.host_str() {
+                if check_blocked_hostname(norm) {
+                    return true;
+                }
+                let norm = norm
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(norm);
+                match norm.parse::<std::net::IpAddr>() {
+                    Ok(ip) => return is_blocked_ip(ip),
+                    Err(e) => {
+                        tracing::trace!("normalized host {norm:?} is not an IP literal: {e}");
+                    }
+                }
+            }
+        }
+        Err(e) => {
+            tracing::trace!("bare host {decoded:?} could not be parsed as URL host: {e}");
+        }
     }
 
     false
@@ -157,6 +191,9 @@ fn hex_val(b: u8) -> Option<u8> {
 }
 
 fn check_blocked_hostname(host: &str) -> bool {
+    // Strip trailing DNS root-label dot(s) so `metadata.google.internal.` and
+    // `127.0.0.1.nip.io.` match the same block rules as their bare forms.
+    let host = host.trim_end_matches('.');
     // Each entry is `(exact, dotted_suffix)`. Pre-built so the per-call hot
     // path is just two `eq`/`ends_with` checks per entry instead of a
     // `format!(".{suffix}")` allocation each time.
@@ -231,6 +268,7 @@ fn is_blocked_ipv4(v4: std::net::Ipv4Addr) -> bool {
         || (o[0] == 192 && o[1] == 168)         // 192.168.0.0/16 RFC1918
         || (o[0] == 169 && o[1] == 254)         // 169.254.0.0/16 link-local
         || (o[0] == 100 && (o[1] & 0xc0) == 64) // 100.64.0.0/10 CGNAT
+        || o[0] >= 224                          // 224.0.0.0/4 multicast, 240.0.0.0/4 reserved, 255.255.255.255
         || o == [168, 63, 129, 16]              // Azure wireserver metadata
         || o == [100, 100, 100, 200] // Alibaba metadata
 }
@@ -301,16 +339,17 @@ pub(crate) fn extract_ssrf_candidate(raw: &str) -> Option<String> {
         Some(idx) => &val[idx + 3..],
         None => val,
     };
-    // Strip any userinfo (user:pass@host).
-    let after_userinfo = match after_scheme.rsplit_once('@') {
-        Some((_, host_part)) => host_part,
-        None => after_scheme,
-    };
-    // Cut off path / query / fragment.
-    let authority = after_userinfo
-        .split(['/', '?', '#'])
+    // Cut off path / backslash / query / fragment BEFORE stripping userinfo so
+    // `127.0.0.1\@public.com` cannot hide the real host before the backslash.
+    let before_path = after_scheme
+        .split(['/', '\\', '?', '#'])
         .next()
-        .unwrap_or(after_userinfo);
+        .unwrap_or(after_scheme);
+    // Strip any userinfo (user:pass@host).
+    let authority = match before_path.rsplit_once('@') {
+        Some((_, host_part)) => host_part,
+        None => before_path,
+    };
     // Strip a trailing :port. Handle bracketed IPv6 literals separately.
     let host = if let Some(stripped) = authority.strip_prefix('[') {
         // [ipv6]:port or [ipv6]
@@ -442,6 +481,15 @@ pub(crate) async fn validate_prompt_destinations(
         let lkey = key.to_ascii_lowercase();
         let is_dest_key = PROMPT_DESTINATION_KEYS.contains(&lkey.as_str());
         let Some(candidate) = extract_ssrf_candidate(raw) else {
+            // `extract_ssrf_candidate` yields `None` for host-less URLs such as
+            // `file:///etc/passwd`; still check `is_blocked_target` so blocked
+            // schemes cannot slip past the destination validator.
+            if (is_dest_key || looks_like_destination(raw)) && is_blocked_target(raw) {
+                return Err((
+                    "SSRF_BLOCKED",
+                    format!("Prompt '{key}' targets a blocked scheme or address range"),
+                ));
+            }
             continue;
         };
         // Always check explicit destination keys; for any other key check the
@@ -503,13 +551,13 @@ pub(crate) async fn validate_option_destination(
 /// the same contract the WS RPC path applies (an MCP prompt used to be able to
 /// carry `` ` `` / `$(...)` into a module option, which several modules inline
 /// into a shell command line).
-pub(crate) fn validate_prompt_key_and_value(key: &str, value: &str) -> Result<(), String> {
+pub(crate) fn validate_prompt_key_and_value(key: &str, value: &str) -> Result<()> {
     // An empty key satisfies `all(..)` vacuously; reject it explicitly.
     if key.is_empty() || !key.chars().all(|c| c.is_alphanumeric() || c == '_') {
-        return Err(format!("Invalid prompt key: {}", key));
+        return Err(anyhow!("Invalid prompt key: {}", key));
     }
     if contains_shell_metacharacters(value) {
-        return Err(format!(
+        return Err(anyhow!(
             "Shell metacharacters in prompt value for key '{}'",
             key
         ));
@@ -518,9 +566,28 @@ pub(crate) fn validate_prompt_key_and_value(key: &str, value: &str) -> Result<()
 }
 
 /// Is this key a target-like name that must never be written through a prompt
-/// map or a global option?
+/// map or a global option? Case-insensitive because `options::canonical_key`
+/// folds option spellings to lowercase.
 pub(crate) fn is_target_like_key(key: &str) -> bool {
-    TARGET_LIKE_KEYS.contains(&key)
+    TARGET_LIKE_KEYS
+        .iter()
+        .any(|k| key.eq_ignore_ascii_case(k))
+}
+
+/// Typed classification for SSRF resolution failures so callers never have to
+/// guess by substring-matching `"blocked"` in a DNS error message.
+pub(crate) enum SsrfCheckError {
+    Blocked(String),
+    Resolution(String),
+}
+
+impl SsrfCheckError {
+    pub(crate) fn into_code_and_message(self) -> (&'static str, String) {
+        match self {
+            SsrfCheckError::Blocked(msg) => ("SSRF_BLOCKED", msg),
+            SsrfCheckError::Resolution(msg) => ("TARGET_ERROR", msg),
+        }
+    }
 }
 
 /// SSRF/resolution gate: resolve `target` and verify no resolved IP is blocked.
@@ -530,16 +597,9 @@ pub(crate) fn is_target_like_key(key: &str) -> bool {
 /// engagement failures undebuggable). Returns `(error_code, message)`:
 /// `SSRF_BLOCKED` for a real block, `TARGET_ERROR` for resolution failure.
 pub(crate) async fn ssrf_gate(target: &str) -> Result<(), (&'static str, String)> {
-    match resolve_and_check(target).await {
+    match resolve_and_check_typed(target).await {
         Ok(_) => Ok(()),
-        Err(e) => {
-            let msg = format!("{e}");
-            if msg.contains("blocked") {
-                Err(("SSRF_BLOCKED", msg))
-            } else {
-                Err(("TARGET_ERROR", msg))
-            }
-        }
+        Err(e) => Err(e.into_code_and_message()),
     }
 }
 
@@ -548,6 +608,18 @@ pub(crate) async fn ssrf_gate(target: &str) -> Result<(), (&'static str, String)
 /// Callers should connect to the returned addresses directly (not re-resolve)
 /// to prevent DNS rebinding attacks.
 pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::SocketAddr>> {
+    match resolve_and_check_typed(target).await {
+        Ok(addrs) => Ok(addrs),
+        Err(SsrfCheckError::Blocked(msg)) => Err(anyhow::anyhow!("{msg}")),
+        Err(SsrfCheckError::Resolution(msg)) => Err(anyhow::anyhow!("{msg}")),
+    }
+}
+
+/// Typed twin of [`resolve_and_check`] distinguishing policy blocks from DNS
+/// resolution errors without fragile string matching.
+pub(crate) async fn resolve_and_check_typed(
+    target: &str,
+) -> std::result::Result<Vec<std::net::SocketAddr>, SsrfCheckError> {
     // Multi-target (comma-separated): resolve and SSRF-check each element
     // individually; the whole list is rejected if any element is blocked or
     // fails to resolve. Without this, the list is fed to lookup_host as one
@@ -561,14 +633,14 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
             .take(MAX_SSRF_TARGETS + 1)
             .collect();
         if parts.len() > MAX_SSRF_TARGETS {
-            return Err(anyhow::anyhow!(
+            return Err(SsrfCheckError::Resolution(format!(
                 "Too many comma-separated targets for SSRF check (max {})",
                 MAX_SSRF_TARGETS
-            ));
+            )));
         }
         let mut all = Vec::new();
         for part in parts {
-            all.extend(Box::pin(resolve_and_check(part)).await?);
+            all.extend(Box::pin(resolve_and_check_typed(part)).await?);
         }
         return Ok(all);
     }
@@ -589,11 +661,15 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
     }
 
     if is_blocked_target(target) {
-        return Err(anyhow::anyhow!("target blocked by SSRF filter"));
+        return Err(SsrfCheckError::Blocked(
+            "target blocked by SSRF filter".to_string(),
+        ));
     }
     let host_only = extract_ssrf_candidate(target)
         .map(|h| h.to_lowercase())
-        .ok_or_else(|| anyhow::anyhow!("Invalid target host for resolution"))?;
+        .ok_or_else(|| {
+            SsrfCheckError::Resolution("Invalid target host for resolution".to_string())
+        })?;
     let lookup_addr = format!("{}:80", host_only);
     match tokio::time::timeout(
         std::time::Duration::from_secs(5),
@@ -605,7 +681,10 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
             let resolved: Vec<std::net::SocketAddr> = addrs.collect();
             for addr in &resolved {
                 if is_blocked_ip(addr.ip()) {
-                    return Err(anyhow::anyhow!("resolved IP {} is blocked", addr.ip()));
+                    return Err(SsrfCheckError::Blocked(format!(
+                        "resolved IP {} is blocked",
+                        addr.ip()
+                    )));
                 }
             }
             // Pin the validated IPs to the bare hostname so the subsequent module
@@ -626,14 +705,19 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
                 "SSRF resolve failed → blocking: {}",
                 e
             );
-            Err(anyhow::anyhow!("DNS resolution failed: {}", e))
+            Err(SsrfCheckError::Resolution(format!(
+                "DNS resolution failed: {}",
+                e
+            )))
         }
         Err(e) => {
             tracing::debug!(
                 target = lookup_addr,
                 "SSRF resolve timed out (5s) → blocking: {e}"
             );
-            Err(anyhow::anyhow!("DNS resolution timed out: {e}"))
+            Err(SsrfCheckError::Resolution(format!(
+                "DNS resolution timed out: {e}"
+            )))
         }
     }
 }
@@ -653,7 +737,7 @@ pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::Sock
 pub(crate) async fn ssrf_pre_dispatch(
     target: &str,
 ) -> Result<Vec<std::net::IpAddr>, (&'static str, String)> {
-    match resolve_and_check(target).await {
+    match resolve_and_check_typed(target).await {
         Ok(addrs) => {
             let mut ips = Vec::with_capacity(addrs.len());
             for addr in &addrs {
@@ -667,14 +751,7 @@ pub(crate) async fn ssrf_pre_dispatch(
             }
             Ok(ips)
         }
-        Err(e) => {
-            let msg = format!("{e}");
-            if msg.contains("blocked") {
-                Err(("SSRF_BLOCKED", msg))
-            } else {
-                Err(("TARGET_ERROR", msg))
-            }
-        }
+        Err(e) => Err(e.into_code_and_message()),
     }
 }
 
@@ -682,7 +759,7 @@ pub(crate) fn contains_shell_metacharacters(input: &str) -> bool {
     input.chars().any(|c| {
         matches!(
             c,
-            '&' | '|' | ';' | '`' | '$' | '>' | '<' | '\n' | '\r' | '(' | ')' | '{' | '}'
+            '&' | '|' | ';' | '`' | '$' | '>' | '<' | '\n' | '\r' | '\0' | '(' | ')' | '{' | '}'
         )
     }) || input.contains("$(")
         || input.contains("${")
@@ -833,7 +910,21 @@ async fn api_dispatcher(
             }
         }
     };
-    let body_obj = body_value.as_object().cloned().unwrap_or_default();
+    // A non-object, non-null JSON body (array/string/number) cannot merge
+    // into the params map; previously it silently became `{}` and the
+    // request proceeded with query params only. Reject it explicitly.
+    // (Empty body arrives as Null and still maps to an empty object.)
+    let body_obj = match &body_value {
+        Value::Object(o) => o.clone(),
+        Value::Null => serde_json::Map::new(),
+        _ => {
+            return err_resp(
+                StatusCode::BAD_REQUEST,
+                "PARSE_ERROR",
+                "Request body must be a JSON object",
+            );
+        }
+    };
     let query = parse_query(uri.query().unwrap_or(""));
 
     let mut params = serde_json::Map::new();
@@ -1118,7 +1209,7 @@ async fn api_dispatcher(
             body_into_params!(params, body_obj);
             "set_job_limit"
         }
-        ("GET", "jobs", Some(id), _) => {
+        ("GET", "jobs", Some(id), None) => {
             if let Ok(n) = id.parse::<u64>() {
                 params.insert("id".to_string(), Value::Number(n.into()));
             } else {
@@ -1131,7 +1222,7 @@ async fn api_dispatcher(
             merge_query_int!(params, query, ["from"]);
             "get_job"
         }
-        ("DELETE", "jobs", Some(id), _) => {
+        ("DELETE", "jobs", Some(id), None) => {
             if let Ok(n) = id.parse::<u64>() {
                 params.insert("id".to_string(), Value::Number(n.into()));
             } else {
@@ -1191,7 +1282,7 @@ async fn api_dispatcher(
 
         // ── Results ─────────────────────────────────────────────────
         ("GET", "results", None, _) => "list_results",
-        ("GET", "results", Some(name), _) => {
+        ("GET", "results", Some(name), None) => {
             params.insert("filename".to_string(), Value::String(name.to_string()));
             "get_result"
         }
@@ -1377,7 +1468,9 @@ pub async fn start_api_server(
                             // Busy means another task is actively working on this
                             // session right now: it is not idle, so keep it.
                             Err(e) => {
-                                tracing::debug!("pq session {id:02x?} busy during idle sweep ({e}) — keeping it");
+                                tracing::debug!(
+                                    "pq session {id:02x?} busy during idle sweep ({e}) — keeping it"
+                                );
                                 false
                             }
                         },
@@ -1463,7 +1556,9 @@ pub async fn start_api_server(
     );
     println!(
         "{} {}",
-        "ENROLLMENT TOKEN (one-time, expires in 15m):".yellow().bold(),
+        "ENROLLMENT TOKEN (one-time, expires in 15m):"
+            .yellow()
+            .bold(),
         enrollment_token_print.bright_white().bold()
     );
     println!(
@@ -1546,10 +1641,8 @@ mod tests {
         ] {
             let mut prompts = HashMap::new();
             prompts.insert(key.to_string(), value.to_string());
-            assert!( // audit-allow: test
-                validate_prompt_destinations(&prompts).await.is_ok(),
-                "{key}={value} must not be treated as a destination"
-            ); // audit-allow: test
+            let ok = validate_prompt_destinations(&prompts).await.is_ok();
+            assert!(ok, "{key}={value} must not be treated as a destination"); // audit-allow: test
         }
     }
 
@@ -1570,10 +1663,8 @@ mod tests {
 
         let mut prompts = HashMap::new();
         prompts.insert("notes".to_string(), unresolvable);
-        assert!( // audit-allow: test
-            validate_prompt_destinations(&prompts).await.is_ok(),
-            "an unresolvable value under an unrelated key is not an SSRF attempt"
-        ); // audit-allow: test
+        let ok = validate_prompt_destinations(&prompts).await.is_ok();
+        assert!(ok, "unresolvable value under unrelated key is not SSRF"); // audit-allow: test
     }
 
     /// A stored option value that is a destination runs through the same check
@@ -1585,11 +1676,35 @@ mod tests {
             .expect_err("a blocked stored destination must be rejected"); // audit-allow: test
         assert_eq!(err.0, "SSRF_BLOCKED"); // audit-allow: test
         // A benign, non-destination option is untouched.
-        assert!( // audit-allow: test
-            validate_option_destination("timeout", "60")
+        let ok = validate_option_destination("timeout", "60").await.is_ok();
+        assert!(ok); // audit-allow: test
+    }
+
+    #[tokio::test]
+    async fn prompt_blocks_file_scheme_and_obfuscated_hosts() {
+        for (key, value) in [
+            ("url", "file:///etc/passwd"),
+            ("notes", "file:///etc/shadow"),
+            ("url", "http://metadata.google.internal./latest/meta-data"),
+            ("url", "http://127.0.0.1.nip.io./"),
+            ("url", "http://127.0.0.1\\@8.8.8.8/"),
+            ("host", "2130706433"),
+            ("host", "127.1"),
+            ("host", "0x7f000001"),
+            ("host", "224.0.0.1"),
+            ("host", "240.0.0.1"),
+        ] {
+            let mut prompts = HashMap::new();
+            prompts.insert(key.to_string(), value.to_string());
+            let err = validate_prompt_destinations(&prompts)
                 .await
-                .is_ok()
-        ); // audit-allow: test
+                .expect_err(&format!("expected {key}={value} to be blocked")); // audit-allow: test
+            assert_eq!(err.0, "SSRF_BLOCKED", "key {key} value {value}"); // audit-allow: test
+        }
+        assert!(is_target_like_key("target")); // audit-allow: test
+        assert!(is_target_like_key("TARGET")); // audit-allow: test
+        assert!(is_target_like_key("__TARGET")); // audit-allow: test
+        assert!(contains_shell_metacharacters("abc\0def")); // audit-allow: test
     }
 
     /// The prompt key/value shape contract is shared with the MCP tool path.
@@ -1603,10 +1718,8 @@ mod tests {
         assert!(validate_prompt_key_and_value("", "8080").is_err()); // audit-allow: test
         // Shell metacharacters are rejected.
         for bad in ["$(id)", "`id`", "a|b", "x;y", "${HOME}", "a\nb"] {
-            assert!( // audit-allow: test
-                validate_prompt_key_and_value("cmd", bad).is_err(),
-                "{bad:?} must be rejected"
-            ); // audit-allow: test
+            let verdict = validate_prompt_key_and_value("cmd", bad);
+            assert!(verdict.is_err(), "{bad:?} must be rejected"); // audit-allow: test
         }
     }
 
@@ -1636,10 +1749,8 @@ mod tests {
             "a.b c",
             "",
         ] {
-            assert!( // audit-allow: test
-                !looks_like_destination(not_dest),
-                "{not_dest:?} must not be recognised"
-            ); // audit-allow: test
+            let recognized = looks_like_destination(not_dest);
+            assert!(!recognized, "{not_dest:?} must not be recognised"); // audit-allow: test
         }
     }
 
@@ -1665,13 +1776,11 @@ mod tests {
     #[test]
     fn nested_module_run_route() {
         let segs: Vec<&str> = "modules/scanners/port_scan/run".split('/').collect();
-        let (module, method) =
-            nested_module_route(&segs).expect("nested run route must resolve"); // audit-allow: test
+        let (module, method) = nested_module_route(&segs).expect("nested run route must resolve"); // audit-allow: test
         assert_eq!(module, "scanners/port_scan"); // audit-allow: test
         assert_eq!(method, "run_module"); // audit-allow: test
         let segs: Vec<&str> = "modules/exploits/ssh/brute/check".split('/').collect();
-        let (module, method) =
-            nested_module_route(&segs).expect("nested check route must resolve"); // audit-allow: test
+        let (module, method) = nested_module_route(&segs).expect("nested check route must resolve"); // audit-allow: test
         assert_eq!(module, "exploits/ssh/brute"); // audit-allow: test
         assert_eq!(method, "check_module"); // audit-allow: test
         // A single-segment name still resolves (the historical REST form).
@@ -1688,8 +1797,9 @@ mod tests {
             "modules/scanners",
         ] {
             let segs: Vec<&str> = path.split('/').collect();
-            assert!( // audit-allow: test
-                nested_module_route(&segs).is_none(),
+            let route = nested_module_route(&segs);
+            assert!(
+                route.is_none(),
                 "{path} must not match the module-run route"
             ); // audit-allow: test
         }

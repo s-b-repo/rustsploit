@@ -2,7 +2,7 @@
 
 Consolidated plan of record — merges the former *Future-Features* and *Module-Wishlist* docs (both retired). Historical engagement artifacts live under `reports/`.
 
-**Current state:** v0.5.1 · 468 modules (exploits 352, scanners 73, creds 34, osint 3, plugins 4, post 2) · 0-warning build · 136-pattern audit gate clean.
+**Current state:** v0.5.1 · 468 modules (exploits 352, scanners 73, creds 34, osint 3, plugins 4, post 2) · 0-warning build · 190-pattern audit gate clean.
 
 ---
 
@@ -24,15 +24,16 @@ Consolidated plan of record — merges the former *Future-Features* and *Module-
 | 2026 attack-surface batch (10 modules) | `geoserver/wfs_xml_injection_cve_2026_120705`, `drupal_installer_takeover_cve_2026_132165` (covers +136716), `wordpress/wp_core_upgrade_race_cve_2026_119977`, `wordpress/wp_rocket_rce_cve_2026_125812`, `ai_ml/monai_label_traversal_cve_2026_133968`, `ai_ml/gpustack_auth_bypass_cve_2026_102895`, `network_infra/rejetto_hfs_session_forgery_cve_2026_61500`, `voip/mitel_micollab_cve_2026_133323`, `webapps/cache_poisoning`, `scanners/race_condition` — every CVE mechanic verified against the vendor advisory |
 | wpair operator-UX fixes | `exploitall`/`testall` auto-scan when nothing is discovered; hidden/non-discoverable devices targetable via `select <MAC>` / new `add <MAC> [model_id]` |
 | Mass-scan performance | `port_scanner` streams its port range lazily (no 65,535-port pre-allocation); `resolve_domain_all` bounded at 16 addresses per hostname with a warning instead of an unbounded fan-out |
+| Instant configuration profiles | Ephemeral TOML run configs via `--config <file.toml>`, `set config <file>`, and `run [module] --config <file>` (supports `[options]`/`[prompts]`, canonicalizes & validates keys without mutating `global_options.json`) |
+| HTML and SARIF v2.1.0 reporting | `export html <file>` and `export sarif <file>` (self-contained XSS-escaped HTML, SARIF v2.1.0 JSON; secrets redacted across shell, WS/API, and MCP) |
 
 ---
 
 ## Planned Framework Features
 
-1. **Instant configuration profiles.** Load scan parameters (wordlists, threads, timeouts) from a structured file — `run <module> --config profiles/aggressive.toml` or `set config <file>` in the shell. (`save_profile`/`load_profile` cover session state; this covers module option sets.)
-2. **Full session/handler management.** Reverse/bind shell listeners, session interaction, backgrounded sessions. Foundations exist in `src/sessions.rs`; needs multi/handler-style listener framework and interactive session I/O.
-3. **Network pivoting.** SOCKS proxying and port forwarding through established sessions (`src/socks.rs` is the foundation). Depends on feature 2.
-4. **io_uring UDP.** Blocked on tokio-uring's high-level UDP opcodes; the 6 UDP module families (SNMP, NBNS, SSDP, L2TP, TFTP, IPMI) remain on `socket2` — tracked from the v0.5.1 io_uring expansion (G5).
+1. **Full session/handler management.** Foundations exist in `src/sessions.rs`; listener lifecycle and interactive handling remain open.
+2. **Network pivoting.** Foundations exist in `src/socks.rs`. Depends on feature 1.
+3. **io_uring UDP.** Blocked on tokio-uring's high-level UDP opcodes; the 6 UDP module families (SNMP, NBNS, SSDP, L2TP, TFTP, IPMI) remain on `socket2` — tracked from the v0.5.1 io_uring expansion (G5).
 
 ---
 

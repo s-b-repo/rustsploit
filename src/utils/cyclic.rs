@@ -230,7 +230,8 @@ mod tests {
         let mut seen = HashSet::new();
         for _ in 0..200_000 {
             let a = it.next().expect("space not exhausted this early"); // audit-allow: test
-            assert!( // audit-allow: test
+            assert!(
+                // audit-allow: test
                 seen.insert(a),
                 "duplicate address {a} in permutation prefix"
             );

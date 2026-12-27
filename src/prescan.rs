@@ -50,10 +50,10 @@ impl Prescan {
     /// → `masscan` → `zmap` → `none`.
     pub fn from_global_options() -> Self {
         let scope = crate::tenant::resolve();
-        let raw = scope
-            .global_options()
-            .try_get("prescan")
-            .unwrap_or_default();
+        let raw = match scope.global_options().try_get("prescan") {
+            Some(v) => v,
+            None => String::new(),
+        };
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "auto" => {
                 if which_path("masscan").is_some() {
@@ -461,10 +461,7 @@ async fn run_capture_lines(
             if let Err(e) = child.start_kill() {
                 tracing::debug!("prescan: start_kill on non-exiting child failed: {e}");
             }
-            child
-                .wait()
-                .await
-                .context("reap killed prescan child")?
+            child.wait().await.context("reap killed prescan child")?
         }
     };
     if !status.success() {

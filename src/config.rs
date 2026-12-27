@@ -50,8 +50,7 @@ impl GlobalConfig {
 
     /// True when this run should print its scan plan and dispatch nothing.
     pub fn plan_mode(&self) -> bool {
-        self.plan_mode
-            .load(std::sync::atomic::Ordering::Acquire)
+        self.plan_mode.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Set the global target (IP, hostname, or CIDR subnet)
@@ -226,9 +225,7 @@ impl GlobalConfig {
                 if std::path::Path::new(member).is_file() {
                     let canonical = std::path::Path::new(member)
                         .canonicalize()
-                        .with_context(|| {
-                            format!("Failed to resolve file path '{}'", member)
-                        })?;
+                        .with_context(|| format!("Failed to resolve file path '{}'", member))?;
                     let canonical_str = canonical.to_string_lossy().to_string();
                     if canonical_str.len() > MAX_TARGET_LENGTH {
                         return Err(anyhow!(
@@ -458,7 +455,6 @@ impl GlobalConfig {
     /// hand-edited list) must not fail the whole count, and a multi-gigabyte
     /// wordlist must not be read into memory to be counted.
     fn count_file_targets(path: &str) -> Result<u64> {
-
         /// Ceiling on how much of a host file is read to count its entries.
         /// A host list bigger than this is either a mistake or an attack; the
         /// count is capped rather than unbounded.
@@ -468,39 +464,50 @@ impl GlobalConfig {
         /// inflating the count.
         const MAX_LINE_BYTES: usize = 4096;
 
-        let file = std::fs::File::open(path)
-            .with_context(|| format!("open host file '{}'", path))?;
+        let file =
+            std::fs::File::open(path).with_context(|| format!("open host file '{}'", path))?;
         let mut reader = std::io::BufReader::new(file);
         let mut budget = MAX_FILE_BYTES;
         let mut count = 0u64;
         while budget > 0 {
             let mut line: Vec<u8> = Vec::with_capacity(64);
-            // Byte-at-a-time through the BufReader: `reader.take(..)`
-            // consumes the reader and `Take<BufReader<_>>` does not implement
-            // `BufRead`, so `read_until` is not available on it — and an
-            // uncapped `read_until` would allocate a whole crafted line.
             let mut consumed = 0usize;
+            let mut line_truncated = false;
             loop {
-                let mut byte = [0u8; 1];
-                match std::io::Read::read(&mut reader, &mut byte) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        consumed += 1;
-                        if consumed <= MAX_LINE_BYTES {
-                            line.push(byte[0]);
-                        }
-                        if byte[0] == b'\n' {
-                            break;
-                        }
+                let available = std::io::BufRead::fill_buf(&mut reader)
+                    .with_context(|| format!("read host file '{}'", path))?;
+                if available.is_empty() {
+                    break;
+                }
+                let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+                    Some(pos) => (pos + 1, true),
+                    None => (available.len(), false),
+                };
+                if line.len() < MAX_LINE_BYTES {
+                    let room = MAX_LINE_BYTES - line.len();
+                    let copy_len = take.min(room);
+                    if let Some(chunk) = available.get(..copy_len) {
+                        line.extend_from_slice(chunk);
                     }
-                    Err(e) => return Err(anyhow::Error::from(e))
-                        .with_context(|| format!("read host file '{}'", path)),
+                    if copy_len < take {
+                        line_truncated = true;
+                    }
+                } else {
+                    line_truncated = true;
+                }
+                consumed = consumed.saturating_add(take);
+                std::io::BufRead::consume(&mut reader, take);
+                if found_nl {
+                    break;
                 }
             }
             if consumed == 0 {
                 break;
             }
             budget = budget.saturating_sub(consumed as u64);
+            if line_truncated {
+                continue;
+            }
             // Lossy decode: a single non-UTF-8 byte is replaced rather than
             // failing the count.
             let text = String::from_utf8_lossy(&line);
@@ -629,6 +636,10 @@ pub static GLOBAL_CONFIG: Lazy<GlobalConfig> = Lazy::new(GlobalConfig::new);
 pub struct ModuleConfig {
     pub custom_prompts: HashMap<String, String>,
     pub api_mode: bool,
+    /// Optional per-run timeout override (seconds, clamped 1..=86_400 by the
+    /// scheduler). Scoped to this run so callers like MCP never need to mutate
+    /// persistent global options.
+    pub timeout_secs: Option<u64>,
 }
 
 impl ModuleConfig {
@@ -646,12 +657,22 @@ pub static MODULE_CONFIG: Lazy<Arc<RwLock<ModuleConfig>>> =
 /// then falls back to the global MODULE_CONFIG.
 pub fn get_module_config() -> ModuleConfig {
     // Try task-local context first (set by API handler per-request)
-    let task_local = crate::context::RUN_CONTEXT.try_with(|ctx| ctx.config.clone());
-    if let Ok(config) = task_local {
-        return config;
+    match crate::context::RUN_CONTEXT.try_with(|ctx| ctx.config.clone()) {
+        Ok(config) => return config,
+        Err(e) => {
+            tracing::trace!("no RunContext in scope ({e}); using global module config");
+        }
     }
-    // Fallback to global (for CLI/shell mode)
-    MODULE_CONFIG.read().map(|g| g.clone()).unwrap_or_default()
+    // Fallback to global (for CLI/shell mode). A poisoned lock recovers the
+    // inner config instead of silently downgrading to defaults — losing
+    // `api_mode` here would flip prompt behaviour for the whole process.
+    match MODULE_CONFIG.read() {
+        Ok(g) => g.clone(),
+        Err(poisoned) => {
+            tracing::warn!("module config lock poisoned; recovering inner config");
+            poisoned.into_inner().clone()
+        }
+    }
 }
 
 /// Get the per-request target from the task-local RunContext, if set.
@@ -663,40 +684,36 @@ pub fn get_run_target() -> Option<String> {
         .flatten()
 }
 
-/// The per-run results directory, created (0700) on first use.
-///
-/// `create_dir_all` is idempotent, so the former `exists()`-then-`create()`
-/// TOCTOU window is simply dropped: two concurrent runs could both observe
-/// "absent" and race into `create()`, where the loser's `Err(AlreadyExists)`
-/// was reported as a failure even though the directory existed and was usable.
-/// `create_dir_all` either succeeds or fails on a real error (permissions, a
-/// non-directory in the path), which is what the caller wants to see.
-///
-/// A creation failure is reported rather than swallowed: returning a path whose
-/// parent could not be produced makes every later results write fail opaquely
-/// while the run looks healthy.
-pub fn results_dir() -> std::path::PathBuf {
+/// Resolve `~/.rustsploit`, failing closed when `$HOME` is unset rather than
+/// falling back to the current working directory or shared `/tmp`.
+pub fn rustsploit_home_dir() -> anyhow::Result<std::path::PathBuf> {
+    let home = home::home_dir().ok_or_else(|| {
+        anyhow!("$HOME is not set — refusing to fall back to the current directory or /tmp")
+    })?;
+    Ok(home.join(".rustsploit"))
+}
 
-    let dir = home::home_dir()
-        .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".rustsploit")
-        .join("results");
-    if let Err(e) = std::fs::DirBuilder::new()
+/// The per-run results directory, created (0700) on first use.
+/// Fails closed when `$HOME` is unset rather than falling back to `.`.
+pub fn try_results_dir() -> anyhow::Result<std::path::PathBuf> {
+    let dir = rustsploit_home_dir()?.join("results");
+    std::fs::DirBuilder::new()
         .recursive(true)
         .create(&dir)
         .and_then(|_| {
-            // `DirBuilder::mode` only applies on creation; an inherited
-            // world-readable `results/` must be tightened too, or a prior run's
-            // permissions leak into this one's artefacts.
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            #[cfg(unix)]
+            {
+                // `DirBuilder::mode` only applies on creation; an inherited
+                // world-readable `results/` must be tightened too, or a prior run's
+                // permissions leak into this one's artefacts.
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            }
+            #[cfg(not(unix))]
+            {
+                Ok(())
+            }
         })
-    {
-        crate::meprintln!(
-            "[!] Failed to create/secure results directory {}: {}",
-            dir.display(),
-            e
-        );
-    }
-    dir
+        .with_context(|| format!("Failed to create/secure results directory {}", dir.display()))?;
+    Ok(dir)
 }

@@ -124,14 +124,18 @@ fn getrlimit_native(resource: RlimitResource) -> std::io::Result<(u64, u64)> {
     if ret != 0 {
         return Err(std::io::Error::last_os_error());
     }
-    Ok((rl.rlim_cur as u64, rl.rlim_max as u64))
+    Ok((
+        u64::try_from(rl.rlim_cur).unwrap_or(u64::MAX),
+        u64::try_from(rl.rlim_max).unwrap_or(u64::MAX),
+    ))
 }
 
 #[cfg(unix)]
 fn setrlimit_native(resource: RlimitResource, soft: u64, hard: u64) -> std::io::Result<()> {
+    // Saturate into the platform `rlim_t` width instead of truncating.
     let rl = libc::rlimit {
-        rlim_cur: soft as libc::rlim_t,
-        rlim_max: hard as libc::rlim_t,
+        rlim_cur: libc::rlim_t::try_from(soft).unwrap_or(libc::rlim_t::MAX),
+        rlim_max: libc::rlim_t::try_from(hard).unwrap_or(libc::rlim_t::MAX),
     };
     // SAFETY: `&rl` points to a fully initialised `rlimit` POD on the stack;
     // `setrlimit(2)` reads two integers and either succeeds (returns 0) or
@@ -191,6 +195,58 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// One resource's raise policy for [`prepare_dos_limits`]: when root, lift
+/// the hard cap to the target first, then raise the soft cap toward it.
+/// Returns true when a setrlimit succeeded (so the caller can report
+/// "raised"). `skip_if_hard_infinite` preserves the NPROC behaviour of
+/// leaving a genuinely-unlimited hard cap untouched.
+#[cfg(unix)]
+fn raise_one_limit(
+    resource: RlimitResource,
+    label: &str,
+    soft: &mut u64,
+    hard: &mut u64,
+    target_soft: u64,
+    root: bool,
+    skip_if_hard_infinite: bool,
+) -> bool {
+    if skip_if_hard_infinite && *hard == u64::MAX {
+        return false;
+    }
+    if *soft >= target_soft {
+        return false;
+    }
+    let mut raised = false;
+    if root && *hard < target_soft {
+        let new_hard = target_soft;
+        match setrlimit_native(resource, new_hard, new_hard) {
+            Ok(()) => {
+                *soft = new_hard;
+                *hard = new_hard;
+                raised = true;
+            }
+            Err(e) => {
+                crate::meprintln!("[!] setrlimit {label} hard raise to {new_hard} failed: {e}");
+            }
+        }
+    }
+    if *soft < target_soft {
+        let new_soft = target_soft.min(*hard);
+        if new_soft > *soft {
+            match setrlimit_native(resource, new_soft, *hard) {
+                Ok(()) => {
+                    *soft = new_soft;
+                    raised = true;
+                }
+                Err(e) => {
+                    crate::meprintln!("[!] setrlimit {label} soft raise to {new_soft} failed: {e}");
+                }
+            }
+        }
+    }
+    raised
+}
+
 /// Inspect the current `RLIMIT_NOFILE` / `RLIMIT_NPROC` and raise them as
 /// needed so a DoS module can safely use `needed_fds` file descriptors and
 /// `needed_threads` worker threads without exhausting the operator's own
@@ -226,83 +282,29 @@ pub fn prepare_dos_limits(needed_fds: u64, needed_threads: u64) -> std::io::Resu
 
     let target_no_soft = needed_fds.saturating_add(RESERVED_FDS);
     let target_np_soft = needed_threads.saturating_add(64);
-    let mut raised = false;
     let root = is_root();
 
-    // RLIMIT_NOFILE — setrlimit failures are surfaced, never swallowed:
-    // a failed raise keeps the old ceiling so the caller clamps against.
-    if no_soft < target_no_soft {
-        // Root can push the hard cap up first; non-root can only ride it up
-        // to the existing hard cap.
-        if root && no_hard < target_no_soft {
-            let new_hard = target_no_soft;
-            match setrlimit_native(libc::RLIMIT_NOFILE, new_hard, new_hard) {
-                Ok(()) => {
-                    no_soft = new_hard;
-                    no_hard = new_hard;
-                    raised = true;
-                }
-                Err(e) => {
-                    crate::meprintln!(
-                        "[!] setrlimit RLIMIT_NOFILE hard raise to {new_hard} failed: {e}"
-                    );
-                }
-            }
-        }
-        if no_soft < target_no_soft {
-            let new_soft = target_no_soft.min(no_hard);
-            if new_soft > no_soft {
-                match setrlimit_native(libc::RLIMIT_NOFILE, new_soft, no_hard) {
-                    Ok(()) => {
-                        no_soft = new_soft;
-                        raised = true;
-                    }
-                    Err(e) => {
-                        crate::meprintln!(
-                            "[!] setrlimit RLIMIT_NOFILE soft raise to {new_soft} failed: {e}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    // RLIMIT_NPROC — only meaningful if we have a finite hard cap. If NPROC
-    // genuinely queried as unlimited (RLIM_INFINITY, often for root) we
-    // leave it alone; a failed query landed on the bounded fallback above.
-    if np_hard != u64::MAX && np_soft < target_np_soft {
-        if root && np_hard < target_np_soft {
-            let new_hard = target_np_soft;
-            match setrlimit_native(libc::RLIMIT_NPROC, new_hard, new_hard) {
-                Ok(()) => {
-                    np_soft = new_hard;
-                    np_hard = new_hard;
-                    raised = true;
-                }
-                Err(e) => {
-                    crate::meprintln!(
-                        "[!] setrlimit RLIMIT_NPROC hard raise to {new_hard} failed: {e}"
-                    );
-                }
-            }
-        }
-        if np_soft < target_np_soft {
-            let new_soft = target_np_soft.min(np_hard);
-            if new_soft > np_soft {
-                match setrlimit_native(libc::RLIMIT_NPROC, new_soft, np_hard) {
-                    Ok(()) => {
-                        np_soft = new_soft;
-                        raised = true;
-                    }
-                    Err(e) => {
-                        crate::meprintln!(
-                            "[!] setrlimit RLIMIT_NPROC soft raise to {new_soft} failed: {e}"
-                        );
-                    }
-                }
-            }
-        }
-    }
+    // Both resources share one raise policy (root may lift the hard cap
+    // first, then the soft cap rides up toward it); failures are logged
+    // inside the helper and leave the old ceiling in place for clamping.
+    let mut raised = raise_one_limit(
+        libc::RLIMIT_NOFILE,
+        "RLIMIT_NOFILE",
+        &mut no_soft,
+        &mut no_hard,
+        target_no_soft,
+        root,
+        false,
+    );
+    raised |= raise_one_limit(
+        libc::RLIMIT_NPROC,
+        "RLIMIT_NPROC",
+        &mut np_soft,
+        &mut np_hard,
+        target_np_soft,
+        root,
+        true,
+    );
 
     Ok(DosLimits {
         nofile_soft: no_soft,
@@ -341,8 +343,10 @@ pub fn ensure_dos_capacity(
     requested_workers: usize,
     fds_per_worker: usize,
 ) -> (usize, Option<DosLimits>) {
-    let needed_fds = (requested_workers as u64).saturating_mul(fds_per_worker.max(1) as u64);
-    let needed_threads = requested_workers as u64;
+    let needed_fds = u64::try_from(requested_workers)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(u64::try_from(fds_per_worker.max(1)).unwrap_or(1));
+    let needed_threads = u64::try_from(requested_workers).unwrap_or(u64::MAX);
 
     // Snapshot the starting state so operators can see what the host gave us
     // before any raise. This is the same data the kernel will use to gate
@@ -375,11 +379,13 @@ pub fn ensure_dos_capacity(
         }
     };
 
-    let max_workers_by_fd = (limits.usable_fds / fds_per_worker.max(1) as u64) as usize;
+    let fds_per_worker_u64 = u64::try_from(fds_per_worker.max(1)).unwrap_or(1);
+    let max_workers_by_fd =
+        usize::try_from(limits.usable_fds / fds_per_worker_u64).unwrap_or(usize::MAX);
     let max_workers_by_proc = if limits.nproc_hard == u64::MAX {
         usize::MAX
     } else {
-        limits.nproc_soft.saturating_sub(64) as usize
+        usize::try_from(limits.nproc_soft.saturating_sub(64)).unwrap_or(usize::MAX)
     };
     let cap = max_workers_by_fd.min(max_workers_by_proc).max(1);
     let clamped = requested_workers.min(cap);
@@ -449,6 +455,52 @@ pub fn make_dst_sockaddr_v6(ip: Ipv6Addr, scope_id: u32) -> libc::sockaddr_in6 {
 }
 
 /// Family-agnostic destination wrapper. Carries the family + the right
+/// IPv4 raw-send destination. Alias so flood modules can name the type
+/// through the native layer instead of reaching for `libc::sockaddr_in`
+/// directly (the batch API still passes these to `sendmmsg` under the hood).
+pub type RawDstV4 = libc::sockaddr_in;
+/// IPv6 counterpart of [`RawDstV4`].
+pub type RawDstV6 = libc::sockaddr_in6;
+
+/// `EPERM`/`EACCES`: the process lacks privilege for the operation (raw
+/// sockets, tuning sysctl-adjacent ioctls) — fatal for a flood worker, not
+/// retryable. Centralised here so modules compare errnos through the native
+/// layer instead of spelling `libc::EPERM` at every call site.
+#[inline]
+pub const fn errno_is_permission_denied(errno: i32) -> bool {
+    errno == libc::EPERM || errno == libc::EACCES
+}
+
+/// `ENOBUFS`/`ENOMEM`: kernel/local resource exhaustion — transient
+/// back-pressure; flood workers back off briefly and retry. (Sites that
+/// previously special-cased `ENOBUFS` alone now also treat `ENOMEM` the
+/// same way; both mean "try again in a moment".)
+#[inline]
+pub const fn errno_is_resource_exhausted(errno: i32) -> bool {
+    errno == libc::ENOBUFS || errno == libc::ENOMEM
+}
+
+/// `EINPROGRESS`: connect(2) on a non-blocking socket — the connection is
+/// still in flight, not a failure. Centralised here so call sites compare
+/// errnos through the native layer instead of spelling `libc::EINPROGRESS`.
+#[inline]
+pub const fn errno_is_in_progress(errno: i32) -> bool {
+    errno == libc::EINPROGRESS
+}
+
+/// `IPPROTO_RAW` as a `socket2::Protocol`, for `Socket::new` call sites in
+/// modules (keeps the `libc::` spelling in the native layer).
+#[inline]
+pub fn raw_protocol() -> socket2::Protocol {
+    socket2::Protocol::from(libc::IPPROTO_RAW)
+}
+
+/// `IPPROTO_ICMP` counterpart of [`raw_protocol`].
+#[inline]
+pub fn icmp_protocol() -> socket2::Protocol {
+    socket2::Protocol::from(libc::IPPROTO_ICMP)
+}
+
 /// sockaddr variant + the `socklen_t` value the kernel expects for a given
 /// `sendto` call. Use with [`make_dst_sockaddr_any`] / [`send_one_raw_any`]
 /// when the module needs to support both IPv4 and IPv6 targets.
@@ -503,7 +555,7 @@ pub fn send_one_raw(fd: i32, buf: &[u8], dst: &libc::sockaddr_in) -> std::io::Re
     let ret = unsafe {
         libc::sendto(
             fd,
-            buf.as_ptr() as *const libc::c_void,
+            buf.as_ptr().cast::<libc::c_void>(),
             buf.len(),
             0,
             dst as *const _ as *const libc::sockaddr,
@@ -513,7 +565,7 @@ pub fn send_one_raw(fd: i32, buf: &[u8], dst: &libc::sockaddr_in) -> std::io::Re
     if ret < 0 {
         Err(std::io::Error::last_os_error())
     } else {
-        Ok(ret as usize)
+        Ok(usize::try_from(ret).unwrap_or(0))
     }
 }
 
@@ -525,7 +577,7 @@ pub fn send_one_raw_v6(fd: i32, buf: &[u8], dst: &libc::sockaddr_in6) -> std::io
     let ret = unsafe {
         libc::sendto(
             fd,
-            buf.as_ptr() as *const libc::c_void,
+            buf.as_ptr().cast::<libc::c_void>(),
             buf.len(),
             0,
             dst as *const _ as *const libc::sockaddr,
@@ -535,7 +587,7 @@ pub fn send_one_raw_v6(fd: i32, buf: &[u8], dst: &libc::sockaddr_in6) -> std::io
     if ret < 0 {
         Err(std::io::Error::last_os_error())
     } else {
-        Ok(ret as usize)
+        Ok(usize::try_from(ret).unwrap_or(0))
     }
 }
 
@@ -543,13 +595,20 @@ pub fn send_one_raw_v6(fd: i32, buf: &[u8], dst: &libc::sockaddr_in6) -> std::io
 /// `DstAddr` variant — caller doesn't have to remember IPv4 vs IPv6 sizes.
 #[inline]
 pub fn send_one_raw_any(fd: i32, buf: &[u8], dst: &DstAddr) -> std::io::Result<usize> {
-    debug_assert_eq!(
-        dst.as_ptr_len().1 as usize,
-        match dst {
-            DstAddr::V4(_) => std::mem::size_of::<libc::sockaddr_in>(),
-            DstAddr::V6(_) => std::mem::size_of::<libc::sockaddr_in6>(),
-        }
-    );
+    // Runtime guard (previously a `debug_assert_eq!`): the `socklen_t` from
+    // `as_ptr_len` must match the size of the dispatched variant, in every
+    // build profile — a mismatch here would hand the kernel a bogus length.
+    let expected_len = match dst {
+        DstAddr::V4(_) => std::mem::size_of::<libc::sockaddr_in>(),
+        DstAddr::V6(_) => std::mem::size_of::<libc::sockaddr_in6>(),
+    };
+    let (_, len) = dst.as_ptr_len();
+    if usize::try_from(len).ok() != Some(expected_len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "DstAddr length does not match its variant",
+        ));
+    }
     match dst {
         DstAddr::V4(addr) => send_one_raw(fd, buf, addr),
         DstAddr::V6(addr) => send_one_raw_v6(fd, buf, addr),
@@ -679,15 +738,19 @@ pub fn send_batch_raw_with(
     // Every buffer must actually hold `pkt_len` bytes: building an iovec whose
     // `iov_len` exceeds the backing allocation would make `sendmmsg` read past
     // the end of the `Vec<u8>` — an out-of-bounds read, not a clean EINVAL.
-    if bufs[..count].iter().any(|b| b.len() < pkt_len) {
+    let batch_bufs: &mut [Vec<u8>] = match bufs.get_mut(..count) {
+        Some(s) => s,
+        None => return (0, Some(libc::EINVAL)),
+    };
+    if batch_bufs.iter().any(|b| b.len() < pkt_len) {
         return (0, Some(libc::EINVAL));
     }
 
     iovecs.clear();
     iovecs.reserve(count);
-    for b in &mut bufs[..count] {
+    for b in batch_bufs.iter_mut() {
         iovecs.push(libc::iovec {
-            iov_base: b.as_mut_ptr() as *mut libc::c_void,
+            iov_base: b.as_mut_ptr().cast::<libc::c_void>(),
             iov_len: pkt_len,
         });
     }
@@ -696,24 +759,23 @@ pub fn send_batch_raw_with(
 
     msgs.clear();
     msgs.reserve(count);
-    for i in 0..count {
+    // Zip the two parallel arrays instead of indexing both by position:
+    // `dsts` and `iovecs` now have exactly `count` paired elements.
+    for (dst, iov) in dsts.iter().take(count).zip(iovecs.iter_mut()) {
         // SAFETY: `mmsghdr` is a POSIX POD struct (libc Linux extension);
         // zero is its canonical empty state. Every field sendmmsg observes
         // is written explicitly below.
         let mut msg: libc::mmsghdr = unsafe { std::mem::zeroed() };
-        // `i < count <= dsts.len()` and `iovecs.len() == count`, so both
-        // indexes are in-bounds; `&dsts[i]` / `&mut iovecs[i]` reference
-        // storage that outlives the `sendmmsg` call below.
-        msg.msg_hdr.msg_name = &dsts[i] as *const libc::sockaddr_in as *mut libc::c_void;
+        msg.msg_hdr.msg_name = dst as *const libc::sockaddr_in as *mut libc::c_void;
         msg.msg_hdr.msg_namelen = dst_len;
-        msg.msg_hdr.msg_iov = &mut iovecs[i] as *mut libc::iovec;
+        msg.msg_hdr.msg_iov = iov as *mut libc::iovec;
         msg.msg_hdr.msg_iovlen = 1;
         msgs.push(msg);
     }
 
     // On Linux `c_uint == u32`, so the cast cannot truncate a realistic batch;
     // saturate anyway for exotic targets.
-    let vlen: libc::c_uint = count.min(libc::c_uint::MAX as usize) as libc::c_uint;
+    let vlen: libc::c_uint = libc::c_uint::try_from(count).unwrap_or(libc::c_uint::MAX);
     // SAFETY: `fd` is a caller-owned valid raw socket; `msgs` is a valid mut
     // pointer to `vlen` `mmsghdr`s; each `msg_iov` points to one valid `iovec`
     // whose `iov_base` refers to `pkt_len` initialised bytes inside the
@@ -724,6 +786,6 @@ pub fn send_batch_raw_with(
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         (0, Some(errno))
     } else {
-        (ret as usize, None)
+        (usize::try_from(ret).unwrap_or(0), None)
     }
 }

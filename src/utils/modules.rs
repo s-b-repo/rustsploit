@@ -40,7 +40,7 @@ pub fn module_exists(module_path: &str) -> bool {
 pub fn list_all_modules(filter: &str) {
     let filter = filter.trim();
     let modules = crate::commands::discover_modules();
-    let selected: Vec<String> = if filter.is_empty() {
+    let mut selected: Vec<String> = if filter.is_empty() {
         modules
     } else {
         let prefix = format!("{filter}/");
@@ -49,6 +49,14 @@ pub fn list_all_modules(filter: &str) {
             .filter(|m| m.starts_with(&prefix) || m == filter)
             .collect()
     };
+
+    // A namespace segment is not a category prefix (`modules bluetooth`
+    // vs canonical `exploits/bluetooth/...`): fall back to segment
+    // candidates so the word operators actually type works here too,
+    // instead of "No modules in category 'bluetooth'".
+    if selected.is_empty() && !filter.is_empty() {
+        selected = crate::commands::module_candidates(filter);
+    }
 
     if selected.is_empty() {
         if filter.is_empty() {
@@ -109,14 +117,18 @@ pub fn list_all_modules(filter: &str) {
 /// (`[radio]` / `[local]`): their target is a Bluetooth device address — or
 /// nothing at all — so the operator knows that `set target AA:BB:CC:DD:EE:FF`
 /// is what they need, not an IP.
-pub fn find_modules(keyword: &str) {
+/// Prints the grouped listing and returns the matching paths in display
+/// order, so the shell can offer the arrow-key picker over exactly what
+/// was just shown (`find blue` → ↑↓ + Enter selects instead of retyping
+/// `exploits/bluetooth/wpair`).
+pub fn find_modules(keyword: &str) -> Vec<String> {
     if keyword.is_empty() {
         crate::mprintln!("{}", "Keyword cannot be empty.".red());
-        return;
+        return Vec::new();
     }
     if keyword.len() > 100 {
         crate::mprintln!("{}", "Keyword too long (max 100 characters).".red());
-        return;
+        return Vec::new();
     }
     let keyword_lower = keyword.to_lowercase();
     let modules = crate::commands::discover_modules();
@@ -164,7 +176,7 @@ pub fn find_modules(keyword: &str) {
         if let Some(suggestion) = crate::commands::suggest_module(keyword) {
             crate::mprintln!("{}", format!("  Did you mean: {}?", suggestion).yellow());
         }
-        return;
+        return Vec::new();
     }
     crate::mprintln!(
         "{}",
@@ -173,7 +185,7 @@ pub fn find_modules(keyword: &str) {
             .underline()
     );
     let mut grouped = std::collections::BTreeMap::new();
-    for module in filtered {
+    for module in &filtered {
         let parts: Vec<&str> = module.split('/').collect();
         let category = parts.first().unwrap_or(&"Other").to_string();
         grouped
@@ -183,10 +195,14 @@ pub fn find_modules(keyword: &str) {
     }
     // Count before the map is consumed by the loop below.
     let total = grouped.values().map(Vec::len).sum::<usize>();
+    // Display-order results for the caller's picker (same grouped order
+    // the loop below prints).
+    let mut results: Vec<String> = Vec::with_capacity(total);
     for (category, paths) in grouped {
         crate::mprintln!("\n{}:", category.blue().bold());
         let mut last_subcategory = String::new();
         for path in paths {
+            results.push(path.clone());
             let parts: Vec<&str> = path.split('/').collect();
             let subcategory = if parts.len() >= 3 {
                 parts[..2].join("/")
@@ -216,6 +232,7 @@ pub fn find_modules(keyword: &str) {
         }
     }
     crate::mprintln!("\n{}", format!("Total: {total} modules").dimmed());
+    results
 }
 
 /// Streaming threshold: files larger than this use batched loading.
@@ -242,7 +259,7 @@ pub fn safe_read_to_string<P: AsRef<Path>>(path: P, max_bytes: Option<u64>) -> R
         bail!(
             "File '{}' is too large ({:.1} MB, max {} MB)",
             path.as_ref().display(),
-            metadata.len() as f64 / (1024.0 * 1024.0),
+            f64::from(u32::try_from(metadata.len()).unwrap_or(u32::MAX)) / (1024.0 * 1024.0),
             limit / (1024 * 1024)
         );
     }
@@ -263,24 +280,11 @@ pub async fn safe_read_to_string_async<P: AsRef<Path>>(
         bail!(
             "File '{}' is too large ({:.1} MB, max {} MB)",
             path.as_ref().display(),
-            metadata.len() as f64 / (1024.0 * 1024.0),
+            f64::from(u32::try_from(metadata.len()).unwrap_or(u32::MAX)) / (1024.0 * 1024.0),
             limit / (1024 * 1024)
         );
     }
     tokio::fs::read_to_string(path.as_ref())
         .await
         .with_context(|| format!("Failed to read file '{}'", path.as_ref().display()))
-}
-
-/// Helper to get a safe filename in the current directory.
-///
-/// The fallback used to return the RAW input, so a prompted name of `..`,
-/// `/`, or `foo/` produced a path with no file component — writes then failed
-/// opaquely (or, for `..`, pointed at a directory). Inputs with no usable
-/// file name now fall back to a fixed safe name instead.
-pub fn get_filename_in_current_dir(input: &str) -> std::path::PathBuf {
-    Path::new(input)
-        .file_name()
-        .map(|name_os_str| std::path::PathBuf::from(format!("./{}", name_os_str.to_string_lossy())))
-        .unwrap_or_else(|| std::path::PathBuf::from("./found_credentials.txt"))
 }

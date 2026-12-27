@@ -1,7 +1,7 @@
 //! RDP credential probe — wraps `crate::native::rdp::try_login`.
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
@@ -37,12 +37,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("rdp_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "rdp",
             default_port: DEFAULT_PORT,

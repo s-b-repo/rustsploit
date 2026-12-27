@@ -773,14 +773,15 @@ async fn scan_tcp(
         }
     }
 
-    // Connect (non-blocking). On Linux EINPROGRESS is the expected "in progress"
-    // signal; modern Rust maps it to ErrorKind::InProgress, which does NOT
-    // match WouldBlock — whitelist it explicitly.
+    // Connect (non-blocking). A connect(2) on a non-blocking socket can
+    // return EINPROGRESS while the connection is still in flight; that is
+    // the expected "in progress" signal, not a failure (and it does not
+    // match WouldBlock). Whitelist it via the native errno helper.
     let connect_res = socket.connect(&addr.into());
     match connect_res {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(e) if e.raw_os_error() == Some(libc::EINPROGRESS) => {}
+        Err(e) if e.raw_os_error().is_some_and(crate::native::network::errno_is_in_progress) => {}
         Err(e) => {
             tracing::debug!("connect failed: {e}");
             return Some(("CLOSED".into(), "".into(), "".into()));

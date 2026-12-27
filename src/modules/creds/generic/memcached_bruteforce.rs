@@ -1,7 +1,7 @@
 //! Memcached SASL PLAIN authentication probe over the binary protocol.
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
@@ -35,12 +35,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("memcached_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "memcached",
             default_port: DEFAULT_PORT,
@@ -79,8 +75,12 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     value.push(0);
     value.extend_from_slice(pass.as_bytes());
 
-    let key_len = mech.len() as u16;
-    let total_body = mech.len() as u32 + value.len() as u32;
+    // Field widths saturate rather than truncate: oversize credentials are
+    // rejected by the server deterministically (mech is the 5-byte "PLAIN").
+    let key_len = u16::try_from(mech.len()).unwrap_or(u16::MAX);
+    let total_body = u32::try_from(mech.len())
+        .unwrap_or(u32::MAX)
+        .saturating_add(u32::try_from(value.len()).unwrap_or(u32::MAX));
 
     let mut packet = Vec::with_capacity(24 + mech.len() + value.len());
     packet.push(0x80); // request magic
@@ -116,18 +116,18 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     // Confirm this is a RESPONSE (magic 0x81) to our SASL-Auth (opcode 0x21)
     // before trusting the status field — otherwise an unrelated/error frame whose
     // status bytes happen to be 0x0000 would be read as a successful login.
-    if header[0] != 0x81 || header[1] != 0x21 {
+    let [magic, opcode, _, _, _, _, status_hi, status_lo, ..] = header;
+    if magic != 0x81 || opcode != 0x21 {
         return LoginResult::Error {
             message: format!(
-                "unexpected memcached frame magic=0x{:02x} opcode=0x{:02x}",
-                header[0], header[1]
+                "unexpected memcached frame magic=0x{magic:02x} opcode=0x{opcode:02x}"
             ),
             retryable: false,
         };
     }
 
     // status @ bytes 6..8.
-    let status = u16::from_be_bytes([header[6], header[7]]);
+    let status = u16::from_be_bytes([status_hi, status_lo]);
     match status {
         0x0000 => LoginResult::Success,
         0x0020 | 0x0021 => LoginResult::AuthFailed, // auth error / further auth step required

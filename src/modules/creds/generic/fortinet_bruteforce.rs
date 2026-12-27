@@ -2,7 +2,7 @@
 //! POST endpoint.
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
@@ -38,12 +38,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("fortinet_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "fortinet_sslvpn",
             default_port: DEFAULT_PORT,
@@ -68,7 +64,10 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             };
         }
     };
-    let url = format!("{}/remote/logincheck", crate::utils::sanitize::build_base_url("https", host, port));
+    let url = format!(
+        "{}/remote/logincheck",
+        crate::utils::sanitize::build_base_url("https", host, port)
+    );
     let body = format!(
         "username={}&secretkey={}&ajax=1",
         crate::utils::url_encode(user),

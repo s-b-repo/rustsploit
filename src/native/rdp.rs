@@ -94,7 +94,15 @@ pub async fn try_login(
         Err(e) => return Ok(RdpLoginResult::ConnectionFailed(format!("CC timeout: {e}"))),
     };
 
-    let selected = match parse_x224_cc(&buf[..n]) {
+    let cc_bytes: &[u8] = match buf.get(..n) {
+        Some(b) => b,
+        None => {
+            return Ok(RdpLoginResult::ProtocolError(
+                "X.224 CC slice out of range".into(),
+            ));
+        }
+    };
+    let selected = match parse_x224_cc(cc_bytes) {
         Ok(p) => p,
         Err(e) => return Ok(RdpLoginResult::ProtocolError(format!("X.224 CC: {}", e))),
     };
@@ -132,16 +140,23 @@ async fn read_tpkt_frame<S: AsyncReadExt + Unpin>(stream: &mut S, buf: &mut [u8]
     // Read at least 4 bytes for the TPKT header
     let mut total = 0;
     while total < 4 {
+        if total >= buf.len() {
+            return Err(anyhow!("TPKT buffer too small for header"));
+        }
         let n = stream.read(&mut buf[total..]).await?;
         if n == 0 {
             return Err(anyhow!("Connection closed before TPKT header"));
         }
         total += n;
     }
-    if buf[0] != TPKT_VERSION {
-        return Err(anyhow!("Bad TPKT version 0x{:02x}", buf[0]));
+    let [version_byte, _, len_hi, len_lo] = match buf.first_chunk::<4>() {
+        Some(c) => *c,
+        None => return Err(anyhow!("TPKT header truncated")),
+    };
+    if version_byte != TPKT_VERSION {
+        return Err(anyhow!("Bad TPKT version 0x{:02x}", version_byte));
     }
-    let frame_len = ((buf[2] as usize) << 8) | buf[3] as usize;
+    let frame_len = (usize::from(len_hi) << 8) | usize::from(len_lo);
     if frame_len < 4 {
         return Err(anyhow!("TPKT frame length too small: {}", frame_len));
     }
@@ -150,7 +165,11 @@ async fn read_tpkt_frame<S: AsyncReadExt + Unpin>(stream: &mut S, buf: &mut [u8]
     }
     // Read remaining bytes
     while total < frame_len {
-        let n = stream.read(&mut buf[total..frame_len]).await?;
+        let window: &mut [u8] = match buf.get_mut(total..frame_len) {
+            Some(w) => w,
+            None => return Err(anyhow!("TPKT frame slice out of range")),
+        };
+        let n = stream.read(window).await?;
         if n == 0 {
             return Err(anyhow!("Connection closed mid-TPKT frame"));
         }
@@ -176,12 +195,13 @@ async fn read_credssp_message<S: AsyncReadExt + Unpin>(
         .map_err(|elapsed| anyhow!("CredSSP header read timeout: {}", elapsed))?
         .map_err(|io_err| anyhow!("CredSSP header read I/O error: {}", io_err))?;
 
+    let [_, len_byte, len_extra0, len_extra1] = header;
     // Parse BER length from header bytes
-    let (total_len, header_size) = if header[1] & 0x80 == 0 {
-        // Short form: length is directly in header[1]
-        (header[1] as usize, 2)
+    let (total_len, header_size) = if len_byte & 0x80 == 0 {
+        // Short form: length is directly in the second byte
+        (usize::from(len_byte), 2)
     } else {
-        let num_len_bytes = (header[1] & 0x7f) as usize;
+        let num_len_bytes = usize::from(len_byte & 0x7f);
         if num_len_bytes == 0 || num_len_bytes > 2 {
             anyhow::bail!(
                 "TSRequest BER length field unsupported: {} octets",
@@ -198,16 +218,19 @@ async fn read_credssp_message<S: AsyncReadExt + Unpin>(
         .map_err(|io_err| anyhow!("CredSSP length read I/O error: {}", io_err))?;
 
         let len = if num_len_bytes == 1 {
-            header[2] as usize
+            usize::from(len_extra0)
         } else {
-            ((header[2] as usize) << 8) | header[3] as usize
+            (usize::from(len_extra0) << 8) | usize::from(len_extra1)
         };
         (len, 2 + num_len_bytes)
     };
 
     // Assemble the complete message: header + payload
     let mut buf = vec![0u8; header_size + total_len];
-    buf[..header_size].copy_from_slice(&header[..header_size]);
+    match (buf.get_mut(..header_size), header.get(..header_size)) {
+        (Some(dst), Some(src)) => dst.copy_from_slice(src),
+        _ => return Err(anyhow!("CredSSP header slice out of range")),
+    }
     timeout(timeout_duration, stream.read_exact(&mut buf[header_size..]))
         .await
         .map_err(|elapsed| anyhow!("CredSSP payload read timeout: {}", elapsed))?
@@ -244,10 +267,7 @@ fn sanitize_cookie_username(user: &str) -> String {
 }
 
 fn build_x224_cr(cookie: &str, protocols: u32) -> Result<Vec<u8>> {
-    let cookie_str = format!(
-        "Cookie: mstshash={}\r\n",
-        sanitize_cookie_username(cookie)
-    );
+    let cookie_str = format!("Cookie: mstshash={}\r\n", sanitize_cookie_username(cookie));
     let cookie_bytes = cookie_str.as_bytes();
     // Negotiation Request: type(1) + flags(1) + length(2) + protocols(4) = 8
     let x224_payload_len = 6 + cookie_bytes.len() + 8; // 6 = CR fields after length
@@ -261,7 +281,8 @@ fn build_x224_cr(cookie: &str, protocols: u32) -> Result<Vec<u8>> {
             tpkt_len
         )
     })?;
-    pdu.extend_from_slice(&[TPKT_VERSION, 0, (tpkt_u16 >> 8) as u8, tpkt_u16 as u8]);
+    let [tpkt_hi, tpkt_lo] = tpkt_u16.to_be_bytes();
+    pdu.extend_from_slice(&[TPKT_VERSION, 0, tpkt_hi, tpkt_lo]);
     // X.224 CR
     let x224_len_u8 = u8::try_from(x224_payload_len).map_err(|e| {
         anyhow!(
@@ -285,39 +306,36 @@ fn parse_x224_cc(data: &[u8]) -> Result<u32> {
     if data.len() < 11 {
         return Err(anyhow!("CC too short ({}B)", data.len()));
     }
-    if data[0] != TPKT_VERSION {
-        return Err(anyhow!("Bad TPKT version 0x{:02x}", data[0]));
+    let [version_byte, _, len_hi, len_lo, _, x224_type, ..] = match data {
+        [a, b, c, d, e, f, ..] => [*a, *b, *c, *d, *e, *f],
+        _ => return Err(anyhow!("CC too short ({}B)", data.len())),
+    };
+    if version_byte != TPKT_VERSION {
+        return Err(anyhow!("Bad TPKT version 0x{:02x}", version_byte));
     }
-    let tpkt_len = ((data[2] as usize) << 8) | data[3] as usize;
+    let tpkt_len = (usize::from(len_hi) << 8) | usize::from(len_lo);
     if data.len() < tpkt_len {
         return Err(anyhow!("Truncated CC"));
     }
-    if data[5] & 0xF0 != X224_TYPE_CC {
-        return Err(anyhow!("Not CC (type=0x{:02x})", data[5]));
+    if x224_type & 0xF0 != X224_TYPE_CC {
+        return Err(anyhow!("Not CC (type=0x{:02x})", x224_type));
     }
     // Check for negotiation response (last 8 bytes of TPKT)
-    if tpkt_len >= 19 && data.len() >= tpkt_len {
-        let off = tpkt_len - 8;
-        if off + 8 <= data.len() {
-            if data[off] == RDP_NEG_RSP {
-                return Ok(u32::from_le_bytes([
-                    data[off + 4],
-                    data[off + 5],
-                    data[off + 6],
-                    data[off + 7],
-                ]));
-            } else if data[off] == RDP_NEG_FAILURE {
-                let failure_code = u32::from_le_bytes([
-                    data[off + 4],
-                    data[off + 5],
-                    data[off + 6],
-                    data[off + 7],
-                ]);
-                return Err(anyhow!(
-                    "Server rejected negotiation (failure code: 0x{:08x})",
-                    failure_code
-                ));
-            }
+    if tpkt_len >= 19
+        && let Some(off) = tpkt_len.checked_sub(8)
+        && let Some(neg) = data.get(off..off + 8)
+        && let Some(&neg_type) = neg.first()
+        && let Some(code_bytes) = neg.get(4..8)
+        && let Some(code_arr) = <[u8; 4]>::try_from(code_bytes).ok()
+    {
+        if neg_type == RDP_NEG_RSP {
+            return Ok(u32::from_le_bytes(code_arr));
+        } else if neg_type == RDP_NEG_FAILURE {
+            let failure_code = u32::from_le_bytes(code_arr);
+            return Err(anyhow!(
+                "Server rejected negotiation (failure code: 0x{:08x})",
+                failure_code
+            ));
         }
     }
     Ok(PROTO_RDP)
@@ -537,20 +555,58 @@ fn parse_ntlm_challenge(data: &[u8]) -> Result<NtlmChallenge> {
     if data.len() < 32 {
         return Err(anyhow!("Challenge too short"));
     }
-    if &data[0..8] != NTLMSSP_SIG {
-        return Err(anyhow!("Bad NTLMSSP sig"));
+    match data.get(..8) {
+        Some(sig) if sig == NTLMSSP_SIG.as_slice() => {}
+        _ => return Err(anyhow!("Bad NTLMSSP sig")),
     }
-    if u32::from_le_bytes([data[8], data[9], data[10], data[11]]) != 2 {
+    let msg_type = match data.get(8..12).and_then(|s| <[u8; 4]>::try_from(s).ok()) {
+        Some(b) => u32::from_le_bytes(b),
+        None => return Err(anyhow!("Challenge too short")),
+    };
+    if msg_type != 2 {
         return Err(anyhow!("Not Type 2"));
     }
-    let flags = u32::from_le_bytes([data[20], data[21], data[22], data[23]]);
+    let flags = match data.get(20..24).and_then(|s| <[u8; 4]>::try_from(s).ok()) {
+        Some(b) => u32::from_le_bytes(b),
+        None => return Err(anyhow!("Challenge too short")),
+    };
     let mut server_challenge = [0u8; 8];
-    server_challenge.copy_from_slice(&data[24..32]);
+    match data.get(24..32) {
+        Some(ch) => server_challenge.copy_from_slice(ch),
+        None => return Err(anyhow!("Challenge too short")),
+    }
 
     let mut target_info = Vec::new();
     if data.len() >= 48 {
-        let ti_len = u16::from_le_bytes([data[40], data[41]]) as usize;
-        let ti_off = u32::from_le_bytes([data[44], data[45], data[46], data[47]]) as usize;
+        let ti_len = usize::from(u16::from_le_bytes([
+            match data.get(40) {
+                Some(v) => *v,
+                None => return Err(anyhow!("Challenge too short")),
+            },
+            match data.get(41) {
+                Some(v) => *v,
+                None => return Err(anyhow!("Challenge too short")),
+            },
+        ]));
+        let ti_off = usize::try_from(u32::from_le_bytes([
+            match data.get(44) {
+                Some(v) => *v,
+                None => return Err(anyhow!("Challenge too short")),
+            },
+            match data.get(45) {
+                Some(v) => *v,
+                None => return Err(anyhow!("Challenge too short")),
+            },
+            match data.get(46) {
+                Some(v) => *v,
+                None => return Err(anyhow!("Challenge too short")),
+            },
+            match data.get(47) {
+                Some(v) => *v,
+                None => return Err(anyhow!("Challenge too short")),
+            },
+        ]))
+        .unwrap_or(usize::MAX);
         if ti_len > MAX_NTLM_TARGET_INFO {
             return Err(anyhow!("NTLM target_info too large: {} bytes", ti_len));
         }
@@ -656,7 +712,7 @@ fn build_ntlm_authenticate(
     msg.extend_from_slice(&ch.flags.to_le_bytes());
 
     // Pad to base offset
-    while msg.len() < base as usize {
+    while msg.len() < usize::try_from(base).unwrap_or(usize::MAX) {
         msg.push(0);
     }
 
@@ -699,7 +755,9 @@ fn windows_filetime_now() -> Result<[u8; 8]> {
 // ============================================================================
 
 fn md4_hash(data: &[u8]) -> [u8; 16] {
-    let bit_len = (data.len() as u64) * 8;
+    let bit_len = u64::try_from(data.len())
+        .unwrap_or(u64::MAX)
+        .wrapping_mul(8);
     let mut msg = data.to_vec();
     msg.push(0x80);
     while msg.len() % 64 != 56 {
@@ -850,26 +908,25 @@ struct TsRequestData {
 }
 
 fn ber_len(buf: &mut Vec<u8>, len: usize) {
+    // Each branch range-guards its field widths; conversions saturate
+    // instead of truncating for lengths beyond the 4-octet form.
     if len < 0x80 {
-        buf.push(len as u8);
+        buf.push(u8::try_from(len).unwrap_or(0));
     } else if len < 0x100 {
         buf.push(0x81);
-        buf.push(len as u8);
+        buf.push(u8::try_from(len).unwrap_or(0));
     } else if len < 0x10000 {
+        let [hi, lo] = u16::try_from(len).unwrap_or(u16::MAX).to_be_bytes();
         buf.push(0x82);
-        buf.push((len >> 8) as u8);
-        buf.push(len as u8);
+        buf.extend_from_slice(&[hi, lo]);
     } else if len < 0x1000000 {
+        let [_, b1, b2, b3] = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
         buf.push(0x83);
-        buf.push((len >> 16) as u8);
-        buf.push((len >> 8) as u8);
-        buf.push(len as u8);
+        buf.extend_from_slice(&[b1, b2, b3]);
     } else {
+        let [b0, b1, b2, b3] = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
         buf.push(0x84);
-        buf.push((len >> 24) as u8);
-        buf.push((len >> 16) as u8);
-        buf.push((len >> 8) as u8);
-        buf.push(len as u8);
+        buf.extend_from_slice(&[b0, b1, b2, b3]);
     }
 }
 
@@ -880,9 +937,15 @@ fn ber_read_len(data: &[u8], pos: &mut usize) -> Result<usize> {
     let b = data[*pos];
     *pos += 1;
     if b < 0x80 {
-        return Ok(b as usize);
+        return Ok(usize::from(b));
     }
-    let nb = (b & 0x7f) as usize;
+    let nb = usize::from(b & 0x7f);
+    if nb == 0 {
+        // 0x80 is the BER indefinite-length form: it has no finite length
+        // to return, and treating it as length 0 silently misparsed the
+        // enclosing structure as empty.
+        anyhow::bail!("BER length: indefinite length (0x80) unsupported");
+    }
     // BER allows up to 127 length octets, but anything past 8 (for 64-bit
     // usize) would silently truncate via the cumulative left-shifts. Reject
     // malformed inputs upfront rather than returning a quietly-wrong length.
@@ -894,7 +957,7 @@ fn ber_read_len(data: &[u8], pos: &mut usize) -> Result<usize> {
         if *pos >= data.len() {
             anyhow::bail!("BER length: truncated multi-byte length");
         }
-        val = (val << 8) | data[*pos] as usize;
+        val = (val << 8) | usize::from(data[*pos]);
         *pos += 1;
     }
     Ok(val)
@@ -909,7 +972,7 @@ fn build_ts_request(
     let mut inner = Vec::new();
 
     // version [0] INTEGER
-    let ver_bytes = encode_ber_int(version as i64);
+    let ver_bytes = encode_ber_int(i64::try_from(version).unwrap_or(i64::MAX));
     let mut ver_val = vec![0x02]; // INTEGER tag
     ber_len(&mut ver_val, ver_bytes.len());
     ver_val.extend(&ver_bytes);
@@ -995,7 +1058,10 @@ fn parse_ts_request(data: &[u8]) -> Result<TsRequestData> {
             Some(e) if e <= data.len() => e,
             _ => break,
         };
-        let field_data = &data[pos..field_end];
+        let field_data: &[u8] = match data.get(pos..field_end) {
+            Some(s) => s,
+            None => break,
+        };
 
         match tag {
             0xA0 => { /* version - skip */ }
@@ -1072,10 +1138,23 @@ fn extract_integer(data: &[u8]) -> Result<Option<i64>> {
         if len == 0 || pos.checked_add(len).is_none_or(|e| e > data.len()) {
             return Ok(None);
         }
+        // Values wider than i64 are not meaningful for CredSSP error codes;
+        // the unchecked shift loop used to overflow (panic in debug) on a
+        // server-supplied length. Reject instead.
+        if len > 8 {
+            return Ok(None);
+        }
         // Sign-extend: if first byte has high bit set, the value is negative
-        let mut val: i64 = if data[pos] & 0x80 != 0 { -1 } else { 0 };
+        let first = match data.get(pos) {
+            Some(v) => *v,
+            None => return Ok(None),
+        };
+        let mut val: i64 = if first & 0x80 != 0 { -1 } else { 0 };
         for i in 0..len {
-            val = (val << 8) | data[pos + i] as i64;
+            match data.get(pos + i) {
+                Some(b) => val = (val << 8) | i64::from(*b),
+                None => return Ok(None),
+            }
         }
         return Ok(Some(val));
     }
@@ -1090,22 +1169,30 @@ fn encode_ber_int(val: i64) -> Vec<u8> {
     if val > 0 {
         // Skip leading zero bytes, but keep a 0x00 prefix if high bit is set
         let start = bytes.iter().position(|&b| b != 0).unwrap_or(7);
-        if bytes[start] & 0x80 != 0 {
+        let tail: &[u8] = match bytes.get(start..) {
+            Some(s) => s,
+            None => &[],
+        };
+        if tail.first().is_some_and(|b| b & 0x80 != 0) {
             let mut r = vec![0x00];
-            r.extend_from_slice(&bytes[start..]);
+            r.extend_from_slice(tail);
             r
         } else {
-            bytes[start..].to_vec()
+            tail.to_vec()
         }
     } else {
         // Negative: skip leading 0xFF bytes, but keep one if next byte's high bit is 0
         let start = bytes.iter().position(|&b| b != 0xFF).unwrap_or(7);
-        if bytes[start] & 0x80 == 0 {
+        let tail: &[u8] = match bytes.get(start..) {
+            Some(s) => s,
+            None => &[],
+        };
+        if tail.first().is_some_and(|b| b & 0x80 == 0) {
             let mut r = vec![0xFF];
-            r.extend_from_slice(&bytes[start..]);
+            r.extend_from_slice(tail);
             r
         } else {
-            bytes[start..].to_vec()
+            tail.to_vec()
         }
     }
 }
@@ -1224,11 +1311,13 @@ mod tests {
 
     #[test]
     fn x224_cookie_username_is_sanitized_and_bounded() {
-        assert_eq!(sanitize_cookie_username("alice\r\nInjected: x"), "aliceInjectedx"); // audit-allow: test
+        let cleaned = sanitize_cookie_username("alice\r\nInjected: x");
+        assert_eq!(cleaned, "aliceInjectedx"); // audit-allow: test
         assert_eq!(sanitize_cookie_username(""), "rustsploit"); // audit-allow: test
         assert_eq!(sanitize_cookie_username("\r\n :"), "rustsploit"); // audit-allow: test
         let long = "a".repeat(500);
-        assert_eq!(sanitize_cookie_username(&long).len(), MAX_X224_COOKIE_USERNAME); // audit-allow: test
+        let cleaned_len = sanitize_cookie_username(&long).len();
+        assert_eq!(cleaned_len, MAX_X224_COOKIE_USERNAME); // audit-allow: test
         // A long hostile username no longer fails the whole attempt, and no
         // injected header line survives into the CR PDU.
         let cr = build_x224_cr(&format!("{long}\r\nInjected: evil"), PROTO_RDP)
@@ -1246,5 +1335,60 @@ mod tests {
         // Huge field length inside a tiny SEQUENCE.
         let field = [0x30u8, 0x06, 0xA0, 0x84, 0xFF, 0xFF, 0xFF, 0xFF];
         assert!(parse_ts_request(&field).is_ok()); // audit-allow: test
+    }
+    #[test]
+    fn ber_indefinite_length_rejected() {
+        let mut pos = 1usize;
+        assert!(ber_read_len(&[0x30, 0x80], &mut pos).is_err()); // audit-allow: test
+        let mut pos2 = 0usize;
+        let v = ber_read_len(&[0x82, 0x01, 0x00], &mut pos2);
+        assert_eq!(v.ok(), Some(256)); // audit-allow: test
+        assert_eq!(pos2, 3); // audit-allow: test
+    }
+
+    #[test]
+    fn extract_integer_wide_values_rejected_not_overflow() {
+        let wide: Vec<u8> = std::iter::once(0x02)
+            .chain(std::iter::once(16u8))
+            .chain(std::iter::repeat(0x01u8).take(16))
+            .collect();
+        let got = extract_integer(&wide);
+        assert_eq!(got.ok(), Some(None)); // audit-allow: test
+        let small = [0x02u8, 0x02, 0x01, 0x00];
+        assert_eq!(extract_integer(&small).ok(), Some(Some(256))); // audit-allow: test
+        let neg = [0x02u8, 0x01, 0xFF];
+        assert_eq!(extract_integer(&neg).ok(), Some(Some(-1))); // audit-allow: test
+    }
+
+    #[test]
+    fn parse_ntlm_challenge_bounds() {
+        let short = vec![0u8; 20];
+        assert!(parse_ntlm_challenge(&short).is_err()); // audit-allow: test
+        let mut msg = vec![0u8; 48];
+        msg[..8].copy_from_slice(NTLMSSP_SIG);
+        msg[8..12].copy_from_slice(&2u32.to_le_bytes());
+        msg[40..42].copy_from_slice(&0xFFFFu16.to_le_bytes()); // ti_len huge
+        assert!(parse_ntlm_challenge(&msg).is_err()); // audit-allow: test
+        msg[40..42].copy_from_slice(&4u16.to_le_bytes());
+        msg[44..48].copy_from_slice(&0xFFFF_FFF0u32.to_le_bytes()); // ti_off overflow-ish
+        let parsed = parse_ntlm_challenge(&msg);
+        assert!(parsed.is_ok()); // audit-allow: test
+        let empty_ti = parsed.map(|c| c.target_info.is_empty());
+        assert_eq!(empty_ti.ok(), Some(true)); // audit-allow: test
+    }
+
+    #[test]
+    fn parse_x224_cc_negotiation_outcomes() {
+        let rsp: [u8; 19] = [
+            3, 0, 0, 19, 7, 0xD0, 0, 0, 0, 0, 0, 0x02, 0, 0x10, 0, 0x02, 0, 0, 0,
+        ];
+        assert_eq!(parse_x224_cc(&rsp).ok(), Some(PROTO_HYBRID)); // audit-allow: test
+        let mut fail = rsp;
+        fail[11] = 0x03;
+        assert!(parse_x224_cc(&fail).is_err()); // audit-allow: test
+        let trunc = [3u8, 0, 0, 19, 7, 0xD0, 0, 0, 0, 0, 0];
+        assert!(parse_x224_cc(&trunc).is_err()); // audit-allow: test
+        let short = [3u8, 0];
+        assert!(parse_x224_cc(&short).is_err()); // audit-allow: test
     }
 }

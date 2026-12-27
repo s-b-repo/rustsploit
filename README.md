@@ -23,8 +23,8 @@ Full documentation lives in the **[Rustsploit Wiki](docs/Home.md)**. Below is a 
 | [Architecture](docs/Architecture.md) | Dispatch path, scheduler fan-out, runtime context, tenancy, state |
 | [API Server](docs/API-Server.md) | REST + WebSocket API, PQ encryption, endpoints, rate limiting |
 | [API Usage Examples](docs/API-Usage-Examples.md) | Practical curl workflows, request/response samples |
-| [MCP Integration](docs/MCP-Integration.md) | 29 MCP tools + 7 resources for AI-assisted pentesting over stdio |
-| [Module Catalog](docs/Module-Catalog.md) | All 468 modules by category — auto-generated from the live registry, never hand-edited |
+| [MCP Integration](docs/MCP-Integration.md) | 29 MCP tools + 7 resources + 3 templates + 4 prompts for AI-assisted pentesting over stdio or Streamable HTTP |
+| [Module Catalog](docs/Module-Catalog.md) | All 504 modules by category — auto-generated from the live registry, never hand-edited |
 | [Module Development](docs/Module-Development.md) | How to author new modules — trait, lifecycle, registration macro |
 | [Credential Modules Guide](docs/Credential-Modules-Guide.md) | Best practices for brute-force / cred modules |
 | [Exploit Modules Guide](docs/Exploit-Modules-Guide.md) | Best practices for exploit modules |
@@ -61,7 +61,7 @@ Full documentation lives in the **[Rustsploit Wiki](docs/Home.md)**. Below is a 
 -  **Wordlist catalog:** checksum-pinned **SecLists** wordlists fetched + SHA-256-verified on demand into `~/.rustsploit/wordlists/` (`utils::wordlist::resolve`)
 -  **Performance:** shared, cached HTTP client — TLS config + connection pool reused across runs instead of rebuilt per request, with a bounded idle timeout for internet-scale sweeps
 -  **API server:** PQ-encrypted WebSocket transport — post-quantum cryptography, full CRUD for credentials, hosts, services, loot, jobs
--  **MCP server:** Model Context Protocol server on the **official `rmcp` SDK (v1.7)** — 29 tools + 7 resources for AI-assisted pentesting via stdio
+-  **MCP server:** Model Context Protocol server on the **official `rmcp` SDK (v1.7)** — 29 tools + 7 resources + 3 resource templates + 4 workflow prompts for AI-assisted pentesting, over stdio (`--mcp`) or Streamable HTTP (`--mcp-http`, for remote agents). Tools carry behaviour annotations and output schemas; `run_module` returns structured findings and `module_info` reports each module's target kind and option keys. See [AGENTS.md](AGENTS.md) / [llms.txt](llms.txt) for agent onboarding; `.mcp.json` at the repo root auto-registers the server for MCP clients that discover project config
 -  **Plugin system:** Third-party modules via `src/modules/plugins/` with compile-time `inventory` self-registration and startup safety warnings
 -  **Security hardened:** Input validation, path traversal protection, honeypot detection, root privilege checks, spool symlink protection, memory-safe operations
 -  **IPv4/IPv6 ready:** Both address families work out-of-the-box across all modules

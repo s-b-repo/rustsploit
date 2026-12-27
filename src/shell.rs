@@ -85,6 +85,7 @@ const SHELL_COMMANDS: &[&str] = &[
     "history",
     "desktop",
     "hosts",
+    "devices",
     "hosts add",
     "hosts delete",
     "hosts clear",
@@ -104,6 +105,8 @@ const SHELL_COMMANDS: &[&str] = &[
     "export json",
     "export csv",
     "export summary",
+    "export html",
+    "export sarif",
     "jobs",
     "jobs -k",
     "jobs clean",
@@ -126,6 +129,35 @@ impl RsfCompleter {
     }
 }
 
+/// Detect a module-path context in the text up to the cursor: the segment
+/// after the last `&`/`;` chain separator, matched case-insensitively
+/// against `use `/`u `/`info `/`run `/`find `/`modules `. Returns
+/// `(byte_offset_of_prefix, prefix)` relative to `line_up_to_cursor`.
+///
+/// The old check only recognised a lowercase trigger at the very start of
+/// the line, so `USE <TAB>`, `use  <TAB>` (double space) and
+/// `setg x y & use <TAB>` got no module completion at all.
+fn module_completion_context(line_up_to_cursor: &str) -> Option<(usize, String)> {
+    let seg_start = line_up_to_cursor
+        .rfind(['&', ';'])
+        .map(|i| i + 1)
+        .unwrap_or(0);
+    let segment = line_up_to_cursor.get(seg_start..)?;
+    let leading_ws = segment.len() - segment.trim_start().len();
+    let segment = segment.trim_start();
+    let lower = segment.to_ascii_lowercase();
+    for trigger in ["use ", "u ", "info ", "run ", "find ", "modules "] {
+        if lower.starts_with(trigger) {
+            let start = seg_start + leading_ws + trigger.len();
+            // `start` is a byte offset into the original line; it lands
+            // just past an ASCII trigger, so it is always a char boundary.
+            let prefix = line_up_to_cursor.get(start..)?.to_string();
+            return Some((start, prefix));
+        }
+    }
+    None
+}
+
 impl Completer for RsfCompleter {
     type Candidate = Pair;
 
@@ -146,23 +178,22 @@ impl Completer for RsfCompleter {
         }
         let line_up_to_cursor = &line[..pos];
 
-        // Module completion is available after `use `, `u `, `info ` and
-        // `run ` — the operator should not have to select a module before
-        // they can complete it.
-        let module_prefix = ["use ", "u ", "info ", "run "]
-            .iter()
-            .find_map(|trigger| line_up_to_cursor.strip_prefix(trigger));
-
-        if let Some(prefix) = module_prefix {
-            let start = pos - prefix.len();
+        // Module completion is available after `use `, `u `, `info `,
+        // `run `, `find ` and `modules ` — the operator should not have
+        // to select a module before they can complete it.
+        if let Some((start, prefix)) = module_completion_context(line_up_to_cursor) {
             // A prefix ending in `/` is a category: offer the children of
             // that category, so `use exploits/bluetooth/<TAB>` lists the
             // bluetooth modules rather than every path that happens to share
-            // the prefix.
+            // the prefix. A bare namespace segment (`use bluetooth<TAB>`)
+            // matches mid-path too: canonical paths start with the real
+            // category (`exploits/bluetooth/wpair`), so a start-of-path
+            // check alone found nothing for the word operators actually type.
+            let infix = format!("/{prefix}");
             let mut matches: Vec<Pair> = self
                 .module_paths
                 .iter()
-                .filter(|m| m.starts_with(prefix))
+                .filter(|m| m.starts_with(&prefix) || m.contains(&infix))
                 .map(|m| Pair {
                     display: m.clone(),
                     replacement: m.clone(),
@@ -209,18 +240,15 @@ impl Hinter for RsfCompleter {
             return None;
         }
 
-        // After "use " / "u " / "info " / "run ", hint module paths.
-        let module_prefix = ["use ", "u ", "info ", "run "]
-            .iter()
-            .find_map(|trigger| trimmed.strip_prefix(trigger));
-
-        if let Some(prefix) = module_prefix {
+        // After a module-path trigger, hint module paths (same context
+        // detection as completion, so chains and upper-case work here too).
+        if let Some((_, prefix)) = module_completion_context(trimmed) {
             if let Some(m) = self
                 .module_paths
                 .iter()
-                .find(|m| m.starts_with(prefix) && *m != prefix)
+                .find(|m| m.starts_with(prefix.as_str()) && *m != &prefix)
             {
-                return Some(m[prefix.len()..].to_string());
+                return m.get(prefix.len()..).map(str::to_string);
             }
             return None;
         }
@@ -264,8 +292,16 @@ fn history_path() -> std::path::PathBuf {
 struct ShellContext {
     current_module: Option<String>,
     verbose: bool,
+    /// Arrow-key pickers may open after `use`/`find`. Disabled while a
+    /// resource script runs (`execute_resource_file_inner`): a scripted
+    /// `use bluetooth` in a tty must resolve or report textually, never
+    /// park waiting for ↑/↓ keys nobody will press.
+    allow_picker: bool,
     /// Current resource script nesting depth (prevents infinite recursion).
     resource_depth: usize,
+    /// Ephemeral TOML config profile loaded via `set config <file>` (applied
+    /// per-run without mutating `~/.rustsploit/global_options.json`).
+    active_config: Option<std::path::PathBuf>,
     /// Commands typed in THIS session, oldest first.
     ///
     /// Rustyline only flushes history to disk on exit, so `history` and
@@ -287,7 +323,9 @@ impl ShellContext {
         ShellContext {
             current_module: None,
             verbose,
+            allow_picker: true,
             resource_depth: 0,
+            active_config: None,
             session_history: std::collections::VecDeque::new(),
         }
     }
@@ -328,16 +366,33 @@ pub async fn interactive_shell_with_resource(
     verbose: bool,
     resource_file: Option<&str>,
 ) -> Result<()> {
-    interactive_shell_inner(verbose, resource_file).await
+    interactive_shell_inner(verbose, resource_file, None).await
+}
+
+pub async fn interactive_shell_with_config(
+    verbose: bool,
+    resource_file: Option<&str>,
+    config_file: Option<&str>,
+) -> Result<()> {
+    interactive_shell_inner(verbose, resource_file, config_file).await
 }
 
 pub async fn interactive_shell(verbose: bool) -> Result<()> {
-    interactive_shell_inner(verbose, None).await
+    interactive_shell_inner(verbose, None, None).await
 }
 
-async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> Result<()> {
+async fn interactive_shell_inner(
+    verbose: bool,
+    resource_file: Option<&str>,
+    config_file: Option<&str>,
+) -> Result<()> {
     crate::mprintln!("Welcome to RustSploit Shell (inspired by RouterSploit)");
     crate::mprintln!("Type 'help' for a list of commands. Type 'exit' or 'quit' to leave.");
+    crate::mprintln!(
+        "{}",
+        "[*] Tip: `use bluetooth`, `find blue` and bare `use` open an arrow-key picker (↑/↓ + Enter, type to filter, Esc cancels). Tab completes module paths; Ctrl-R searches history."
+            .dimmed()
+    );
 
     // Show global target if set
     if let Some(target_str) = config::GLOBAL_CONFIG.get_target() {
@@ -461,6 +516,31 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
     }
 
     let mut ctx = ShellContext::new(verbose);
+    if let Some(cfg_path) = config_file {
+        match crate::profiles::load_run_config(
+            std::path::Path::new(cfg_path),
+            crate::config::ModuleConfig::default(),
+        ) {
+            Ok((contents, _mod_cfg)) => {
+                ctx.active_config = Some(std::path::PathBuf::from(cfg_path));
+                crate::mprintln!(
+                    "{}",
+                    format!(
+                        "[*] Active config profile: {} ({} option(s), not persisted to global_options.json)",
+                        cfg_path,
+                        contents.options.len()
+                    )
+                    .cyan()
+                );
+            }
+            Err(e) => {
+                crate::meprintln!(
+                    "{}",
+                    format!("[!] Failed to load config profile '{}': {e:#}", cfg_path).red()
+                );
+            }
+        }
+    }
 
     let rl_config = Config::builder()
         .max_history_size(1000)
@@ -603,7 +683,16 @@ async fn interactive_shell_inner(verbose: bool, resource_file: Option<&str>) -> 
                 rl = Some(editor);
                 line
             }
-            Ok((Err(ReadlineError::Interrupted | ReadlineError::Eof), editor)) => {
+            Ok((Err(ReadlineError::Interrupted), editor)) => {
+                // Ctrl-C cancels the current LINE (bash/readline
+                // semantics), it does not exit the shell — exiting on an
+                // accidental Ctrl-C threw away the whole session,
+                // selected module included. Ctrl-D (Eof below) still exits.
+                rl = Some(editor);
+                crate::mprintln!();
+                continue 'main_loop;
+            }
+            Ok((Err(ReadlineError::Eof), editor)) => {
                 rl = Some(editor);
                 break 'main_loop;
             }
@@ -855,6 +944,48 @@ fn build_prompt(ctx: &ShellContext) -> String {
     format!("{}", prompt.cyan().bold())
 }
 
+/// Open the arrow-key picker for `items` when this command came from the
+/// interactive prompt. Returns `None` in resource scripts, on a non-tty,
+/// or when the operator cancels — callers fall back to text output.
+async fn pick_from(ctx: &ShellContext, title: &str, items: &[String]) -> Option<usize> {
+    if !ctx.allow_picker {
+        return None;
+    }
+    utils::picker::pick_async(title, items).await
+}
+
+/// Select a module and say so — the one place `use`/`find` confirmation
+/// wording lives, so a picker selection and a typed path read identically.
+fn select_module(ctx: &mut ShellContext, path: String) {
+    ctx.current_module = Some(path.clone());
+    crate::mprintln!("{}", format!("Module '{}' selected.", path).green());
+}
+
+/// Closest shell command word to a mistyped one (`runs` → `run`), using
+/// the same edit-distance idea as `commands::suggest_module`. Unknown
+/// commands used to be a dead end with no pointer to the right spelling.
+fn suggest_shell_command(word: &str) -> Option<String> {
+    if word.len() < 3 {
+        return None;
+    }
+    let mut candidates: Vec<&str> = Vec::new();
+    for entry in SHELL_COMMANDS {
+        if let Some(first) = entry.split_whitespace().next()
+            && !candidates.contains(&first)
+        {
+            candidates.push(first);
+        }
+    }
+    let best = candidates
+        .iter()
+        .map(|cand| (*cand, strsim::levenshtein(word, cand)))
+        .min_by_key(|&(_, dist)| dist);
+    match best {
+        Some((cand, dist)) if dist <= 2 => Some(cand.to_string()),
+        _ => None,
+    }
+}
+
 /// Execute a single shell command. Returns true if the shell should exit.
 async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool {
     // Normalize the two compound commands: "show options" → "show_options" and
@@ -955,42 +1086,145 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     if rest.is_empty() {
                         crate::mprintln!("{}", "Usage: find <keyword>".yellow());
                     } else {
-                        utils::find_modules(&rest);
+                        let results = utils::find_modules(&rest);
+                        // The list is printed above; now let the operator
+                        // ANSWER it with arrows instead of retyping the
+                        // winning path. A single hit selects directly.
+                        if results.len() == 1 {
+                            if let Some(path) = results.first() {
+                                select_module(ctx, path.clone());
+                            }
+                        } else if results.len() > 1 {
+                            let title = format!(
+                                "Modules matching '{}' — ↑↓ + Enter selects, Esc dismisses",
+                                rest
+                            );
+                            if let Some(idx) = pick_from(ctx, &title, &results).await
+                                && let Some(path) = results.get(idx)
+                            {
+                                select_module(ctx, path.clone());
+                            }
+                        }
                     }
                 }
 
                 "use" => {
                     if rest.is_empty() {
-                        crate::mprintln!("{}", "Usage: use <module_path>".yellow());
+                        // Bare `use` browses: the picker over every module
+                        // (type to filter — `bluetooth/wpair` narrows it
+                        // instantly). Non-tty/script contexts keep the
+                        // usage line.
+                        let all = crate::commands::discover_modules_cached().clone();
+                        match pick_from(
+                            ctx,
+                            "Select a module — type to filter, ↑↓ + Enter, Esc cancels",
+                            &all,
+                        )
+                        .await
+                        {
+                            Some(idx) => {
+                                if let Some(path) = all.get(idx) {
+                                    let path = path.clone();
+                                    select_module(ctx, path);
+                                }
+                            }
+                            None => {
+                                crate::mprintln!("{}", "Usage: use <module_path>".yellow());
+                                crate::mprintln!(
+                                    "{}",
+                                    "  Tip: `use bluetooth` (namespace), `use wpair` (leaf) and Tab completion all work.".dimmed()
+                                );
+                            }
+                        }
                     } else if let Some(safe_path) = sanitize_module_path(&rest) {
                         if utils::module_exists(&safe_path) {
-                            ctx.current_module = Some(safe_path.clone());
-                            crate::mprintln!(
-                                "{}",
-                                format!("Module '{}' selected.", safe_path).green()
-                            );
+                            select_module(ctx, safe_path.clone());
                         } else if let Some(canonical) =
                             crate::commands::resolve_full_path(&safe_path)
                         {
                             // Accept a bare short name (e.g. `use proxy_scanner`)
                             // or a leaf name (`use ssh_bruteforce`), matching what
                             // `info` and `run` already resolve, instead of
-                            // requiring the full category/name path.
-                            ctx.current_module = Some(canonical.clone());
-                            crate::mprintln!(
-                                "{}",
-                                format!("Module '{}' selected.", canonical).green()
-                            );
-                        } else {
-                            crate::mprintln!("{}", format!("Module '{}' not found.", rest).red());
-                            // "Did you mean" — the operator almost always has a
-                            // typo or a fragment, not a module that does not exist.
-                            if let Some(suggestion) = crate::commands::suggest_module(&safe_path) {
+                            // requiring the full category/name path. When the
+                            // leaf is shared, the first match wins (as in
+                            // `module::find`) — but say so, with the full list,
+                            // instead of silently selecting one.
+                            let leaf_matches = crate::commands::ambiguous_leaf_matches(&safe_path);
+                            if leaf_matches.len() > 1 {
                                 crate::mprintln!(
                                     "{}",
-                                    format!("  Did you mean: {}?", suggestion).yellow()
+                                    format!(
+                                        "[!] '{}' is ambiguous — matches {} modules: {}",
+                                        safe_path,
+                                        leaf_matches.len(),
+                                        leaf_matches.join(", ")
+                                    )
+                                    .yellow()
                                 );
-                                crate::mprintln!("{}", "  (use it with: use <path>)".dimmed());
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[*] Using '{}'.", canonical).yellow()
+                                );
+                            }
+                            select_module(ctx, canonical);
+                        } else {
+                            // Not a module: a namespace (`bluetooth`), a
+                            // fragment (`exploits/blue`) or a typo
+                            // (`bluetoth`) — all resolve to a candidate
+                            // list the picker can act on.
+                            let candidates = crate::commands::module_candidates(&safe_path);
+                            match candidates.len() {
+                                0 => {
+                                    crate::mprintln!("{}", format!("Module '{}' not found.", rest).red());
+                                    if let Some(suggestion) = crate::commands::suggest_module(&safe_path) {
+                                        crate::mprintln!(
+                                            "{}",
+                                            format!("  Did you mean: {}?", suggestion).yellow()
+                                        );
+                                        crate::mprintln!("{}", "  (use it with: use <path>)".dimmed());
+                                    }
+                                }
+                                1 => {
+                                    if let Some(path) = candidates.first() {
+                                        select_module(ctx, path.clone());
+                                    }
+                                }
+                                _ => {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!(
+                                            "'{}' matches {} modules — pick one with ↑↓ + Enter:",
+                                            rest,
+                                            candidates.len()
+                                        )
+                                        .yellow()
+                                    );
+                                    match pick_from(ctx, &format!("Modules matching '{}'", rest), &candidates).await {
+                                        Some(idx) => {
+                                            if let Some(path) = candidates.get(idx) {
+                                                let path = path.clone();
+                                                select_module(ctx, path);
+                                            }
+                                        }
+                                        None => {
+                                            if ctx.allow_picker
+                                                && utils::picker::picker_available()
+                                            {
+                                                crate::mprintln!("{}", "  Selection cancelled — type a full path, e.g. use exploits/bluetooth/wpair".dimmed());
+                                            } else {
+                                                for path in candidates.iter().take(25) {
+                                                    crate::mprintln!("  - {}", path);
+                                                }
+                                                if candidates.len() > 25 {
+                                                    crate::mprintln!(
+                                                        "{}",
+                                                        format!("  … and {} more (refine the fragment, or Tab after `use `)", candidates.len() - 25).dimmed()
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -1031,6 +1265,40 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             // A valueless form falls back to the subnet-specific usage
                             // text rather than the generic "set <key> <value>" line.
                             handle_set_subnet(raw_val).await;
+                        } else if raw_key == "config" {
+                            let lower = raw_val.to_ascii_lowercase();
+                            if matches!(lower.as_str(), "none" | "clear" | "off" | "unset") {
+                                ctx.active_config = None;
+                                crate::mprintln!("{}", "Active config profile cleared.".green());
+                            } else {
+                                match crate::profiles::load_run_config(
+                                    std::path::Path::new(raw_val),
+                                    crate::config::ModuleConfig::default(),
+                                ) {
+                                    Ok((contents, _mod_cfg)) => {
+                                        ctx.active_config = Some(std::path::PathBuf::from(raw_val));
+                                        crate::mprintln!(
+                                            "{}",
+                                            format!(
+                                                "config => {} ({} option(s); applied per run without modifying global_options.json)",
+                                                raw_val,
+                                                contents.options.len()
+                                            )
+                                            .green()
+                                        );
+                                    }
+                                    Err(e) => {
+                                        crate::meprintln!(
+                                            "{}",
+                                            format!(
+                                                "[!] Failed to load config profile '{}': {e:#}",
+                                                raw_val
+                                            )
+                                            .red()
+                                        );
+                                    }
+                                }
+                            }
                         } else if raw_val.is_empty() {
                             crate::mprintln!(
                                 "{}",
@@ -1079,6 +1347,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             crate::mprintln!(
                                 "{}",
                                 "  set verbose y/n            — Verbose output".dimmed()
+                            );
+                            crate::mprintln!(
+                                "{}",
+                                "  set config <file|clear>    — Ephemeral TOML run config profile"
+                                    .dimmed()
                             );
                             crate::mprintln!();
                             crate::mprintln!("{}", "Metasploit aliases:".dimmed());
@@ -1738,6 +2011,118 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 // ═══════════════════════════════════════════════
                 // HOSTS / SERVICES / WORKSPACE (Feature 7)
                 // ═══════════════════════════════════════════════
+                "devices" => {
+                    // The Bluetooth side of `hosts`: everything every
+                    // scanner has ever put in the persistent inventory.
+                    // With an argument it filters; bare it arrow-picks and
+                    // writes `setg target_mac` for the next module — the
+                    // scan→exploit handoff that used to be a copy-paste.
+                    #[cfg(feature = "bluetooth")]
+                    {
+                        let filter = rest.trim().to_ascii_lowercase();
+                        match crate::bluetooth::inventory::load() {
+                            Ok(entries) if !entries.is_empty() => {
+                                let mut macs: Vec<String> = entries
+                                    .keys()
+                                    .filter(|m| {
+                                        filter.is_empty()
+                                            || m.to_lowercase().contains(&filter)
+                                            || entries
+                                                .get(*m)
+                                                .map(|e| e.name.to_lowercase().contains(&filter))
+                                                .unwrap_or(false)
+                                    })
+                                    .cloned()
+                                    .collect();
+                                macs.sort();
+                                if macs.is_empty() {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("No devices in the inventory match '{}'.", rest)
+                                            .yellow()
+                                    );
+                                } else {
+                                    let labels: Vec<String> = macs
+                                        .iter()
+                                        .map(|mac| {
+                                            let entry = entries.get(mac);
+                                            let name = entry
+                                                .map(|e| e.name.clone())
+                                                .filter(|n| !n.is_empty())
+                                                .unwrap_or_else(|| "(unknown)".to_string());
+                                            let kind = match entry {
+                                                Some(e) => match (e.le, e.classic) {
+                                                    (true, false) => "LE",
+                                                    (false, true) => "classic",
+                                                    (true, true) => "LE+classic",
+                                                    _ => "?",
+                                                },
+                                                None => "?",
+                                            };
+                                            let attempted = entry
+                                                .map(|e| e.attacks_attempted.len())
+                                                .unwrap_or(0);
+                                            format!(
+                                                "{}  {:<24} {:>10}  {} attack(s) run",
+                                                mac, name, format!("[{}]", kind), attempted
+                                            )
+                                        })
+                                        .collect();
+                                    for label in &labels {
+                                        crate::mprintln!("  {}", label);
+                                    }
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("Total: {} device(s) in inventory", macs.len())
+                                            .dimmed()
+                                    );
+                                    if ctx.allow_picker && utils::picker::picker_available() {
+                                        if let Some(idx) = utils::picker::pick_async(
+                                            "Pick a device for `run` (sets target_mac), Esc to skip",
+                                            &labels,
+                                        )
+                                        .await
+                                            && let Some(mac) = macs.get(idx)
+                                        {
+                                            apply_global_option(ctx, "target_mac", mac).await;
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!(
+                                                    "[*] target_mac = {} — radio modules now attack this device",
+                                                    mac
+                                                )
+                                                .cyan()
+                                            );
+                                        }
+                                    } else {
+                                        crate::mprintln!(
+                                            "{}",
+                                            "  Set one with: setg target_mac <MAC>".dimmed()
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(_) => crate::mprintln!(
+                                "{}",
+                                "Bluetooth inventory is empty — run scanners/bluetooth/ble_scan or classic_scan first."
+                                    .yellow()
+                            ),
+                            Err(e) => crate::meprintln!(
+                                "[!] Failed to read the Bluetooth inventory: {}",
+                                e
+                            ),
+                        }
+                    }
+                    #[cfg(not(feature = "bluetooth"))]
+                    {
+                        drop(rest);
+                        crate::mprintln!(
+                            "{}",
+                            "This build has no `bluetooth` feature — rebuild with `--features bluetooth` (default) for device inventory."
+                                .yellow()
+                        );
+                    }
+                }
                 "hosts" => {
                     if rest.is_empty() {
                         let stores = crate::tenant::resolve();
@@ -2403,7 +2788,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     match rest.split_whitespace().collect::<Vec<_>>().as_slice() {
                         [] => crate::mprintln!(
                             "{}",
-                            "Usage: export <json|csv|summary> <filename>".yellow()
+                            "Usage: export <json|csv|summary|html|sarif> <filename>".yellow()
                         ),
                         [fmt, path] => {
                             let fmt = fmt.trim().to_ascii_lowercase();
@@ -2439,10 +2824,26 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                             );
                                         }
                                     }
+                                    "html" => {
+                                        if let Err(e) = crate::export::export_html(path).await {
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!("[!] Export failed: {}", e).red()
+                                            );
+                                        }
+                                    }
+                                    "sarif" => {
+                                        if let Err(e) = crate::export::export_sarif(path).await {
+                                            crate::mprintln!(
+                                                "{}",
+                                                format!("[!] Export failed: {}", e).red()
+                                            );
+                                        }
+                                    }
                                     _ => crate::mprintln!(
                                         "{}",
                                         format!(
-                                            "[!] Unknown export format '{}'. Usage: export <json|csv|summary> <filename>",
+                                            "[!] Unknown export format '{}'. Usage: export <json|csv|summary|html|sarif> <filename>",
                                             fmt
                                         ).yellow()
                                     ),
@@ -2451,7 +2852,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         }
                         _ => crate::mprintln!(
                             "{}",
-                            "Usage: export <json|csv|summary> <filename> (exactly one filename)"
+                            "Usage: export <json|csv|summary|html|sarif> <filename> (exactly one filename)"
                                 .yellow()
                         ),
                     }
@@ -2513,20 +2914,26 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     // is the one non-numeric form and is matched explicitly.
                     let arg = rest.trim();
                     if arg.eq_ignore_ascii_case("clean") {
-                        let path = crate::tenant::resolve().base_dir().join("sweeps.log");
-                        match std::fs::remove_file(&path) {
-                            Ok(()) => crate::mprintln!(
-                                "{}",
-                                format!("[+] Sweep log cleared ({}).", path.display()).green()
-                            ),
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                crate::mprintln!("{}", "No sweep log to clear.".dimmed());
+                        match crate::tenant::resolve().base_dir() {
+                            Ok(base) => {
+                                let path = base.join("sweeps.log");
+                                match std::fs::remove_file(&path) {
+                                    Ok(()) => crate::mprintln!(
+                                        "{}",
+                                        format!("[+] Sweep log cleared ({}).", path.display())
+                                            .green()
+                                    ),
+                                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                                        crate::mprintln!("{}", "No sweep log to clear.".dimmed());
+                                    }
+                                    Err(e) => crate::meprintln!(
+                                        "[!] Failed to remove sweep log '{}': {}",
+                                        path.display(),
+                                        e
+                                    ),
+                                }
                             }
-                            Err(e) => crate::meprintln!(
-                                "[!] Failed to remove sweep log '{}': {}",
-                                path.display(),
-                                e
-                            ),
+                            Err(e) => crate::meprintln!("[!] Sweep log unavailable: {e:#}"),
                         }
                     } else {
                         // Bare `sweeps` keeps the historical default of 20.
@@ -2598,34 +3005,91 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 // RUN (with -j background support)
                 // ═══════════════════════════════════════════════
                 "run" => {
-                    // `-j` / `--job` takes NO arguments. The old test compared
-                    // the whole remainder, so `run -j 1.2.3.4` simply wasn't
-                    // background and ran in the foreground — the flag the
-                    // operator typed was silently ignored and the target they
-                    // passed went nowhere. The target is not an argument to
-                    // `-j` (it comes from `set target` or the run prompt), so
-                    // anything after the flag is an error, never a silent
-                    // foreground run.
-                    let rest_trimmed = rest.trim();
-                    let background = match rest_trimmed.split_once(char::is_whitespace) {
-                        Some((flag, extra)) if flag == "-j" || flag == "--job" => {
-                            crate::mprintln!(
-                                "{}",
-                                format!(
-                                    "[!] 'run {}' takes no extra arguments ('{}' ignored). \
-                                     Set the target separately — e.g. 'set target <value>' then 'run {}'.",
-                                    flag,
-                                    extra.trim(),
-                                    flag
-                                )
-                                .red()
-                            );
+                    // Parse `run [-j|--job] [--config <file>] [<module>]`.
+                    // Reject unknown extra arguments (e.g. `run -j 1.2.3.4`)
+                    // instead of silently ignoring flags.
+                    let parsed_run = match parse_run_args(&rest) {
+                        Ok(p) => p,
+                        Err(e) => {
+                            crate::meprintln!("{}", format!("[!] {e}").red());
                             return false;
                         }
-                        _ => rest_trimmed == "-j" || rest_trimmed == "--job",
+                    };
+                    let background = parsed_run.background;
+
+                    let config_source = parsed_run
+                        .config_path
+                        .as_deref()
+                        .map(std::path::PathBuf::from)
+                        .or_else(|| ctx.active_config.clone());
+                    let loaded_run_cfg = match config_source {
+                        Some(cfg_path) => match crate::profiles::load_run_config(
+                            &cfg_path,
+                            crate::config::ModuleConfig {
+                                api_mode: background,
+                                ..Default::default()
+                            },
+                        ) {
+                            Ok((contents, mod_cfg)) => Some((cfg_path, contents, mod_cfg)),
+                            Err(e) => {
+                                crate::meprintln!(
+                                    "{}",
+                                    format!(
+                                        "[!] Failed to load config profile '{}': {e:#}",
+                                        cfg_path.display()
+                                    )
+                                    .red()
+                                );
+                                return false;
+                            }
+                        },
+                        None => None,
                     };
 
-                    if let Some(ref module_path) = ctx.current_module {
+                    let resolved_module: Option<String> = if let Some(ref explicit) =
+                        parsed_run.module
+                    {
+                        match sanitize_module_path(explicit) {
+                            Some(safe) => {
+                                if utils::module_exists(&safe) {
+                                    Some(safe)
+                                } else if let Some(canonical) =
+                                    crate::commands::resolve_full_path(&safe)
+                                {
+                                    Some(canonical)
+                                } else {
+                                    crate::meprintln!(
+                                        "{}",
+                                        format!("[!] Unknown module '{}'.", safe).red()
+                                    );
+                                    if let Some(suggestion) =
+                                        crate::commands::suggest_module(&safe)
+                                    {
+                                        crate::meprintln!(
+                                            "{}",
+                                            format!("  Did you mean: {}?", suggestion).yellow()
+                                        );
+                                    }
+                                    return false;
+                                }
+                            }
+                            None => {
+                                crate::meprintln!(
+                                    "{}",
+                                    "[!] Module path contains invalid characters.".red()
+                                );
+                                return false;
+                            }
+                        }
+                    } else if let Some(ref selected) = ctx.current_module {
+                        Some(selected.clone())
+                    } else {
+                        loaded_run_cfg
+                            .as_ref()
+                            .and_then(|(_, contents, _)| contents.module.clone())
+                    };
+
+                    if let Some(ref module_path) = resolved_module {
                         // What does a target *mean* for this module? A radio
                         // module addresses a Bluetooth device; a local-state
                         // module has no target at all; everything else
@@ -2634,8 +3098,27 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             .map(|m| m.capabilities().effective_target_kind())
                             .unwrap_or(crate::module::TargetKind::Network);
 
-                        // Resolve the target for this run.
-                        let target = resolve_run_target(target_kind).await;
+                        // Resolve the target for this run. If no explicit/global
+                        // target is set and the config profile supplied `__target`,
+                        // use it for this run without mutating GLOBAL_CONFIG.
+                        let profile_target = loaded_run_cfg
+                            .as_ref()
+                            .and_then(|(_, contents, _)| contents.target.clone());
+                        let target = if target_kind.is_network()
+                            && !config::GLOBAL_CONFIG.has_target()
+                            && profile_target.is_some()
+                        {
+                            profile_target
+                        } else {
+                            resolve_run_target(target_kind, ctx.allow_picker).await
+                        };
+                        let run_mod_cfg = loaded_run_cfg
+                            .as_ref()
+                            .map(|(_, _, cfg)| cfg.clone())
+                            .unwrap_or_else(|| crate::config::ModuleConfig {
+                                api_mode: background,
+                                ..Default::default()
+                            });
 
                         // A radio module (local Bluetooth radio) and a
                         // local-state module legitimately run WITHOUT a
@@ -2680,10 +3163,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     // RUN_CONTEXT carrying the job's cancel token, so
                                     // cooperative cancellation via `jobs -k <id>` is
                                     // unchanged.
-                                    Some(crate::config::ModuleConfig {
-                                        api_mode: true,
-                                        ..Default::default()
-                                    }),
+                                    Some(run_mod_cfg.clone()),
                                 ) {
                                     Ok((job_id, _progress)) => {
                                         crate::mprintln!(
@@ -2781,8 +3261,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         }
                                         crate::module::TargetKind::Radio => {
                                             if t.is_empty() {
+                                                // Honest wording: with no device
+                                                // set, most radio modules scan or
+                                                // report that a target is required —
+                                                // "(all devices in range)" promised
+                                                // an attack on every peer that never
+                                                // happened.
                                                 crate::mprintln!(
-                                                    "Running module '{}' on the local Bluetooth radio (all devices in range)",
+                                                    "Running module '{}' with no Bluetooth device set (scan / devices in range; setg target_mac <MAC> targets one)",
                                                     module_path
                                                 );
                                             } else if crate::utils::is_mass_scan_target(&t) {
@@ -2844,10 +3330,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         let target_for_run = t.clone();
                                         let verbose_for_run = ctx.verbose;
                                         let run = crate::context::run_with_context_target_and_cancel(
-                                            crate::config::ModuleConfig {
-                                                api_mode: false,
-                                                ..Default::default()
-                                            },
+                                            run_mod_cfg.clone(),
                                             target_for_run.clone(),
                                             cancel,
                                             || async move {
@@ -2927,6 +3410,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         )
                         .red()
                     );
+                    let word = cmd_input.split_whitespace().next().unwrap_or("");
+                    if let Some(suggestion) = suggest_shell_command(word) {
+                        crate::mprintln!(
+                            "{}",
+                            format!("  Did you mean: {}?", suggestion).yellow()
+                        );
+                    }
                 }
             }
         }
@@ -2983,6 +3473,11 @@ fn execute_resource_file_inner<'a>(
         let contents = tokio::fs::read_to_string(&safe_path)
             .await
             .with_context(|| format!("failed to read resource file '{}'", path))?;
+        // Scripts run unattended: arrow-key pickers stay out of them (a
+        // scripted `use bluetooth` lists candidates textually instead of
+        // blocking on keys). Restored on both exits below.
+        let previous_allow_picker = ctx.allow_picker;
+        ctx.allow_picker = false;
         let mut count = 0;
         for line in contents.lines() {
             let trimmed = line.trim();
@@ -3001,6 +3496,7 @@ fn execute_resource_file_inner<'a>(
                     )
                     .yellow()
                 );
+                ctx.allow_picker = previous_allow_picker;
                 return Ok(ScriptOutcome::Quit);
             }
         }
@@ -3008,6 +3504,7 @@ fn execute_resource_file_inner<'a>(
             "{}",
             format!("[+] Resource script complete ({} commands executed)", count).green()
         );
+        ctx.allow_picker = previous_allow_picker;
         Ok(ScriptOutcome::Completed)
     })
 }
@@ -3051,6 +3548,7 @@ pub fn resolve_command(cmd: &str) -> String {
         "history" | "hist" => "history",
         "desktop" | "de" => "desktop",
         "hosts" => "hosts",
+        "devices" | "devs" | "btdevices" => "devices",
         "services" | "svcs" => "services",
         "sessions" | "ss" => "sessions",
         "socks" => "socks",
@@ -3094,6 +3592,17 @@ async fn display_all_options(ctx: &ShellContext) {
         }
     } else {
         crate::mprintln!("  {:<24} {}", "target".green().bold(), "<not set>".dimmed());
+    }
+
+    // Ephemeral config profile (`set config <file>`)
+    match &ctx.active_config {
+        Some(p) => crate::mprintln!(
+            "  {:<24} {} {}",
+            "config".green().bold(),
+            p.display(),
+            "(ephemeral TOML run profile)".dimmed()
+        ),
+        None => crate::mprintln!("  {:<24} {}", "config".green().bold(), "<not set>".dimmed()),
     }
 
     // Global options with human-readable descriptions
@@ -3778,7 +4287,10 @@ fn sanitize_target(input: &str) -> std::result::Result<String, &'static str> {
 ///   state (a capture file, the local controller).
 ///
 /// Returns `None` when the module should run without a target.
-async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
+async fn resolve_run_target(
+    kind: crate::module::TargetKind,
+    allow_picker: bool,
+) -> Option<String> {
     match kind {
         crate::module::TargetKind::Network => {
             // Get target from global config
@@ -3890,32 +4402,118 @@ async fn resolve_run_target(kind: crate::module::TargetKind) -> Option<String> {
                 _ => {}
             }
             crate::mprintln!("{}", "[!] Warning: No Bluetooth device set.".yellow());
-            match utils::prompt_yes_no("Target a specific Bluetooth device?", false).await {
-                Ok(true) => {
-                    match prompt_string_default("Device address (AA:BB:CC:DD:EE:FF)", "").await {
-                        Ok(input) => {
-                            let mac = input.trim();
-                            if mac.is_empty() {
-                                None
-                            } else if utils::is_mac_addr(mac) {
+            // Arrow-key pick over the devices earlier scans persisted in
+            // the Bluetooth inventory — the scan→exploit handoff. This
+            // used to require copy-pasting a MAC out of a scan dump (or
+            // setting `setg target_mac` blind). Esc falls through to the
+            // manual prompt below; scripts/non-tty never reach the picker.
+            #[cfg(feature = "bluetooth")]
+            {
+                if allow_picker && utils::picker::picker_available() {
+                    match crate::bluetooth::inventory::load() {
+                        Ok(entries) if !entries.is_empty() => {
+                            let mut macs: Vec<String> = entries.keys().cloned().collect();
+                            macs.sort();
+                            let labels: Vec<String> = macs
+                                .iter()
+                                .map(|mac| match entries.get(mac) {
+                                    Some(entry) => {
+                                        let name = if entry.name.is_empty() {
+                                            "(unknown)".to_string()
+                                        } else {
+                                            entry.name.clone()
+                                        };
+                                        let kind = match (entry.le, entry.classic) {
+                                            (true, false) => "LE",
+                                            (false, true) => "classic",
+                                            (true, true) => "LE+classic",
+                                            _ => "?",
+                                        };
+                                        format!("{}  {}  [{}]", mac, name, kind)
+                                    }
+                                    None => mac.clone(),
+                                })
+                                .collect();
+                            if let Some(idx) = utils::picker::pick_async(
+                                "Select a Bluetooth device — ↑↓ + Enter, Esc = type a MAC",
+                                &labels,
+                            )
+                            .await
+                                && let Some(mac) = macs.get(idx)
+                            {
+                                let mac = mac.clone();
                                 crate::mprintln!(
                                     "{}",
                                     format!("[*] Target set to '{}'", mac).green()
                                 );
-                                Some(mac.to_string())
-                            } else {
-                                crate::mprintln!(
-                                    "{}",
-                                    format!("[!] '{}' is not a device address.", mac).red()
-                                );
-                                None
+                                return Some(mac);
                             }
                         }
+                        Ok(_) => {}
                         Err(e) => {
-                            crate::mprintln!("{}", format!("[!] Error reading input: {}", e).red());
-                            None
+                            tracing::debug!("bluetooth inventory load for device picker failed: {e}");
                         }
                     }
+                }
+            }
+            match utils::prompt_yes_no_interactive("Target a specific Bluetooth device?", false)
+                .await
+            {
+                Ok(true) => {
+                    // Retry empty/invalid answers instead of silently
+                    // proceeding untargeted: saying yes and pressing
+                    // Enter used to drop through to an untargeted run
+                    // with no indication that the device was never set.
+                    let mut answer: Option<String> = None;
+                    for _attempt in 0..3 {
+                        match prompt_string_default("Device address (AA:BB:CC:DD:EE:FF)", "")
+                            .await
+                        {
+                            Ok(input) => {
+                                let mac = input.trim();
+                                if mac.is_empty() {
+                                    crate::mprintln!(
+                                        "{}",
+                                        "[!] Empty device address — no device targeted yet; type one or Ctrl-C to run untargeted.".yellow()
+                                    );
+                                    continue;
+                                }
+                                if utils::is_mac_addr(mac) {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("[*] Target set to '{}'", mac).green()
+                                    );
+                                    answer = Some(mac.to_string());
+                                } else {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!(
+                                            "[!] '{}' is not a device address (expected AA:BB:CC:DD:EE:FF).",
+                                            mac
+                                        )
+                                        .red()
+                                    );
+                                    continue;
+                                }
+                                break;
+                            }
+                            Err(e) => {
+                                crate::mprintln!("{}", format!("[!] Error reading input: {}", e).red());
+                                break;
+                            }
+                        }
+                    }
+                    if answer.is_none() {
+                        crate::mprintln!(
+                            "{}",
+                            "[*] Continuing with no specific Bluetooth device (the module will scan / use devices in range, or report that a target is required).".dimmed()
+                        );
+                        crate::mprintln!(
+                            "{}",
+                            "    Set one any time with: setg target_mac AA:BB:CC:DD:EE:FF".dimmed()
+                        );
+                    }
+                    answer
                 }
                 _ => None,
             }
@@ -3965,14 +4563,19 @@ fn render_help() {
         "exploits | scanners".dimmed()
     );
     crate::mprintln!(
-        "    {:<20} {:<24} Search modules by name, description or CVE",
+        "    {:<20} {:<24} Search modules by name, description or CVE, then ↑↓+Enter picks one",
         "find <kw>".green(),
         "f1 <kw>".dimmed()
     );
     crate::mprintln!(
-        "    {:<20} {:<24} Select a module to load",
+        "    {:<20} {:<24} Select a module — full path, leaf (wpair), or namespace (bluetooth)",
         "use <path>".green(),
-        "u <path>".dimmed()
+        "u <path> | bare use".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Keys: ↑/↓ history & picker · Tab completes · type filters picker · Esc cancels · Ctrl-R history search",
+        "".green(),
+        "".dimmed()
     );
     crate::mprintln!(
         "    {:<20} {:<24} Show module metadata (CVE, author, rank)",
@@ -4234,6 +4837,16 @@ fn render_help() {
         "export summary <f>".green(),
         "".dimmed()
     );
+    crate::mprintln!(
+        "    {:<20} {:<24} Export self-contained HTML report",
+        "export html <f>".green(),
+        "".dimmed()
+    );
+    crate::mprintln!(
+        "    {:<20} {:<24} Export SARIF v2.1.0 JSON report",
+        "export sarif <f>".green(),
+        "".dimmed()
+    );
     crate::mprintln!();
 
     // --- Jobs ---
@@ -4472,6 +5085,8 @@ fn render_help_topic(topic: &str) {
             "Execute the selected module against the current target.",
             &[
                 "run",
+                "run --config <file.toml>   # run with ephemeral TOML config",
+                "run <module> --config <f>  # run specified module with config",
                 "run -j                     # run as background job",
                 "go                         # alias",
             ],
@@ -4511,6 +5126,10 @@ fn render_help_topic(topic: &str) {
                 (
                     "set wordlist /path/to/list",
                     "Default wordlist for brute-force",
+                ),
+                (
+                    "set config profiles/fast.toml",
+                    "Active ephemeral TOML config profile",
                 ),
             ],
             &["setg", "unsetg", "show_options", "mass-scan"],
@@ -4748,12 +5367,18 @@ fn render_help_topic(topic: &str) {
                 "export json <file>",
                 "export csv <file>",
                 "export summary <file>",
+                "export html <file>",
+                "export sarif <file>",
             ],
-            "`json` is machine-readable; `csv` is per-table; `summary` is a human report.",
+            "`json` is machine-readable; `csv` is per-table; `summary` is a human report; \
+             `html` is a self-contained HTML report (secrets redacted); `sarif` is SARIF v2.1.0 \
+             JSON for code-scanning / IDE tools (secrets redacted).",
             &[
                 ("export json report.json", "Full machine-readable dump"),
                 ("export csv findings.csv", "Flat CSV for spreadsheets"),
                 ("export summary report.md", "Human-readable markdown report"),
+                ("export html report.html", "Self-contained HTML report"),
+                ("export sarif report.sarif", "SARIF v2.1.0 JSON report"),
             ],
             &["creds", "hosts", "services", "loot", "workspace"],
         ),
@@ -4867,7 +5492,7 @@ fn render_help_topic(topic: &str) {
              module, the target and every global option in force. Pair it with `load_profile` to \
              resume a session, or with `makerc` to replay the command history instead.",
             &[(
-                "save_profile client-a.json",
+                "save_profile client-a.toml",
                 "Save before switching workspace",
             )],
             &["load_profile", "makerc", "resource", "workspace"],
@@ -4879,7 +5504,7 @@ fn render_help_topic(topic: &str) {
             "Re-applies the module, target and options the profile recorded. A missing or corrupt \
              file is reported as an error rather than silently leaving the shell in a half-applied \
              state.",
-            &[("load_profile client-a.json", "Resume an engagement")],
+            &[("load_profile client-a.toml", "Resume an engagement")],
             &["save_profile", "workspace", "target"],
         ),
         _ => {
@@ -5029,4 +5654,126 @@ async fn prompt_string_default(message: &str, default: &str) -> io::Result<Strin
     }
 
     Ok(trimmed.to_string())
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ParsedRunArgs {
+    background: bool,
+    config_path: Option<String>,
+    module: Option<String>,
+}
+
+/// Parse `run [-j|--job] [--config <file>] [<module>]` without silently
+/// discarding unknown tokens (e.g. `run -j 1.2.3.4` remains an explicit error).
+fn parse_run_args(rest: &str) -> Result<ParsedRunArgs> {
+    let mut parsed = ParsedRunArgs::default();
+    let mut tokens = rest.split_whitespace().peekable();
+    while let Some(tok) = tokens.next() {
+        if tok == "-j" || tok == "--job" {
+            parsed.background = true;
+        } else if tok == "--config" || tok == "-c" {
+            let Some(path) = tokens.next() else {
+                return Err(anyhow::anyhow!(
+                    "'run {tok}' requires a TOML config file path"
+                ));
+            };
+            if parsed.config_path.is_some() {
+                return Err(anyhow::anyhow!(
+                    "'run' accepts at most one --config <file> argument"
+                ));
+            }
+            parsed.config_path = Some(path.to_string());
+        } else if let Some(path) = tok.strip_prefix("--config=") {
+            if path.is_empty() {
+                return Err(anyhow::anyhow!(
+                    "'run --config=' requires a non-empty file path"
+                ));
+            }
+            if parsed.config_path.is_some() {
+                return Err(anyhow::anyhow!(
+                    "'run' accepts at most one --config <file> argument"
+                ));
+            }
+            parsed.config_path = Some(path.to_string());
+        } else if tok.starts_with('-') {
+            return Err(anyhow::anyhow!("Unknown flag '{}' for 'run'", tok));
+        } else if parsed.background && parsed.config_path.is_none() && parsed.module.is_none() {
+            // Preserve the existing contract: `run -j 1.2.3.4` is rejected
+            // rather than treating an IP/extra argument as a module or target.
+            if !tok.contains('/') {
+                return Err(anyhow::anyhow!(
+                    "'run -j' takes no extra target arguments ('{}'). Set the target separately — e.g. 'set target <value>' then 'run -j'.",
+                    tok
+                ));
+            }
+            parsed.module = Some(tok.to_string());
+        } else if parsed.module.is_none() {
+            parsed.module = Some(tok.to_string());
+        } else {
+            return Err(anyhow::anyhow!(
+                "Unexpected extra argument '{}' for 'run'. Usage: run [-j] [--config <file>] [<module>]",
+                tok
+            ));
+        }
+    }
+    Ok(parsed)
+}
+
+#[cfg(test)]
+mod run_args_tests {
+    use super::{ParsedRunArgs, parse_run_args};
+
+    fn check(cond: bool, msg: &str) -> anyhow::Result<()> {
+        if cond {
+            Ok(())
+        } else {
+            Err(anyhow::anyhow!("{}", msg))
+        }
+    }
+
+    #[test]
+    fn parses_bare_job_config_and_module_forms() -> anyhow::Result<()> {
+        check(
+            parse_run_args("")? == ParsedRunArgs::default(),
+            "bare run failed",
+        )?;
+        check(
+            parse_run_args("-j")?
+                == ParsedRunArgs {
+                    background: true,
+                    config_path: None,
+                    module: None,
+                },
+            "run -j failed",
+        )?;
+        check(
+            parse_run_args("scanners/port_scanner --config fast.toml -j")?
+                == ParsedRunArgs {
+                    background: true,
+                    config_path: Some("fast.toml".to_string()),
+                    module: Some("scanners/port_scanner".to_string()),
+                },
+            "combined form failed",
+        )?;
+        check(
+            parse_run_args("--config=fast.toml")?
+                == ParsedRunArgs {
+                    background: false,
+                    config_path: Some("fast.toml".to_string()),
+                    module: None,
+                },
+            "--config= form failed",
+        )
+    }
+
+    #[test]
+    fn rejects_invalid_run_args() -> anyhow::Result<()> {
+        check(parse_run_args("-j 1.2.3.4").is_err(), "run -j <ip> must fail")?;
+        check(parse_run_args("--config").is_err(), "missing config path must fail")?;
+        check(parse_run_args("--bogus").is_err(), "unknown flag must fail")?;
+        check(
+            parse_run_args("a b").is_err(),
+            "multiple positional args must fail",
+        )
+    }
 }

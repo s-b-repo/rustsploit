@@ -452,20 +452,23 @@ impl Drop for ForegroundRunPermit {
 
 struct ForegroundGate {
     total: AtomicUsize,
-    per_tenant: Mutex<HashMap<String, usize>>,
+    // `std::sync::Mutex`: never held across `.await`, so `Drop` can always
+    // release both `total` and `per_tenant` atomically without `try_lock()`
+    // silently leaking a tenant slot under contention.
+    per_tenant: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 impl ForegroundGate {
     fn new() -> Self {
         Self {
             total: AtomicUsize::new(0),
-            per_tenant: Mutex::new(HashMap::new()),
+            per_tenant: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
     /// Claim one run slot. `None` when either cap is already full.
     async fn try_claim(&self, tenant: &str) -> Option<ForegroundRunPermit> {
-        let mut per_tenant = self.per_tenant.lock().await;
+        let mut per_tenant = self.per_tenant.lock().unwrap_or_else(|e| e.into_inner());
         let current = per_tenant.get(tenant).copied().unwrap_or(0);
         if current >= MAX_FOREGROUND_RUNS_PER_TENANT {
             return None;
@@ -514,33 +517,21 @@ static FOREGROUND_GATE: Lazy<ForegroundGate> = Lazy::new(ForegroundGate::new);
 
 /// Release one foreground-run slot for `tenant`.
 fn release_foreground_run(tenant: Option<&str>) {
-    FOREGROUND_GATE.total.fetch_sub(1, Ordering::AcqRel);
     let Some(tenant) = tenant else {
+        FOREGROUND_GATE.total.fetch_sub(1, Ordering::AcqRel);
         return;
     };
-    // The map is only ever touched under the gate's own mutex, so the guard is
-    // taken synchronously — `release` runs from `Drop`, which cannot await.
-    let mut per_tenant = match FOREGROUND_GATE.per_tenant.try_lock() {
-        Ok(g) => g,
-        Err(e) => {
-            // Losing the release would permanently shrink that tenant's cap, so
-            // this is surfaced rather than silently dropped: the entry is removed
-            // by the next successful `Drop` that gets the lock, or the process
-            // exits and the whole gate is gone.
-            tracing::warn!(
-                "foreground run gate: per-tenant lock busy, '{}' slot not released: {}",
-                tenant,
-                e
-            );
-            return;
-        }
-    };
+    let mut per_tenant = FOREGROUND_GATE
+        .per_tenant
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if let Some(count) = per_tenant.get_mut(tenant) {
         *count = count.saturating_sub(1);
         if *count == 0 {
             per_tenant.remove(tenant);
         }
     }
+    FOREGROUND_GATE.total.fetch_sub(1, Ordering::AcqRel);
 }
 
 /// Claim a foreground module-run slot for the active tenant.

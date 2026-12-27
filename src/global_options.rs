@@ -25,14 +25,23 @@ pub struct GlobalOptions {
     /// Lock order everywhere: `save_lock` → `options`.
     save_lock: tokio::sync::Mutex<()>,
     file_path: PathBuf,
+    persist_disabled_reason: Option<String>,
 }
 
 impl GlobalOptions {
     fn new() -> Self {
-        let base = home::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".rustsploit");
-        Self::with_base_dir(base)
+        match crate::config::rustsploit_home_dir() {
+            Ok(base) => Self::with_base_dir(base),
+            Err(e) => {
+                eprintln!("[!] GlobalOptions running in-memory only (disk writes disabled): {e}");
+                Self {
+                    options: RwLock::new(HashMap::new()),
+                    save_lock: tokio::sync::Mutex::new(()),
+                    file_path: PathBuf::new(),
+                    persist_disabled_reason: Some(e.to_string()),
+                }
+            }
+        }
     }
 
     /// Create a global options store under a custom base directory.
@@ -40,7 +49,19 @@ impl GlobalOptions {
         let file_path = base.join("global_options.json");
 
         let options = if file_path.exists() {
-            match std::fs::read_to_string(&file_path) {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(crate::native::io::O_NOFOLLOW);
+            }
+            let read_res = opts.open(&file_path).and_then(|mut f| {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut f, &mut s)?;
+                Ok(s)
+            });
+            match read_res {
                 Ok(contents) => match serde_json::from_str::<HashMap<String, String>>(&contents) {
                     Ok(data) => Self::canonicalize_loaded(data),
                     Err(e) => {
@@ -51,6 +72,17 @@ impl GlobalOptions {
                         let backup = file_path.with_extension("json.bak");
                         if let Err(e) = std::fs::copy(&file_path, &backup) {
                             eprintln!("[!] Failed to backup corrupted global_options.json: {}", e);
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                if let Err(e) = std::fs::set_permissions(
+                                    &backup,
+                                    std::fs::Permissions::from_mode(0o600),
+                                ) {
+                                    eprintln!("[!] Failed to tighten global_options.json.bak perms: {}", e);
+                                }
+                            }
                         }
                         HashMap::new()
                     }
@@ -68,6 +100,7 @@ impl GlobalOptions {
             options: RwLock::new(options),
             save_lock: tokio::sync::Mutex::new(()),
             file_path,
+            persist_disabled_reason: None,
         }
     }
 
@@ -115,9 +148,9 @@ impl GlobalOptions {
     /// Set a global option with validation. Framework keys (see
     /// `crate::options`) are type-checked and stored under their canonical
     /// spelling; module-scoped keys stay free-form. Persists to disk.
-    pub async fn set_checked(&self, key: &str, value: &str) -> Result<(), String> {
+    pub async fn set_checked(&self, key: &str, value: &str) -> anyhow::Result<()> {
         if key.is_empty() || key.len() > Self::MAX_KEY_LEN || value.len() > Self::MAX_VALUE_LEN {
-            return Err(format!(
+            return Err(anyhow::anyhow!(
                 "key/value too long (max {}/{} bytes)",
                 Self::MAX_KEY_LEN,
                 Self::MAX_VALUE_LEN
@@ -137,7 +170,7 @@ impl GlobalOptions {
         let save_guard = self.save_lock.lock().await;
         let mut opts = self.options.write().await;
         if opts.len() >= Self::MAX_ENTRIES && !opts.contains_key(&canonical) {
-            return Err("option limit reached".to_string());
+            return Err(anyhow::anyhow!("option limit reached"));
         }
         // Remember the previous value so a persist failure can roll the
         // in-memory map back: previously the failure was only `eprintln!`ed
@@ -147,7 +180,24 @@ impl GlobalOptions {
         let previous = opts.insert(canonical, value.to_string());
         let snapshot = opts.clone();
         drop(opts);
-        if let Err(e) = crate::utils::persistence::atomic_write_json(&self.file_path, &snapshot).await
+        if let Some(ref reason) = self.persist_disabled_reason {
+            let mut opts = self.options.write().await;
+            match previous {
+                Some(old) => {
+                    opts.insert(canonical_for_rollback, old);
+                }
+                None => {
+                    opts.remove(&canonical_for_rollback);
+                }
+            }
+            return Err(anyhow::anyhow!(
+                "failed to persist option '{}': {}",
+                key,
+                reason
+            ));
+        }
+        if let Err(e) =
+            crate::utils::persistence::atomic_write_json(&self.file_path, &snapshot).await
         {
             let mut opts = self.options.write().await;
             match previous {
@@ -158,7 +208,7 @@ impl GlobalOptions {
                     opts.remove(&canonical_for_rollback);
                 }
             }
-            return Err(format!("failed to persist option '{}': {}", key, e));
+            return Err(anyhow::anyhow!("failed to persist option '{}': {}", key, e));
         }
         drop(save_guard);
         Ok(())
@@ -186,7 +236,14 @@ impl GlobalOptions {
         };
         let snapshot = opts.clone();
         drop(opts);
-        if let Err(e) = crate::utils::persistence::atomic_write_json(&self.file_path, &snapshot).await
+        if let Some(ref reason) = self.persist_disabled_reason {
+            let mut opts = self.options.write().await;
+            opts.insert(canonical, removed);
+            tracing::error!("cannot persist unset of global option: {reason}");
+            return false;
+        }
+        if let Err(e) =
+            crate::utils::persistence::atomic_write_json(&self.file_path, &snapshot).await
         {
             // Restore the in-memory entry (keeps memory matching disk) and
             // surface the failure — the entry "was not unset" as far as the
@@ -219,11 +276,14 @@ impl GlobalOptions {
             if let Ok(guard) = self.options.try_read() {
                 return guard.get(&canonical).cloned();
             }
-            std::thread::sleep(std::time::Duration::from_millis(1));
+            // Yield rather than sleep: `try_get` is called from async
+            // workers, and sleeping parks a runtime thread for the full
+            // millisecond even when the writer releases in microseconds.
+            std::thread::yield_now();
         }
         tracing::debug!(
             key,
-            "global_options try_get gave up after 50ms — caller will fall back to default"
+            "global_options try_get gave up after 50 yield attempts — caller will fall back to default"
         );
         None
     }

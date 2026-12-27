@@ -44,42 +44,45 @@ impl TaskScope {
         let inner = async move {
             match self.run_context {
                 Some(ctx) => {
-                    crate::context::RUN_CONTEXT.scope(ctx, async move {
-                        match self.tenant {
-                            Some(tenant) => {
-                                crate::tenant::CURRENT_TENANT.scope(tenant, async move {
-                                    match self.output_buffer {
-                                        Some(buf) => {
-                                            crate::output::OUTPUT_BUFFER
-                                                .scope(buf, future)
-                                                .await
-                                        }
-                                        None => future.await,
+                    crate::context::RUN_CONTEXT
+                        .scope(ctx, async move {
+                            match self.tenant {
+                                Some(tenant) => {
+                                    crate::tenant::CURRENT_TENANT
+                                        .scope(tenant, async move {
+                                            match self.output_buffer {
+                                                Some(buf) => {
+                                                    crate::output::OUTPUT_BUFFER
+                                                        .scope(buf, future)
+                                                        .await
+                                                }
+                                                None => future.await,
+                                            }
+                                        })
+                                        .await
+                                }
+                                None => match self.output_buffer {
+                                    Some(buf) => {
+                                        crate::output::OUTPUT_BUFFER.scope(buf, future).await
                                     }
-                                })
-                                .await
-                            }
-                            None => match self.output_buffer {
-                                Some(buf) => {
-                                    crate::output::OUTPUT_BUFFER.scope(buf, future).await
-                                }
-                                None => future.await,
-                            },
-                        }
-                    })
-                    .await
-                }
-                None => match self.tenant {
-                    Some(tenant) => {
-                        crate::tenant::CURRENT_TENANT.scope(tenant, async move {
-                            match self.output_buffer {
-                                Some(buf) => {
-                                    crate::output::OUTPUT_BUFFER.scope(buf, future).await
-                                }
-                                None => future.await,
+                                    None => future.await,
+                                },
                             }
                         })
                         .await
+                }
+                None => match self.tenant {
+                    Some(tenant) => {
+                        crate::tenant::CURRENT_TENANT
+                            .scope(tenant, async move {
+                                match self.output_buffer {
+                                    Some(buf) => {
+                                        crate::output::OUTPUT_BUFFER.scope(buf, future).await
+                                    }
+                                    None => future.await,
+                                }
+                            })
+                            .await
                     }
                     None => match self.output_buffer {
                         Some(buf) => crate::output::OUTPUT_BUFFER.scope(buf, future).await,
@@ -125,34 +128,28 @@ mod tests {
         use crate::output::OutputBuffer;
         let buf = OutputBuffer::new();
         let inside_scoped = crate::output::OUTPUT_BUFFER
-            .scope(
-                buf,
-                async {
-                    let handle = super::spawn_scoped(async {
-                        crate::output::OUTPUT_BUFFER
-                            .try_with(|b| b.clone())
-                            .is_ok()
-                    });
-                    match handle.await {
-                        Ok(inside) => inside,
-                        Err(e) => panic!("spawn_scoped task failed: {e}"), // audit-allow: test
-                    }
-                },
-            )
+            .scope(buf, async {
+                let handle = super::spawn_scoped(async {
+                    crate::output::OUTPUT_BUFFER.try_with(|b| b.clone()).is_ok()
+                });
+                match handle.await {
+                    Ok(inside) => inside,
+                    Err(e) => panic!("spawn_scoped task failed: {e}"), // audit-allow: test
+                }
+            })
             .await;
-        assert!( // audit-allow: test
+        assert!(
+            // audit-allow: test
             inside_scoped,
             "spawn_scoped dropped the OUTPUT_BUFFER task-local"
         );
 
-        let inside_bare = tokio::spawn(async {
-            crate::output::OUTPUT_BUFFER
-                .try_with(|b| b.clone())
-                .is_ok()
-        })
-        .await
-        .expect("bare spawn failed"); // audit-allow: test
-        assert!( // audit-allow: test
+        let inside_bare =
+            tokio::spawn(async { crate::output::OUTPUT_BUFFER.try_with(|b| b.clone()).is_ok() })
+                .await
+                .expect("bare spawn failed"); // audit-allow: test
+        assert!(
+            // audit-allow: test
             !inside_bare,
             "control: a bare tokio::spawn unexpectedly saw the task-local"
         );

@@ -56,10 +56,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .await
         {
             Ok(Ok(resp)) => {
-                let body = resp.text().await.unwrap_or_else(|e| {
-                    tracing::trace!("body read failed: {}", e);
-                    String::new()
-                });
+                let body = match crate::utils::network::read_http_body_text_capped(
+                    resp,
+                    crate::utils::safe_io::DEFAULT_BODY_CAP,
+                )
+                .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::trace!("body read failed: {}", e);
+                        String::new()
+                    }
+                };
                 let len = body.len();
                 if let Some(bl) = baseline_len {
                     let diff = if len > bl { len - bl } else { bl - len };

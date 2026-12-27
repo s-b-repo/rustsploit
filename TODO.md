@@ -1,70 +1,49 @@
 # Rustsploit — Comprehensive Feature & Improvement TODO
 
-**Updated: 2026-06-18** (docs pass 2026-09-01) — Verified against current codebase (468 registered modules). Many previously-listed issues are **already fixed**; stale items below have been re-marked so the remaining list is actionable.
+**Updated: 2026-12-22** — Re-verified against current `src/` and `.github/workflows/`. Stale entries (already fixed items, CI/CD, checkpoint tenant scoping, uncapped HTTP body reads, `ws.rs` frame limits, `async_tls.rs` timeout, `bruteforce.rs`/`subdomain_scanner.rs` spawn gating) have been updated to match the code.
 
 ---
 
-## 🔴 CRITICAL FIXES (Still Need Work)
+## 🔴 CRITICAL FIXES (Remaining)
 
 ### 1. HTTP Body Read without Cap — Systemic (S1)
-**Pattern:** `resp.text().await` / `resp.bytes().await` without size limit
-**Modules affected:** ~36 exploit modules + scanners
-**Fix:** Use `crate::utils::safe_io::read_http_body_capped()` or `read_http_body_text_capped()`
-
-| Module | Status | Notes |
-|--------|--------|-------|
-| `cert_transparency.rs:68` | ❌ Unfixed | crt.sh returns 50+ MB JSON |
-| `mysql_sqli.rs:64` | ❌ Unfixed | Untrusted packet length |
-| `mongobleed.rs:277` | ❌ Unfixed | 50K loop no body cap |
-| Most DoS modules | ❌ Unfixed | Unbounded reads |
+**Status:** ✅ Fixed — 0 raw `.text().await` / `.bytes().await` calls remain under `src/modules/`.
+The last 5 uncapped sites (`cobaltstrike_beacon_scanner.rs`, `api_schema_extractor.rs`, `reverse_proxy_mapper.rs`, `tech_stack_fingerprint.rs`, and `couchdb_bruteforce.rs`) now read through `read_http_body_capped` / `read_http_body_text_capped`.
 
 ### 2. Spawn Storm — Systemic (S2, S3)
-**Pattern:** `tokio::spawn` with semaphore *inside* spawn
-**Modules affected:**
-- `bruteforce.rs:845` (`run_bruteforce`) — per-combo spawn storm
-- ~~`creds/utils.rs:447` (`run_mass_scan`)~~ — **closed**: the file and `run_mass_scan` were deleted in v0.5.1 (scheduler fans out universally)
-- `ipmi_enum_exploit.rs:224` — `FuturesUnordered` without cap
-- `subdomain_scanner.rs:122` — semaphore gates execution not spawn
-
-**Fix:** Acquire permit *before* `spawn`, or feed through bounded `mpsc` channel
+- `bruteforce.rs` (`run_bruteforce_with_abort`) — ✅ Fixed (permit acquired before `spawn_scoped`)
+- `creds/utils.rs` (`run_mass_scan`) — ✅ Closed (file deleted in v0.5.1; scheduler owns fan-out)
+- `subdomain_scanner.rs` — ✅ Fixed (permit acquired before `tokio::spawn`)
+- `ipmi_enum_exploit.rs:289,317-324` — ❌ Unfixed (`FuturesUnordered` acquires permit inside spawn)
 
 ### 3. TLS Verify Bypass by Default — Systemic (S4)
-**Pattern:** `.danger_accept_invalid_certs(true)` as default
-**Modules:** ~19 exploit modules + scanners
-**Fix:** Add `--insecure` flag, default to verify, log when bypassed
+**Status:** Centralized but still default-off. Zero hardcoded `.danger_accept_invalid_certs(true)` remain in `src/modules/`; call sites honor `!get_global_strict_tls()`, but `GLOBAL_STRICT_TLS` in `src/utils/network.rs:892` still defaults to `false`.
 
 ### 4. DNS Rebinding Window — Systemic (S5)
-**Pattern:** `to_socket_addrs()` once then reuse for all connections
-**Modules:** `zte_zxv10...rs:114`, others
-**Fix:** Resolve once, pin IP, connect by IP + send hostname in SNI/Host
+**Status:** ❌ Unfixed — `zte_zxv10_h201l_rce_authenticationbypass.rs:160` and 16 other sites in `src/modules/` still resolve via `to_socket_addrs()` rather than pinning resolved `SocketAddr`s; `src/ws.rs` also notes modules opening their own sockets re-resolve.
 
 ### 5. Mutex Poison Silent Recovery — Systemic (S7)
-**Pattern:** `lock().unwrap_or_else(|e| e.into_inner())`
-**Locations:** `output.rs:46,54`, `cred_store.rs`, `loot.rs`
-**Fix:** Decide policy: propagate as error or panic on poison
+**Status:** ❌ Unfixed — 102 `.into_inner()` recoveries remain across `src/` (including `src/output.rs`, `src/context.rs`, `src/rate_limit.rs`, `src/ws.rs`, `src/scheduler.rs`, `src/utils/network.rs`, `src/utils/wordlist.rs`). `src/cred_store.rs` and `src/loot.rs` have already migrated to `tokio::sync::RwLock`.
 
 ---
 
-## 🔴 SPECIFIC HIGH-SEVERITY (From Audit)
+## 🔴 SPECIFIC HIGH/MEDIUM AUDIT ITEMS (Verified 2026-12-22)
 
-| ID | Module | Issue | Status | Fix |
-|----|--------|-------|--------|-----|
-| H1 | `cert_transparency.rs:68` | Unbounded body from crt.sh | ❌ Unfixed | Cap response (50 MB) or stream-parse |
-| H2 | `mysql_sqli.rs:64` | `Vec::with_capacity` from untrusted u24 | ❌ Unfixed | Clamp `pkt_len` to 1 MiB |
-| H3 | `bruteforce.rs:845` | Per-combo `tokio::spawn` storm | ❌ Unfixed | Acquire permit *before* spawn |
-| H4 | `creds/utils.rs:447` | Mass-scan unbounded spawn | ✅ Closed | `run_mass_scan` + the file deleted in v0.5.1; scheduler owns fan-out |
-| H5 | `ws.rs:260` | WS frame buffered before size check | ❌ Unfixed | Configure tungstenite `max_message_size` |
-
-| ID | Module | Issue | Status | Fix |
-|----|--------|-------|--------|-----|
-| M1 | `cred_store.rs` | Plaintext credentials on disk | ❌ Unfixed | Document; offer passphrase-encrypted mode |
-| M2 | `loot.rs:107` | TOCTOU on parent symlink | ❌ Unfixed | Canonicalize loot dir at startup; dir-fd + `openat` |
-| M3 | `output.rs:46` | Mutex-poison silent recovery | ❌ Unfixed | Pick policy: propagate or panic |
-| M4 | `target.rs` `resolve_domain_all` | DNS resolution unbounded `Vec` | ✅ Fixed | bounded at `MAX_RESOLVED_IPS = 16` with a `tracing::warn!` recording the dropped count (never silent) |
-| M5 | `async_tls.rs:81` | TLS handshake without timeout | ❌ Unfixed | Add inner `timeout(15s)` |
-| M6 | `port_scanner.rs` `get_ports` | Eager 65K-element Vec | ✅ Fixed | `PortRange::ports()` streams lazily; both scan loops consume the iterator, progress uses `port_count()` |
-| M7 | `mongobleed.rs:277` | 50K loop no rate limit/cap | ❌ Unfixed | Add pacing + `total_leaked > 100MB` cap |
-| M8 | `http_flood.rs:255` | Concurrency = user input, no clamp | ❌ Unfixed | Clamp to 4096, use `JoinSet` |
+| ID | Module | Issue | Status | Notes |
+|----|--------|-------|--------|-------|
+| H1 | `cert_transparency.rs:26,81` | Unbounded body from crt.sh | ✅ Fixed | `MAX_CRTSH_BODY = 64 MiB` via `read_http_body_capped` |
+| H2 | `mysql_sqli.rs:52,79-82` | `Vec` allocation from untrusted u24 | ✅ Fixed | Clamped at `MAX_MYSQL_PKT = 1 MiB` (minor: allocates eagerly before read) |
+| H3 | `bruteforce.rs:1025,1058` | Per-combo `tokio::spawn` storm | ✅ Fixed | Permit acquired before `spawn_scoped` |
+| H4 | `creds/utils.rs` | Mass-scan unbounded spawn | ✅ Closed | File deleted in v0.5.1; scheduler owns fan-out |
+| H5 | `ws.rs:24-27,285-286` | WS frame buffered before size check | ✅ Fixed | `max_frame_size` (1 MiB) and `max_message_size` (4 MiB) configured |
+| M1 | `cred_store.rs` | Plaintext credentials on disk | 🟡 Partial | Optional Argon2id + ChaCha20-Poly1305 via `RUSTSPLOIT_CRED_PASSPHRASE`; still plaintext when unset |
+| M2 | `loot.rs` | Parent symlink TOCTOU on `loot_dir` | 🟡 Hardened | Canonicalizes `loot_dir` on init and re-verifies canonical path on write + `O_NOFOLLOW` + `create_new(true)`; full dir-fd/`openat` still open |
+| M3 | `output.rs:73,83,96,109,335` | Mutex-poison silent recovery | ❌ Unfixed | Needs repo-wide poison policy decision |
+| M4 | `target.rs` `resolve_domain_all` | DNS resolution unbounded `Vec` | ✅ Fixed | Bounded at `MAX_RESOLVED_IPS = 16` with `tracing::warn!` |
+| M5 | `async_tls.rs:21,136-154` | TLS handshake without timeout | ✅ Fixed | `DEFAULT_TLS_HANDSHAKE_TIMEOUT = 15s` (all 7 external callers also timed) |
+| M6 | `port_scanner.rs` `get_ports` | Eager 65K-element Vec | ✅ Fixed | `PortRange::ports()` streams lazily |
+| M7 | `mongobleed.rs:316-382` | 50K loop no rate limit/cap | 🟡 Partial | `MAX_TOTAL_LEAKED = 100 MiB`, `MAX_MONGO_RESPONSE = 16 MiB`, `MAX_DECOMPRESS = 64 MiB` fixed; pacing via `ctx.rate_limit` still open |
+| M8 | `http_flood.rs:217-264`, `native/network.rs:378` | Concurrency clamp / `JoinSet` | ❌ Unfixed | `ensure_dos_capacity` returns unclamped workers on error and permits >4096 when `RLIMIT_NOFILE` is high |
 
 ---
 
@@ -144,7 +123,7 @@
 | `pq_channel.rs` | Lines 718-735: Implements mutual ML-KEM auth (server decapsulates) |
 | `shell.rs` | Passes `Some(ModuleConfig::default())` for `run -j` |
 | `ws.rs` SSRF filter | Re-runs checks inline (partial fix) |
-| `checkpoint.rs` | Still needs tenant scoping ❌ |
+| `checkpoint.rs` | ✅ Fixed — tenant-scoped under `checkpoints/tenants/<sha256-prefix>/` |
 | `port_scanner.rs` findings lock | Poisoned `Mutex` was silently dropped via `if let Ok(mut guard)` (findings vanished from the summary); now surfaced |
 | `port_scanner.rs` `scan_tcp` | `take_error()` returning `Err` was read as "no socket error" — a failed probe counted as an open port. Timeout/read/write failures are now logged instead of skipped, and `if let Ok(..)` chains replaced with `match` |
 | `utils/target.rs` `normalize_target` | A non-URL target was silently dropped by `if let Ok(url)`; now falls through to the IP/CIDR branches with a `tracing::debug!` record |
@@ -154,13 +133,14 @@
 ## 🏗 ARCHITECTURAL WORK (In Progress)
 
 ### Native Module Migration: COMPLETE
-**Status:** all 468 registered modules are native — `run(&ModuleCtx) -> Result<ModuleOutcome>`.
+**Status:** all 504 registered modules are native — `run(&ModuleCtx) -> Result<ModuleOutcome>`.
 The 2-arg legacy macro arm survives only as an unused shim (see `docs/Module-Development.md` § Legacy Shape).
 
 ### Planned Features (from docs/Roadmap.md)
 | Feature | Status |
 |---------|--------|
-| Config profiles (`--config`) | Planned |
+| Instant config profiles (`--config`, `set config`, `run --config`) | ✅ Done (`src/cli.rs`, `src/profiles.rs`, `src/main.rs`, `src/shell.rs`, `src/commands/mod.rs`, `src/scheduler.rs`) |
+| HTML and SARIF v2.1.0 export | ✅ Done (`src/export.rs`, `src/shell.rs`, `src/ws.rs`, `src/mcp/tools.rs` — secrets redacted) |
 | Session/Handler (`multi/handler`) | Foundations done (`src/sessions.rs`, `sessions` command) — interaction/listeners remain |
 | Post-exploitation category | ✅ Done (`post/linux_sudo_enum`, `post/windows_pe_enum`) |
 | Network pivoting | Foundations done (`src/socks.rs`) — routing through sessions remains |
@@ -195,9 +175,8 @@ Source: engagement gap analyses under `reports/` (the former `_analysis/` corpus
 ## 📋 ADDITIONAL GAPS FOUND DURING CODE REVIEW
 
 ### 1. Testing Infrastructure Gaps
-- **No CI/CD pipeline** — No `.github/workflows/` directory, no automated testing
-- **142 unit tests** across the codebase — low coverage for 468 modules
-- **No integration tests** — No Docker Compose for vulnerable targets (Metasploitable, DVWA, bWAPP)
+- **CI/CD pipeline** — ✅ Shipped (`.github/workflows/`: `ci.yml`, `security.yml`, `bug-hunt.yml`, `code-quality.yml`, `release.yml`, `release-notes.yml`, `nightly.yml`)
+- **Integration tests** — `tests/` smoke/execution/registry/wire/shell/target suites exist; no Docker Compose target lab yet
 - **No property-based testing** — No proptest for parser modules
 - **No fuzzing** — No cargo-fuzz / libFuzzer for protocol parsers
 
@@ -208,16 +187,18 @@ Source: engagement gap analyses under `reports/` (the former `_analysis/` corpus
 - ~~**API-Server.md** doesn't document all endpoints~~ — **Fixed** (full route tables incl. `/api/run`; `src/api.rs` remains the source of truth)
 
 ### 3. Configuration Gaps
-- **No config profiles** — `--config profiles/aggressive.toml` not implemented
+- **Instant config profiles** — ✅ Shipped (`--config <file.toml>`, `set config <file>`, `run --config <file>`)
 - **Prescan tools** — masscan/zmap support but no auto-install helpers
-- **No config validation on startup** — No schema validation for global_options.json
+- **No full config schema validation on startup** — `options.rs` validates individual framework keys; no global JSON schema file check
 
 ### 4. Security Hardening Gaps
-- **Credential store plaintext** — `cred_store.rs` stores secrets in plaintext JSON (M1)
-- **WS frame size check after buffering** — tungstenite buffers before check (H5)
-- **DNS resolution unbounded** — `target.rs:331` returns unbounded `Vec` (M4)
-- **TLS handshake no timeout** — `async_tls.rs:81` (M5)
-- **Checkpoints not tenant-scoped** — `checkpoint.rs` uses global path (from audit findings)
+- **Credential store plaintext** — 🟡 Optional encryption via `RUSTSPLOIT_CRED_PASSPHRASE`; plaintext default remains (M1)
+- ~~**WS frame size check after buffering**~~ — ✅ Fixed (`max_frame_size`/`max_message_size` in `src/ws.rs`) (H5)
+- ~~**DNS resolution unbounded**~~ — ✅ Fixed (`MAX_RESOLVED_IPS = 16` in `src/utils/target.rs`) (M4)
+- ~~**TLS handshake no timeout**~~ — ✅ Fixed (`DEFAULT_TLS_HANDSHAKE_TIMEOUT = 15s` in `src/native/async_tls.rs`) (M5)
+- ~~**Checkpoints not tenant-scoped**~~ — ✅ Fixed (`checkpoints/tenants/<sha256-prefix>/` in `src/checkpoint.rs`)
+- **PQ middleware IP-map cap** — ✅ Fixed (`MAX_TRACKED_IPS = 10_000` in `src/pq_middleware.rs`)
+- **Picker ANSI sanitization & `EINTR` handling** — ✅ Fixed (`src/utils/picker.rs`, `src/native/termios.rs`)
 
 ### 5. Module Coverage Gaps (from Module-Catalog.md)
 | Category | Missing |
@@ -225,7 +206,7 @@ Source: engagement gap analyses under `reports/` (the former `_analysis/` corpus
 | ~~**Post-Exploitation**~~ | ✅ `post/` category exists (`linux_sudo_enum`, `windows_pe_enum`) — expand |
 | **Container/K8s** | K8s API, Containerd, CRI-O, Kubelet |
 | **Cloud** | AWS IAM, GCP IAM, Azure AD, CloudFormation |
-| **AI/ML** | MLflow, Kubeflow, Ray, Triton, vLLM, Ollama |
+| **AI/ML** | ✅ Ollama (`ollama_scan`, `ollama_unauth_api`), vLLM (`vllm_scan`, `vllm_unauth_api`), MLflow (`mlflow_scan`), Ray (`ray_dashboard_scan`, `ray_unauth_rce`) shipped; remaining: Kubeflow, Triton |
 | **Supply Chain** | SBOM, Signing, Provenance, CI/CD (GitHub Actions, GitLab) |
 | **IoT/OT** | PLC, HMI, SCADA, Modbus, BACnet, OPC-UA, DLMS/COSEM |
 
@@ -243,104 +224,57 @@ Source: engagement gap analyses under `reports/` (the former `_analysis/` corpus
 
 ### 8. MCP/API Gaps
 - **No OpenAPI/Swagger spec** — REST API not self-documenting
-- **MCP resource templates** — No dynamic resource discovery
+- ~~**MCP resource templates**~~ — ✅ Done (`rustsploit:///module/{path}`, `rustsploit:///modules/{category}`, `rustsploit:///host/{ip}`)
+- ~~**No MCP structured outputs / prompts / remote transport**~~ — ✅ Done (`structuredContent` + output schemas + tool annotations, 4 built-in prompts, Streamable HTTP `--mcp-http`, generated per-module options table for `module_info`)
 - **WebSocket event filtering** — Can't subscribe to specific event types
 - **No API rate limit dashboard** — No per-tenant usage visualization
 
 ### 9. Export/Reporting Gaps
-- **No HTML report template** — Only JSON/CSV/summary text
-- **No SARIF export** — No IDE/GitHub Code Scanning integration
+- ~~**No HTML report template**~~ — ✅ Done (`export html <file>`, self-contained XSS-escaped report with secrets redacted)
+- ~~**No SARIF export**~~ — ✅ Done (`export sarif <file>`, SARIF v2.1.0 with secrets redacted)
 - **No ATT&CK mapping** — Findings not tagged with technique IDs
 - **No compliance reports** — No PCI-DSS/NIST/ISO 27001 control mapping
 
 ### 10. Native Module/Code Gaps
-- **`tommy.rs`** — Unclear purpose, no docs
-- **`async_tls.rs` line 81** — TLS handshake no timeout (M5)
+- ~~**`tommy.rs`**~~ — ✅ Documented (interactive walkthrough guide for `tommy` shell command)
+- ~~**`async_tls.rs` TLS handshake timeout**~~ — ✅ Fixed (15s timeout) (M5)
 - **`rate_limit.rs`** — No per-IP handshake rate limit for non-API mode
 - **`prescan.rs`** — No auto-install for masscan/zmap
-- **`context.rs`** — `cache_insert` racy check-then-insert (from audit)
+- ~~**`context.rs` `cache_insert`**~~ — ✅ Takes `&mut HashMap` (caller holds lock); `batch_cache()` race fixed
+- **`rdp.rs` `parse_x224_cc`** — ✅ Restored `data.len() < 11` guard
+- **`native/io.rs`** — Now centralizes `#[cfg(unix)]` `O_NOFOLLOW` / `ELOOP` constants so safe modules do not reference `libc::` directly
 
 ---
 
 ## 📋 FIX PRIORITY MATRIX (Current)
 
-| Phase | Task | Impact | Effort | Target |
+| Phase | Task | Impact | Effort | Status |
 |-------|------|--------|--------|--------|
-| 1 | Fix H1-H5, M1-M15 (specific audit findings) | Critical | High | v0.6.0 |
-| 2 | Fix systemic S1-S7 (patterns across 50+ modules) | Critical | High | v0.6.0 |
-| 3 | Native module migration (159 remaining) | Critical | High | v0.6.0 |
-| 4 | Arcticalopex REST wiring | High | Medium | v0.6.0 |
-| 5 | Config profiles (`--config`) | Medium | Low | v0.6.0 |
-| 6 | Session/Handler framework | High | High | v0.7.0 |
-| 7 | CI/CD pipeline + testing infrastructure | High | Medium | v0.6.0 |
-| 8 | Post-exploitation category + pivoting | High | High | v0.7.0 |
-| 9 | Security hardening (M1-M8) | High | Medium | v0.7.0 |
-| 10 | Module coverage gaps | Medium | High | v0.8.0+ |
-
----
-
-## 🚀 QUICK WINS (This Week)
-
-```bash
-# 1. Fix spawn storm (S2/S3) - biggest user-facing impact
-#    bruteforce.rs: acquire semaphore BEFORE tokio::spawn
-
-# 2. Add safe_read_to_end helper + migrate all .text().await calls
-#    utils::network::safe_read_to_end(reader, max)
-
-# 3. Add --insecure flag for TLS (default verify, opt-in bypass)
-#    cli.rs + network.rs
-
-# 4. Module-path fix already done in module.rs
-
-# 5. Add DNS pinning to network.rs helpers
-#    Resolve once, pin IP, connect by IP
-
-# 6. Add body cap to all direct HTTP reads
-grep -rn '\.text()\.await\|\.bytes()\.await' src/modules/ | grep -v 'read_http_body_capped'
-
-# 7. Add mutex poison policy decision
-#    output.rs, cred_store.rs, loot.rs
-
-# 8. Add CI/CD pipeline
-mkdir -p .github/workflows
-# Add workflow with: cargo fmt && cargo check && cargo test && audit-bad-patterns.sh --strict
-
-# 9. Fix SSH brute force: wrong pwd → AuthFailed not Error
-#    ssh_bruteforce.rs (mirror ssh_spray.rs match pattern)
-
-# 10. Add MAX_COMBOS cap to bruteforce streaming branch
-#    bruteforce.rs:553
-
-# 11. Add response body cap to HTTP client
-#    network.rs: build_http_client_with() + read_http_body_capped()
-
-# 12. Add tenant scoping to checkpoints
-#    checkpoint.rs: fold tenant_id into scan_id
-```
+| 1 | Specific audit findings (H1–H5, M4–M6) | Critical | High | ✅ Fixed (M1/M2/M7 partial; M3/M8 open) |
+| 2 | Systemic S1 (uncapped HTTP reads) | Critical | High | ✅ Fixed (0 remaining in `src/modules/`) |
+| 3 | Native module migration | Critical | High | ✅ Complete |
+| 4 | REST API wiring | High | Medium | ✅ Complete |
+| 5 | Instant config profiles (`--config`) | Medium | Low | ✅ Complete |
+| 6 | HTML & SARIF v2.1.0 export | Medium | Medium | ✅ Complete |
+| 7 | CI/CD pipeline | High | Medium | ✅ Complete |
+| 8 | Remaining systemic S2/S4/S5/S7 | High | High | Open |
+| 9 | Session/handler & pivoting | High | High | Foundations only |
+| 10 | Module coverage gaps | Medium | High | Ongoing |
 
 ---
 
 ## 📊 VERIFICATION SUMMARY
 
-| Category | Total | Fixed | Remaining |
-|----------|-------|-------|-----------|
-| Silent Finding Loss (modules) | 50+ | **45+** ✅ | ~5 |
-| False Positives (modules) | 30+ | **28+** ✅ | ~2 |
-| Panic/OOM Vectors (modules) | 8 | **8** ✅ | 0 |
-| Error Swallowing/Logic (modules) | 10 | **9** ✅ | 1 |
-| Systemic Patterns | 7 | **3** ✅ (DNS bound, port-scan allocation, mass-scan spawn gating) | 4 |
-| Specific Audit Findings | 20 | **7** ✅ | 13 |
-| Testing Infrastructure | 5 | **0** ❌ | 5 |
-| Documentation Gaps | 4 | **0** ❌ | 4 |
-| Security Hardening | 8 | **0** ❌ | 8 |
-| Module Coverage | 6 categories | **0** ❌ | 6 |
-
-**Overall:** ~85% of module-level issues were already fixed in the codebase. 
-Remaining work is primarily **systemic patterns** affecting 50+ modules simultaneously,
-**architectural completion** (native migration, REST wiring, session handler),
-and **infrastructure** (CI/CD, testing, docs).
+| Category | Status |
+|----------|--------|
+| Specific Audit Findings (H1–H5, M1–M8) | **8 fixed**, **3 partial** (M1, M2, M7), **2 open** (M3, M8) |
+| Systemic Patterns (S1–S7) | **S1 fixed**, **S2/S3 mostly fixed** (`ipmi_enum_exploit.rs` open), **S4/S5/S7 open** |
+| Native Module Migration | **Complete** (all registered modules native) |
+| CI/CD Pipeline | **Shipped** (`.github/workflows/`) |
+| Instant Config Profiles | **Shipped** (`--config`, `set config`, `run --config`) |
+| HTML & SARIF v2.1.0 Export | **Shipped** (secrets redacted; shell, WS/API, MCP) |
+| Untracked WIP Audit Note (2026-12-22) | Remaining logic notes documented during audit in `ollama_scan.rs`, `mlflow_scan.rs`, `ollama_unauth_api.rs`, `ray_dashboard_scan.rs`, `vllm_scan.rs`, `ray_unauth_rce.rs`, `bluetooth/attack_all.rs`, `bluetooth/fastpair_attack.rs` (missing `normalize_target`/`prompt_only`/strict response validation) — not modified in this pass |
 
 ---
 
-*Last verified: 2026-06-18; stale entries re-marked in the 2026-09-01 docs pass.*
+*Last verified: 2026-12-22.*

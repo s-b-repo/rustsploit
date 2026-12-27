@@ -101,9 +101,12 @@ fn extract_info_field(info: &str, field: &str) -> Option<String> {
 /// CONFIG GET returns: *2\r\n$N\r\nKEY\r\n$M\r\nVALUE\r\n
 /// Lines: [0]="*2" [1]="$N" [2]="key" [3]="$M" [4]="value"
 fn extract_config_value(response: &str) -> Option<String> {
+    // A single `lines()` pass handles both \r\n and \n endings. (The old
+    // code chained `split("\r\n")` with `lines()`, duplicating every line:
+    // an empty value then read back as the key name itself, so an empty
+    // requirepass was reported as set.)
     let lines: Vec<&str> = response
-        .split("\r\n")
-        .chain(response.lines()) // handle both \r\n and \n endings
+        .lines()
         .map(|l| l.trim())
         .filter(|l| !l.is_empty())
         .collect();
@@ -115,14 +118,18 @@ fn extract_config_value(response: &str) -> Option<String> {
             data_lines.push(*line);
         }
     }
-    // data_lines[0] = key name, data_lines[1] = value
+    // data_lines[0] = key name, data_lines[1] = value. Distinguish three
+    // outcomes the caller must not conflate:
+    //   * `Some(v)` (v non-empty) — key present with a value;
+    //   * `Some("")` — key present with an empty value (its wire line is
+    //     empty, so the non-empty filter above leaves only the key line);
+    //   * `None` — no data lines at all (error reply or unparseable body).
     if data_lines.len() >= 2 {
-        let val = data_lines[1];
-        if !val.is_empty() {
-            return Some(val.to_string());
-        }
+        return Some(data_lines[1].to_string());
     }
-    // Single data line = key with empty value
+    if data_lines.len() == 1 {
+        return Some(String::new());
+    }
     None
 }
 
@@ -262,22 +269,32 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", "[*] Checking requirepass...".dimmed());
     ctx.rate_limit(target).await;
     match redis_command(&mut stream, "CONFIG GET requirepass\r\n", timeout_dur).await {
-        Ok(resp) => {
-            let pass_val = extract_config_value(&resp).unwrap_or_default();
-            if pass_val.is_empty() {
+        Ok(resp) => match extract_config_value(&resp) {
+            Some(pass_val) if pass_val.is_empty() => {
                 crate::mprintln!(
                     "{}",
                     "[+] requirepass is EMPTY - no password set!".red().bold()
                 );
                 report_lines.push("requirepass: EMPTY (no password)".into());
-            } else {
+            }
+            Some(pass_val) => {
                 crate::mprintln!(
                     "{}",
                     "[-] requirepass is set (but was bypassed via unauthenticated access)".yellow()
                 );
                 report_lines.push(format!("requirepass: set (value: {})", pass_val));
             }
-        }
+            None => {
+                // Unparseable response is NOT evidence of an empty password:
+                // report it as unknown instead of the old EMPTY verdict.
+                crate::mprintln!(
+                    "{}",
+                    "[!] CONFIG GET requirepass returned no parseable value - requirepass unknown"
+                        .yellow()
+                );
+                report_lines.push("requirepass: unknown (unparseable CONFIG GET response)".into());
+            }
+        },
         Err(e) => {
             crate::mprintln!(
                 "{}",
@@ -291,7 +308,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     ctx.rate_limit(target).await;
     match redis_command(&mut stream, "CONFIG GET dir\r\n", timeout_dur).await {
         Ok(resp) => {
-            let dir_val = extract_config_value(&resp).unwrap_or_else(|| "unknown".into());
+            let dir_val = match extract_config_value(&resp) {
+                Some(v) if !v.is_empty() => v,
+                _ => "unknown".to_string(),
+            };
             crate::mprintln!("{}", format!("[+] Working directory:  {}", dir_val).green());
             report_lines.push(format!("Working directory: {}", dir_val));
 
@@ -364,3 +384,26 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "redis_scanner", native);
+
+#[cfg(test)]
+mod tests {
+    use super::extract_config_value;
+
+    #[test]
+    fn extract_config_value_distinguishes_empty_from_unparseable() {
+        // Key present with a value.
+        assert_eq!( // audit-allow: test
+            extract_config_value("*2\r\n$11\r\nrequirepass\r\n$6\r\ns3cret\r\n").as_deref(),
+            Some("s3cret")
+        );
+        // Key present with an EMPTY value: the value line is empty on the
+        // wire, so only the key line survives filtering — Some(""), not None.
+        assert_eq!( // audit-allow: test
+            extract_config_value("*2\r\n$11\r\nrequirepass\r\n$0\r\n\r\n").as_deref(),
+            Some("")
+        );
+        // Error reply: no data lines at all -> None (unknown, not empty).
+        assert_eq!(extract_config_value("-ERR unknown command\r\n"), None); // audit-allow: test
+        assert_eq!(extract_config_value(""), None); // audit-allow: test
+    }
+}

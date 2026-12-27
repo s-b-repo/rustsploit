@@ -1,24 +1,23 @@
+//! SMTP AUTH credential probe — PLAIN/LOGIN mechanisms over plain TCP,
+//! with a STARTTLS upgrade fallback for servers that only advertise AUTH
+//! after TLS. Harness concerns (wordlists, streaming, retries, loot) live
+//! in `creds_helper` + the engine.
+
 use anyhow::{Context, Result, anyhow};
 use base64::{Engine as _, engine::general_purpose};
-use colored::*;
-use std::io::{BufRead, BufReader, Write};
-use std::net::TcpStream;
-use std::net::{IpAddr, ToSocketAddrs};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::ToSocketAddrs;
 use std::time::Duration;
 
-/// Default SMTP timeout in milliseconds (10 seconds).
-/// Real SMTP servers often do reverse DNS lookups on connect, taking 5-10s.
-const DEFAULT_TIMEOUT_MS: u64 = 10_000;
+use crate::module::{ModuleCtx, ModuleOutcome};
+use crate::utils::LoginResult;
+use crate::utils::creds_helper::{self, CredsRun};
 
-use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
-use crate::utils::{
-    BruteforceConfig, LoginResult, SubnetScanConfig, generate_combos_mode, is_subnet_target,
-    load_credential_file, parse_combo_mode, run_bruteforce, run_subnet_bruteforce,
-};
-use crate::utils::{
-    cfg_prompt_default, cfg_prompt_existing_file, cfg_prompt_int_range, cfg_prompt_output_file,
-    cfg_prompt_yes_no, load_lines,
-};
+const DEFAULT_SMTP_PORT: u16 = 25;
+/// Upper bound on one SMTP response line. The old `BufRead::read_line` was
+/// unbounded: a hostile/broken server streaming without a newline resets
+/// the socket read timeout on every chunk and grows the buffer forever.
+const MAX_SMTP_LINE: usize = 8192;
 
 pub fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
@@ -33,291 +32,267 @@ pub fn info() -> crate::module_info::ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("smtp_bruteforce requires a single-host target")?;
-    crate::mprintln!(
-        "\n{}",
-        "=== SMTP Bruteforce Module (RustSploit) ===".bold().cyan()
-    );
-    crate::mprintln!();
-
-    // --- Subnet Scan Mode ---
-    if is_subnet_target(target) {
-        crate::mprintln!("{}", format!("[*] Target: {} (Subnet Scan)", target).cyan());
-
-        let port = cfg_prompt_int_range("port", "Port", 25, 1, 65535).await? as u16;
-        let usernames_file =
-            cfg_prompt_existing_file("username_wordlist", "Username wordlist").await?;
-        let passwords_file =
-            cfg_prompt_existing_file("password_wordlist", "Password wordlist").await?;
-        let users = load_lines(&usernames_file)?;
-        let passes = load_lines(&passwords_file)?;
-        if users.is_empty() {
-            return Err(anyhow!("User list empty"));
-        }
-        if passes.is_empty() {
-            return Err(anyhow!("Pass list empty"));
-        }
-
-        let concurrency = cfg_prompt_int_range("concurrency", "Max concurrent hosts", 50, 1, 10000)
-            .await? as usize;
-        let verbose = cfg_prompt_yes_no("verbose", "Verbose mode?", false).await?;
-        let output_file = cfg_prompt_output_file(
-            "output_file",
-            "Output result file",
-            "smtp_subnet_results.txt",
-        )
-        .await?;
-
-        let limiter = ctx.limiter.clone();
-        let module_path = ctx.module_path.clone();
-        let hits = run_subnet_bruteforce(
-            target,
-            port,
-            users,
-            passes,
-            &SubnetScanConfig {
-                concurrency,
-                verbose,
-                output_file,
-                service_name: "smtp",
-                jitter_ms: 50,
-                source_module: "creds/generic/smtp_bruteforce",
-                skip_tcp_check: false,
-                state_file: None,
-            },
-            move |ip: IpAddr, port: u16, user: String, pass: String| {
-                let limiter = limiter.clone();
-                let module_path = module_path.clone();
-                async move {
-                    let target_str = ip.to_string();
-                    limiter.acquire(&module_path, &target_str).await;
-                    let res = tokio::task::spawn_blocking(move || {
-                        try_smtp_login(&target_str, port, &user, &pass, DEFAULT_TIMEOUT_MS)
-                    })
-                    .await;
-                    match res {
-                        Ok(Ok(true)) => LoginResult::Success,
-                        Ok(Ok(false)) => LoginResult::AuthFailed,
-                        Ok(Err(e)) => LoginResult::Error {
-                            message: e.to_string(),
-                            retryable: true,
-                        },
-                        Err(e) => LoginResult::Error {
-                            message: format!("Task panic: {}", e),
-                            retryable: false,
-                        },
-                    }
-                }
-            },
-        )
-        .await?;
-        let mut outcome = ModuleOutcome::ok();
-        for (host, user, pass) in &hits {
-            outcome.findings.push(Finding {
-                target: host.clone(),
-                kind: FindingKind::Credential,
-                message: format!("Valid SMTP credentials found: {}:{}", user, pass),
-                data: Some(serde_json::json!({
-                    "username": user,
-                    "password": pass,
-                    "service": "smtp",
-                    "port": port,
-                })),
-            });
-        }
-        return Ok(outcome);
-    }
-
-    // --- Single Target Mode ---
-    let mut outcome = ModuleOutcome::ok();
-    let port = cfg_prompt_int_range("port", "Port", 25, 1, 65535).await? as u16;
-    let username_wordlist =
-        cfg_prompt_existing_file("username_wordlist", "Username wordlist file").await?;
-    let password_wordlist =
-        cfg_prompt_existing_file("password_wordlist", "Password wordlist file").await?;
-
-    let threads = cfg_prompt_int_range("threads", "Threads", 8, 1, 256).await? as usize;
-    let delay_ms = cfg_prompt_int_range("delay_ms", "Delay (ms)", 50, 0, 10000).await? as u64;
-
-    let stop_on_success =
-        cfg_prompt_yes_no("stop_on_success", "Stop on first valid login?", true).await?;
-    let combo_input =
-        cfg_prompt_default("combo_mode", "Combo mode (linear/combo/spray)", "combo").await?;
-    let verbose = cfg_prompt_yes_no("verbose", "Verbose mode?", false).await?;
-    let default_name = format!(
-        "smtp_results_{}.txt",
-        target.replace(['/', ':', '.', '[', ']', '\\'], "_")
-    );
-    let output_file =
-        cfg_prompt_output_file("output_file", "Output file for results", &default_name).await?;
-
-    let usernames = load_lines(&username_wordlist)?;
-    let passwords = load_lines(&password_wordlist)?;
-    if usernames.is_empty() || passwords.is_empty() {
-        anyhow::bail!("Username or password list is empty — nothing to bruteforce");
-    }
-    crate::mprintln!(
-        "[*] Loaded {} usernames, {} passwords",
-        usernames.len(),
-        passwords.len()
-    );
-
-    let mut combos = generate_combos_mode(&usernames, &passwords, parse_combo_mode(&combo_input));
-    if cfg_prompt_yes_no(
-        "cred_file",
-        "Load additional user:pass combos from file?",
-        false,
-    )
-    .await?
-    {
-        let cred_path =
-            cfg_prompt_existing_file("cred_file_path", "Credential file (user:pass per line)")
-                .await?;
-        combos.extend(load_credential_file(&cred_path)?);
-    }
-
-    let limiter = ctx.limiter.clone();
-    let module_path = ctx.module_path.clone();
-    let try_login = move |target: String, port: u16, user: String, pass: String| {
-        let limiter = limiter.clone();
-        let module_path = module_path.clone();
-        async move {
-            limiter.acquire(&module_path, &target).await;
-            let res = tokio::task::spawn_blocking(move || {
-                try_smtp_login(&target, port, &user, &pass, DEFAULT_TIMEOUT_MS)
+    creds_helper::run(
+        ctx,
+        CredsRun {
+            service_name: "smtp",
+            default_port: DEFAULT_SMTP_PORT,
+            source_module: "creds/generic/smtp_bruteforce",
+            // No built-in defaults: wordlists are required.
+            defaults: &[],
+            password_only: false,
+            skip_precheck: false,
+        },
+        |host, port, user, pass, timeout| async move {
+            // Blocking std IO probe, kept off the async runtime; the
+            // helper's outer timeout bounds the attempt.
+            let joined = tokio::task::spawn_blocking(move || {
+                try_smtp_login(&host, port, &user, &pass, timeout)
             })
             .await;
-            match res {
+            match joined {
                 Ok(Ok(true)) => LoginResult::Success,
                 Ok(Ok(false)) => LoginResult::AuthFailed,
                 Ok(Err(e)) => LoginResult::Error {
-                    message: e.to_string(),
+                    message: format!("{e:#}"),
                     retryable: true,
                 },
                 Err(e) => LoginResult::Error {
-                    message: format!("Task panic: {}", e),
+                    message: format!("task panic: {e}"),
                     retryable: false,
                 },
             }
-        }
-    };
-
-    // Honour the operator's global retry policy (`setg bruteforce_retries`)
-    // instead of a hardcoded 2 — the same precedence creds_helper uses.
-    const MAX_BRUTEFORCE_RETRIES: usize = 10;
-    let max_retries = match crate::tenant::resolve()
-        .global_options()
-        .try_get("bruteforce_retries")
-    {
-        Some(s) => match s.trim().parse::<usize>() {
-            Ok(n) => n.min(MAX_BRUTEFORCE_RETRIES),
-            Err(e) => {
-                tracing::debug!("bruteforce_retries '{}' invalid ({e}); using 2", s.trim());
-                2
-            }
         },
-        None => 2,
-    };
-
-    let result = run_bruteforce(
-        &BruteforceConfig {
-            target: target.to_string(),
-            port,
-            concurrency: threads,
-            stop_on_success,
-            verbose,
-            delay_ms,
-            max_retries,
-            service_name: "smtp",
-            jitter_ms: 50,
-            source_module: "creds/generic/smtp_bruteforce",
-        },
-        combos,
-        try_login,
     )
-    .await?;
-
-    result.print_found();
-    result.save_to_file(&output_file)?;
-
-    for (host, user, pass) in &result.found {
-        outcome.findings.push(Finding {
-            target: host.clone(),
-            kind: FindingKind::Credential,
-            message: format!("Valid SMTP credentials found: {}:{}", user, pass),
-            data: Some(serde_json::json!({
-                "username": user,
-                "password": pass,
-                "service": "smtp",
-                "port": port,
-            })),
-        });
-    }
-    Ok(outcome)
+    .await
 }
 
-/// Read a single SMTP response line (terminated by \n).
-/// Returns the trimmed line or an error on timeout / EOF.
-fn read_smtp_line(reader: &mut BufReader<&TcpStream>) -> Result<String> {
-    let mut line = String::new();
-    let n = reader.read_line(&mut line).context("SMTP read")?;
-    if n == 0 {
+/// Read a single SMTP response line (terminated by \n), capped at
+/// [`MAX_SMTP_LINE`] bytes. Returns the trimmed line, the partial line on
+/// EOF, or an error on timeout / EOF-with-no-data / over-long line.
+///
+/// Implemented on `BufRead` (`fill_buf`/`consume`) rather than chunked
+/// `read`: a chunk read can return several pipelined lines at once (the
+/// EHLO reply arrives as one segment), and anything past the first newline
+/// in a discarded buffer would silently eat the next response line.
+fn read_smtp_line<R: BufRead>(reader: &mut R) -> Result<String> {
+    let mut data: Vec<u8> = Vec::with_capacity(128);
+    loop {
+        // Copy the available bytes out first; the borrow must end before
+        // `consume` mutably borrows the reader again.
+        let (take, found_newline) = {
+            let avail = reader.fill_buf().context("SMTP read")?;
+            match avail.iter().position(|b| *b == b'\n') {
+                Some(pos) => {
+                    let upto = pos + 1;
+                    match avail.get(..upto) {
+                        Some(slice) => data.extend_from_slice(slice),
+                        None => return Err(anyhow!("SMTP short read slice")),
+                    }
+                    (upto, true)
+                }
+                None => {
+                    data.extend_from_slice(avail);
+                    (avail.len(), false)
+                }
+            }
+        };
+        if take == 0 {
+            break; // EOF
+        }
+        reader.consume(take);
+        if found_newline {
+            break;
+        }
+        if data.len() > MAX_SMTP_LINE {
+            return Err(anyhow!(
+                "SMTP response exceeded {MAX_SMTP_LINE} bytes without a newline"
+            ));
+        }
+    }
+    if data.is_empty() {
         return Err(anyhow!("Connection closed"));
     }
-    Ok(line.trim_end().to_string())
+    let text = String::from_utf8_lossy(&data);
+    match text.lines().next() {
+        Some(line) => Ok(line.trim_end().to_string()),
+        None => Ok(String::new()),
+    }
 }
 
-fn try_smtp_login(
+/// AUTH mechanisms advertised in an EHLO reply.
+#[derive(Default, Debug, PartialEq)]
+struct EhloFeatures {
+    plain: bool,
+    login: bool,
+    starttls: bool,
+}
+
+fn ehlo_observe(line: &str, features: &mut EhloFeatures) {
+    if line.contains("AUTH") && line.contains("PLAIN") {
+        features.plain = true;
+    }
+    if line.contains("AUTH") && line.contains("LOGIN") {
+        features.login = true;
+    }
+    if line.contains("STARTTLS") {
+        features.starttls = true;
+    }
+}
+
+/// Outcome of one pass over a (possibly TLS-upgraded) SMTP stream.
+enum SmtpStep<S> {
+    /// Authentication concluded (verdict or error).
+    Done(Result<bool>),
+    /// No AUTH mechanism was advertised before STARTTLS; the caller should
+    /// upgrade this plain stream to TLS and retry the pass on it.
+    Upgrade(S),
+}
+
+enum AuthOutcome {
+    Verdict(bool),
+    NoMechanism,
+}
+
+fn smtp_write<S: Write>(writer: &mut S, bytes: &[u8]) -> Result<()> {
+    writer.write_all(bytes).context("SMTP write")?;
+    writer.flush().context("SMTP flush")?;
+    Ok(())
+}
+
+fn smtp_try_auth<S: Read + Write>(
+    reader: &mut BufReader<S>,
+    features: &EhloFeatures,
+    username: &str,
+    password: &str,
+) -> Result<AuthOutcome> {
+    // Try AUTH PLAIN
+    if features.plain {
+        let mut blob = vec![0u8];
+        blob.extend(username.as_bytes());
+        blob.push(0);
+        blob.extend(password.as_bytes());
+        let cmd = format!("AUTH PLAIN {}\r\n", general_purpose::STANDARD.encode(&blob));
+        smtp_write(reader.get_mut(), cmd.as_bytes())?;
+
+        let resp = read_smtp_line(reader).context("Auth response")?;
+        if resp.starts_with("235") {
+            if let Err(e) = smtp_write(reader.get_mut(), b"QUIT\r\n") {
+                crate::meprintln!("[!] Write error: {}", e);
+            }
+            return Ok(AuthOutcome::Verdict(true));
+        }
+        if resp.starts_with('4') {
+            // 4xx = temporary failure (TLS not available, throttling, "too many
+            // messages"). Not a credential verdict — retry instead of typing
+            // the guess as wrong.
+            return Err(anyhow!(
+                "SMTP temporary failure during AUTH PLAIN: {}",
+                resp.trim()
+            ));
+        }
+        if resp.starts_with('5') {
+            return Ok(AuthOutcome::Verdict(false));
+        }
+        // Unexpected reply: fall through to AUTH LOGIN if advertised.
+    }
+
+    // Try AUTH LOGIN
+    if features.login {
+        smtp_write(reader.get_mut(), b"AUTH LOGIN\r\n")?;
+
+        // Wait for username prompt (334)
+        let prompt1 = read_smtp_line(reader).context("Auth Login prompt")?;
+        if prompt1.starts_with('4') {
+            return Err(anyhow!(
+                "SMTP temporary failure at AUTH LOGIN prompt: {}",
+                prompt1.trim()
+            ));
+        }
+        if !prompt1.starts_with("334") {
+            return Ok(AuthOutcome::Verdict(false));
+        }
+
+        let ucmd = format!(
+            "{}\r\n",
+            general_purpose::STANDARD.encode(username.as_bytes())
+        );
+        smtp_write(reader.get_mut(), ucmd.as_bytes())?;
+
+        // Wait for password prompt (334)
+        let prompt2 = read_smtp_line(reader).context("Auth Pass prompt")?;
+        if prompt2.starts_with('4') {
+            return Err(anyhow!(
+                "SMTP temporary failure at AUTH LOGIN password prompt: {}",
+                prompt2.trim()
+            ));
+        }
+        if !prompt2.starts_with("334") {
+            return Ok(AuthOutcome::Verdict(false));
+        }
+
+        let pcmd = format!(
+            "{}\r\n",
+            general_purpose::STANDARD.encode(password.as_bytes())
+        );
+        smtp_write(reader.get_mut(), pcmd.as_bytes())?;
+
+        let resp = read_smtp_line(reader).context("Auth final response")?;
+        if resp.starts_with("235") {
+            if let Err(e) = smtp_write(reader.get_mut(), b"QUIT\r\n") {
+                crate::meprintln!("[!] Write error: {}", e);
+            }
+            return Ok(AuthOutcome::Verdict(true));
+        }
+        if resp.starts_with('4') {
+            return Err(anyhow!(
+                "SMTP temporary failure during AUTH LOGIN: {}",
+                resp.trim()
+            ));
+        }
+        if resp.starts_with('5') {
+            return Ok(AuthOutcome::Verdict(false));
+        }
+        // Neither success, rejection, nor a temporary failure — an unexpected
+        // protocol state we should not report as a wrong-credential verdict.
+        return Err(anyhow!(
+            "SMTP unexpected AUTH LOGIN response: {}",
+            resp.trim()
+        ));
+    }
+
+    Ok(AuthOutcome::NoMechanism)
+}
+
+/// One SMTP pass over `stream`: banner → EHLO → AUTH attempt. Writes go
+/// through the BufReader's inner stream (`get_mut`), so the reader owns the
+/// socket and STARTTLS can hand the plain stream back to the caller.
+fn smtp_auth_over<S: Read + Write>(
+    stream: S,
     target: &str,
     port: u16,
     username: &str,
     password: &str,
-    timeout_ms: u64,
-) -> Result<bool> {
-    let addr = crate::utils::network::format_host_port(target, port);
-    let timeout = Duration::from_millis(timeout_ms);
-    let socket = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| anyhow!("Resolution failed"))?;
-    let stream = crate::utils::blocking_tcp_connect(&socket, timeout)?;
-    if let Err(e) = stream.set_nodelay(true) {
-        crate::meprintln!("[!] Socket option error: {}", e);
-    }
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-
-    let mut reader = BufReader::new(&stream);
-    // We write via a reference to the same stream (TcpStream is duplex)
-    let mut writer = &stream;
+    allow_starttls: bool,
+) -> Result<SmtpStep<S>> {
+    let mut reader = BufReader::new(stream);
 
     // Read banner — expect 220
     let banner = read_smtp_line(&mut reader).context("Banner read")?;
     if !banner.starts_with("220") {
-        return Err(anyhow!("No 220 banner"));
+        return Ok(SmtpStep::Done(Err(anyhow!("No 220 banner"))));
     }
 
     // Send EHLO
-    writer.write_all(b"EHLO scanner\r\n")?;
-    writer.flush()?;
+    smtp_write(reader.get_mut(), b"EHLO scanner\r\n")?;
 
-    let mut login_ok = false;
-    let mut plain_ok = false;
+    let mut features = EhloFeatures::default();
     let mut ehlo_seen = false;
-
     // Read multi-line EHLO response (250-... continues, 250 ... ends)
     // RFC allows arbitrary continuation lines; use generous limit
     for _ in 0..100 {
         let line = read_smtp_line(&mut reader).context("EHLO read")?;
-        if line.contains("AUTH") && line.contains("PLAIN") {
-            plain_ok = true;
-        }
-        if line.contains("AUTH") && line.contains("LOGIN") {
-            login_ok = true;
-        }
+        ehlo_observe(&line, &mut features);
         // "250 " (with space) is the final line of the EHLO response
         if line.starts_with("250 ") {
             ehlo_seen = true;
@@ -333,122 +308,89 @@ fn try_smtp_login(
         // EHLO, wants STARTTLS first, rate-limits with 4xx, or speaks only
         // HELO). Reporting `Ok(false)` would type every credential as
         // definitively rejected; surface it as an error instead.
-        return Err(anyhow!(
+        return Ok(SmtpStep::Done(Err(anyhow!(
             "SMTP EHLO not accepted on {}:{} — cannot attempt AUTH (STARTTLS-only or EHLO not implemented?)",
             target,
             port
-        ));
+        ))));
     }
 
-    // Try AUTH PLAIN
-    if plain_ok {
-        let mut blob = vec![0u8];
-        blob.extend(username.as_bytes());
-        blob.push(0);
-        blob.extend(password.as_bytes());
-        let cmd = format!("AUTH PLAIN {}\r\n", general_purpose::STANDARD.encode(&blob));
-        writer.write_all(cmd.as_bytes())?;
-        writer.flush()?;
-
-        let resp = read_smtp_line(&mut reader).context("Auth response")?;
-        if resp.starts_with("235") {
-            if let Err(e) = writer.write_all(b"QUIT\r\n") {
-                crate::meprintln!("[!] Write error: {}", e);
+    match smtp_try_auth(&mut reader, &features, username, password)? {
+        AuthOutcome::Verdict(v) => Ok(SmtpStep::Done(Ok(v))),
+        AuthOutcome::NoMechanism => {
+            if allow_starttls && features.starttls {
+                // Ask for the upgrade, then hand the plain stream back. Any
+                // bytes buffered beyond the 220 reply are discarded by
+                // `into_inner` — the server sends nothing more before the
+                // TLS ClientHello, so nothing is lost.
+                smtp_write(reader.get_mut(), b"STARTTLS\r\n")?;
+                let resp = read_smtp_line(&mut reader).context("STARTTLS response")?;
+                if !resp.starts_with("220") {
+                    return Ok(SmtpStep::Done(Err(anyhow!(
+                        "SMTP STARTTLS not accepted: {}",
+                        resp.trim()
+                    ))));
+                }
+                // `into_inner` yields the plain stream directly; any bytes
+                // buffered past the 220 reply are discarded (the server
+                // sends nothing more before the TLS ClientHello).
+                Ok(SmtpStep::Upgrade(reader.into_inner()))
+            } else {
+                // No advertised mechanism matched — report the protocol state
+                // rather than a wrong-credential verdict.
+                Ok(SmtpStep::Done(Err(anyhow!(
+                    "SMTP server advertised no usable AUTH mechanism (PLAIN={}, LOGIN={})",
+                    features.plain,
+                    features.login
+                ))))
             }
-            if let Err(e) = writer.flush() {
-                crate::meprintln!("[!] Write error: {}", e);
-            }
-            return Ok(true);
-        }
-        if resp.starts_with('4') {
-            // 4xx = temporary failure (TLS not available, throttling, "too many
-            // messages"). Not a credential verdict — retry instead of typing
-            // the guess as wrong.
-            return Err(anyhow!(
-                "SMTP temporary failure during AUTH PLAIN: {}",
-                resp.trim()
-            ));
-        }
-        if resp.starts_with('5') {
-            return Ok(false);
         }
     }
+}
 
-    // Try AUTH LOGIN
-    if login_ok {
-        writer.write_all(b"AUTH LOGIN\r\n")?;
-        writer.flush()?;
-
-        // Wait for username prompt (334)
-        let prompt1 = read_smtp_line(&mut reader).context("Auth Login prompt")?;
-        if prompt1.starts_with('4') {
-            return Err(anyhow!(
-                "SMTP temporary failure at AUTH LOGIN prompt: {}",
-                prompt1.trim()
-            ));
-        }
-        if !prompt1.starts_with("334") {
-            return Ok(false);
-        }
-
-        let ucmd = format!(
-            "{}\r\n",
-            general_purpose::STANDARD.encode(username.as_bytes())
-        );
-        writer.write_all(ucmd.as_bytes())?;
-        writer.flush()?;
-
-        // Wait for password prompt (334)
-        let prompt2 = read_smtp_line(&mut reader).context("Auth Pass prompt")?;
-        if prompt2.starts_with('4') {
-            return Err(anyhow!(
-                "SMTP temporary failure at AUTH LOGIN password prompt: {}",
-                prompt2.trim()
-            ));
-        }
-        if !prompt2.starts_with("334") {
-            return Ok(false);
-        }
-
-        let pcmd = format!(
-            "{}\r\n",
-            general_purpose::STANDARD.encode(password.as_bytes())
-        );
-        writer.write_all(pcmd.as_bytes())?;
-        writer.flush()?;
-
-        let resp = read_smtp_line(&mut reader).context("Auth final response")?;
-        if resp.starts_with("235") {
-            if let Err(e) = writer.write_all(b"QUIT\r\n") {
-                crate::meprintln!("[!] Write error: {}", e);
-            }
-            if let Err(e) = writer.flush() {
-                crate::meprintln!("[!] Write error: {}", e);
-            }
-            return Ok(true);
-        }
-        if resp.starts_with('4') {
-            return Err(anyhow!(
-                "SMTP temporary failure during AUTH LOGIN: {}",
-                resp.trim()
-            ));
-        }
-        if resp.starts_with('5') {
-            return Ok(false);
-        }
-        // Neither success, rejection, nor a temporary failure — an unexpected
-        // protocol state we should not report as a wrong-credential verdict.
-        return Err(anyhow!(
-            "SMTP unexpected AUTH LOGIN response: {}",
-            resp.trim()
-        ));
+fn try_smtp_login(
+    target: &str,
+    port: u16,
+    username: &str,
+    password: &str,
+    timeout: Duration,
+) -> Result<bool> {
+    let addr = crate::utils::network::format_host_port(target, port);
+    let socket = addr
+        .to_socket_addrs()
+        .context("SMTP resolution")?
+        .next()
+        .ok_or_else(|| anyhow!("Resolution failed"))?;
+    let stream = crate::utils::blocking_tcp_connect(&socket, timeout)?;
+    if let Err(e) = stream.set_nodelay(true) {
+        crate::meprintln!("[!] Socket option error: {}", e);
     }
+    stream.set_read_timeout(Some(timeout))?;
+    stream.set_write_timeout(Some(timeout))?;
 
-    // No advertised mechanism matched — report the protocol state rather than
-    // a wrong-credential verdict.
-    Err(anyhow!(
-        "SMTP server advertised no usable AUTH mechanism (PLAIN={plain_ok}, LOGIN={login_ok})"
-    ))
+    match smtp_auth_over(stream, target, port, username, password, true)? {
+        SmtpStep::Done(result) => result,
+        SmtpStep::Upgrade(plain) => {
+            // STARTTLS fallback: upgrade and re-run the pass on the TLS
+            // stream (EHLO is re-sent, as RFC 3207 requires discarding
+            // pre-TLS state). `allow_starttls=false` prevents a loop.
+            let connector = native_tls::TlsConnector::builder()
+                .danger_accept_invalid_certs(!crate::utils::network::get_global_strict_tls())
+                .build()
+                .context("SMTP TLS connector")?;
+            let domain = match target.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                Some(inner) => inner,
+                None => target,
+            };
+            let tls_stream = connector
+                .connect(domain, plain)
+                .map_err(|e| anyhow!("SMTP STARTTLS handshake failed: {e}"))?;
+            match smtp_auth_over(tls_stream, target, port, username, password, false)? {
+                SmtpStep::Done(result) => result,
+                SmtpStep::Upgrade(_) => Err(anyhow!("SMTP server advertised STARTTLS twice")),
+            }
+        }
+    }
 }
 
 /// Pre-flight validation: wordlist/credential-file paths and port values
@@ -464,3 +406,45 @@ crate::register_native_module!(
     native,
     pre_check = smtp_bruteforce_pre_check
 );
+
+#[cfg(test)]
+mod tests {
+    use super::{EhloFeatures, ehlo_observe, read_smtp_line};
+    use std::io::Cursor;
+
+    #[test]
+    fn ehlo_features_detected() {
+        let mut f = EhloFeatures::default();
+        ehlo_observe("250-AUTH PLAIN LOGIN", &mut f);
+        // audit-allow: test
+        assert!(f.plain && f.login && !f.starttls); // audit-allow: test
+        ehlo_observe("250-STARTTLS", &mut f);
+        // audit-allow: test
+        assert!(f.starttls); // audit-allow: test
+        ehlo_observe("250 SIZE 10485760", &mut f);
+        // audit-allow: test
+        assert!(f.plain && f.login && f.starttls); // audit-allow: test
+    }
+
+    #[test]
+    fn line_reader_bounds_and_eof() {
+        // Normal line is returned trimmed, without consuming past it in a
+        // harmful way (the cursor position is irrelevant, the text is).
+        let mut c = Cursor::new(b"220 mail.example ESMTP\r\n250 ok\r\n".to_vec());
+        // audit-allow: test
+        match read_smtp_line(&mut c) {
+            Ok(line) => assert_eq!(line, "220 mail.example ESMTP"), // audit-allow: test
+            Err(e) => panic!("first line failed: {e}"),             // audit-allow: test
+        }
+        match read_smtp_line(&mut c) {
+            Ok(line) => assert_eq!(line, "250 ok"), // audit-allow: test
+            Err(e) => panic!("second line failed: {e}"), // audit-allow: test
+        }
+        // EOF with no data is the legacy "Connection closed" error.
+        assert!(read_smtp_line(&mut c).is_err()); // audit-allow: test
+        // A peer streaming without a newline is cut off at the cap, not
+        // buffered forever.
+        let mut flood = Cursor::new(vec![b'x'; 100_000]);
+        assert!(read_smtp_line(&mut flood).is_err()); // audit-allow: test
+    }
+}

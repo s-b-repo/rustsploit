@@ -12,6 +12,7 @@ pub mod modules;
 pub mod network;
 pub mod parallel;
 pub mod persistence;
+pub mod picker;
 pub mod politeness;
 pub mod precheck;
 pub mod privilege;
@@ -80,7 +81,7 @@ pub fn is_batch_mode() -> bool {
 pub use prompt::{
     cfg_prompt_default, cfg_prompt_existing_file, cfg_prompt_int_range, cfg_prompt_output_file,
     cfg_prompt_port, cfg_prompt_required, cfg_prompt_wordlist, cfg_prompt_yes_no, prompt_default,
-    prompt_required, prompt_required_or, prompt_yes_no,
+    prompt_required, prompt_required_or, prompt_yes_no, prompt_yes_no_interactive,
 };
 
 // --- sanitize.rs ---
@@ -120,22 +121,19 @@ pub use network::udp_bind;
 
 // --- modules.rs ---
 pub use modules::{
-    STREAMING_THRESHOLD, file_size, find_modules, get_filename_in_current_dir, list_all_modules,
-    module_exists, safe_read_to_string, safe_read_to_string_async,
+    STREAMING_THRESHOLD, file_size, find_modules, list_all_modules, module_exists,
+    safe_read_to_string, safe_read_to_string_async,
 };
 
 // --- wordlist.rs (line-loading functions migrated from modules.rs) ---
-pub use wordlist::{
-    load_lines, load_lines_batched, load_lines_batched_until, load_lines_cached,
-    load_lines_uncapped,
-};
+pub use wordlist::{load_lines, load_lines_batched, load_lines_batched_until, load_lines_cached};
 
 // --- bruteforce.rs (migrated from modules/creds/utils.rs) ---
 // `run_mass_scan` and `MassScanConfig` were removed in v0.5.1 — universal
 // mass-scan fan-out is handled by `crate::scheduler::run` for every module.
 pub use bruteforce::{
-    BruteforceConfig, EXCLUDED_RANGES, LoginResult, SubnetScanConfig, backoff_delay,
-    generate_combos_mode, generate_mask_passwords, generate_random_public_ip, is_mass_scan_target,
-    is_subnet_target, load_credential_file, parse_combo_mode, parse_subnet, run_bruteforce,
-    run_bruteforce_streaming, run_subnet_bruteforce, subnet_host_count,
+    BruteforceConfig, EXCLUDED_RANGES, LoginResult, backoff_delay, generate_combos_mode,
+    generate_mask_passwords, generate_random_public_ip, is_mass_scan_target, is_subnet_target,
+    load_credential_file, parse_combo_mode, parse_subnet, run_bruteforce, run_bruteforce_streaming,
+    subnet_host_count,
 };

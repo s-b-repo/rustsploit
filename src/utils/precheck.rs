@@ -108,7 +108,10 @@ pub async fn validate_port_key(ctx: &crate::module::ModuleCtx, key: &str) -> Res
         }
         Ok(_) => Ok(()),
         Err(e) => {
-            anyhow::bail!("option '{}' must be a port 1-65535 (got '{value}': {e})", key)
+            anyhow::bail!(
+                "option '{}' must be a port 1-65535 (got '{value}': {e})",
+                key
+            )
         }
     }
 }
@@ -123,15 +126,16 @@ mod tests {
         let mut ctx = crate::module::ModuleCtx::new(crate::module::Target::Single(
             "203.0.113.10".to_string(),
         ));
-        ctx.options.set(
-            "password_wordlist",
-            "/definitely/not/here/rockyou.txt",
-        );
+        ctx.options
+            .set("password_wordlist", "/definitely/not/here/rockyou.txt");
         let err = super::validate_common(&ctx)
             .await
             .expect_err("missing file must fail"); // audit-allow: test
         let msg = err.to_string();
-        assert!(msg.contains("password_wordlist"), "error names the key: {msg}"); // audit-allow: test
+        assert!(
+            msg.contains("password_wordlist"),
+            "error names the key: {msg}"
+        ); // audit-allow: test
     }
 
     /// A built-in wordlist name is accepted even though it is not a path.

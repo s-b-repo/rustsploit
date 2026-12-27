@@ -2,6 +2,15 @@ use std::os::fd::FromRawFd;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicI32, Ordering};
 
+/// Platform `O_NOFOLLOW` open flag exposed through `src/native/` so the rest
+/// of the crate does not scatter raw `libc::` constants across safe modules.
+#[cfg(unix)]
+pub const O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
+
+/// Platform `ELOOP` errno (returned by `open(..., O_NOFOLLOW)` on a symlink).
+#[cfg(unix)]
+pub const ELOOP: i32 = libc::ELOOP;
+
 /// Read the libc errno value for the current thread, in a portable way.
 pub fn errno() -> i32 {
     // SAFETY: `__errno_location` / `__error` return a valid pointer to a
@@ -18,11 +27,11 @@ pub fn errno() -> i32 {
         *libc::__errno_location()
     }
 
-    // Fallback for other Unixes: errno isn't reliably accessible without a
-    // platform-specific symbol, so callers will see `0`.
+    // Fallback for other platforms: ask std (which reads the platform
+    // errno on first use) instead of always reporting 0.
     #[cfg(not(any(target_os = "freebsd", target_os = "macos", target_os = "linux")))]
     {
-        0
+        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
     }
 }
 

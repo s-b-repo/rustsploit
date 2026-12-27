@@ -172,7 +172,11 @@ where
             crate::meprintln!(
                 "[~] throttle {}: stopping retries ({}), returning last response {}",
                 label,
-                if expired { "deadline reached" } else { "cancelled" },
+                if expired {
+                    "deadline reached"
+                } else {
+                    "cancelled"
+                },
                 status.as_u16()
             );
             return Ok(resp);

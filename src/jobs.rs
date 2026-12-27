@@ -98,8 +98,10 @@ impl JobProgress {
                 buf.pop_front();
             }
             buf.push_back(capped);
+            // Increment under the same write lock as the buffer mutation so
+            // `get_output()` never observes a skewed (total, buf.len()) pair.
+            self.total_lines_pushed.fetch_add(1, Ordering::Relaxed);
         }
-        self.total_lines_pushed.fetch_add(1, Ordering::Relaxed);
         *self
             .last_activity
             .write()
@@ -116,9 +118,9 @@ impl JobProgress {
     /// long streaming job lost output with no way for the client to notice.
     /// The cursor is now converted against the number already evicted.
     pub fn get_output(&self, from_abs: usize) -> (Vec<String>, usize) {
+        let buf = self.output.read().unwrap_or_else(|e| e.into_inner());
         let total =
             usize::try_from(self.total_lines_pushed.load(Ordering::Relaxed)).unwrap_or(usize::MAX);
-        let buf = self.output.read().unwrap_or_else(|e| e.into_inner());
         let evicted = total.saturating_sub(buf.len());
         let rel = from_abs.saturating_sub(evicted);
         let start = rel.min(buf.len());

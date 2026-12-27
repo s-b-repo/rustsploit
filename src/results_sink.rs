@@ -119,10 +119,28 @@ pub fn begin(module_path: &str) {
         .loot_store()
         .loot_directory()
         .clone();
+    if loot_dir.as_os_str().is_empty() {
+        crate::meprintln!(
+            "[!] Results auto-save disabled: loot directory unavailable ($HOME not set)"
+        );
+        return;
+    }
 
     // Module paths contain `/` (e.g. "scanners/service_scanner"); flatten them so
-    // the result is a single file rather than a nested path.
-    let safe_module = module_path.replace(['/', '\\'], "_");
+    // the result is a single file rather than a nested path. Strip traversal
+    // sequences, NULs, control characters, and leading dots for defense in depth.
+    let safe_module: String = module_path
+        .replace(['/', '\\'], "_")
+        .replace("..", "_")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect();
+    let safe_module = safe_module.trim_start_matches('.');
+    let safe_module = if safe_module.is_empty() {
+        "module"
+    } else {
+        safe_module
+    };
     let ts = chrono::Local::now().format("%Y-%m-%d_%H-%M-%S");
     let file_name = format!("{safe_module} {ts} results.txt");
     let path = loot_dir.join(&file_name);
@@ -132,7 +150,7 @@ pub fn begin(module_path: &str) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
     }
     match opts.open(&path) {
         Ok(mut file) => {

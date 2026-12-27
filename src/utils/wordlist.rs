@@ -275,8 +275,9 @@ async fn download_to(dest: &Path, spec: &WordlistSpec) -> Result<()> {
             // The unique name makes retrying safe.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => continue,
             Err(e) => {
-                return Err(anyhow::Error::new(e)
-                    .context(format!("could not create {}", tmp.display())));
+                return Err(
+                    anyhow::Error::new(e).context(format!("could not create {}", tmp.display()))
+                );
             }
         }
     }
@@ -287,7 +288,7 @@ async fn download_to(dest: &Path, spec: &WordlistSpec) -> Result<()> {
     use futures_util::StreamExt;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("network read failed mid-download")?;
-        total = total.saturating_add(chunk.len() as u64);
+        total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
         if total > MAX_BYTES {
             // Best-effort cleanup; ignore errors (we're already failing).
             if let Err(e) = tokio::fs::remove_file(&tmp).await {
@@ -348,7 +349,12 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
         if n == 0 {
             break;
         }
-        hasher.update(&buf[..n]);
+        match buf.get(..n) {
+            Some(bytes) => hasher.update(bytes),
+            None => {
+                anyhow::bail!("short read slice (n={n}) while hashing {}", path.display());
+            }
+        }
     }
     let got = hex::encode(hasher.finalize());
     if got.eq_ignore_ascii_case(expected) {
@@ -407,7 +413,7 @@ pub const MAX_LINE_LEN: usize = 1024 * 1024;
 /// ```ignore
 /// use crate::utils::wordlist::BatchedReader;
 ///
-/// let mut reader = BatchedReader::open("rockyou.txt").await?;
+/// let mut reader = BatchedReader::open_with_batch_size("rockyou.txt", 1000).await?;
 /// while let Some(batch) = reader.next_batch().await? {
 ///     for password in &batch {
 ///         // try password against target
@@ -435,12 +441,6 @@ pub struct BatchedReader {
 }
 
 impl BatchedReader {
-    /// Open `path` for streaming reads with the default batch size
-    /// ([`DEFAULT_BATCH_SIZE`]).
-    pub async fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_batch_size(path, DEFAULT_BATCH_SIZE).await
-    }
-
     /// Open `path` with an explicit batch size. `batch_size` of 0 is
     /// treated as 1 to avoid an infinite loop in pathological callers.
     pub async fn open_with_batch_size(path: impl AsRef<Path>, batch_size: usize) -> Result<Self> {
@@ -492,7 +492,9 @@ impl BatchedReader {
                 self.done = true;
                 break;
             }
-            self.bytes_seen = self.bytes_seen.saturating_add(read as u64);
+            self.bytes_seen = self
+                .bytes_seen
+                .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
             if self.bytes_seen > MAX_BYTES {
                 tracing::warn!(
                     "wordlist exceeded {}-byte streaming cap (read so far: {}); \
@@ -504,7 +506,12 @@ impl BatchedReader {
                 break;
             }
             let full = read == chunk.len();
-            line.extend_from_slice(&chunk[..read]);
+            match chunk.get(..read) {
+                Some(bytes) => line.extend_from_slice(bytes),
+                None => {
+                    return Err(anyhow::anyhow!("wordlist short read slice (read={read})"));
+                }
+            }
             // Find the record terminator inside what we just read.
             let nl = line.iter().position(|b| *b == b'\n');
             match nl {
@@ -518,7 +525,7 @@ impl BatchedReader {
                     // than the cap. Drain the rest of the record WITHOUT
                     // buffering it, then skip the entry — the load must not
                     // abort and must not allocate gigabytes for it.
-                    let mut drained: u64 = read as u64;
+                    let mut drained: u64 = u64::try_from(read).unwrap_or(u64::MAX);
                     loop {
                         if self.bytes_seen.saturating_add(drained) > MAX_BYTES {
                             self.done = true;
@@ -534,11 +541,11 @@ impl BatchedReader {
                             break;
                         }
                         let consumed: u64 = match sink[..n].iter().position(|b| *b == b'\n') {
-                            Some(p) => (p + 1) as u64,
-                            None => n as u64,
+                            Some(p) => u64::try_from(p + 1).unwrap_or(u64::MAX),
+                            None => u64::try_from(n).unwrap_or(u64::MAX),
                         };
                         drained = drained.saturating_add(consumed);
-                        if consumed < n as u64 {
+                        if consumed < u64::try_from(n).unwrap_or(u64::MAX) {
                             break;
                         }
                     }
@@ -588,7 +595,9 @@ impl BatchedReader {
                 Ok(())
             }
             Err(e) => {
-                self.skipped_bytes = self.skipped_bytes.saturating_add(e.as_bytes().len() as u64);
+                self.skipped_bytes = self
+                    .skipped_bytes
+                    .saturating_add(u64::try_from(e.as_bytes().len()).unwrap_or(u64::MAX));
                 crate::meprintln!(
                     "[!] Skipped a non-UTF-8 wordlist line ({} bytes) — wordlists with binary \
                      entries should be filtered before use",
@@ -598,43 +607,6 @@ impl BatchedReader {
             }
         }
     }
-
-    /// Number of bytes consumed from the underlying file so far. Useful for
-    /// progress reporting.
-    pub fn bytes_seen(&self) -> u64 {
-        self.bytes_seen
-    }
-}
-
-/// Convenience: open `path`, decide whether to use streaming based on file
-/// size vs [`STREAMING_THRESHOLD`], and call `cb` for every batch.
-///
-/// For files below the threshold this delegates to a single batch. For
-/// large files, batches are pulled lazily — caller's `cb` runs concurrently
-/// with the next batch's read.
-pub async fn for_each_batch<F, Fut>(
-    path: impl AsRef<Path>,
-    batch_size: usize,
-    mut cb: F,
-) -> Result<()>
-where
-    F: FnMut(Vec<String>) -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
-{
-    let path = path.as_ref();
-    let mut reader = BatchedReader::open_with_batch_size(path, batch_size).await?;
-    while let Some(batch) = reader.next_batch().await? {
-        cb(batch).await?;
-        if crate::context::is_cancelled() {
-            tracing::info!(
-                "wordlist iteration cancelled at {} bytes of {}",
-                reader.bytes_seen(),
-                path.display()
-            );
-            break;
-        }
-    }
-    Ok(())
 }
 
 /// Returns `true` if `path`'s file size is at or above
@@ -733,7 +705,7 @@ pub fn load_lines<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
         bail!(
             "File '{}' is too large ({:.1} MB, max {} MB)",
             path.as_ref().display(),
-            metadata.len() as f64 / (1024.0 * 1024.0),
+            f64::from(u32::try_from(metadata.len()).unwrap_or(u32::MAX)) / (1024.0 * 1024.0),
             MAX_FILE_SIZE / (1024 * 1024)
         );
     }
@@ -852,20 +824,6 @@ where
     Ok(total)
 }
 
-/// Load lines from a file without the 100 MB cap.
-/// For wordlists that may be very large.
-pub fn load_lines_uncapped<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
-    let file = fs::File::open(path.as_ref())
-        .with_context(|| format!("Failed to open file '{}'", path.as_ref().display()))?;
-    let reader = BufReader::with_capacity(256 * 1024, file);
-    // Same UTF-8-skip policy as load_lines.
-    Ok(reader
-        .lines()
-        .filter_map(|line| line.ok().map(|s| s.trim().to_string()))
-        .filter(|line| !line.is_empty())
-        .collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::{KNOWN_LISTS, catalogue};
@@ -879,32 +837,34 @@ mod tests {
     fn known_lists_are_well_formed() {
         for spec in KNOWN_LISTS {
             assert!(!spec.name.is_empty(), "entry has empty name"); // audit-allow: test
-            assert!( // audit-allow: test
-                !spec.local_name.is_empty(),
-                "entry '{}' has empty local_name",
-                spec.name
-            );
-            assert!( // audit-allow: test
-                spec.url.starts_with("https://"),
-                "entry '{}' url is not https: {}",
-                spec.name,
-                spec.url
-            );
-            assert_eq!( // audit-allow: test
-                spec.sha256.len(),
-                64,
-                "entry '{}' sha256 is not 64 chars: {}",
-                spec.name,
-                spec.sha256
-            );
-            assert!( // audit-allow: test
-                spec.sha256
-                    .chars()
-                    .all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f')),
-                "entry '{}' sha256 has non lowercase-hex chars: {}",
-                spec.name,
-                spec.sha256
-            );
+            // Formatted as if/panic (not assert!) so the audit exemption
+            // marker stays on the panicking line under rustfmt.
+            if spec.local_name.is_empty() {
+                let msg = format!("entry '{}' has empty local_name", spec.name);
+                panic!("{msg}"); // audit-allow: test
+            }
+            if !spec.url.starts_with("https://") {
+                let msg = format!("entry '{}' url is not https: {}", spec.name, spec.url);
+                panic!("{msg}"); // audit-allow: test
+            }
+            if spec.sha256.len() != 64 {
+                let msg = format!(
+                    "entry '{}' sha256 is not 64 chars: {}",
+                    spec.name, spec.sha256
+                );
+                panic!("{msg}"); // audit-allow: test
+            }
+            let sha256_is_hex = spec
+                .sha256
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, 'a'..='f'));
+            if !sha256_is_hex {
+                let msg = format!(
+                    "entry '{}' sha256 has non lowercase-hex chars: {}",
+                    spec.name, spec.sha256
+                );
+                panic!("{msg}"); // audit-allow: test
+            }
         }
     }
 

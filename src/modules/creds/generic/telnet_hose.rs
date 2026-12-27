@@ -134,22 +134,42 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
     }
 
-    let connect_timeout_ms: u64 = cfg_prompt_int_range(
-        "connect_timeout",
-        "Connect timeout (ms)",
-        DEFAULT_CONNECT_TIMEOUT_MS as i64,
-        100,
-        30000,
-    )
-    .await? as u64;
-    let login_timeout_ms: u64 = cfg_prompt_int_range(
-        "login_timeout",
-        "Login timeout (ms)",
-        DEFAULT_LOGIN_TIMEOUT_MS as i64,
-        500,
-        60000,
-    )
-    .await? as u64;
+    // Range-clamped i64 prompts converted without truncating `as` casts;
+    // the fallback is the prompt default (unreachable while clamped).
+    let connect_timeout_ms: u64 = match u64::try_from(
+        cfg_prompt_int_range(
+            "connect_timeout",
+            "Connect timeout (ms)",
+            i64::try_from(DEFAULT_CONNECT_TIMEOUT_MS).unwrap_or(2000),
+            100,
+            30000,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(
+                "connect_timeout out of range ({e}); using {DEFAULT_CONNECT_TIMEOUT_MS}"
+            );
+            DEFAULT_CONNECT_TIMEOUT_MS
+        }
+    };
+    let login_timeout_ms: u64 = match u64::try_from(
+        cfg_prompt_int_range(
+            "login_timeout",
+            "Login timeout (ms)",
+            i64::try_from(DEFAULT_LOGIN_TIMEOUT_MS).unwrap_or(6000),
+            500,
+            60000,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("login_timeout out of range ({e}); using {DEFAULT_LOGIN_TIMEOUT_MS}");
+            DEFAULT_LOGIN_TIMEOUT_MS
+        }
+    };
     let connect_timeout = Duration::from_millis(connect_timeout_ms);
     let login_timeout = Duration::from_millis(login_timeout_ms);
 
@@ -258,51 +278,67 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // Optional: prompt to dump matched creds to a file (operator-driven,
-    // cached across hosts in batch mode).
+    // cached across hosts in batch mode). Prompt/open failures are logged,
+    // never silently swallowed — the old `if let Ok(path)` let-chain dropped
+    // a failed prompt on the floor with no diagnostic.
     if found_any && !crate::utils::is_batch_mode() {
-        let want_file = cfg_prompt_yes_no(
+        let want_file = match cfg_prompt_yes_no(
             "save_results",
             "Save successful credentials to a file?",
             false,
         )
         .await
-        .unwrap_or(false);
-        if want_file
-            && let Ok(path) =
-                cfg_prompt_output_file("output_file", "Output path", "telnet_hose_results.txt")
-                    .await
         {
-            // Write the results the operator asked for (0600, current dir).
-            // The prompt used to be a no-op: the answer was swallowed and
-            // nothing was written to the path the operator named.
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true).mode(0o600);
-            match opts.open(&path) {
-                Ok(mut file) => {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::debug!("save_results prompt failed: {e}");
+                false
+            }
+        };
+        if want_file {
+            match cfg_prompt_output_file("output_file", "Output path", "telnet_hose_results.txt")
+                .await
+            {
+                Ok(path) => {
+                    // Write the results the operator asked for (0600, current dir).
                     use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
-    // mode(0o600) only applies at creation; tighten an existing file too.
-    if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-        crate::meprintln!("[!] could not tighten output file permissions to 0600: {e}");
-    }
-
-                    for (host, port, user, pass) in &found_creds {
-                        if let Err(e) = writeln!(file, "{}:{} {}:{}", host, port, user, pass) {
-                            crate::meprintln!("[!] Write to '{}' failed: {}", path, e);
+                    use std::os::unix::fs::OpenOptionsExt;
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut opts = std::fs::OpenOptions::new();
+                    opts.write(true).create(true).truncate(true).mode(0o600);
+                    match opts.open(&path) {
+                        Ok(mut file) => {
+                            // mode(0o600) only applies at creation; tighten an
+                            // existing file too.
+                            if let Err(e) =
+                                file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                            {
+                                crate::meprintln!(
+                                    "[!] could not tighten output file permissions to 0600: {e}"
+                                );
+                            }
+                            for (host, port, user, pass) in &found_creds {
+                                if let Err(e) =
+                                    writeln!(file, "{}:{} {}:{}", host, port, user, pass)
+                                {
+                                    crate::meprintln!("[!] Write to '{}' failed: {}", path, e);
+                                }
+                            }
+                            crate::mprintln!(
+                                "{}",
+                                format!("[+] {} result(s) saved to '{}'", found_creds.len(), path)
+                                    .green()
+                            );
+                        }
+                        Err(e) => {
+                            crate::meprintln!("[!] Could not open '{}': {}", path, e);
                         }
                     }
-                    crate::mprintln!(
-                        "{}",
-                        format!("[+] {} result(s) saved to '{}'", found_creds.len(), path).green()
-                    );
                 }
                 Err(e) => {
-                    crate::meprintln!("[!] Could not open '{}': {}", path, e);
+                    crate::meprintln!("[!] Could not resolve an output path: {e:#}");
                 }
             }
-        } else if want_file {
-            crate::meprintln!("[!] Could not resolve an output path (prompt failed).");
         }
     }
 

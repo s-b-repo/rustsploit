@@ -2,8 +2,10 @@
 //! and reads the response.
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
+
+use rand::RngExt;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::LoginResult;
@@ -40,12 +42,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("snmp_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "snmp",
             default_port: DEFAULT_PORT,
@@ -68,7 +66,8 @@ async fn probe(host: &str, port: u16, community: &str, timeout: Duration) -> Log
         Ok(ip) => ip,
         Err(e) => {
             tracing::debug!("parse IP failed: {e}");
-            match tokio::net::lookup_host(crate::utils::network::format_host_port(host, port)).await {
+            match tokio::net::lookup_host(crate::utils::network::format_host_port(host, port)).await
+            {
                 Ok(mut iter) => match iter.next() {
                     Some(sa) => sa.ip(),
                     None => {
@@ -132,7 +131,11 @@ async fn probe(host: &str, port: u16, community: &str, timeout: Duration) -> Log
     // to be GetResponse (0xa2) at its proper position — the old check accepted
     // any packet whose bytes merely *contained* 0xa2 anywhere (request-id, a
     // length, payload data), a false positive.
-    if snmp_is_get_response(&buf[..n]) {
+    let is_response = match buf.get(..n) {
+        Some(bytes) => snmp_is_get_response(bytes),
+        None => false,
+    };
+    if is_response {
         LoginResult::Success
     } else {
         LoginResult::AuthFailed
@@ -146,29 +149,29 @@ async fn probe(host: &str, port: u16, community: &str, timeout: Duration) -> Log
 fn snmp_is_get_response(buf: &[u8]) -> bool {
     // Minimal BER TLV reader: returns (tag, value, rest-after-this-tlv).
     fn tlv(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-        if b.len() < 2 {
-            return None;
-        }
-        let tag = b[0];
-        let first = b[1];
+        let (tag, first, rest) = match b {
+            [t, f, tail @ ..] => (*t, *f, tail),
+            _ => return None,
+        };
         let (len, hdr) = if first & 0x80 == 0 {
-            (first as usize, 2usize)
+            (usize::from(first), 2usize)
         } else {
-            let num = (first & 0x7f) as usize;
-            if num == 0 || num > 4 || b.len() < 2 + num {
+            let num = usize::from(first & 0x7f);
+            if num == 0 || num > 4 {
                 return None;
             }
+            let len_bytes = match rest.get(..num) {
+                Some(s) => s,
+                None => return None,
+            };
             let mut l = 0usize;
-            for byte in &b[2..2 + num] {
-                l = (l << 8) | *byte as usize;
+            for byte in len_bytes {
+                l = (l << 8) | usize::from(*byte);
             }
             (l, 2 + num)
         };
         let end = hdr.checked_add(len)?;
-        if b.len() < end {
-            return None;
-        }
-        Some((tag, &b[hdr..end], &b[end..]))
+        Some((tag, b.get(hdr..end)?, b.get(end..)?))
     }
     // Outer SEQUENCE.
     let seq = match tlv(buf) {
@@ -196,9 +199,9 @@ fn build_snmpv2c_get(community: &str, oid: &[u32]) -> Vec<u8> {
     varbind = der_seq(varbind);
 
     let pdu_inner: Vec<u8> = [
-        der_int(rand::random::<i32>().wrapping_abs() as i64), // request-id
-        der_int(0),                                           // error-status
-        der_int(0),                                           // error-index
+        der_int(rand::rng().random_range(i64::MIN..=i64::MAX)), // request-id
+        der_int(0),                                             // error-status
+        der_int(0),                                             // error-index
         varbind,
     ]
     .concat();
@@ -223,20 +226,40 @@ fn der_int(v: i64) -> Vec<u8> {
             start += 1;
         }
     }
-    bytes.extend_from_slice(&raw[start..]);
+    match raw.get(start..) {
+        Some(slice) => bytes.extend_from_slice(slice),
+        None => bytes.extend_from_slice(&raw),
+    }
     der_with_tag(0x02, bytes)
 }
 fn der_oid(parts: &[u32]) -> Vec<u8> {
     let mut content = Vec::new();
-    if parts.len() >= 2 {
-        content.push((parts[0] * 40 + parts[1]) as u8);
-        for &part in &parts[2..] {
+    // Saturating first-arc combination: `parts[0] * 40 + parts[1]` overflowed
+    // (panic in debug, wrap in release) for arc values above ~107374182.
+    // Saturate at u8::MAX instead — an OID arc that large is invalid anyway,
+    // but encoding must never panic on adversarial input.
+    if let Some(pair) = parts.get(..2) {
+        match <[u32; 2]>::try_from(pair) {
+            Ok([first, second]) => {
+                let combined = first.saturating_mul(40).saturating_add(second);
+                content.push(u8::try_from(combined).unwrap_or(u8::MAX));
+            }
+            Err(e) => {
+                tracing::warn!("OID arc pair malformed ({e}); skipping first-arc byte");
+            }
+        }
+        let rest_parts: &[u32] = match parts.get(2..) {
+            Some(r) => r,
+            None => &[],
+        };
+        for &part in rest_parts {
             let mut tmp = Vec::new();
             let mut v = part;
-            tmp.push((v & 0x7f) as u8);
+            // Masked to 7 bits, so the conversions cannot fail.
+            tmp.push(u8::try_from(v & 0x7f).unwrap_or(0));
             v >>= 7;
             while v > 0 {
-                tmp.push(((v & 0x7f) | 0x80) as u8);
+                tmp.push(u8::try_from((v & 0x7f) | 0x80).unwrap_or(0));
                 v >>= 7;
             }
             for b in tmp.iter().rev() {
@@ -259,17 +282,71 @@ fn der_with_tag(tag: u8, content: Vec<u8>) -> Vec<u8> {
     let mut out = Vec::with_capacity(content.len() + 4);
     out.push(tag);
     let len = content.len();
+    // Each branch guarantees its fields fit in a byte (masked/guarded), so
+    // the checked conversions never actually fall back.
     if len < 0x80 {
-        out.push(len as u8);
+        out.push(u8::try_from(len).unwrap_or(0));
     } else if len < 0x100 {
-        out.extend_from_slice(&[0x81, len as u8]);
+        out.extend_from_slice(&[0x81, u8::try_from(len).unwrap_or(0)]);
     } else if len < 0x10000 {
-        out.extend_from_slice(&[0x82, (len >> 8) as u8, len as u8]);
+        out.extend_from_slice(&[
+            0x82,
+            u8::try_from(len >> 8).unwrap_or(0),
+            u8::try_from(len).unwrap_or(0),
+        ]);
     } else {
-        out.extend_from_slice(&[0x83, (len >> 16) as u8, (len >> 8) as u8, len as u8]);
+        out.extend_from_slice(&[
+            0x83,
+            u8::try_from(len >> 16).unwrap_or(0),
+            u8::try_from(len >> 8).unwrap_or(0),
+            u8::try_from(len).unwrap_or(0),
+        ]);
     }
     out.extend(content);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        build_snmpv2c_get, der_int, der_null, der_octet_string, der_oid, der_seq, der_with_tag,
+        snmp_is_get_response,
+    };
+
+    fn get_response_packet() -> Vec<u8> {
+        let varbind = der_seq(der_seq(
+            [der_oid(&[1, 3, 6, 1, 2, 1, 1, 1, 0]), der_null()].concat(),
+        ));
+        let pdu_inner: Vec<u8> = [der_int(1), der_int(0), der_int(0), varbind].concat();
+        let pdu = der_with_tag(0xa2, pdu_inner); // GetResponse
+        let mut top: Vec<u8> = Vec::new();
+        top.extend(der_int(1));
+        top.extend(der_octet_string(b"public"));
+        top.extend(pdu);
+        der_seq(top)
+    }
+
+    #[test]
+    fn get_response_recognised_request_rejected() {
+        // audit-allow: test
+        assert!(snmp_is_get_response(&get_response_packet())); // audit-allow: test
+        let request = build_snmpv2c_get("public", &[1, 3, 6, 1, 2, 1, 1, 1, 0]);
+        assert!(!snmp_is_get_response(&request)); // audit-allow: test
+        assert!(!snmp_is_get_response(&[])); // audit-allow: test
+        assert!(!snmp_is_get_response(&[0x30, 0x03, 0x02])); // audit-allow: test
+    }
+
+    #[test]
+    fn der_oid_huge_arcs_do_not_overflow() {
+        let encoded = der_oid(&[u32::MAX, u32::MAX, 5]);
+        // audit-allow: test
+        assert!(encoded.len() > 2); // audit-allow: test
+        // First content byte saturates at 255 instead of panicking/wrapping.
+        match encoded.get(2) {
+            Some(b) => assert_eq!(*b, 255),               // audit-allow: test
+            None => panic!("OID missing first arc byte"), // audit-allow: test
+        }
+    }
 }
 
 crate::register_native_module!(

@@ -35,7 +35,7 @@ pub fn write_ipv4_static_checked(
             IPV4_HEADER_LEN
         ));
     }
-    if total_len > u16::MAX as usize {
+    if total_len > usize::from(u16::MAX) {
         return Err(anyhow!(
             "ipv4 total length {total_len} exceeds 65535 maximum"
         ));
@@ -64,10 +64,11 @@ pub fn write_ipv4_static_checked(
             None => Err(anyhow!("ipv4 header index {idx} out of range")),
         }
     };
+    let [len_hi, len_lo] = total_u16.to_be_bytes();
     set(0, 0x45, header)?; // Version = 4, IHL = 5 (no options)
     set(1, 0, header)?; // DSCP / ECN
-    set(2, (total_u16 >> 8) as u8, header)?;
-    set(3, total_u16 as u8, header)?;
+    set(2, len_hi, header)?;
+    set(3, len_lo, header)?;
     set(6, 0, header)?; // Flags / fragment offset
     set(7, 0, header)?;
     set(8, ttl, header)?;
@@ -198,13 +199,14 @@ pub fn write_ipv6_static_checked(
     let header = buf
         .get_mut(..IPV6_HEADER_LEN)
         .context("ipv6 buffer shorter than header")?;
+    let [len_hi, len_lo] = payload_len.to_be_bytes();
     let fields: [(usize, u8); 8] = [
         (0, 0x60), // Version = 6, traffic class hi nibble = 0
-        (1, 0),   // traffic class lo / flow label hi
-        (2, 0),   // flow label
-        (3, 0),   // flow label
-        (4, (payload_len >> 8) as u8),
-        (5, payload_len as u8),
+        (1, 0),    // traffic class lo / flow label hi
+        (2, 0),    // flow label
+        (3, 0),    // flow label
+        (4, len_hi),
+        (5, len_lo),
         (6, next_header),
         (7, hop_limit),
     ];
@@ -278,25 +280,27 @@ pub fn ipv6_upper_checksum(
     l4_segment: &[u8],
 ) -> u16 {
     let mut sum: u32 = 0;
-    let s = src.octets();
-    let d = dst.octets();
-    let mut i = 0;
-    while i < 16 {
-        sum += u16::from_be_bytes([s[i], s[i + 1]]) as u32;
-        sum += u16::from_be_bytes([d[i], d[i + 1]]) as u32;
-        i += 2;
+    let s_octets = src.octets();
+    let d_octets = dst.octets();
+    for (sw, dw) in s_octets.chunks_exact(2).zip(d_octets.chunks_exact(2)) {
+        let word = |c: &[u8]| match c {
+            [hi, lo] => u16::from_be_bytes([*hi, *lo]),
+            _ => 0,
+        };
+        sum += u32::from(word(sw));
+        sum += u32::from(word(dw));
     }
     // Upper-layer length (32-bit) + next header (3 zero bytes + nh).
-    let ulen = l4_segment.len() as u32;
+    let ulen = u32::try_from(l4_segment.len()).unwrap_or(u32::MAX);
     sum += (ulen >> 16) & 0xFFFF;
     sum += ulen & 0xFFFF;
-    sum += next_header as u32;
+    sum += u32::from(next_header);
     // Fold in the L4 segment.
     sum = sum_16(l4_segment, sum);
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
     }
-    !(sum as u16)
+    !u16::try_from(sum).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]
@@ -309,7 +313,7 @@ mod tests {
         let mut sum: u32 = 0;
         let mut i = 0;
         while i + 1 < region.len() {
-            sum += u16::from_be_bytes([region[i], region[i + 1]]) as u32;
+            sum += u32::from(u16::from_be_bytes([region[i], region[i + 1]]));
             i += 2;
         }
         while (sum >> 16) != 0 {
@@ -329,7 +333,7 @@ mod tests {
         finalize_checksum(&mut buf);
 
         assert_eq!(buf[0], 0x45); // audit-allow: test
-        assert_eq!(((buf[2] as usize) << 8) | buf[3] as usize, total); // audit-allow: test
+        assert_eq!((usize::from(buf[2]) << 8) | usize::from(buf[3]), total); // audit-allow: test
         assert_eq!(buf[8], 64); // audit-allow: test
         assert_eq!(buf[9], 17); // audit-allow: test
         assert_eq!([buf[4], buf[5]], [0xAB, 0xCD]); // audit-allow: test
@@ -343,7 +347,7 @@ mod tests {
         let src = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1);
         let dst = Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 2);
         let udp_len: u16 = 8 + 4; // UDP header + 4-byte payload
-        let mut buf = vec![0u8; IPV6_HEADER_LEN + udp_len as usize];
+        let mut buf = vec![0u8; IPV6_HEADER_LEN + usize::from(udp_len)];
         write_ipv6_static(&mut buf, udp_len, 64, 17);
         set_src_v6(&mut buf, src);
         set_dst_v6(&mut buf, dst);
@@ -353,8 +357,9 @@ mod tests {
         buf[u + 1] = 0x39; // src port 12345
         buf[u + 2] = 0;
         buf[u + 3] = 53; // dst port 53
-        buf[u + 4] = (udp_len >> 8) as u8;
-        buf[u + 5] = udp_len as u8;
+        let [udp_len_hi, udp_len_lo] = udp_len.to_be_bytes();
+        buf[u + 4] = udp_len_hi;
+        buf[u + 5] = udp_len_lo;
         buf[u + 8] = 0xDE;
         buf[u + 9] = 0xAD;
         buf[u + 10] = 0xBE;
@@ -363,8 +368,9 @@ mod tests {
         buf[u + 7] = 0;
         let c = ipv6_upper_checksum(src, dst, 17, &buf[u..]);
         let c = if c == 0 { 0xFFFF } else { c };
-        buf[u + 6] = (c >> 8) as u8;
-        buf[u + 7] = c as u8;
+        let [cksum_hi, cksum_lo] = c.to_be_bytes();
+        buf[u + 6] = cksum_hi;
+        buf[u + 7] = cksum_lo;
 
         assert_eq!(buf[0], 0x60); // audit-allow: test
         assert_eq!(buf[6], 17); // audit-allow: test

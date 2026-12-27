@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use once_cell::sync::Lazy;
 use serde_json::{Value, json};
 
-use super::types::{Tool, ToolResult};
+use super::types::{Tool, ToolHints, ToolResult};
 
 /// Cached tool definitions — built once, reused on every tools/list call.
 static TOOL_DEFINITIONS: Lazy<Vec<Tool>> = Lazy::new(build_tool_definitions);
@@ -18,28 +18,37 @@ fn build_tool_definitions() -> Vec<Tool> {
         // ── Module tools ──────────────────────────────────────────────
         Tool {
             name: "list_modules".into(),
-            description: "List all available modules, optionally filtered by category".into(),
+            description: "List registered module paths (paged: limit/offset; default page 200), \
+                          optionally filtered by category. Returns {modules, total, offset, limit}".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "category": { "type": "string", "description": "Filter by category (exploits, scanners, creds, plugins)" }
+                    "category": { "type": "string", "enum": ["exploits", "scanners", "creds", "osint", "plugins", "post"], "description": "Filter by category" },
+                    "limit": { "type": "integer", "description": "Max entries per page (default 200)" },
+                    "offset": { "type": "integer", "description": "Skip this many entries" }
                 }
             }),
         },
         Tool {
             name: "search_modules".into(),
-            description: "Search modules by keyword (case-insensitive substring match)".into(),
+            description: "Search modules by keyword (case-insensitive substring match on the path), \
+                          paged like list_modules".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string", "description": "Search query (non-empty, max 256 chars)" }
+                    "query": { "type": "string", "description": "Search query (non-empty, max 256 chars)" },
+                    "limit": { "type": "integer", "description": "Max entries per page (default 200)" },
+                    "offset": { "type": "integer", "description": "Skip this many entries" }
                 },
                 "required": ["query"]
             }),
         },
         Tool {
             name: "module_info".into(),
-            description: "Get metadata for a specific module (name, description, authors, references, rank)".into(),
+            description: "Get everything needed to run a module: metadata (name, description, authors, \
+                          references, rank, default port), its capabilities (target_kind — network, radio \
+                          or local — requires_root, interactive), and the option keys it reads via \
+                          `run_module`'s `prompts` map (e.g. port, username, wordlist)".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -74,7 +83,8 @@ fn build_tool_definitions() -> Vec<Tool> {
         // ── Execution ─────────────────────────────────────────────────
         Tool {
             name: "run_module".into(),
-            description: "Execute a module against a target, returning captured output. The target may be \
+            description: "Execute a module against a target, returning captured output plus structured \
+                          findings (structuredContent.findings: target/kind/message/data). The target may be \
                           an IP, hostname, CIDR, comma-list, 'random' — or a Bluetooth device address \
                           (AA:BB:CC:DD:EE:FF) for a radio module. For mass scans (CIDR / `random` / \
                           comma-separated lists) set background:true to run as a job and return \
@@ -86,7 +96,7 @@ fn build_tool_definitions() -> Vec<Tool> {
                     "module_path": { "type": "string", "description": "Full module path" },
                     "target": { "type": "string", "description": "IP, hostname, CIDR, comma-list, 'random', or a Bluetooth MAC" },
                     "port": { "type": "integer", "description": "Optional port override" },
-                    "timeout": { "type": "integer", "description": "Per-call timeout in seconds, 1-86400 (scoped to this run; restored afterwards)" },
+                    "timeout": { "type": "integer", "description": "Per-call timeout in seconds, 1-86400 (scoped to this run via ModuleConfig)" },
                     "verbose": { "type": "boolean", "description": "Enable verbose output" },
                     "background": { "type": "boolean", "description": "Run as a background job and return a job_id immediately (recommended for mass scans)" },
                     "prompts": {
@@ -103,7 +113,7 @@ fn build_tool_definitions() -> Vec<Tool> {
             name: "list_creds".into(),
             description: "List stored credentials. Secrets are masked (\"********\") unless reveal:true is passed.".into(),
             input_schema: json!({ "type": "object", "properties": {
-                    "limit": { "type": "integer", "description": "Max entries (default 200; 0 = all)" },
+                    "limit": { "type": "integer", "description": "Max entries (default 200, max 1000; 0 = default)" },
                     "offset": { "type": "integer", "description": "Skip this many entries" },
                     "reveal": { "type": "boolean", "description": "Return the unredacted secret (default false)" },} }),
         },
@@ -156,7 +166,7 @@ fn build_tool_definitions() -> Vec<Tool> {
             name: "list_hosts".into(),
             description: "List all tracked hosts in the current workspace".into(),
             input_schema: json!({ "type": "object", "properties": {
-                    "limit": { "type": "integer", "description": "Max entries (default 200; 0 = all)" },
+                    "limit": { "type": "integer", "description": "Max entries (default 200, max 1000; 0 = default)" },
                     "offset": { "type": "integer", "description": "Skip this many entries" },} }),
         },
         Tool {
@@ -187,7 +197,7 @@ fn build_tool_definitions() -> Vec<Tool> {
             name: "list_services".into(),
             description: "List all tracked services in the current workspace".into(),
             input_schema: json!({ "type": "object", "properties": {
-                    "limit": { "type": "integer", "description": "Max entries (default 200; 0 = all)" },
+                    "limit": { "type": "integer", "description": "Max entries (default 200, max 1000; 0 = default)" },
                     "offset": { "type": "integer", "description": "Skip this many entries" },} }),
         },
         Tool {
@@ -223,7 +233,7 @@ fn build_tool_definitions() -> Vec<Tool> {
             name: "list_loot".into(),
             description: "List all stored loot entries".into(),
             input_schema: json!({ "type": "object", "properties": {
-                    "limit": { "type": "integer", "description": "Max entries (default 200; 0 = all)" },
+                    "limit": { "type": "integer", "description": "Max entries (default 200, max 1000; 0 = default)" },
                     "offset": { "type": "integer", "description": "Skip this many entries" },} }),
         },
         Tool {
@@ -328,10 +338,153 @@ fn build_tool_definitions() -> Vec<Tool> {
         // ── Export ────────────────────────────────────────────────────
         Tool {
             name: "export_data".into(),
-            description: "Export full engagement data (workspace, hosts, services, credentials, loot) as JSON".into(),
-            input_schema: json!({ "type": "object", "properties": {} }),
+            description: "Export engagement data (workspace, hosts, services, credentials with secrets redacted, loot) as json (default), summary, html, or sarif".into(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "format": {
+                        "type": "string",
+                        "enum": ["json", "summary", "html", "sarif"],
+                        "description": "Output format (default: json). Credential secrets are always redacted."
+                    }
+                }
+            }),
         },
     ]
+}
+
+/// Behaviour hints per tool (`ToolAnnotations` on the wire). Kept as a lookup
+/// by name rather than a field on every literal above so the classification
+/// reads as one reviewable table; an unlisted tool gets no annotations rather
+/// than a guessed one.
+pub fn tool_hints(name: &str) -> Option<ToolHints> {
+    let hints = match name {
+        // Pure local reads.
+        "list_modules" | "search_modules" | "module_info" | "get_target" | "list_creds"
+        | "search_creds" | "list_hosts" | "list_services" | "list_loot" | "search_loot"
+        | "list_options" | "list_jobs" | "list_workspaces" | "export_data" => {
+            ToolHints::local_read()
+        }
+        // Local, additive writes that are safe to repeat verbatim.
+        "set_target" | "add_host" | "add_service" | "set_option" | "switch_workspace" => {
+            ToolHints::local_upsert()
+        }
+        // Local, additive writes; repeating creates another entry.
+        "add_cred" | "add_loot" => ToolHints {
+            read_only: false,
+            destructive: false,
+            idempotent: false,
+            open_world: false,
+        },
+        // Local deletes: removing what is already gone changes nothing more.
+        "clear_target" | "delete_cred" | "delete_host" | "delete_service" | "unset_option"
+        | "kill_job" => ToolHints {
+            read_only: false,
+            destructive: true,
+            idempotent: true,
+            open_world: false,
+        },
+        // The one tool that reaches the outside world (and mutates it).
+        "run_module" => ToolHints {
+            read_only: false,
+            destructive: true,
+            idempotent: false,
+            open_world: true,
+        },
+        _ => return None,
+    };
+    Some(hints)
+}
+
+/// Loose-but-honest `outputSchema` per tool. Anything `ToolResult::json`
+/// produces is attached as structured content — objects verbatim, arrays
+/// wrapped under `items` (see `server::as_structured_object`) — so the schemas
+/// below describe exactly that wire shape.
+///
+/// Only tools whose handlers always produce a structured payload are listed.
+/// A text-only tool (`set_target`, the deletes, …) deliberately has NO output
+/// schema: advertising one obliges the server to return conforming
+/// `structuredContent` on every call, and a bare `"Target set to: …"` text
+/// result would fail strict client-side validation. For the same reason the
+/// wire mapper synthesises an `{"error": …}` structured object for an error
+/// result on a schema-bearing tool, instead of omitting the field.
+pub fn tool_output_schema(name: &str) -> Option<Value> {
+    let schema = match name {
+        "list_modules" | "search_modules" => json!({
+            "type": "object",
+            "properties": {
+                "modules": { "type": "array", "items": { "type": "string" } },
+                "total": { "type": "integer" },
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" }
+            },
+            "required": ["modules", "total", "offset", "limit"],
+            "additionalProperties": true
+        }),
+        "module_info" => json!({
+            "type": "object",
+            "properties": {
+                "path": { "type": "string" },
+                "category": { "type": "string" },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "authors": { "type": "array", "items": { "type": "string" } },
+                "references": { "type": "array", "items": { "type": "string" } },
+                "rank": { "type": "string" },
+                "capabilities": { "type": "object" },
+                "options": { "type": "array", "items": { "type": "string" } }
+            },
+            "required": ["path", "name"],
+            "additionalProperties": true
+        }),
+        "get_target" => json!({
+            "type": "object",
+            "properties": {
+                "target": { "type": ["string", "null"] },
+                "size": { "type": "integer" },
+                "is_subnet": { "type": "boolean" }
+            },
+            "required": ["target", "size", "is_subnet"],
+            "additionalProperties": true
+        }),
+        "run_module" => json!({
+            "type": "object",
+            "properties": {
+                "module": { "type": "string" },
+                "target": { "type": "string" },
+                "success": { "type": "boolean" },
+                "findings": { "type": "array" },
+                "job_id": { "type": "integer" },
+                "status": { "type": "string" }
+            },
+            "additionalProperties": true
+        }),
+        "add_cred" | "add_loot" => json!({
+            "type": "object",
+            "properties": {
+                "id": { "type": "string" },
+                "status": { "type": "string" }
+            },
+            "required": ["id", "status"],
+            "additionalProperties": true
+        }),
+        // Array payloads (list/search over the stores, jobs) travel as
+        // {"items": [...]} structured content; the text block keeps the
+        // bare array for existing text-only clients.
+        "list_creds" | "search_creds" | "list_hosts" | "list_services" | "list_loot"
+        | "search_loot" | "list_jobs" => json!({
+            "type": "object",
+            "properties": { "items": { "type": "array" } },
+            "required": ["items"],
+            "additionalProperties": true
+        }),
+        // Object payloads with no single shape worth pinning down.
+        "list_options" | "list_workspaces" | "export_data" => {
+            json!({ "type": "object", "additionalProperties": true })
+        }
+        _ => return None,
+    };
+    Some(schema)
 }
 
 // ===========================================================================
@@ -388,7 +541,7 @@ pub async fn call_tool(name: &str, args: Value) -> ToolResult {
         "switch_workspace" => handle_switch_workspace(&args).await,
 
         // ── Export ────────────────────────────────────────────────
-        "export_data" => handle_export_data().await,
+        "export_data" => handle_export_data(&args).await,
 
         _ => ToolResult::error(format!("Unknown tool: {}", name)),
     }
@@ -433,9 +586,9 @@ const MAX_QUERY_LEN: usize = 256;
 
 /// Page size for the list tools. A caps-free `list_creds` builds the whole
 /// store (up to `MAX_CRED_ENTRIES = 100_000` rows) into one JSON string for a
-/// single tool result, so the default page keeps responses bounded. `0`
-/// disables the cap for an operator who really wants everything.
+/// single tool result, so responses stay bounded by `DEFAULT_PAGE`/`MAX_PAGE`.
 const DEFAULT_PAGE: usize = 200;
+const MAX_PAGE: usize = 1000;
 
 fn u16_param(args: &Value, key: &str) -> Option<u16> {
     // try_from rejects out-of-range — `as u16` would silently wrap, e.g.
@@ -459,10 +612,17 @@ fn bool_param(args: &Value, key: &str) -> Option<bool> {
 /// arguments. `limit: 0` (or absent) means "the default page"; the caller
 /// passes it to `take()`, so no slice bound is ever indexed.
 fn page_window(args: &Value) -> (usize, usize) {
-    let offset = usize::try_from(args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0)).unwrap_or(0);
+    let offset =
+        usize::try_from(args.get("offset").and_then(|v| v.as_u64()).unwrap_or(0)).unwrap_or(0);
     // `try_from` rejects a negative or oversized u64 rather than truncating.
-    let limit = usize::try_from(args.get("limit").and_then(|v| v.as_u64()).unwrap_or(0)).unwrap_or(0);
-    (offset, if limit == 0 { DEFAULT_PAGE } else { limit })
+    let limit =
+        usize::try_from(args.get("limit").and_then(|v| v.as_u64()).unwrap_or(0)).unwrap_or(0);
+    let capped = if limit == 0 {
+        DEFAULT_PAGE
+    } else {
+        limit.min(MAX_PAGE)
+    };
+    (offset, capped)
 }
 
 fn prompts_param(args: &Value) -> HashMap<String, String> {
@@ -498,15 +658,13 @@ fn handle_list_modules(args: &Value) -> ToolResult {
     } else {
         modules.iter().collect()
     };
-    ToolResult::json(&filtered)
+    paged_module_result(filtered, args)
 }
 
 fn handle_search_modules(args: &Value) -> ToolResult {
     let query = require_str!(args, "query");
     if query.len() > MAX_QUERY_LEN {
-        return ToolResult::error(format!(
-            "query too long (max {MAX_QUERY_LEN} characters)"
-        ));
+        return ToolResult::error(format!("query too long (max {MAX_QUERY_LEN} characters)"));
     }
     let q_lower = query.to_lowercase();
     let modules = crate::commands::discover_modules();
@@ -514,7 +672,23 @@ fn handle_search_modules(args: &Value) -> ToolResult {
         .iter()
         .filter(|m| m.to_lowercase().contains(&q_lower))
         .collect();
-    ToolResult::json(&matched)
+    paged_module_result(matched, args)
+}
+
+/// One page of a module-path listing plus its pagination counters. Before
+/// this, `list_modules` marshalled the whole registry (~700 paths) into every
+/// call — the single largest fixed context cost an agent paid just to
+/// discover what exists. The page shape matches `tool_output_schema`.
+fn paged_module_result(matched: Vec<&String>, args: &Value) -> ToolResult {
+    let total = matched.len();
+    let (offset, limit) = page_window(args);
+    let page: Vec<&String> = matched.into_iter().skip(offset).take(limit).collect();
+    ToolResult::json(&json!({
+        "modules": page,
+        "total": total,
+        "offset": offset,
+        "limit": limit,
+    }))
 }
 
 fn handle_module_info(args: &Value) -> ToolResult {
@@ -522,10 +696,69 @@ fn handle_module_info(args: &Value) -> ToolResult {
     if !crate::api::validate_module_name(path) {
         return ToolResult::error("Invalid module name".into());
     }
-    match crate::commands::module_info(path) {
-        Some(info) => ToolResult::json(&info),
+    match module_info_value(path) {
+        Some(value) => ToolResult::json(&value),
         None => ToolResult::error(format!("No info available for module '{}'", path)),
     }
+}
+
+/// The full agent-facing description of one module: registry metadata plus
+/// the two things an MCP caller previously had no way to learn — what kind of
+/// target the module expects (`capabilities.target_kind`) and which option
+/// keys it reads through `run_module`'s `prompts` (`options`, from the
+/// generated table in `super::module_options`). Without `options` an agent
+/// had to guess prompt keys like `wordlist`/`username` and burned a failed
+/// run per wrong guess.
+///
+/// Shared with the `rustsploit:///module/{path}` resource template so the
+/// tool and the resource can never describe a module differently.
+pub(crate) fn module_info_value(path: &str) -> Option<Value> {
+    let info = crate::commands::module_info(path)?;
+    // Canonical `category/name` for the options lookup and the category
+    // field — the caller may have used a short name (`redis_scanner`).
+    let canonical = match crate::commands::resolve_full_path(path) {
+        Some(resolved) => resolved,
+        None => path.trim().to_ascii_lowercase(),
+    };
+    let category = match canonical.split('/').next() {
+        Some(first) => first.to_string(),
+        None => canonical.clone(),
+    };
+    let capabilities = match crate::module::find(path) {
+        Some(module_box) => {
+            let caps = module_box.capabilities();
+            let effective = caps.effective_target_kind();
+            json!({
+                "target_kind": match effective {
+                    crate::module::TargetKind::Network => "network",
+                    crate::module::TargetKind::Radio => "radio",
+                    crate::module::TargetKind::Local => "local",
+                },
+                "requires_root": caps.requires_root,
+                "interactive": caps.interactive,
+                "network": caps.network,
+                "safe_for_high_concurrency": caps.safe_for_high_concurrency,
+            })
+        }
+        None => json!({ "target_kind": "network" }),
+    };
+    let options = super::module_options::options_for(&canonical);
+    Some(json!({
+        "path": canonical,
+        "category": category,
+        "name": info.name,
+        "description": info.description,
+        "authors": info.authors,
+        "references": info.references,
+        "disclosure_date": info.disclosure_date,
+        "rank": format!("{}", info.rank),
+        "default_port": info.default_port,
+        "capabilities": capabilities,
+        "options": options,
+        "options_note": "Option keys a module reads via cfg_prompt_*/ctx.options. \
+                         Pass them through run_module's `prompts` map (string values); \
+                         unset keys fall back to setg globals, then module defaults.",
+    }))
 }
 
 // ── Target tools ──────────────────────────────────────────────────────────
@@ -594,16 +827,17 @@ async fn handle_run_module(args: &Value) -> ToolResult {
     // default and hide the operator's typo).
     if args.get("port").is_some_and(|v| !v.is_null()) {
         match u16_param(args, "port") {
-            Some(port) => {
+            Some(port) if port != 0 => {
                 prompts
                     .entry("port".into())
                     .or_insert_with(|| port.to_string());
             }
-            None => return ToolResult::error("Invalid 'port': must be an integer 1-65535".into()),
+            _ => return ToolResult::error("Invalid 'port': must be an integer 1-65535".into()),
         }
     }
-    // Strip "target" from prompts to prevent SSRF bypass via prompt injection
-    prompts.remove("target");
+    // Strip target-like keys (case-insensitive, incl. `__target`) from prompts
+    // to prevent SSRF bypass via prompt override.
+    prompts.retain(|k, _| !crate::api::is_target_like_key(k));
 
     // Prompt shape guard — the SAME checks the WS RPC path applies (an MCP
     // prompt used to be able to carry a non-alphanumeric key, or a value with
@@ -617,7 +851,7 @@ async fn handle_run_module(args: &Value) -> ToolResult {
             ));
         }
         if let Err(msg) = crate::api::validate_prompt_key_and_value(k, v) {
-            return ToolResult::error(msg);
+            return ToolResult::error(msg.to_string());
         }
     }
 
@@ -659,61 +893,29 @@ async fn handle_run_module(args: &Value) -> ToolResult {
         return ToolResult::error("Invalid 'concurrency': must be 1-4096".into());
     }
 
-    // A per-call `timeout` must be SCOPED to this run, not written into the
-    // persistent `setg` store: `global_options::set` flushes to
-    // `~/.rustsploit/global_options.json` on every call, so
-    // `run_module {"timeout": 43200}` used to permanently change the
-    // operator's default timeout — for every later module, surviving a
-    // restart — and two concurrent calls with different values silently set
-    // each other's module timeout.
-    //
-    // The scheduler reads `timeout` out of global options at run start, so
-    // the value has to be there for the duration of the run and restored
-    // afterwards. Background jobs outlive this call, so their timeout is
-    // applied before spawn and left in place (documented below).
-    let restore_timeout: Option<(bool, String)> = if bool_param(args, "background").unwrap_or(false) {
-        // A background job outlives this call, so its timeout is applied
-        // before spawn and left in place.
+    // Carry any per-call `timeout` directly on `ModuleConfig::timeout_secs` so
+    // it scopes strictly to this run (foreground or background) without
+    // mutating persistent `global_options.json`, racing concurrent calls, or
+    // leaking if an outer timeout cancels this future.
+    let timeout_secs: Option<u64> = if args.get("timeout").is_some_and(|v| !v.is_null()) {
         match u32_param(args, "timeout") {
-            Some(t) if (1..=86_400).contains(&t) => {
-                let s = crate::tenant::resolve();
-                s.global_options().set("timeout", &t.to_string()).await;
-                None
-            }
-            // 0 and out-of-range values are rejected rather than clamped:
-            // `setg timeout 0` made every api-mode run and every mass-scan
-            // host an instant deadline.
-            Some(_) => {
-                return ToolResult::error("Invalid 'timeout': must be 1-86400 seconds".into());
-            }
-            None => None,
+            Some(t) if (1..=86_400).contains(&t) => Some(u64::from(t)),
+            _ => return ToolResult::error("Invalid 'timeout': must be 1-86400 seconds".into()),
         }
     } else {
-        // Foreground: apply the per-call value and remember what to restore.
-        match u32_param(args, "timeout") {
-            Some(t) if (1..=86_400).contains(&t) => {
-                let stores = crate::tenant::resolve();
-                let opts = stores.global_options();
-                let previous = opts.try_get("timeout");
-                opts.set("timeout", &t.to_string()).await;
-                // (had a previous value, that value) — spelled out rather than
-                // `unwrap_or_default`, which is a banned pattern.
-                let restore = match previous {
-                    Some(p) => Some((true, p)),
-                    None => Some((false, String::new())),
-                };
-                restore
-            }
-            Some(_) => {
-                return ToolResult::error("Invalid 'timeout': must be 1-86400 seconds".into());
-            }
-            None => None,
-        }
+        None
     };
+
+    // Final pre-dispatch SSRF check immediately before execution to narrow the
+    // DNS-rebinding window after prompt destination checks (matching `ws.rs`).
+    if let Err((code, msg)) = crate::api::ssrf_pre_dispatch(&target).await {
+        return ToolResult::error(format!("[{}] {}", code, msg));
+    }
 
     let module_config = crate::config::ModuleConfig {
         api_mode: true,
         custom_prompts: prompts,
+        timeout_secs,
     };
 
     // Background mode: spawn a job and return immediately. Essential for mass
@@ -732,7 +934,16 @@ async fn handle_run_module(args: &Value) -> ToolResult {
                 "status": "started",
                 "note": "poll list_jobs for status; results land in hosts/loot/creds",
             })),
-            Err(e) => ToolResult::error(format!("Failed to start job: {e}")),
+            Err(e) => ToolResult::error_structured(
+                format!("Failed to start job: {e}"),
+                serde_json::json!({
+                    "module": module_path,
+                    "target": target,
+                    "success": false,
+                    "background": true,
+                    "error": format!("{e}"),
+                }),
+            ),
         };
     }
 
@@ -752,10 +963,15 @@ async fn handle_run_module(args: &Value) -> ToolResult {
         Err((_code, msg)) => return ToolResult::error(msg),
     };
 
+    // Collecting variant: the structured `ModuleOutcome` (findings included)
+    // rides back in `structuredContent` below. An MCP caller previously got
+    // only the console text blob and had to scrape prose (banner art,
+    // "[+] ..." lines) to learn what the module actually found — the
+    // findings were routed into loot/workspace but never returned.
     let run = crate::context::run_with_context_target(module_config, target.clone(), || async {
         crate::output::OUTPUT_BUFFER
             .scope(buf_clone, async {
-                crate::commands::run_module(&module_path, &target, verbose).await
+                crate::commands::run_module_collecting(&module_path, &target, verbose).await
             })
             .await
     });
@@ -777,15 +993,29 @@ async fn handle_run_module(args: &Value) -> ToolResult {
                     timeout.as_secs(),
                     elapsed
                 );
-                return ToolResult::error(format!(
-                    "Module run exceeded the {}s foreground deadline; rerun with background:true{}",
-                    timeout.as_secs(),
-                    if partial.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n--- partial output ---\n{}", partial)
-                    }
-                ));
+                let deadline_secs = timeout.as_secs();
+                return ToolResult::error_structured(
+                    format!(
+                        "Module run exceeded the {}s foreground deadline; rerun with background:true{}",
+                        deadline_secs,
+                        if partial.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n--- partial output ---\n{}", partial)
+                        }
+                    ),
+                    serde_json::json!({
+                        "module": module_path,
+                        "target": target,
+                        "success": false,
+                        "background": false,
+                        "error": format!(
+                            "foreground deadline exceeded after {}s (partial output in text)",
+                            deadline_secs
+                        ),
+                        "output": partial,
+                    }),
+                );
             }
         },
         None => run.await,
@@ -794,25 +1024,12 @@ async fn handle_run_module(args: &Value) -> ToolResult {
     let stdout = output_buf.drain_stdout();
     let stderr = output_buf.drain_stderr();
 
-    // Restore the operator's own timeout before answering: the per-call value
-    // was only meant to scope this run. Both the Ok and Err arms above have
-    // already drained the buffers, so this runs for either outcome.
-    if let Some((had_previous, previous)) = restore_timeout {
-        let stores = crate::tenant::resolve();
-        let opts = stores.global_options();
-        if had_previous {
-            opts.set("timeout", &previous).await;
-        } else {
-            opts.unset("timeout").await;
-        }
-    }
-
     // The foreground slot is held for the whole run above; release it now
     // that the outcome (and any partial output) is captured.
     drop(permit);
 
     match result {
-        Ok(()) => {
+        Ok(outcome) => {
             let mut text = stdout;
             if !stderr.is_empty() {
                 text.push_str("\n--- stderr ---\n");
@@ -821,7 +1038,22 @@ async fn handle_run_module(args: &Value) -> ToolResult {
             if text.is_empty() {
                 text = "Module completed successfully (no output captured)".into();
             }
-            ToolResult::text(text)
+            // The text block above stays byte-identical to the historical
+            // shape (stdout + stderr sections) for text-only clients; the
+            // structured payload carries the same output plus the outcome
+            // verdict and machine-readable findings.
+            let findings: Vec<Value> = outcome.findings.iter().map(serialize_finding).collect();
+            ToolResult::structured_text(
+                text.clone(),
+                json!({
+                    "module": module_path,
+                    "target": target,
+                    "background": false,
+                    "success": outcome.success,
+                    "findings": findings,
+                    "output": text,
+                }),
+            )
         }
         Err(e) => {
             let mut msg = format!("Module error: {}\n", e);
@@ -833,9 +1065,38 @@ async fn handle_run_module(args: &Value) -> ToolResult {
                 msg.push_str("\n--- stderr ---\n");
                 msg.push_str(&stderr);
             }
-            ToolResult::error(msg)
+            ToolResult::error_structured(
+                msg,
+                json!({
+                    "module": module_path,
+                    "target": target,
+                    "background": false,
+                    "success": false,
+                    "error": format!("{e}"),
+                    "stdout": stdout,
+                    "stderr": stderr,
+                }),
+            )
         }
     }
+}
+
+/// One finding as a structured-content object. `kind` is the stable string
+/// form (`vulnerable`, `credential`, `open_port`, `banner`, `note`) so an
+/// agent can branch on it without parsing the human message.
+fn serialize_finding(finding: &crate::module::Finding) -> Value {
+    json!({
+        "target": finding.target,
+        "kind": match finding.kind {
+            crate::module::FindingKind::Vulnerable => "vulnerable",
+            crate::module::FindingKind::Credential => "credential",
+            crate::module::FindingKind::OpenPort => "open_port",
+            crate::module::FindingKind::Banner => "banner",
+            crate::module::FindingKind::Note => "note",
+        },
+        "message": finding.message,
+        "data": finding.data,
+    })
 }
 
 // ── Credentials ───────────────────────────────────────────────────────────
@@ -891,9 +1152,7 @@ async fn handle_list_creds(args: &Value) -> ToolResult {
 async fn handle_search_creds(args: &Value) -> ToolResult {
     let query = require_str!(args, "query");
     if query.len() > MAX_QUERY_LEN {
-        return ToolResult::error(format!(
-            "query too long (max {MAX_QUERY_LEN} characters)"
-        ));
+        return ToolResult::error(format!("query too long (max {MAX_QUERY_LEN} characters)"));
     }
     let results = crate::tenant::resolve().cred_store().search(query).await;
     // Same reveal gate as `list_creds` (and the WS `search_creds` RPC): a search
@@ -936,10 +1195,16 @@ async fn handle_add_cred(args: &Value) -> ToolResult {
         );
     }
     let cred_type = match str_param(args, "cred_type").unwrap_or("password") {
+        "password" => crate::cred_store::CredType::Password,
         "hash" => crate::cred_store::CredType::Hash,
         "key" => crate::cred_store::CredType::Key,
         "token" => crate::cred_store::CredType::Token,
-        _ => crate::cred_store::CredType::Password,
+        other => {
+            return ToolResult::error(format!(
+                "Invalid 'cred_type': '{}' (valid: password, hash, key, token)",
+                other
+            ));
+        }
     };
 
     match crate::tenant::resolve()
@@ -1022,9 +1287,7 @@ async fn handle_delete_host(args: &Value) -> ToolResult {
     // used to surface as the misleading "Host … not found" instead of an
     // input error.
     if ip.len() > 256 || ip.chars().any(|c| c.is_control()) {
-        return ToolResult::error(
-            "ip too long (max 256) or contains control characters".into(),
-        );
+        return ToolResult::error("ip too long (max 256) or contains control characters".into());
     }
     if crate::tenant::resolve().workspace().delete_host(ip).await {
         ToolResult::text(format!("Host {} deleted", ip))
@@ -1042,10 +1305,12 @@ async fn handle_list_services(args: &Value) -> ToolResult {
 
 async fn handle_add_service(args: &Value) -> ToolResult {
     let host = require_str!(args, "host");
-    let port = match u16_param(args, "port") {
-        Some(0) => return ToolResult::error("Port must be between 1 and 65535".into()),
-        Some(v) => v,
+    let port = match args.get("port") {
         None => return ToolResult::error("Missing required parameter: port".into()),
+        Some(_) => match u16_param(args, "port") {
+            Some(v) if v != 0 => v,
+            _ => return ToolResult::error("Invalid 'port': must be an integer 1-65535".into()),
+        },
     };
     if host.len() > 256 || host.chars().any(|c| c.is_control()) {
         return ToolResult::error("host too long (max 256) or contains control characters".into());
@@ -1114,7 +1379,9 @@ async fn handle_delete_service(args: &Value) -> ToolResult {
     if let Some(p) = protocol
         && (p.len() > 64 || p.chars().any(|c| c.is_control()))
     {
-        return ToolResult::error("protocol too long (max 64) or contains control characters".into());
+        return ToolResult::error(
+            "protocol too long (max 64) or contains control characters".into(),
+        );
     }
     if crate::tenant::resolve()
         .workspace()
@@ -1139,9 +1406,7 @@ async fn handle_list_loot(args: &Value) -> ToolResult {
 async fn handle_search_loot(args: &Value) -> ToolResult {
     let query = require_str!(args, "query");
     if query.len() > MAX_QUERY_LEN {
-        return ToolResult::error(format!(
-            "query too long (max {MAX_QUERY_LEN} characters)"
-        ));
+        return ToolResult::error(format!("query too long (max {MAX_QUERY_LEN} characters)"));
     }
     let results = crate::tenant::resolve().loot_store().search(query).await;
     ToolResult::json(&results)
@@ -1323,18 +1588,44 @@ async fn handle_switch_workspace(args: &Value) -> ToolResult {
 
 // ── Export ─────────────────────────────────────────────────────────────────
 
-async fn handle_export_data() -> ToolResult {
-    let workspace_name = crate::tenant::resolve().workspace().current_name().await;
-    let workspace_data = crate::tenant::resolve().workspace().get_data().await;
-    let creds = crate::tenant::resolve().cred_store().list().await;
-    let loot = crate::tenant::resolve().loot_store().list().await;
+async fn handle_export_data(args: &Value) -> ToolResult {
+    let format = str_param(args, "format")
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "json".to_string());
 
-    ToolResult::json(&json!({
-        "workspace": workspace_name,
-        "exported_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
-        "hosts": workspace_data.hosts,
-        "services": workspace_data.services,
-        "credentials": creds,
-        "loot": loot,
-    }))
+    // Credentials never leave unmasked on any MCP surface, so CSV (which
+    // embeds plaintext secrets) is intentionally not offered here.
+    match format.as_str() {
+        "json" => {
+            let workspace_name = crate::tenant::resolve().workspace().current_name().await;
+            let workspace_data = crate::tenant::resolve().workspace().get_data().await;
+            let creds = crate::tenant::resolve().cred_store().list().await;
+            let loot = crate::tenant::resolve().loot_store().list().await;
+            ToolResult::json(&json!({
+                "workspace": workspace_name,
+                "exported_at": chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
+                "hosts": workspace_data.hosts,
+                "services": workspace_data.services,
+                "credentials": creds_payload(&creds, false),
+                "loot": loot,
+            }))
+        }
+        "summary" => match crate::export::export_summary_string().await {
+            Ok(data) => ToolResult::json(&json!({ "format": "summary", "data": data })),
+            Err(e) => ToolResult::error(format!("Failed to export summary: {e}")),
+        },
+        "html" => match crate::export::export_html_string().await {
+            Ok(data) => ToolResult::json(&json!({ "format": "html", "data": data })),
+            Err(e) => ToolResult::error(format!("Failed to export HTML: {e}")),
+        },
+        "sarif" => match crate::export::export_sarif_string().await {
+            Ok(data) => ToolResult::json(&json!({ "format": "sarif", "data": data })),
+            Err(e) => ToolResult::error(format!("Failed to export SARIF: {e}")),
+        },
+        other => ToolResult::error(format!(
+            "Unsupported format '{}' (use json, summary, html, or sarif; csv is omitted because it contains unmasked secrets)",
+            other
+        )),
+    }
 }

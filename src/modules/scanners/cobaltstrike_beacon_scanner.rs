@@ -134,7 +134,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             if status != 200 {
                 continue;
             }
-            let bytes = match r.bytes().await {
+            let bytes = match crate::utils::safe_io::read_http_body_capped(
+                r,
+                crate::utils::safe_io::DEFAULT_BODY_CAP,
+            )
+            .await
+            {
                 Ok(b) => b,
                 Err(e) => {
                     crate::mprintln!("{} stager {} body read failed: {}", "[-]".yellow(), uri, e);
@@ -273,7 +278,7 @@ async fn cert_sha1_for(host: &str, port: u16) -> Option<String> {
             Ok(HandshakeSignatureValid::assertion())
         }
         fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-            rustls::crypto::ring::default_provider()
+            rustls::crypto::aws_lc_rs::default_provider()
                 .signature_verification_algorithms
                 .supported_schemes()
         }

@@ -1,0 +1,38 @@
+# Rustsploit
+
+> Rustsploit is a Rust offensive-security framework (RouterSploit/Metasploit-inspired) for authorized penetration testing of routers, cameras, appliances, Bluetooth, and general network services. One binary (`rustsploit`) exposes the same 504-module library through four interfaces: an interactive shell, a one-shot CLI runner, a post-quantum-encrypted REST/WebSocket API, and an MCP server for AI agents. Modules are exploitation-only (there is no non-destructive check phase); the scheduler owns all target fan-out (single host, CIDR, file, lists, random internet sweeps sized by global options).
+
+Key facts for agents:
+
+- MCP (stdio): `rustsploit --mcp` — 29 tools + 7 resources + 3 resource templates + 4 prompts. Repo-root `.mcp.json` registers it via `cargo run -- --mcp`.
+- MCP (HTTP): `rustsploit --mcp-http [HOST:PORT]` — Streamable HTTP at `/mcp` (default `127.0.0.1:8080`). No authentication; keep on loopback or behind an authenticated proxy.
+- Always call `module_info` before `run_module`: it returns the module's `capabilities.target_kind` (network / radio / local) and `options` (the exact prompt keys to pass via `run_module`'s `prompts` map).
+- `run_module` results carry MCP `structuredContent`: `{success, findings: [{target, kind, message, data}], output}`. Prefer `findings[]` over parsing text. Use `background: true` + `list_jobs` for mass scans.
+- Secrets are masked by default in MCP cred listings/resources/`export_data`; plaintext requires explicit `reveal: true`.
+- Loopback and RFC1918 targets are blocked on the MCP/API transports by the SSRF guard; use the shell/CLI for lab targets.
+
+## Documentation
+
+- [MCP Integration](docs/MCP-Integration.md): transports, all 29 tools, resources/templates, prompts, structured content + annotations, client configs (Claude Desktop/Code, Cursor, VS Code), security posture.
+- [Module Catalog](docs/Module-Catalog.md): every registered module by category (generated from the live registry; do not hand-edit).
+- [Architecture](docs/Architecture.md): dispatch path, scheduler fan-out, runtime context, tenancy, state.
+- [Getting Started](docs/Getting-Started.md): install, build, quick start, Docker.
+- [CLI Reference](docs/CLI-Reference.md): flags and non-shell usage.
+- [Interactive Shell](docs/Interactive-Shell.md): shell commands, chaining, shortcuts.
+- [API Server](docs/API-Server.md): PQ-encrypted REST/WebSocket API endpoints and enrollment.
+- [Module Development](docs/Module-Development.md): authoring modules (trait, lifecycle, registration macro, prompt-only contract).
+- [Exploit Modules Guide](docs/Exploit-Modules-Guide.md) and [Credential Modules Guide](docs/Credential-Modules-Guide.md): per-category best practices.
+- [Bluetooth Framework](docs/Bluetooth-Framework.md): radio transport capabilities and module catalog.
+- [Bad Patterns Catalogue](docs/BAD_PATTERNS.md): banned-pattern matrix enforced by `scripts/audit-bad-patterns.sh`.
+- [Testing & QA](docs/Testing-QA.md): build checks, smoke tests, docs gate.
+- [Roadmap](docs/Roadmap.md): planned features and module wishlist.
+- [CLAUDE.md](CLAUDE.md): deep contributor/agent reference (architecture, quality gates, CI).
+- [AGENTS.md](AGENTS.md): short agent orientation (build/test, MCP usage, repo rules).
+
+## Optional
+
+- [API Usage Examples](docs/API-Usage-Examples.md): curl workflows against the PQ API.
+- [Security & Validation](docs/Security-Validation.md): input validation and honeypot detection.
+- [Utilities & Helpers](docs/Utilities-Helpers.md): `utils` public API used by modules.
+- [Fast Pair / WhisperPair Guide](docs/Fast-Pair-WhisperPair-Guide.md): CVE-2025-36911 exploitation and hardware runbook.
+- [Legacy / Migration](docs/Legacy.md) and [Contributing](docs/Contributing.md).

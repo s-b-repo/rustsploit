@@ -70,9 +70,9 @@ impl fmt::Display for DesktopEnvironment {
 /// `"ubuntu:GNOME"` on Ubuntu). `DESKTOP_SESSION` is the older fallback, and
 /// `XDG_SESSION_TYPE` distinguishes a graphical session from a TTY.
 pub fn detect() -> DesktopEnvironment {
-    let current = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
-    let session = std::env::var("DESKTOP_SESSION").unwrap_or_default();
-    let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_default();
+    let current = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| String::new());
+    let session = std::env::var("DESKTOP_SESSION").unwrap_or_else(|_| String::new());
+    let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| String::new());
 
     // A TTY / SSH session has no desktop at all.
     if session_type == "tty" || (current.is_empty() && session.is_empty()) {
@@ -198,7 +198,11 @@ pub async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow::Result
 /// says why, so the caller can tell the operator rather than silently
 /// dropping the message.
 #[cfg(not(feature = "desktop"))]
-pub async fn notify(_title: &str, _body: &str, _urgency: Urgency) -> anyhow::Result<()> {
+pub async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow::Result<()> {
+    tracing::trace!(
+        "desktop notify unavailable (no `desktop` feature): title={title:?} body_len={} urgency={urgency:?}",
+        body.len()
+    );
     anyhow::bail!("desktop notifications require the `desktop` feature")
 }
 

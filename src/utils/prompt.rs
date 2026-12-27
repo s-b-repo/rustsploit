@@ -15,7 +15,7 @@ use std::path::Path;
 use anyhow::{Context, Result, anyhow};
 use colored::*;
 
-use super::sanitize::{sanitize_string_input, validate_safe_file_path};
+use super::sanitize::{sanitize_string_input, strip_ansi_sequences, validate_safe_file_path};
 
 // ============================================================
 // INTERACTIVE PROMPTS
@@ -49,7 +49,11 @@ async fn read_safe_input() -> Result<Option<String>> {
     .context("Failed to read input")?;
     match raw {
         Some(line) => {
-            let trimmed = line.trim().to_string();
+            // Arrow keys arrive as ANSI escape sequences (ESC `[` `A`, …) on a
+            // plain line reader. Strip the whole sequence before the
+            // control-character filter, otherwise the printable tail
+            // (`[A`) survives and a REPL answers `unknown command '[A'`.
+            let trimmed = strip_ansi_sequences(line.trim());
             Ok(Some(sanitize_string_input(&trimmed)?))
         }
         None => Ok(None),
@@ -139,6 +143,29 @@ pub async fn prompt_yes_no(msg: &str, default_yes: bool) -> Result<bool> {
         "Yes/no prompt aborted after {} invalid inputs",
         MAX_PROMPT_RETRIES
     ))
+}
+
+/// Yes/no prompt with an arrow-key picker on a tty (↑↓ + Enter, the
+/// default answer preselected so bare Enter matches the text prompt's
+/// `[y]`/`[n]` behaviour); plain `y`/`n` input everywhere else. Esc in
+/// the picker takes the default, exactly like pressing Enter at the text
+/// prompt — cancelling a yes/no question must not abort the module run
+/// that asked it. Never used in API/batch mode: callers there resolve to
+/// defaults before reaching interactive input, and this helper re-checks.
+pub async fn prompt_yes_no_interactive(msg: &str, default_yes: bool) -> Result<bool> {
+    let picker_ok = crate::utils::picker::picker_available()
+        && !crate::config::get_module_config().api_mode
+        && !crate::context::is_batch_active();
+    if picker_ok {
+        let items = vec!["yes".to_string(), "no".to_string()];
+        let initial = if default_yes { 0 } else { 1 };
+        return match crate::utils::picker::pick_async_initial(msg, &items, initial).await {
+            Some(0) => Ok(true),
+            Some(_) => Ok(false),
+            None => Ok(default_yes),
+        };
+    }
+    prompt_yes_no(msg, default_yes).await
 }
 
 pub async fn prompt_int_range(msg: &str, default: i64, min: i64, max: i64) -> Result<i64> {
@@ -437,7 +464,7 @@ pub async fn cfg_prompt_yes_no(key: &str, msg: &str, default_yes: bool) -> Resul
     // Shared prompt cache: prompt once, reuse for all concurrent tasks
     let msg_owned = msg.to_string();
     if let Some(result) = cached_prompt(key, || async move {
-        let val = prompt_yes_no(&msg_owned, default_yes).await?;
+        let val = prompt_yes_no_interactive(&msg_owned, default_yes).await?;
         Ok(if val {
             "y".to_string()
         } else {
@@ -451,7 +478,7 @@ pub async fn cfg_prompt_yes_no(key: &str, msg: &str, default_yes: bool) -> Resul
         }
         return result.map(|v| v == "y");
     }
-    let result = prompt_yes_no(msg, default_yes).await;
+    let result = prompt_yes_no_interactive(msg, default_yes).await;
     if let Ok(val) = result {
         persist_prompt_answer(key, if val { "y" } else { "n" }).await;
         return Ok(val);
@@ -697,6 +724,12 @@ pub async fn cfg_prompt_output_file(key: &str, msg: &str, default: &str) -> Resu
                 .loot_store()
                 .loot_directory()
                 .clone();
+            if loot_dir.as_os_str().is_empty() {
+                return Err(anyhow::anyhow!(
+                    "$HOME is not set — refusing to redirect output '{}' into the current directory",
+                    filename
+                ));
+            }
             let redirected = loot_dir.join(&filename);
             crate::meprintln!(
                 "[*] No operator to choose an output path — writing to {}",

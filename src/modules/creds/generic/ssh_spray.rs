@@ -23,6 +23,7 @@ use std::{
 use tokio::{sync::Semaphore, task::spawn_blocking, time::sleep};
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
+use crate::utils::creds_helper;
 use crate::utils::{cfg_prompt_default, cfg_prompt_required, cfg_prompt_yes_no};
 
 pub fn info() -> crate::module_info::ModuleInfo {
@@ -85,8 +86,11 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-/// Normalize target for connection
-fn normalize_target(target: &str) -> String {
+/// Wrap a bare IPv6 literal in brackets so downstream `host:port`
+/// formatting and target parsing treat it as one host. (Named distinctly
+/// from `crate::utils::normalize_target`, which validates/normalizes a
+/// full target string and returns a `Result`.)
+fn bracket_bare_ipv6(target: &str) -> String {
     let trimmed = target.trim();
     if trimmed.starts_with('[') && trimmed.contains(']') {
         trimmed.to_string()
@@ -133,12 +137,7 @@ impl Statistics {
         let success = self.successful.load(Ordering::Relaxed);
         let failed = self.failed.load(Ordering::Relaxed);
         let errors = self.errors.load(Ordering::Relaxed);
-        let elapsed = self.start_time.elapsed().as_secs_f64();
-        let rate = if elapsed > 0.0 {
-            total as f64 / elapsed
-        } else {
-            0.0
-        };
+        let rate = crate::utils::stats::rate_per_sec(total, self.start_time.elapsed());
 
         crate::mprint!(
             "\r{} {} attempts | {} OK | {} fail | {} err | {:.1}/s    ",
@@ -198,6 +197,9 @@ fn try_ssh_auth(
     tcp.set_write_timeout(Some(Duration::from_secs(timeout_secs)))?;
 
     let mut sess = Session::new()?;
+    // Bound the libssh2 session itself too (socket timeouts alone do not
+    // cover handshake/auth round-trips on every libssh2 build).
+    sess.set_timeout(u32::try_from(timeout_secs.saturating_mul(1000)).unwrap_or(u32::MAX));
     sess.set_tcp_stream(tcp);
     sess.handshake()?;
 
@@ -207,7 +209,7 @@ fn try_ssh_auth(
             // Only a genuine auth rejection (libssh2 -18/-19) is a clean Ok(false).
             // Transport/method errors propagate so the caller's retry loop engages
             // rather than recording a possibly-valid password as "wrong".
-            if is_ssh_auth_rejection(&e) {
+            if creds_helper::is_ssh_auth_rejection(&e) {
                 tracing::debug!("SSH auth rejected: {e}");
                 Ok(false)
             } else {
@@ -221,7 +223,9 @@ fn try_ssh_auth(
 /// hostnames (the latter via DNS).
 fn resolve_socket_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
     use std::net::ToSocketAddrs;
-    let hostport = format!("{host}:{port}");
+    // Brackets bare IPv6 (`::1` → `[::1]:22`); a naive `{host}:{port}` is
+    // unparseable for IPv6 literals and fails DNS too.
+    let hostport = crate::utils::network::format_host_port(host, port);
     match hostport.parse::<std::net::SocketAddr>() {
         Ok(sa) => Ok(sa),
         Err(parse_err) => {
@@ -234,16 +238,6 @@ fn resolve_socket_addr(host: &str, port: u16) -> Result<std::net::SocketAddr> {
                 .ok_or_else(|| anyhow!("no addresses resolved for {hostport}"))
         }
     }
-}
-
-/// True only for a genuine SSH auth rejection — libssh2
-/// LIBSSH2_ERROR_AUTHENTICATION_FAILED (-18) / PUBLICKEY_UNVERIFIED (-19). Every
-/// other code is a transport/negotiation fault to be retried, not a wrong cred.
-fn is_ssh_auth_rejection(e: &ssh2::Error) -> bool {
-    matches!(
-        e.code(),
-        ssh2::ErrorCode::Session(-18) | ssh2::ErrorCode::Session(-19)
-    )
 }
 
 /// Parse targets from string (CIDR, range, single IP)
@@ -266,14 +260,14 @@ fn parse_targets(spec: &str, port: u16) -> Vec<(String, u16)> {
             continue;
         }
 
-        // Try IP range (e.g., 192.168.1.1-254)
+        // Try IP range (e.g., 192.168.1.1-254): the last dot-segment carries
+        // the `start-end` range, everything before it is the base prefix.
         if s.contains('-') && s.contains('.') {
-            let parts: Vec<&str> = s.rsplitn(2, '.').collect();
-            if parts.len() == 2
-                && let Some((start_str, end_str)) = parts[0].split_once('-')
+            let mut split = s.rsplitn(2, '.');
+            if let (Some(last), Some(base)) = (split.next(), split.next())
+                && let Some((start_str, end_str)) = last.split_once('-')
                 && let (Ok(start), Ok(end)) = (start_str.parse::<u8>(), end_str.parse::<u8>())
             {
-                let base = parts[1];
                 for i in start..=end {
                     targets.push((format!("{}.{}", base, i), port));
                 }
@@ -307,7 +301,10 @@ fn load_list_from_file(path: &str) -> Result<Vec<String>> {
     Ok(items)
 }
 
-/// Main spray function
+/// Main spray function. `limiter`/`module_path` wire every attempt through
+/// the hierarchical rate limiter (the module's `run()` passes its `ctx`
+/// values); runs above `password_spray`'s callers that have no limiter can
+/// pass `crate::rate_limit::shared()` and an empty path.
 pub async fn password_spray(
     targets: Vec<(String, u16)>,
     usernames: &[String],
@@ -315,6 +312,8 @@ pub async fn password_spray(
     threads: usize,
     timeout_secs: u64,
     stop_on_success: bool,
+    limiter: Arc<crate::rate_limit::GlobalLimiter>,
+    module_path: String,
 ) -> Vec<SprayResult> {
     let total = targets.len() * usernames.len();
     crate::mprintln!(
@@ -355,38 +354,41 @@ pub async fn password_spray(
         }
     });
 
-    // Spray tasks
+    // Spray tasks. Permits are acquired in the DISPATCH loop, before
+    // spawning (the engine's pattern): spawning every (host, user) task up
+    // front materializes unbounded task structs + clones for a large spray
+    // even though only `threads` run at once.
     let mut handles = Vec::new();
 
-    for (host, port) in targets {
-        if success_stop.load(Ordering::Relaxed) {
+    'spawn: for (host, port) in targets {
+        if success_stop.load(Ordering::Relaxed) || crate::context::is_cancelled() {
             break;
         }
         for user in usernames {
-            if success_stop.load(Ordering::Relaxed) {
+            if success_stop.load(Ordering::Relaxed) || crate::context::is_cancelled() {
                 break;
             }
-            let semaphore = Arc::clone(&semaphore);
+            let permit = match semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    crate::meprintln!("[!] Spray semaphore closed, stopping dispatch: {e}");
+                    break 'spawn;
+                }
+            };
             let results = Arc::clone(&results);
             let stats = Arc::clone(&stats);
             let success_stop_clone = Arc::clone(&success_stop);
+            let limiter = Arc::clone(&limiter);
+            let module_path = module_path.clone();
             let host = host.clone();
             let user = user.clone();
             let password = password.to_string();
 
             let handle: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
-                // Check if we should stop before acquiring permit
-                if success_stop_clone.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-
-                let _permit = semaphore
-                    .acquire()
-                    .await
-                    .context("Semaphore acquisition failed")?;
-
-                // Check again after acquiring permit
-                if success_stop_clone.load(Ordering::Relaxed) {
+                // Permit already held (acquired by dispatch). Re-check the
+                // stop/cancel flags now that execution actually starts.
+                if success_stop_clone.load(Ordering::Relaxed) || crate::context::is_cancelled() {
+                    drop(permit);
                     return Ok(());
                 }
 
@@ -394,6 +396,7 @@ pub async fn password_spray(
                 let mut attempt = 0u32;
 
                 loop {
+                    limiter.acquire(&module_path, &host).await;
                     let host_clone = host.clone();
                     let user_clone = user.clone();
                     let pass_clone = password.clone();
@@ -478,6 +481,7 @@ pub async fn password_spray(
                         }
                     }
                 }
+                drop(permit);
                 Ok(())
             });
 
@@ -583,7 +587,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut targets = Vec::new();
 
     // Add initial target
-    let host = normalize_target(target);
+    let host = bracket_bare_ipv6(target);
     if !host.is_empty() {
         crate::mprintln!("{}", format!("[*] Initial target: {}", host).cyan());
         targets.extend(parse_targets(&host, port));
@@ -696,6 +700,29 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let stop_on_success =
         cfg_prompt_yes_no("stop_on_success", "Stop on first success?", false).await?;
 
+    // Save prompts BEFORE the spray: every prompt must be answerable up
+    // front so the scheduler's prompt-harvest dry run can collect it (the
+    // old after-spray prompt could never be harvested and only appeared
+    // when something was found).
+    let save_path: Option<String> =
+        if cfg_prompt_yes_no("save_results", "Save results to file?", true).await? {
+            let raw =
+                cfg_prompt_default("output_file", "Output file", "ssh_sweep_results.txt").await?;
+            // Force basename only — no directory traversal
+            let output_path = std::path::Path::new(&raw)
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_else(|| "ssh_sweep_results.txt".to_string());
+            if output_path.is_empty() || output_path.starts_with('.') {
+                crate::mprintln!("{}", "[-] Invalid output filename".red());
+                None
+            } else {
+                Some(output_path)
+            }
+        } else {
+            None
+        };
+
     crate::mprintln!();
 
     // Run spray
@@ -706,24 +733,17 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         threads,
         timeout,
         stop_on_success,
+        ctx.limiter.clone(),
+        ctx.module_path.clone(),
     )
     .await;
 
     // Save results?
     if !results.is_empty()
-        && cfg_prompt_yes_no("save_results", "Save results to file?", true).await?
+        && let Some(ref path) = save_path
+        && let Err(e) = save_results(&results, path)
     {
-        let raw = cfg_prompt_default("output_file", "Output file", "ssh_sweep_results.txt").await?;
-        // Force basename only — no directory traversal
-        let output_path = std::path::Path::new(&raw)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| "ssh_sweep_results.txt".to_string());
-        if output_path.is_empty() || output_path.starts_with('.') {
-            crate::mprintln!("{}", "[-] Invalid output filename".red());
-        } else if let Err(e) = save_results(&results, &output_path) {
-            crate::mprintln!("{}", format!("[-] Failed to save: {}", e).red());
-        }
+        crate::mprintln!("{}", format!("[-] Failed to save: {}", e).red());
     }
 
     crate::mprintln!();
@@ -755,6 +775,34 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_targets;
+
+    #[test]
+    fn range_targets_expand() {
+        // audit-allow: test
+        let want: Vec<(String, u16)> = (1..=3).map(|i| (format!("192.168.1.{i}"), 22)).collect();
+        assert_eq!(parse_targets("192.168.1.1-3", 22), want); // audit-allow: test
+    }
+
+    #[test]
+    fn single_and_list_targets() {
+        // audit-allow: test
+        let want = vec![("10.0.0.9".to_string(), 2222)];
+        assert_eq!(parse_targets("10.0.0.9", 2222), want); // audit-allow: test
+        assert_eq!(parse_targets("10.0.0.1, 10.0.0.2", 22).len(), 2); // audit-allow: test
+        assert!(parse_targets("", 22).is_empty()); // audit-allow: test
+        assert!(parse_targets(" , ", 22).is_empty()); // audit-allow: test
+    }
+
+    #[test]
+    fn cidr_targets_expand() {
+        // audit-allow: test
+        assert_eq!(parse_targets("10.0.0.0/30", 22).len(), 4); // audit-allow: test
+    }
 }
 
 crate::register_native_module!(crate::module::Category::Creds, "generic/ssh_spray", native);

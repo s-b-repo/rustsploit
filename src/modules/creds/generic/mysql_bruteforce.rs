@@ -6,7 +6,7 @@
 //! full MySQL client.
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
@@ -47,12 +47,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("mysql_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "mysql",
             default_port: DEFAULT_MYSQL_PORT,
@@ -93,8 +89,9 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             retryable: true,
         };
     }
-    let payload_len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
-    let seq_id = header[3];
+    let [len0, len1, len2, seq_id] = header;
+    let payload_len =
+        usize::try_from(u32::from_le_bytes([len0, len1, len2, 0])).unwrap_or(usize::MAX);
     if !(20..=4096).contains(&payload_len) {
         return LoginResult::Error {
             message: format!("implausible handshake length {payload_len}"),
@@ -111,11 +108,20 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             retryable: true,
         };
     }
-    if payload[0] != 0x0a {
-        return LoginResult::Error {
-            message: format!("protocol version {} != 10", payload[0]),
-            retryable: false,
-        };
+    match payload.first() {
+        Some(0x0a) => {}
+        Some(other) => {
+            return LoginResult::Error {
+                message: format!("protocol version {other} != 10"),
+                retryable: false,
+            };
+        }
+        None => {
+            return LoginResult::Error {
+                message: "empty handshake payload".to_string(),
+                retryable: false,
+            };
+        }
     }
 
     // Skip server-version (null-terminated string) + 4-byte conn id + 8-byte salt + 1 filler.
@@ -145,7 +151,7 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     idx += 2;
     if idx + 1 + 2 + 2 + 1 + 10 < payload.len() {
         idx += 1 + 2 + 2; // charset + status + capabilities high
-        let auth_plugin_data_len = payload[idx] as usize;
+        let auth_plugin_data_len = usize::from(payload[idx]);
         idx += 1 + 10;
         let salt2_len = auth_plugin_data_len.saturating_sub(8).max(12);
         if idx + salt2_len > payload.len() {
@@ -186,16 +192,16 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
         response.extend_from_slice(&[0u8; 23]); // reserved
         response.extend_from_slice(user.as_bytes());
         response.push(0); // null
-        response.push(auth_response.len() as u8);
+        response.push(u8::try_from(auth_response.len()).unwrap_or(u8::MAX));
         response.extend_from_slice(&auth_response);
         response.extend_from_slice(b"mysql_native_password");
         response.push(0);
 
         let mut packet = Vec::with_capacity(4 + response.len());
-        let resp_len = response.len() as u32;
-        packet.push((resp_len & 0xff) as u8);
-        packet.push(((resp_len >> 8) & 0xff) as u8);
-        packet.push(((resp_len >> 16) & 0xff) as u8);
+        let resp_len = u32::try_from(response.len()).unwrap_or(u32::MAX);
+        packet.push(u8::try_from(resp_len & 0xff).unwrap_or(0));
+        packet.push(u8::try_from((resp_len >> 8) & 0xff).unwrap_or(0));
+        packet.push(u8::try_from((resp_len >> 16) & 0xff).unwrap_or(0));
         packet.push(seq_id.wrapping_add(1));
         packet.extend_from_slice(&response);
 
@@ -235,15 +241,12 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
                             return LoginResult::Error {
                                 message: format!("auth switch: {e}"),
                                 retryable: false,
-                            }
+                            };
                         }
                     };
-                    if let Err(e) = write_mysql_packet(
-                        &mut stream,
-                        packet.seq.wrapping_add(1),
-                        &resp_payload,
-                    )
-                    .await
+                    if let Err(e) =
+                        write_mysql_packet(&mut stream, packet.seq.wrapping_add(1), &resp_payload)
+                            .await
                     {
                         return LoginResult::Error {
                             message: format!("write auth-switch response: {e}"),
@@ -268,31 +271,31 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
                                 Err(e) => return e,
                             };
                         }
-                        Some(0x04) => {
-                            return LoginResult::Error {
-                                message: "MySQL full authentication required (RSA/TLS) — result inconclusive".to_string(),
-                                retryable: false,
-                            }
-                        }
-                        _ => {
-                            return LoginResult::Error {
-                                message: "unexpected AuthMoreData from MySQL server — result inconclusive".to_string(),
-                                retryable: false,
-                            }
-                        }
+                        Some(0x04) => return LoginResult::Error {
+                            message:
+                                "MySQL full authentication required (RSA/TLS) — result inconclusive"
+                                    .to_string(),
+                            retryable: false,
+                        },
+                        _ => return LoginResult::Error {
+                            message:
+                                "unexpected AuthMoreData from MySQL server — result inconclusive"
+                                    .to_string(),
+                            retryable: false,
+                        },
                     }
                 }
                 Some(other) => {
                     return LoginResult::Error {
                         message: format!("unexpected auth-result marker 0x{other:02x}"),
                         retryable: false,
-                    }
+                    };
                 }
                 None => {
                     return LoginResult::Error {
                         message: "empty auth-result packet".to_string(),
                         retryable: false,
-                    }
+                    };
                 }
             }
         }
@@ -307,7 +310,6 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
         }
     }
 }
-
 
 struct MysqlPacket {
     seq: u8,
@@ -330,7 +332,8 @@ where
             retryable: true,
         });
     }
-    let len = u32::from_le_bytes([header[0], header[1], header[2], 0]) as usize;
+    let [len0, len1, len2, seq_id] = header;
+    let len = usize::try_from(u32::from_le_bytes([len0, len1, len2, 0])).unwrap_or(usize::MAX);
     if !(1..=16384).contains(&len) {
         return Err(LoginResult::Error {
             message: format!("invalid auth packet length {len}"),
@@ -347,7 +350,7 @@ where
         });
     }
     Ok(MysqlPacket {
-        seq: header[3],
+        seq: seq_id,
         payload,
     })
 }
@@ -361,11 +364,14 @@ where
     S: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::AsyncWriteExt;
-    let len = payload.len() as u32;
+    // Lengths here are protocol-bounded (<16 MiB); the checked conversion
+    // saturates instead of truncating if that ever stops holding. The
+    // shifts are masked to 8 bits before conversion, so they cannot fail.
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
     let mut packet = Vec::with_capacity(4 + payload.len());
-    packet.push((len & 0xff) as u8);
-    packet.push(((len >> 8) & 0xff) as u8);
-    packet.push(((len >> 16) & 0xff) as u8);
+    packet.push(u8::try_from(len & 0xff).unwrap_or(0));
+    packet.push(u8::try_from((len >> 8) & 0xff).unwrap_or(0));
+    packet.push(u8::try_from((len >> 16) & 0xff).unwrap_or(0));
     packet.push(seq);
     packet.extend_from_slice(payload);
     stream.write_all(&packet).await
@@ -375,14 +381,16 @@ fn classify_mysql_err(p2: &[u8]) -> LoginResult {
     if p2.len() < 3 {
         return LoginResult::AuthFailed;
     }
-    let err_code = u16::from_le_bytes([p2[1], p2[2]]);
+    let err_code = match p2.get(1..3).and_then(|s| <[u8; 2]>::try_from(s).ok()) {
+        Some(bytes) => u16::from_le_bytes(bytes),
+        None => return LoginResult::AuthFailed,
+    };
     match err_code {
         1044 | 1045 | 1130 | 1226 | 1227 | 1698 | 1862 => LoginResult::AuthFailed,
         _ => {
-            let msg = if p2.len() > 9 {
-                String::from_utf8_lossy(&p2[9..]).to_string()
-            } else {
-                format!("MySQL error {err_code}")
+            let msg = match p2.get(9..) {
+                Some(rest) => String::from_utf8_lossy(rest).to_string(),
+                None => format!("MySQL error {err_code}"),
             };
             LoginResult::Error {
                 message: msg,
@@ -398,7 +406,7 @@ fn auth_switch_plugin(payload: &[u8]) -> String {
     String::from_utf8_lossy(rest.get(..end).unwrap_or(&[])).to_string()
 }
 
-fn auth_switch_response(payload: &[u8], pass: &str) -> std::result::Result<Option<Vec<u8>>, String> {
+fn auth_switch_response(payload: &[u8], pass: &str) -> anyhow::Result<Option<Vec<u8>>> {
     use sha1::{Digest as Sha1Digest, Sha1};
     use sha2::Sha256;
     let plugin = auth_switch_plugin(payload);
@@ -478,14 +486,15 @@ mod tests {
         let p = switch_payload("caching_sha2_password", b"12345678901234567890");
         let a = auth_switch_response(&p, "secret"); // audit-allow: test
         let b = auth_switch_response(&p, "secret"); // audit-allow: test
-        assert_eq!(a, b); // audit-allow: test
         match &a {
             // audit-allow: test
             Ok(Some(bytes)) => assert_eq!(bytes.len(), 32), // audit-allow: test
             other => panic!("caching_sha2 response must be Some(32 bytes), got {other:?}"), // audit-allow: test
         }
+        let a_ok = a.ok(); // audit-allow: test
+        assert_eq!(a_ok, b.ok()); // audit-allow: test
         let c = auth_switch_response(&p, "other"); // audit-allow: test
-        assert_ne!(a, c); // audit-allow: test
+        assert_ne!(a_ok, c.ok()); // audit-allow: test
     }
 
     #[test]

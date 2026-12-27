@@ -4,9 +4,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-Rustsploit — a Rust offensive-security framework (RouterSploit/Metasploit-inspired). One binary (`rustsploit`) exposing the same module library through four interfaces: an interactive shell, a CLI runner, a PQ-encrypted REST/WebSocket API, and an MCP server. 468 self-registering modules under `src/modules/{exploits,scanners,creds,osint,post,plugins}` (exploits 352, scanners 73, creds 34, osint 3, plugins 4, post 2).
+Rustsploit — a Rust offensive-security framework (RouterSploit/Metasploit-inspired). One binary (`rustsploit`) exposing the same module library through four interfaces: an interactive shell, a CLI runner, a PQ-encrypted REST/WebSocket API, and an MCP server. 504 self-registering modules under `src/modules/{exploits,scanners,creds,osint,post,plugins}` (exploits 381, scanners 80, creds 34, osint 3, plugins 4, post 2).
 
 The framework is **exploitation-only**: the old `check()` / `CheckResult` non-destructive-verification subsystem was removed. Modules run an exploit and report findings; do not reintroduce a check phase.
+
+## AI / MCP compatibility
+
+One dispatch path serves the shell, CLI, PQ API, **and MCP** (`commands::run_module` → `scheduler::run`) — keep it that way; transport-specific behaviour belongs in the transport adapter, never in the scheduler.
+
+- **Transports:** stdio (`--mcp`, tracing routed to stderr so log lines cannot corrupt the JSON-RPC stream; fd 1 is isolated by `run_mcp_server`) and Streamable HTTP (`--mcp-http [HOST:PORT]`, path `/mcp`, **no auth** — loopback `Host` allowlist kept, disabled only on explicit non-loopback binds with a loud warning). Both use the one `RustsploitHandler` in `src/mcp/server.rs`.
+- **29 tools, 7 resources, 3 templates, 4 prompts** (`src/mcp/{tools,resources,prompts}.rs`). Tools carry MCP behaviour annotations + output schemas (`tools::tool_hints` / `tool_output_schema`); JSON results also ride as `structuredContent` (arrays wrapped under `items`). `run_module` uses `run_module_collecting` and returns structured `findings[]` — do not regress to text-only returns.
+- **`module_info` is the agent contract:** metadata + `capabilities` (effective `target_kind`, root, interactive) + `options` (the module's literal `cfg_prompt_*`/`ctx.options` keys from the generated `src/mcp/module_options.rs` — regenerate with `scripts/gen-module-options.py` after touching module prompts; `--check` gates drift). Never probe-run a module at info time to "discover" options.
+- **Agent onboarding files:** `AGENTS.md` (short orientation; this file stays the deep reference), `llms.txt` (machine-readable doc index), `.mcp.json` (project MCP registration). Keep counts/facts in them in sync with `docs/MCP-Integration.md` (the long-form reference).
+- Credentials are masked on every MCP surface by default (`list_creds`/`search_creds` reveal only with explicit `reveal:true`; `export_data` and the credentials resource never reveal).
 
 ## Build / run / test
 
@@ -15,6 +25,8 @@ cargo build                       # default features include `bluetooth` (needs 
 cargo build --no-default-features # no Bluetooth (e.g. headless / no BLE hardware)
 cargo run                         # launch the interactive shell
 cargo run -- --api                # PQ-encrypted API server (prints a one-time enrollment token)
+cargo run -- --mcp                # MCP server over stdio (AI agents)
+cargo run -- --mcp-http           # MCP over Streamable HTTP, 127.0.0.1:8080/mcp (no auth)
 cargo run -- -m <cat/name> -t <target>   # one-shot CLI run
 cargo build --profile fast-release       # release-ish, thin LTO, fast to compile
 cargo run -- --gen-module-catalog        # regenerate docs/Module-Catalog.md from the live registry
@@ -46,7 +58,8 @@ cargo run -- --gen-module-catalog        # regenerate docs/Module-Catalog.md fro
 
 `scripts/audit-bad-patterns.sh` enforces `docs/BAD_PATTERNS.md` (a regex matrix) across `src/`. Treat any hit as a hard failure. The most-enforced rules, which apply to **all** code you write here:
 
-- No panics in module/library paths: no `.unwrap()`, `.expect()`, `.unwrap_or_default()`, `panic!`, `unreachable!`, `todo!`, indexing/slicing that can panic, `assert!` outside `#[cfg(test)]`. Use `?` with `anyhow::Context` or explicit `match`.
+- No panics in module/library paths: no `.unwrap()`, `.expect()`, `.unwrap_or_default()`, `panic!`, `unreachable!`, `todo!`, indexing/slicing that can panic, `assert!`/`debug_assert!` outside `#[cfg(test)]`, `process::exit`/`abort`. Use `?` with `anyhow::Context` or explicit `match`.
+- No `unsafe`/FFI surface in modules (`unsafe impl`, `libc::`, raw pointers, `ptr::`, `transmute`, mmap): the framework concentrates it in `src/native/` (sections E/N of the matrix); route through the native wrappers or mark `// audit-allow: <reason>`.
 - **No silent error swallowing**: no `Err(_)`, `let _ =`, `if let Ok(...)`-without-`else`, `.map_err(|_| ...)`. Bind the error and surface it (`crate::meprintln!`/`tracing`) or propagate it. (The user actively flags this.)
 - No `#[allow(dead_code)]` / lint suppression — wire code in or delete it.
 - Use `tokio::sync::Mutex` (no poison) and async I/O; no blocking I/O inside async without `spawn_blocking`.

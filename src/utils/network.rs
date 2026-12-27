@@ -72,13 +72,15 @@ pub(crate) fn canonical_pin_key(host: &str) -> String {
     // `example.com.` and `example.com` must share one cache slot.
     let unfolded = unbracketed.trim_end_matches('.');
     let folded = unfolded.to_ascii_lowercase();
-    match url::Host::parse(&folded) {
-        Ok(url::Host::Domain(domain)) => domain,
-        Ok(other) => other.to_string(),
-        // Not a parseable host (e.g. stray `_`, empty label): fall back to the
-        // folded form so the key is still stable across pin and lookup.
-        Err(_) => folded,
-    }
+    // Not a parseable host (e.g. stray `_`, empty label): fall back to the
+    // folded form so the key is still stable across pin and lookup.
+    url::Host::parse(&folded).map_or_else(
+        |_| folded.clone(),
+        |host| match host {
+            url::Host::Domain(domain) => domain,
+            other => other.to_string(),
+        },
+    )
 }
 
 /// Record the SSRF-validated IPs for `host` (canonicalised hostname, no port)
@@ -200,10 +202,10 @@ pub async fn assert_dos_target_authorized(target: &str) -> anyhow::Result<()> {
     // resolved address is blocked, and a DNS-failure Err otherwise. A transient
     // DNS failure is NOT treated as authorization-required: the flood cannot
     // reach an unresolvable host, so gating on it would only false-positive.
-    let blocked = match crate::api::resolve_and_check(target).await {
-        Ok(_) => false,
-        Err(e) => e.to_string().contains("blocked"),
-    };
+    let blocked = matches!(
+        crate::api::resolve_and_check_typed(target).await,
+        Err(crate::api::SsrfCheckError::Blocked(_))
+    );
     if !blocked {
         return Ok(());
     }
@@ -972,14 +974,17 @@ pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::
 /// should go through this function (or the simpler [`build_http_client`])
 /// instead of rolling its own `reqwest::Client::builder()` so that source-port
 /// warnings, TLS defaults, and redirect policy stay centralised.
-/// Install the rustls ring CryptoProvider required by reqwest
-/// (`rustls-no-provider` build). Idempotent; safe to call anywhere a raw
+/// Install the aws-lc-rs CryptoProvider required by reqwest
+/// (`rustls-no-provider` build). aws-lc-rs is the PQ-capable rustls
+/// provider (hybrid ML-KEM key exchange); the `ring` provider's
+/// `default_provider()` is deprecated upstream for lacking PQ groups.
+/// Idempotent; safe to call anywhere a raw
 /// `reqwest::Client` is created — including tests, which bypass the shared
 /// client builders and would otherwise panic with "No provider set".
 pub fn ensure_crypto_provider() {
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     PROVIDER.call_once(|| {
-        if let Err(e) = rustls::crypto::ring::default_provider().install_default() {
+        if let Err(e) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
             tracing::warn!("Failed to install default crypto provider: {:?}", e);
         }
     });
@@ -1491,7 +1496,7 @@ where
 /// — the per-module parsers this replaces capped only the file path, letting a
 /// huge comma list through.
 pub fn parse_ipv4_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv4Addr>> {
-    use anyhow::{anyhow};
+    use anyhow::anyhow;
     let trimmed = input.trim();
 
     if std::path::Path::new(trimmed).is_file() {
@@ -1755,7 +1760,9 @@ mod dns_pin_tests {
         if actual == expected {
             Ok(())
         } else {
-            Err(anyhow::anyhow!("{what}: expected {expected:?}, got {actual:?}"))
+            Err(anyhow::anyhow!(
+                "{what}: expected {expected:?}, got {actual:?}"
+            ))
         }
     }
 }

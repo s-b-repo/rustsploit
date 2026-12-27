@@ -41,6 +41,7 @@ pub struct Workspace {
     data: RwLock<WorkspaceData>,
     base_dir: PathBuf,
     save_mutex: Mutex<()>,
+    persist_disabled_reason: Option<String>,
 }
 
 impl Workspace {
@@ -48,22 +49,42 @@ impl Workspace {
     /// File I/O here uses std::fs since this runs during lazy initialization
     /// before the tokio runtime may be fully available for blocking.
     fn new() -> Self {
-        let base = home::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".rustsploit");
-        Self::with_base_dir(base)
+        match crate::config::rustsploit_home_dir() {
+            Ok(base) => Self::with_base_dir(base),
+            Err(e) => {
+                eprintln!("[!] Workspace running in-memory only (disk writes disabled): {e}");
+                Self {
+                    name: RwLock::new("default".to_string()),
+                    data: RwLock::new(WorkspaceData::default()),
+                    base_dir: PathBuf::new(),
+                    save_mutex: Mutex::new(()),
+                    persist_disabled_reason: Some(e.to_string()),
+                }
+            }
+        }
     }
 
     /// Create a workspace rooted under a custom base directory.
     /// Used by the tenant registry for per-tenant isolation.
     pub(crate) fn with_base_dir(base: PathBuf) -> Self {
         let base_dir = base.join("workspaces");
-        use std::os::unix::fs::DirBuilderExt;
-        if let Err(e) = std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&base_dir)
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Err(e) = std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&base_dir)
+            {
+                eprintln!(
+                    "[!] Failed to create workspaces directory {}: {}",
+                    base_dir.display(),
+                    e
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        if let Err(e) = std::fs::create_dir_all(&base_dir) {
             eprintln!(
                 "[!] Failed to create workspaces directory {}: {}",
                 base_dir.display(),
@@ -77,7 +98,16 @@ impl Workspace {
             data: RwLock::new(data),
             base_dir,
             save_mutex: Mutex::new(()),
+            persist_disabled_reason: None,
         }
+    }
+
+    fn is_valid_workspace_name(name: &str) -> bool {
+        !name.is_empty()
+            && name.len() <= 64
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     }
 
     fn file_path(&self, name: &str) -> PathBuf {
@@ -88,7 +118,19 @@ impl Workspace {
     fn load_sync(base_dir: &Path, name: &str) -> WorkspaceData {
         let path = base_dir.join(format!("{}.json", name));
         if path.exists() {
-            match std::fs::read_to_string(&path) {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(crate::native::io::O_NOFOLLOW);
+            }
+            let read_res = opts.open(&path).and_then(|mut f| {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut f, &mut s)?;
+                Ok(s)
+            });
+            match read_res {
                 Ok(contents) => match serde_json::from_str(&contents) {
                     Ok(data) => data,
                     Err(e) => {
@@ -99,6 +141,17 @@ impl Workspace {
                         let backup = path.with_extension("json.bak");
                         if let Err(e) = std::fs::copy(&path, &backup) {
                             eprintln!("[!] Failed to backup corrupted workspace '{}': {}", name, e);
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                if let Err(e) = std::fs::set_permissions(
+                                    &backup,
+                                    std::fs::Permissions::from_mode(0o600),
+                                ) {
+                                    eprintln!("[!] Failed to tighten workspace backup perms: {}", e);
+                                }
+                            }
                         }
                         WorkspaceData::default()
                     }
@@ -129,6 +182,15 @@ impl Workspace {
     /// untouched, so the caller (`switch`) can keep the previously active
     /// workspace instead of reporting a successful switch into an empty one.
     async fn load(&self, name: &str) -> Result<()> {
+        if !Self::is_valid_workspace_name(name) {
+            return Err(anyhow!(
+                "Invalid workspace name '{}': must be 1-64 ASCII alphanumeric chars, '-' or '_'",
+                name
+            ));
+        }
+        if let Some(ref reason) = self.persist_disabled_reason {
+            return Err(anyhow!("Workspace persistence disabled: {reason}"));
+        }
         // Serialize against concurrent saves: `save()` snapshots (name, data)
         // and writes them to `file_path(name)`. If a save interleaves with
         // this load's name/data swap, the old workspace's data can be written
@@ -136,7 +198,20 @@ impl Workspace {
         let save_guard = self.save_mutex.lock().await;
         let path = self.file_path(name);
         let data = if path.exists() {
-            match tokio::fs::read_to_string(&path).await {
+            let mut opts = tokio::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            opts.custom_flags(crate::native::io::O_NOFOLLOW);
+            let read_res = match opts.open(&path).await {
+                Ok(mut f) => {
+                    let mut s = String::new();
+                    tokio::io::AsyncReadExt::read_to_string(&mut f, &mut s)
+                        .await
+                        .map(|_| s)
+                }
+                Err(e) => Err(e),
+            };
+            match read_res {
                 Ok(contents) => match serde_json::from_str(&contents) {
                     Ok(data) => data,
                     Err(e) => {
@@ -147,6 +222,19 @@ impl Workspace {
                         let backup = path.with_extension("json.bak");
                         if let Err(e) = tokio::fs::copy(&path, &backup).await {
                             eprintln!("[!] Failed to backup corrupted workspace '{}': {}", name, e);
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                if let Err(e) = tokio::fs::set_permissions(
+                                    &backup,
+                                    std::fs::Permissions::from_mode(0o600),
+                                )
+                                .await
+                                {
+                                    eprintln!("[!] Failed to tighten workspace backup perms: {}", e);
+                                }
+                            }
                         }
                         drop(save_guard);
                         return Err(anyhow!(
@@ -222,6 +310,9 @@ impl Workspace {
     /// symlink or stale temp file raced into place can't redirect or clobber
     /// the write — the open fails instead of truncating a file it doesn't own.
     async fn save_locked(&self) -> Result<()> {
+        if let Some(ref reason) = self.persist_disabled_reason {
+            return Err(anyhow!("Workspace persistence disabled: {reason}"));
+        }
         // Snapshot name and data while holding BOTH locks (name before data,
         // the same order `load()` acquires its write locks). Reading them under
         // two separate lock acquisitions let a concurrent `switch()`/`load()`
@@ -257,12 +348,21 @@ impl Workspace {
     /// workspace (bug 2.50). On failure the in-memory name/data pair is left
     /// exactly as it was, so the caller keeps working in the old workspace.
     pub async fn switch(&self, name: &str) -> Result<()> {
+        if !Self::is_valid_workspace_name(name) {
+            return Err(anyhow!(
+                "Invalid workspace name '{}': must be 1-64 ASCII alphanumeric chars, '-' or '_'",
+                name
+            ));
+        }
         self.save().await?;
         self.load(name).await
     }
 
     /// List available workspaces.
     pub async fn list_workspaces(&self) -> Vec<String> {
+        if self.persist_disabled_reason.is_some() {
+            return vec![self.current_name().await];
+        }
         let mut names = Vec::new();
         let mut entries = match tokio::fs::read_dir(&self.base_dir).await {
             Ok(entries) => entries,
@@ -318,10 +418,10 @@ impl Workspace {
     /// (so `EXAMPLE.COM` and `example.com` are one host, not two). Used by
     /// every host-keyed mutator so add/find/delete agree.
     fn normalize_host_key(host: &str) -> String {
-        match host.parse::<std::net::IpAddr>() {
-            Ok(addr) => addr.to_string(),
-            Err(_) => host.to_ascii_lowercase(),
-        }
+        // `Err` here just means "hostname, not an IP literal" — the normal
+        // path, not a failure — so fold it into the lowercase fallback.
+        host.parse::<std::net::IpAddr>()
+            .map_or_else(|_| host.to_ascii_lowercase(), |addr| addr.to_string())
     }
 
     /// Centralised input validation for every host-keyed mutator.

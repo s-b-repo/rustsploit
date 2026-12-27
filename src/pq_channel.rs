@@ -107,6 +107,82 @@ fn derive_salt(
 // Identity Keys
 // ---------------------------------------------------------------------------
 
+/// Atomically write a sensitive file using a unique `O_EXCL` + `O_NOFOLLOW`
+/// temp file created with mode `0o600`, `sync_all()`, and cleanup on failure.
+fn atomic_write_secret_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(parent)?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(parent)?;
+    }
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut tmp_name = path.as_os_str().to_os_string();
+    tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
+    let tmp = std::path::PathBuf::from(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(&tmp)
+        .with_context(|| format!("create temp file {}", tmp.display()))?;
+    let res = match std::io::Write::write_all(&mut file, bytes).and_then(|()| file.sync_all()) {
+        Ok(()) => {
+            drop(file);
+            std::fs::rename(&tmp, path).map_err(anyhow::Error::from)
+        }
+        Err(e) => {
+            drop(file);
+            Err(anyhow::Error::from(e))
+        }
+    };
+    if res.is_err()
+        && let Err(rm_err) = std::fs::remove_file(&tmp)
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::warn!(
+            "failed to clean up temp file {}: {}",
+            tmp.display(),
+            rm_err
+        );
+    }
+    res
+}
+
+/// Derive a 32-byte key from a passphrase and 32-byte salt using Argon2id.
+/// Shared by `HostIdentity` and encrypted local stores (`cred_store`).
+pub(crate) fn derive_passphrase_key(
+    passphrase: &str,
+    salt: &[u8; 32],
+) -> anyhow::Result<Zeroizing<[u8; 32]>> {
+    use argon2::Argon2;
+    let argon2 = Argon2::new(
+        argon2::Algorithm::Argon2id,
+        argon2::Version::V0x13,
+        argon2::Params::new(131072, 4, 2, Some(32))
+            .map_err(|e| anyhow::anyhow!("argon2 params: {e}"))?,
+    );
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
+        .map_err(|e| anyhow::anyhow!("argon2 KDF failed: {e}"))?;
+    Ok(key)
+}
+
 pub struct HostIdentity {
     pub x25519_secret: StaticSecret,
     pub x25519_public: PublicKey,
@@ -231,21 +307,8 @@ impl HostIdentity {
             }
         };
 
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let tmp = path.with_extension("tmp");
-        {
-            #[cfg(unix)]
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            #[cfg(unix)]
-            opts.mode(0o600);
-            let mut file = opts.open(&tmp)?;
-            std::io::Write::write_all(&mut file, serde_json::to_string_pretty(&data)?.as_bytes())?;
-        }
-        std::fs::rename(&tmp, path)?;
+        let serialized = serde_json::to_string_pretty(&data)?;
+        atomic_write_secret_file(path, serialized.as_bytes())?;
         Ok(())
     }
 
@@ -253,18 +316,7 @@ impl HostIdentity {
         passphrase: &str,
         salt: &[u8; 32],
     ) -> anyhow::Result<Zeroizing<[u8; 32]>> {
-        use argon2::Argon2;
-        let argon2 = Argon2::new(
-            argon2::Algorithm::Argon2id,
-            argon2::Version::V0x13,
-            argon2::Params::new(131072, 4, 2, Some(32))
-                .map_err(|e| anyhow::anyhow!("argon2 params: {e}"))?,
-        );
-        let mut key = Zeroizing::new([0u8; 32]);
-        argon2
-            .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
-            .map_err(|e| anyhow::anyhow!("argon2 KDF failed: {e}"))?;
-        Ok(key)
+        derive_passphrase_key(passphrase, salt)
     }
 
     fn check_symlink_and_perms(path: &Path) -> anyhow::Result<()> {
@@ -459,7 +511,26 @@ pub fn load_authorized_keys(path: &Path) -> anyhow::Result<Vec<ClientPublicIdent
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let content = std::fs::read_to_string(path)?;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("stat authorized_keys {}", path.display()))?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!(
+            "Refusing to read authorized_keys through symlink: {}",
+            path.display()
+        );
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let mut file = opts
+        .open(path)
+        .with_context(|| format!("open authorized_keys {}", path.display()))?;
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content)?;
     let mut keys = Vec::new();
     for (i, line) in content.lines().enumerate() {
         let line = line.trim();
@@ -566,18 +637,7 @@ pub fn upsert_authorized_key(path: &Path, key: &ClientPublicIdentity) -> anyhow:
         .to_string(),
     );
 
-    let tmp = path.with_extension("tmp");
-    {
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut file = opts.open(&tmp)?;
-        std::io::Write::write_all(&mut file, (lines.join("\n") + "\n").as_bytes())?;
-    }
-    std::fs::rename(&tmp, path)?;
+    atomic_write_secret_file(path, (lines.join("\n") + "\n").as_bytes())?;
     Ok(())
 }
 
@@ -625,18 +685,7 @@ pub fn remove_authorized_key(path: &Path, name: &str) -> anyhow::Result<bool> {
         return Ok(false);
     }
 
-    let tmp = path.with_extension("tmp");
-    {
-        #[cfg(unix)]
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        opts.mode(0o600);
-        let mut file = opts.open(&tmp)?;
-        std::io::Write::write_all(&mut file, (lines.join("\n") + "\n").as_bytes())?;
-    }
-    std::fs::rename(&tmp, path)?;
+    atomic_write_secret_file(path, (lines.join("\n") + "\n").as_bytes())?;
     Ok(true)
 }
 

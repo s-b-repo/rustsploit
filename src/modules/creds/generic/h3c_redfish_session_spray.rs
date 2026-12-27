@@ -144,35 +144,70 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // ── Configuration prompts ───────────────────────────────────────────
 
-    let port =
-        cfg_prompt_int_range("port", "Target port", DEFAULT_PORT as i64, 1, 65535).await? as u16;
+    let port: u16 = match u16::try_from(
+        cfg_prompt_int_range("port", "Target port", i64::from(DEFAULT_PORT), 1, 65535).await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("port out of range ({e}); using {DEFAULT_PORT}");
+            DEFAULT_PORT
+        }
+    };
     let path = cfg_prompt_default("path", "API path", DEFAULT_PATH).await?;
-    let timeout_secs = cfg_prompt_int_range(
-        "timeout",
-        "Per-attempt timeout (seconds)",
-        DEFAULT_TIMEOUT_SECS as i64,
-        1,
-        60,
-    )
-    .await? as u64;
+    let timeout_secs: u64 = match u64::try_from(
+        cfg_prompt_int_range(
+            "timeout",
+            "Per-attempt timeout (seconds)",
+            i64::try_from(DEFAULT_TIMEOUT_SECS).unwrap_or(10),
+            1,
+            60,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("timeout out of range ({e}); using {DEFAULT_TIMEOUT_SECS}");
+            DEFAULT_TIMEOUT_SECS
+        }
+    };
 
-    let lockout_threshold = cfg_prompt_int_range(
-        "lockout_threshold",
-        "Max attempts per account before cooldown (BMC locks at 5)",
-        DEFAULT_LOCKOUT_THRESHOLD,
-        1,
-        100,
-    )
-    .await? as u32;
+    let lockout_threshold: u32 = match u32::try_from(
+        cfg_prompt_int_range(
+            "lockout_threshold",
+            "Max attempts per account before cooldown (BMC locks at 5)",
+            DEFAULT_LOCKOUT_THRESHOLD,
+            1,
+            100,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(
+                "lockout_threshold out of range ({e}); using {DEFAULT_LOCKOUT_THRESHOLD}"
+            );
+            u32::try_from(DEFAULT_LOCKOUT_THRESHOLD).unwrap_or(4)
+        }
+    };
 
-    let lockout_cooldown_secs = cfg_prompt_int_range(
-        "lockout_cooldown_secs",
-        "Cooldown pause in seconds after threshold (BMC lockout is 5s)",
-        DEFAULT_LOCKOUT_COOLDOWN_SECS,
-        1,
-        300,
-    )
-    .await? as u64;
+    let lockout_cooldown_secs: u64 = match u64::try_from(
+        cfg_prompt_int_range(
+            "lockout_cooldown_secs",
+            "Cooldown pause in seconds after threshold (BMC lockout is 5s)",
+            DEFAULT_LOCKOUT_COOLDOWN_SECS,
+            1,
+            300,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(
+                "lockout_cooldown_secs out of range ({e}); using {DEFAULT_LOCKOUT_COOLDOWN_SECS}"
+            );
+            u64::try_from(DEFAULT_LOCKOUT_COOLDOWN_SECS).unwrap_or(6)
+        }
+    };
 
     let spray_mode = cfg_prompt_yes_no(
         "spray_mode",
@@ -357,9 +392,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             LoginResult::Success(token) => {
                 crate::mprintln!(
                     "{}",
-                    format!("[+] HIT: user '{}' (password redacted) -> X-Auth-Token={}", user, token)
-                        .green()
-                        .bold()
+                    format!(
+                        "[+] HIT: user '{}' (password redacted) -> X-Auth-Token={}",
+                        user, token
+                    )
+                    .green()
+                    .bold()
                 );
 
                 // Reset the counter — credential is valid, no lockout concern.
@@ -518,13 +556,25 @@ async fn try_login(
             }
         }
         429 => {
-            let wait = resp
-                .headers()
-                .get("Retry-After")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.parse::<u64>().ok())
-                .unwrap_or(5)
-                .min(60);
+            // Default 5s when the header is absent, non-UTF8, or unparsable —
+            // each fallback is logged (at debug) instead of swallowed.
+            let wait = match resp.headers().get("Retry-After") {
+                Some(v) => match v.to_str() {
+                    Ok(s) => match s.parse::<u64>() {
+                        Ok(n) => n,
+                        Err(e) => {
+                            tracing::debug!("Retry-After '{s}' unparsable ({e}); using 5s");
+                            5
+                        }
+                    },
+                    Err(e) => {
+                        tracing::debug!("Retry-After header not UTF-8 ({e}); using 5s");
+                        5
+                    }
+                },
+                None => 5,
+            }
+            .min(60);
             LoginResult::RateLimited(wait)
         }
         // Definitive negatives from a responding BMC (incl. 400/404/422 for a

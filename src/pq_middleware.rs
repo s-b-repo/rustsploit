@@ -45,6 +45,7 @@ pub struct PqSharedState {
 }
 
 const MAX_PQ_SESSIONS: usize = 1000;
+const MAX_TRACKED_IPS: usize = 10_000;
 pub(crate) const HANDSHAKE_RATE_WINDOW_SECS: u64 = 60;
 /// Per-IP budget for unauthenticated PQ bootstrap endpoints
 /// (`/pq/handshake`, `/pq/register-key`), enforced BEFORE the body is read
@@ -82,8 +83,9 @@ const MAX_LOG_NAME_LEN: usize = 64;
 /// empty case explicitly. Never fails, never echoes raw bytes.
 fn sanitize_log_name(name: &str) -> String {
     let mut out = String::with_capacity(MAX_LOG_NAME_LEN.min(name.len()) + 2);
+    let mut count = 0usize;
     for c in name.chars() {
-        if out.chars().count() >= MAX_LOG_NAME_LEN {
+        if count >= MAX_LOG_NAME_LEN {
             out.push('…');
             break;
         }
@@ -92,6 +94,7 @@ fn sanitize_log_name(name: &str) -> String {
         } else {
             out.push(c);
         }
+        count += 1;
     }
     if out.is_empty() {
         out.push_str("<unnamed>");
@@ -139,29 +142,23 @@ impl DecryptFailThrottle {
     }
 
     /// Returns `true` when the caller must be refused right now, and prunes
-    /// stale buckets. Called before the (expensive) decrypt runs.
+    /// stale buckets across the whole map so distinct IPs cannot grow memory
+    /// without bound. Called before the (expensive) decrypt runs.
     async fn is_blocked(&self, ip: IpAddr) -> bool {
         let now = Instant::now();
         let window = std::time::Duration::from_secs(RATE_WINDOW_SECS);
         let mut blocked = self.blocked_until.lock().await;
-        if let Some(until) = blocked.get(&ip) {
-            if now < *until {
-                tracing::debug!("PQ decrypt-fail throttle is blocking {} (in backoff)", ip);
-                return true;
-            }
-            // Backoff expired — drop both the block and the history it was
-            // based on so the peer starts from a clean slate.
-            blocked.remove(&ip);
-            self.failures.lock().await.remove(&ip);
-            return false;
+        blocked.retain(|_, until| now < *until);
+        if blocked.contains_key(&ip) {
+            tracing::debug!("PQ decrypt-fail throttle is blocking {} (in backoff)", ip);
+            return true;
         }
+        drop(blocked);
         let mut failures = self.failures.lock().await;
-        if let Some(ts) = failures.get_mut(&ip) {
+        failures.retain(|_, ts| {
             ts.retain(|t| now.duration_since(*t) < window);
-            if ts.is_empty() {
-                failures.remove(&ip);
-            }
-        }
+            !ts.is_empty()
+        });
         false
     }
 
@@ -170,14 +167,38 @@ impl DecryptFailThrottle {
         let now = Instant::now();
         let window = std::time::Duration::from_secs(RATE_WINDOW_SECS);
         let mut failures = self.failures.lock().await;
+        failures.retain(|_, ts| {
+            ts.retain(|t| now.duration_since(*t) < window);
+            !ts.is_empty()
+        });
+        if !failures.contains_key(&ip) && failures.len() >= MAX_TRACKED_IPS {
+            // Evict the stalest bucket so a distributed flood within a single
+            // active window cannot grow the map without bound.
+            if let Some(evict_ip) = failures
+                .iter()
+                .min_by_key(|(_, ts)| ts.last().copied())
+                .map(|(k, _)| *k)
+            {
+                failures.remove(&evict_ip);
+            }
+        }
         let ts = failures.entry(ip).or_default();
-        ts.retain(|t| now.duration_since(*t) < window);
         ts.push(now);
         let budget_spent = ts.len() >= DECRYPT_FAIL_MAX_PER_IP;
         drop(failures);
         if budget_spent {
             let until = now + std::time::Duration::from_secs(DECRYPT_FAIL_BACKOFF_SECS);
-            self.blocked_until.lock().await.insert(ip, until);
+            let mut blocked = self.blocked_until.lock().await;
+            blocked.retain(|_, u| now < *u);
+            if !blocked.contains_key(&ip) && blocked.len() >= MAX_TRACKED_IPS
+                && let Some(evict_ip) = blocked
+                    .iter()
+                    .min_by_key(|(_, u)| **u)
+                    .map(|(k, _)| *k)
+            {
+                blocked.remove(&evict_ip);
+            }
+            blocked.insert(ip, until);
             tracing::warn!(
                 "PQ decrypt-fail budget exhausted for {}: {} failures in {}s; blocking for {}s \
                  (possible CPU-amplification attempt)",
@@ -204,23 +225,25 @@ async fn read_body_capped(
     cap: usize,
     what: &str,
 ) -> Result<Vec<u8>, (StatusCode, String)> {
-    let bytes =
-        tokio::time::timeout(std::time::Duration::from_secs(30), axum::body::to_bytes(body, cap))
-            .await
-            .map_err(|e| {
-                tracing::debug!("PQ {} body read timed out: {e:?}", what);
-                (
-                    StatusCode::REQUEST_TIMEOUT,
-                    format!("{what} request body read timed out"),
-                )
-            })?
-            .map_err(|e| {
-                tracing::debug!("PQ {} body too large: {e:?}", what);
-                (
-                    StatusCode::PAYLOAD_TOO_LARGE,
-                    format!("{what} request body too large"),
-                )
-            })?;
+    let bytes = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        axum::body::to_bytes(body, cap),
+    )
+    .await
+    .map_err(|e| {
+        tracing::debug!("PQ {} body read timed out: {e:?}", what);
+        (
+            StatusCode::REQUEST_TIMEOUT,
+            format!("{what} request body read timed out"),
+        )
+    })?
+    .map_err(|e| {
+        tracing::debug!("PQ {} body too large: {e:?}", what);
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            format!("{what} request body too large"),
+        )
+    })?;
     Ok(bytes.to_vec())
 }
 
@@ -253,13 +276,7 @@ pub async fn handshake_handler(
     // proxy added. (Assumes a single trusted proxy directly in front; deeper
     // proxy chains would need a configurable trusted-hop count.)
     let client_ip = if crate::utils::network::get_global_trust_proxy() {
-        let xff = headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next_back())
-            .map(|s| s.trim())
-            .and_then(|s| s.parse::<std::net::IpAddr>().ok());
-        xff.unwrap_or_else(|| addr.ip())
+        xff_client_ip(&headers).unwrap_or_else(|| addr.ip())
     } else {
         addr.ip()
     };
@@ -320,10 +337,7 @@ pub async fn handshake_handler(
     let request: HandshakeRequest = serde_json::from_slice(&body_bytes).map_err(|e| {
         tracing::debug!("PQ handshake request is not valid JSON: {e:?}");
         // Indistinguishable from every other rejection (3.26).
-        (
-            StatusCode::BAD_REQUEST,
-            "Handshake failed".to_string(),
-        )
+        (StatusCode::BAD_REQUEST, "Handshake failed".to_string())
     })?;
     // 3.26: the raw `client_name` is peer-controlled and MUST NOT reach the log
     // (newline/ANSI injection) or the response (distinguishes enrolled from
@@ -348,6 +362,18 @@ pub async fn handshake_handler(
 
     let new_session_client_name = session.client_name.clone();
 
+    // Lock order everywhere: `enrollment_token` -> `authorized_keys` ->
+    // `sessions` -> per-session mutex. Re-check `authorized_keys` before
+    // inserting so a concurrent `revoke_key_handler` can never miss a session
+    // that completed its handshake mid-revocation.
+    let keys = pq.authorized_keys.read().await;
+    if !keys.iter().any(|k| k.name == new_session_client_name) {
+        tracing::warn!(
+            "PQ handshake aborted: identity '{}' was revoked during handshake",
+            sanitize_log_name(&new_session_client_name)
+        );
+        return Err((StatusCode::BAD_REQUEST, "Handshake failed".to_string()));
+    }
     let mut store = pq.sessions.write().await;
     if store.len() >= MAX_PQ_SESSIONS {
         // Eviction: pick the session with the oldest last_activity. This
@@ -368,7 +394,9 @@ pub async fn handshake_handler(
                     // Busy session: its last_activity is unreadable right now,
                     // so it simply isn't a candidate this pass (the arbitrary
                     // fallback below still bounds the store).
-                    tracing::debug!("pq session {id:02x?} busy during eviction scan ({e}) — skipped");
+                    tracing::debug!(
+                        "pq session {id:02x?} busy during eviction scan ({e}) — skipped"
+                    );
                 }
             }
         }
@@ -396,6 +424,7 @@ pub async fn handshake_handler(
         Arc::new(tokio::sync::Mutex::new(session)),
     );
     drop(store);
+    drop(keys);
 
     // Route to the accepting client's own tenant only.
     crate::events::emit_for(
@@ -433,9 +462,16 @@ pub struct RegisterKeyResponse {
 /// printed at startup.
 pub async fn register_key_handler(
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: axum::http::HeaderMap,
     axum::Extension(pq): axum::Extension<Arc<PqSharedState>>,
     body: axum::body::Body,
 ) -> Result<axum::Json<RegisterKeyResponse>, (StatusCode, String)> {
+    // Honor `--trust-proxy` consistently with `handshake_handler`.
+    let client_ip = if crate::utils::network::get_global_trust_proxy() {
+        xff_client_ip(&headers).unwrap_or_else(|| addr.ip())
+    } else {
+        addr.ip()
+    };
     // 3.12: rate-limit the unauthenticated caller and cap the body BEFORE any
     // base64 decode. The endpoint parses a ~512 KiB Classic McEliece public
     // key, so an unthrottled flood was an amplifier: a few hundred KiB of
@@ -446,12 +482,26 @@ pub async fn register_key_handler(
         let now = Instant::now();
         let window = std::time::Duration::from_secs(HANDSHAKE_RATE_WINDOW_SECS);
         let mut limiter = pq.handshake_rate_limiter.lock().await;
-        let timestamps = limiter.entry(addr.ip()).or_default();
-        timestamps.retain(|t| now.duration_since(*t) < window);
+        limiter.retain(|_, ts| {
+            ts.retain(|t| now.duration_since(*t) < window);
+            !ts.is_empty()
+        });
+        if !limiter.contains_key(&client_ip) && limiter.len() >= MAX_TRACKED_IPS {
+            tracing::warn!(
+                "Unauthenticated /pq/register-key tracker full ({} active IPs); rejecting {}",
+                MAX_TRACKED_IPS,
+                client_ip
+            );
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Rate limit exceeded".to_string(),
+            ));
+        }
+        let timestamps = limiter.entry(client_ip).or_default();
         if timestamps.len() >= UNAUTH_RATE_MAX_PER_IP {
             tracing::debug!(
                 "Rate-limited unauthenticated /pq/register-key from {}: {}/{} in {}s window (pre-parse)",
-                addr.ip(),
+                client_ip,
                 timestamps.len(),
                 UNAUTH_RATE_MAX_PER_IP,
                 HANDSHAKE_RATE_WINDOW_SECS
@@ -559,30 +609,13 @@ pub async fn register_key_handler(
     let bytes_match = padded_supplied.ct_eq(&padded_expected).unwrap_u8() == 1;
     let token_ok = bytes_match && supplied.len() == expected_b.len();
     if !token_ok {
-        // Reuse the handshake rate limiter so brute-forcers eat the same
-        // per-IP budget that hammering /pq/handshake would — and actually
-        // ENFORCE it: once the budget is spent, reject with 429 instead of
-        // letting attempts continue unthrottled.
-        //
-        // The pre-parse gate above already counted this request, so a bad
-        // token does not get a second free attempt — the count here only
-        // catches callers who arrived when the budget was not yet spent.
-        {
-            let mut limiter = pq.handshake_rate_limiter.lock().await;
-            let now = Instant::now();
-            let window = std::time::Duration::from_secs(HANDSHAKE_RATE_WINDOW_SECS);
-            let timestamps = limiter.entry(addr.ip()).or_default();
-            timestamps.retain(|t| now.duration_since(*t) < window);
-            if timestamps.len() >= UNAUTH_RATE_MAX_PER_IP {
-                tracing::warn!(
-                    "Rate-limited /pq/register-key from {} (bad token, budget exhausted)",
-                    addr
-                );
-                return Err((StatusCode::TOO_MANY_REQUESTS, "Rate limit exceeded".into()));
-            }
-            timestamps.push(now);
-        }
-        tracing::warn!("Rejected /pq/register-key from {} (bad token)", addr);
+        // Already counted against `handshake_rate_limiter` in the pre-parse
+        // gate above — do not double-push here (which halved the configured
+        // per-IP budget).
+        tracing::warn!(
+            "Rejected /pq/register-key from {} (bad token)",
+            client_ip
+        );
         return Err((StatusCode::UNAUTHORIZED, "Invalid enrollment token".into()));
     }
 
@@ -598,8 +631,10 @@ pub async fn register_key_handler(
         &new_key.mceliece_public,
     ]);
 
-    // Persist to disk first so a restart doesn't lose the registration. If
-    // persist fails, do NOT consume the token — the operator can retry.
+    // Hold `authorized_keys` write lock across disk persistence + in-memory
+    // update so concurrent register/revoke cannot interleave on disk.
+    // Lock order everywhere: `enrollment_token` -> `authorized_keys`.
+    let mut keys = pq.authorized_keys.write().await;
     if let Err(e) = upsert_authorized_key(&pq.authorized_keys_path, &new_key) {
         tracing::error!(
             "Failed to persist authorized key for {}: {}",
@@ -612,7 +647,6 @@ pub async fn register_key_handler(
         ));
     }
 
-    let mut keys = pq.authorized_keys.write().await;
     keys.retain(|k| k.name != new_key.name);
     keys.push(new_key.clone());
     drop(keys);
@@ -636,21 +670,45 @@ pub async fn register_key_handler(
     }))
 }
 
+/// UTF-8 header value with failures logged instead of silently dropped
+/// (a non-UTF8 header is client-visible misbehavior worth a debug line).
+fn header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a str> {
+    match headers.get(name) {
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::debug!("header {name} not valid UTF-8: {e:?}");
+                None
+            }
+        },
+        None => None,
+    }
+}
+
+/// RIGHTMOST X-Forwarded-For entry parsed as an IP (the hop our trusted
+/// proxy appended; leftmost entries are client-controlled). Shared by the
+/// handshake handler and the middleware attribution path, which each
+/// hand-rolled this parse (with silent `.ok()` drops) before.
+fn xff_client_ip(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
+    let s = header_str(headers, "x-forwarded-for")?;
+    let last = s.split(',').next_back()?.trim();
+    match last.parse::<IpAddr>() {
+        Ok(ip) => Some(ip),
+        Err(e) => {
+            tracing::debug!("x-forwarded-for last hop {last:?} not an IP: {e}");
+            None
+        }
+    }
+}
+
 /// Attribute a middleware request to the peer IP, honouring the same
 /// rightmost-X-Forwarded-For rule as the pre-auth endpoints when the operator
 /// enabled `--trust-proxy`. Used for the decrypt-failure throttle (3.9).
 fn client_ip_from_request(request: &Request<Body>) -> IpAddr {
-    if crate::utils::network::get_global_trust_proxy() {
-        let xff = request
-            .headers()
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.split(',').next_back())
-            .map(|s| s.trim())
-            .and_then(|s| s.parse::<IpAddr>().ok());
-        if let Some(ip) = xff {
-            return ip;
-        }
+    if crate::utils::network::get_global_trust_proxy()
+        && let Some(ip) = xff_client_ip(request.headers())
+    {
+        return ip;
     }
     // Fall back to the socket peer address recorded by axum's ConnectInfo.
     request
@@ -689,12 +747,10 @@ pub async fn pq_middleware(
         StatusCode::BAD_REQUEST
     })?;
 
-    let nonce_b64 = request
-        .headers()
-        .get("X-PQ-Nonce")
-        .and_then(|v| v.to_str().ok())
-        .ok_or(StatusCode::BAD_REQUEST)?
-        .to_string();
+    let nonce_b64 = match header_str(request.headers(), "X-PQ-Nonce") {
+        Some(s) => s.to_string(),
+        None => return Err(StatusCode::BAD_REQUEST),
+    };
     let nonce: [u8; 12] = B64
         .decode(&nonce_b64)
         .map_err(|e| {
@@ -710,29 +766,42 @@ pub async fn pq_middleware(
     // X-PQ-Epoch is informational on the request side (the AAD is built
     // from the post-ratchet session epoch on both sides; AEAD verification
     // covers the rest). We still parse it for trace logging.
-    let header_epoch: Option<u64> = request
-        .headers()
-        .get("X-PQ-Epoch")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.parse().ok());
+    let header_epoch: Option<u64> = match header_str(request.headers(), "X-PQ-Epoch") {
+        Some(s) => match s.parse() {
+            Ok(n) => Some(n),
+            Err(e) => {
+                tracing::debug!("X-PQ-Epoch {s:?} unparsable: {e:?}");
+                None
+            }
+        },
+        None => None,
+    };
 
-    let rekey_pub: Option<[u8; 32]> = request
-        .headers()
-        .get("X-PQ-Rekey")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| B64.decode(v).ok())
-        .and_then(|v| v.try_into().ok());
+    let rekey_pub: Option<[u8; 32]> = match header_str(request.headers(), "X-PQ-Rekey") {
+        Some(s) => match B64.decode(s) {
+            Ok(v) => match v.try_into() {
+                Ok(k) => Some(k),
+                Err(e) => {
+                    tracing::debug!("X-PQ-Rekey wrong length: {} bytes", e.len());
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::debug!("X-PQ-Rekey not valid base64: {e:?}");
+                None
+            }
+        },
+        None => None,
+    };
 
     // The wire HTTP method is always POST (Node forbids GET-with-body), so the
     // *semantic* method the client used to compute its AAD comes from the
     // X-PQ-Method header. Falling back to the wire method keeps us compatible
     // with non-Node clients that send GET/PUT/DELETE directly.
-    let semantic_method = request
-        .headers()
-        .get("X-PQ-Method")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_uppercase())
-        .unwrap_or_else(|| request.method().as_str().to_string());
+    let semantic_method = match header_str(request.headers(), "X-PQ-Method") {
+        Some(s) => s.to_uppercase(),
+        None => request.method().as_str().to_string(),
+    };
     // The client's AAD path includes the query string (it builds AAD from the
     // exact path it passes to fetch). Use path_and_query for parity.
     let path_aad = request
@@ -755,7 +824,7 @@ pub async fn pq_middleware(
         // 3.9: per-IP failed-decrypt throttle. Checked before the AEAD open so
         // an attacker who already burned the window is rejected without ever
         // reaching the cipher.
-        if DECRYPT_FAIL_THROTTLE.is_blocked(client_ip_from_request(&request)).await {
+        if DECRYPT_FAIL_THROTTLE.is_blocked(client_ip).await {
             return Err(StatusCode::TOO_MANY_REQUESTS);
         }
         let store = pq.sessions.read().await;
@@ -837,16 +906,17 @@ pub async fn pq_middleware(
         StatusCode::BAD_REQUEST
     })?;
 
-    let inner_body = decrypted
-        .get("body")
-        .map(|v| {
-            if v.is_string() {
-                v.as_str().unwrap_or("").to_string()
-            } else {
-                v.to_string()
+    let inner_body = match decrypted.get("body") {
+        Some(v) if v.is_string() => match v.as_str() {
+            Some(s) => s.to_string(),
+            None => {
+                tracing::debug!("PQ decrypted body string field is not a valid str");
+                String::new()
             }
-        })
-        .unwrap_or_default();
+        },
+        Some(v) => v.to_string(),
+        None => String::new(),
+    };
 
     // Restore the original semantic HTTP method so the inner router matches
     // GET/PUT/DELETE handlers — the wire request was always POST so without
@@ -1046,72 +1116,62 @@ pub async fn revoke_key_handler(
         ));
     }
 
-    // Don't let a caller revoke its own key while it's the only one left —
-    // that would lock everyone out (the enrollment token is one-shot).
-    {
-        let keys = pq.authorized_keys.read().await;
+    // Hold `authorized_keys.write()` across the last-key guard, disk write,
+    // in-memory removal, AND the read-locked session snapshot. Because
+    // `handshake_handler` re-checks `authorized_keys.read()` before inserting
+    // into `sessions`, no new session for `target` can slip past this point.
+    let candidates: Vec<([u8; 16], std::sync::Arc<tokio::sync::Mutex<PqSession>>)> = {
+        let mut keys = pq.authorized_keys.write().await;
         if keys.len() <= 1 && keys.iter().any(|k| k.name == target) {
             return Err((
                 StatusCode::CONFLICT,
                 "Refusing to revoke the last remaining authorized key".into(),
             ));
         }
-    }
 
-    // Persist to disk first; if that fails, refuse to mutate in-memory state
-    // (otherwise a restart would resurrect the revoked key).
-    let removed = match remove_authorized_key(&pq.authorized_keys_path, target) {
-        Ok(r) => r,
-        Err(e) => {
-            tracing::error!("Failed to persist key revocation for {}: {}", target, e);
+        // Persist to disk first; if that fails, leave in-memory state untouched.
+        let removed = match remove_authorized_key(&pq.authorized_keys_path, target) {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("Failed to persist key revocation for {}: {}", target, e);
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("persist failed: {e}"),
+                ));
+            }
+        };
+
+        if !removed {
             return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("persist failed: {e}"),
+                StatusCode::NOT_FOUND,
+                format!("No authorized key named '{}'", target),
             ));
         }
+
+        keys.retain(|k| k.name != target);
+        // Brief read lock on `sessions` — never awaits a per-session mutex
+        // while holding either map lock.
+        let store = pq.sessions.read().await;
+        store.iter().map(|(id, arc)| (*id, arc.clone())).collect()
     };
 
-    if !removed {
-        return Err((
-            StatusCode::NOT_FOUND,
-            format!("No authorized key named '{}'", target),
-        ));
-    }
-
-    // Drop from in-memory list so future handshakes from this identity are
-    // rejected immediately.
-    {
-        let mut keys = pq.authorized_keys.write().await;
-        keys.retain(|k| k.name != target);
-    }
-
-    // Tear down any live sessions belonging to the revoked identity. Without
-    // this, an in-flight session would keep working until idle-eviction or
-    // restart — the whole point of revocation is that it takes effect now.
-    //
-    // We hold the map write lock and `lock().await` per session so a session
-    // that is currently mid-decrypt cannot slip through revocation. The lock
-    // order matches the rest of the codebase (map first, then per-session)
-    // because no other path holds a per-session mutex while reaching for the
-    // map. Worst case the revoke briefly serialises behind one in-flight
-    // request — that's the correct trade-off for "revocation takes effect now".
-    let mut terminated = 0usize;
-    {
-        let mut store = pq.sessions.write().await;
-        let mut to_remove: Vec<[u8; 16]> = Vec::new();
-        // Snapshot the (id, Arc) pairs first so we don't iterate `store` while
-        // also awaiting per-session locks (the borrow checker forbids that).
-        let candidates: Vec<([u8; 16], std::sync::Arc<tokio::sync::Mutex<PqSession>>)> =
-            store.iter().map(|(id, arc)| (*id, arc.clone())).collect();
-        for (id, sess_arc) in candidates {
-            let s = sess_arc.lock().await;
-            if s.client_name == target {
-                to_remove.push(id);
-            }
+    // Inspect each candidate session OUTSIDE both map locks so one slow
+    // request/decrypt cannot stall handshakes or API calls for other tenants.
+    let mut to_remove: Vec<[u8; 16]> = Vec::new();
+    for (id, sess_arc) in candidates {
+        let s = sess_arc.lock().await;
+        if s.client_name == target {
+            to_remove.push(id);
         }
+    }
+
+    let mut terminated = 0usize;
+    if !to_remove.is_empty() {
+        let mut store = pq.sessions.write().await;
         for id in &to_remove {
-            store.remove(id);
-            terminated += 1;
+            if store.remove(id).is_some() {
+                terminated += 1;
+            }
         }
     }
 

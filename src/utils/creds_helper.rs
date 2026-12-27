@@ -10,17 +10,20 @@
 
 use std::future::Future;
 use std::net::{IpAddr, Ipv6Addr};
+use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use colored::*;
 
-use crate::module::{Finding, FindingKind, ModuleOutcome};
+use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
+use crate::utils::bruteforce::BruteforceResult;
+use crate::utils::wordlist::load_lines_cached;
 use crate::utils::{
     BruteforceConfig, LoginResult, STREAMING_THRESHOLD, cfg_prompt_default,
     cfg_prompt_existing_file, cfg_prompt_int_range, cfg_prompt_yes_no, file_size,
     generate_combos_mode, generate_mask_passwords, is_mac_addr, load_credential_file,
-    load_lines, normalize_target, parse_combo_mode, run_bruteforce, run_bruteforce_streaming,
+    normalize_target, parse_combo_mode, run_bruteforce, run_bruteforce_streaming,
 };
 
 /// Per-host bruteforce concurrency cap when running inside a mass-scan fan-out.
@@ -55,6 +58,44 @@ pub async fn connect_with_timeout(
     crate::utils::network::tcp_connect_str(addr, deadline).await
 }
 
+/// Effective service port for a brute-force run, in precedence order:
+/// per-request `custom_prompts["port"]` (API/MCP callers) → `setg port` →
+/// the module default. Port 0 is never usable and always falls through.
+/// Shared by [`run`] and the bespoke single-probe modules (ftp_anonymous)
+/// so every creds module resolves the port the same way.
+pub fn effective_port(default_port: u16) -> u16 {
+    let config = crate::config::get_module_config();
+    if let Some(raw) = config.custom_prompts.get("port") {
+        match raw.trim().parse::<u16>() {
+            Ok(p) if p > 0 => return p,
+            Ok(_) => tracing::warn!("ignoring per-request port prompt '0'"),
+            Err(e) => {
+                tracing::warn!("ignoring invalid per-request port prompt '{raw}': {e}")
+            }
+        }
+    }
+    crate::tenant::resolve()
+        .global_options()
+        .try_get("port")
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|p| *p != 0)
+        .unwrap_or(default_port)
+}
+
+/// True only for a genuine SSH authentication rejection (a wrong password),
+/// which is a definitive negative. libssh2 surfaces this as
+/// LIBSSH2_ERROR_AUTHENTICATION_FAILED (-18) or PUBLICKEY_UNVERIFIED (-19);
+/// every other code (socket recv/send, timeout, KEX, method-not-supported)
+/// is a transport/negotiation fault that must be retried, not recorded as a
+/// wrong credential. Shared by ssh_bruteforce and ssh_spray, which each used
+/// to carry a private copy of this classifier.
+pub(crate) fn is_ssh_auth_rejection(e: &ssh2::Error) -> bool {
+    matches!(
+        e.code(),
+        ssh2::ErrorCode::Session(-18) | ssh2::ErrorCode::Session(-19)
+    )
+}
+
 /// Per-module configuration — keeps the call site small.
 pub struct CredsRun {
     pub service_name: &'static str,
@@ -80,11 +121,15 @@ pub struct CredsRun {
 /// `probe` receives `(host, port, username, password)` and returns a
 /// `LoginResult`. It owns any protocol-specific state (TLS flags, timeouts,
 /// session secrets) by capturing in the closure.
-pub async fn run<F, Fut>(target: &str, cfg: CredsRun, probe: F) -> Result<ModuleOutcome>
+pub async fn run<F, Fut>(ctx: &ModuleCtx, cfg: CredsRun, probe: F) -> Result<ModuleOutcome>
 where
     F: Fn(String, u16, String, String, Duration) -> Fut + Send + Sync + Clone + 'static,
     Fut: Future<Output = LoginResult> + Send,
 {
+    let target = ctx
+        .target
+        .as_single()
+        .with_context(|| format!("{} requires a single-host target", cfg.source_module))?;
     if !crate::utils::is_batch_mode() {
         crate::mprintln!(
             "{}",
@@ -94,34 +139,19 @@ where
         );
     }
 
-    // Parse target → host:port. When the operator has set `setg port`, use it
-    // as the default instead of the module's hardcoded default_port — this makes
-    // `setg port 2323; use creds/generic/telnet_bruteforce; run` actually probe
-    // port 2323 instead of silently falling back to 23.
-    let effective_port = crate::tenant::resolve()
-        .global_options()
-        .try_get("port")
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        // Port 0 is not a usable service port: `setg port 0` must fall back
-        // to the module default instead of probing port 0 on every host.
-        .filter(|p| *p != 0)
-        .unwrap_or(cfg.default_port);
-    let (host, port) = parse_host_port(target, effective_port)?;
+    // Parse target → host:port. `effective_port` honours a per-request port
+    // prompt, then `setg port`, then the module default — so
+    // `setg port 2323; use creds/generic/telnet_bruteforce; run` probes 2323
+    // instead of silently falling back to 23, and an API caller's
+    // `{"port": "2323"}` prompt is honoured too.
+    let (host, port) = parse_host_port(target, effective_port(cfg.default_port))?;
 
-    // Quick TCP precheck — skip the wordlist prompt round-trip for closed
-    // ports during big batch scans. Skipped for UDP transports, where a TCP
-    // connect can never succeed.
-    if !cfg.skip_precheck && !is_port_open(&host, port).await {
-        if !crate::utils::is_batch_mode() {
-            crate::mprintln!(
-                "{}",
-                format!("[-] {}:{} closed/filtered — skipping", host, port).dimmed()
-            );
-        }
-        return Ok(ModuleOutcome::ok());
-    }
-
-    // Prompt for wordlists. cfg_prompt_* answers are cached across the
+    // Prompt for wordlists FIRST, before any network work. cfg_prompt_*
+    // answers are cached across the batch, so a /16 scan asks once — and the
+    // scheduler's prompt-harvest dry run (`ctx.prompt_only`, placeholder host
+    // 0.0.0.1) must be able to drive these prompts. The old order ran the TCP
+    // precheck first, which against 0.0.0.1 simply reported "closed" and
+    // returned before prompting, so mass-scan batches never harvested.
     // batch via the prompt cache, so a /16 scan asks once.
     // Wordlists are OPTIONAL when the module ships built-in defaults. A missing
     // wordlist (e.g. an unattended mass scan with no `setg password_wordlist`)
@@ -176,8 +206,17 @@ where
     let combo_input =
         cfg_prompt_default("combo_mode", "Combo mode (cartesian / paired)", "cartesian").await?;
     let mode = parse_combo_mode(&combo_input);
-    let mut concurrency =
-        cfg_prompt_int_range("concurrency", "Concurrency", 16, 1, 256).await? as usize;
+    // `cfg_prompt_int_range` already clamps to 1..=256, so the conversion
+    // cannot fail; the fallback is the prompt default, never a truncation.
+    let mut concurrency = match usize::try_from(
+        cfg_prompt_int_range("concurrency", "Concurrency", 16, 1, 256).await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("concurrency out of range ({e}); using 16");
+            16
+        }
+    };
     // In a mass-scan fan-out the scheduler already runs many hosts concurrently,
     // so a high PER-HOST bruteforce concurrency multiplies into the total open
     // socket count (e.g. 50 hosts x 16 = 800) and can blow past RLIMIT_NOFILE.
@@ -185,14 +224,45 @@ where
     if crate::utils::is_batch_mode() {
         concurrency = concurrency.min(BATCH_PER_HOST_CONCURRENCY);
     }
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "Per-attempt timeout (seconds)", 5, 1, 60).await? as u64;
+    let timeout_secs = match u64::try_from(
+        cfg_prompt_int_range("timeout", "Per-attempt timeout (seconds)", 5, 1, 60).await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("timeout out of range ({e}); using 5");
+            5
+        }
+    };
     let stop_on_success =
         cfg_prompt_yes_no("stop_on_success", "Stop on first success?", true).await?;
 
-    let usernames: Vec<String> = match username_path.as_deref() {
-        Some(p) => load_lines(p)?,
-        None => vec![String::new()],
+    // Prompt-harvest dry run: the scheduler invoked us against a placeholder
+    // host purely to collect the answers above. Return before any network
+    // work (precheck, wordlist loads, engine) — see `ModuleCtx::prompt_only`.
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    // Quick TCP precheck — skip the attempt loop for closed ports during big
+    // batch scans. Skipped for UDP transports, where a TCP connect can never
+    // succeed. (Runs after prompting now; the prompt cache makes the
+    // prompt-first cost one round-trip per batch, not per host.)
+    if !cfg.skip_precheck && !is_port_open(&host, port).await {
+        if !crate::utils::is_batch_mode() {
+            crate::mprintln!(
+                "{}",
+                format!("[-] {}:{} closed/filtered — skipping", host, port).dimmed()
+            );
+        }
+        return Ok(ModuleOutcome::ok());
+    }
+
+    // Cached loads: in a fan-out the same wordlist files are re-read once per
+    // host invocation — the stat-keyed cache turns that into one read per
+    // batch (and the eager path below borrows the shared lists in place).
+    let usernames: Arc<Vec<String>> = match username_path.as_deref() {
+        Some(p) => load_lines_cached(p)?,
+        None => Arc::new(vec![String::new()]),
     };
 
     // Large password lists must NOT go through `load_lines` — its 100 MB
@@ -212,12 +282,12 @@ where
     // preserve the historical "defaults first" combo ordering. No password
     // wordlist (defaults-only mode) yields an empty list — the defaults below
     // still run.
-    let passwords: Vec<String> = if stream_passwords {
-        Vec::new()
+    let passwords: Arc<Vec<String>> = if stream_passwords {
+        Arc::new(Vec::new())
     } else {
         match password_path.as_deref() {
-            Some(p) => load_lines(p)?,
-            None => Vec::new(),
+            Some(p) => load_lines_cached(p)?,
+            None => Arc::new(Vec::new()),
         }
     };
 
@@ -251,7 +321,7 @@ where
     if !cfg.password_only {
         let extras = cred_extras();
         if extras.any() {
-            for u in &usernames {
+            for u in usernames.iter() {
                 if u.is_empty() {
                     continue;
                 }
@@ -322,7 +392,7 @@ where
         port,
         concurrency,
         stop_on_success,
-        verbose: false,
+        verbose: ctx.verbose,
         delay_ms,
         jitter_ms,
         max_retries,
@@ -334,9 +404,18 @@ where
         let probe = probe.clone();
         let timeout = Duration::from_secs(timeout_secs);
         let outer_timeout = timeout + Duration::from_secs(2);
+        // Every attempt — retries included, since the engine re-invokes this
+        // wrapper — passes through the hierarchical rate limiter, exactly as
+        // the hand-rolled modules did inline. Helper-based modules used to
+        // bypass `setg` rate limits entirely.
+        let limiter = ctx.limiter.clone();
+        let module_path = ctx.module_path.clone();
         move |t: String, p: u16, u: String, pw: String| {
             let probe = probe.clone();
+            let limiter = limiter.clone();
+            let module_path = module_path.clone();
             async move {
+                limiter.acquire(&module_path, &t).await;
                 match tokio::time::timeout(outer_timeout, probe(t, p, u, pw, timeout)).await {
                     Ok(r) => r,
                     Err(e) => LoginResult::Error {
@@ -381,20 +460,41 @@ where
     };
 
     let result = if stream_passwords {
-        // Streamed wordlist runs first; defaults + mask combos run afterwards as
-        // `extra_combos` (the engine processes them once the stream is drained).
-        let mut extra = defaults;
-        extra.extend(mask_combos);
-        run_bruteforce_streaming(
-            &bf_config,
-            usernames,
-            password_path.as_deref(),
-            passwords,
-            mode,
-            extra,
-            probe_for_engine,
-        )
-        .await?
+        // Defaults (and any credential-file pairs) are the highest-yield
+        // rows, so they run FIRST as their own engine pass. The old order
+        // appended them as `extra_combos` behind a multi-GB streamed
+        // wordlist — a rockyou pass stood between the operator and the
+        // default-password hit, and a stop-on-success run could exhaust the
+        // whole stream before ever trying `admin/admin`.
+        let mut aggregate = BruteforceResult {
+            found: Vec::new(),
+            errors: Vec::new(),
+        };
+        if !defaults.is_empty() {
+            let r = run_bruteforce(&bf_config, defaults, probe_for_engine.clone()).await?;
+            aggregate.found.extend(r.found);
+            aggregate.errors.extend(r.errors);
+        }
+        // Host stop mode: a defaults hit ends the run without streaming the
+        // whole list. Per-user/all modes keep going (the engine resolves
+        // `cred_stop_mode`; mirror that here for the cross-pass decision).
+        let host_stop = crate::utils::bruteforce::resolve_stop_mode(stop_on_success)
+            == crate::utils::bruteforce::StopMode::Host;
+        if !(host_stop && !aggregate.found.is_empty()) {
+            let r = run_bruteforce_streaming(
+                &bf_config,
+                usernames,
+                password_path.as_deref(),
+                (*passwords).clone(),
+                mode,
+                mask_combos,
+                probe_for_engine,
+            )
+            .await?;
+            aggregate.found.extend(r.found);
+            aggregate.errors.extend(r.errors);
+        }
+        aggregate
     } else {
         // Defaults first — common cred lists are the highest-yield rows. In
         // credential_file_only mode `defaults` already holds the file's pairs and
@@ -430,8 +530,8 @@ where
             target: host.clone(),
             kind: FindingKind::Credential,
             message: format!(
-                "{} login {}:{} ({}@{})",
-                cfg.service_name, user, pass, user, addr
+                "{} login valid for {}:{} @ {}",
+                cfg.service_name, user, pass, addr
             ),
             data: Some(payload),
         });
@@ -453,6 +553,9 @@ pub fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16)> {
         let port = after
             .strip_prefix(':')
             .and_then(|s| s.parse().ok())
+            // Port 0 is not a probeable service port — fall back to the
+            // module default rather than aiming every attempt at port 0.
+            .filter(|p| *p != 0)
             .unwrap_or(default_port);
         return Ok((host, port));
     }
@@ -464,10 +567,13 @@ pub fn parse_host_port(raw: &str, default_port: u16) -> Result<(String, u16)> {
         return Ok((trimmed.to_string(), default_port));
     }
     // host:port (only when port is digits — avoids splitting v6 hosts).
+    // An explicit `:0` still splits (the host must not keep the suffix) but
+    // falls back to the default port — 0 is not a probeable service port.
     if let Some((before, after)) = trimmed.rsplit_once(':')
         && after.chars().all(|c| c.is_ascii_digit())
         && let Ok(port) = after.parse::<u16>()
     {
+        let port = if port == 0 { default_port } else { port };
         return Ok((before.to_string(), port));
     }
     let normalised = normalize_target(trimmed).unwrap_or_else(|e| {
@@ -632,6 +738,19 @@ mod tests {
             assert_eq!(host, mac, "MAC {mac} was mangled into {host}"); // audit-allow: test
             assert_eq!(port, 22); // audit-allow: test
         }
+    }
+
+    /// An explicit `:0` port is not probeable: the host must still split
+    /// cleanly and the port must fall back to the module default (both the
+    /// bare and bracketed spellings).
+    #[test]
+    fn parse_host_port_zero_port_falls_back_to_default() {
+        let (host, port) = parse_host_port("10.0.0.1:0", 22).expect("should parse"); // audit-allow: test
+        assert_eq!(host, "10.0.0.1"); // audit-allow: test
+        assert_eq!(port, 22); // audit-allow: test
+        let (host, port) = parse_host_port("[2001:db8::1]:0", 443).expect("should parse"); // audit-allow: test
+        assert_eq!(host, "2001:db8::1"); // audit-allow: test
+        assert_eq!(port, 443); // audit-allow: test
     }
 
     /// Ordinary host:port pairs are unaffected.

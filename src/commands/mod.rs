@@ -180,11 +180,21 @@ pub async fn run_module_collecting(
         }
         opts.set(k.clone(), v.clone());
     }
+    // Overlay per-run `ModuleConfig::custom_prompts` (e.g. from `--config` or
+    // MCP/API `prompts`) so modules reading `ctx.options` directly agree with
+    // modules reading through `cfg_prompt_*`.
+    let run_cfg = crate::config::get_module_config();
+    for (k, v) in &run_cfg.custom_prompts {
+        if k.starts_with("__") {
+            continue;
+        }
+        opts.set(k.clone(), v.clone());
+    }
     // Auto-save: append all of this run's console output to
     // `~/.rustsploit/loot/<module> <time> results.txt`. Scoped to interactive
     // console / CLI runs (sequential, so a single global sink is race-free);
     // API / MCP runs return their captured output to the caller instead.
-    let autosave = !crate::config::get_module_config().api_mode;
+    let autosave = !run_cfg.api_mode;
     if autosave {
         crate::results_sink::begin(&resolved_path);
     }
@@ -329,7 +339,89 @@ pub fn resolve_full_path(module_path: &str) -> Option<String> {
     {
         return Some(canonical(e));
     }
+    // 6. Unique namespace/substring candidate (`wpair`-style fragments and
+    //    single-match segment substrings). Only a SINGLE candidate
+    //    resolves: `bluetooth` matches 41 modules and must stay unresolved
+    //    here so the shell can offer the arrow-key picker instead of the
+    //    dispatcher silently running whichever module sorted first.
+    let candidates = module_candidates(&path);
+    if candidates.len() == 1
+        && let Some(only) = candidates.into_iter().next()
+    {
+        return Some(only);
+    }
     None
+}
+
+/// Every module path whose path contains `input` as a substring, plus —
+/// for a single-segment needle close to a real path segment — every path
+/// containing that segment (`bluetoth` → the 41 `bluetooth` modules). In
+/// registry (sorted) order, de-duplicated by construction.
+///
+/// This is the candidate list behind the shell's arrow-key picker:
+/// `use bluetooth`, `use exploits/bluetooth` and even the typo
+/// `use bluetoth` all land here. It intentionally does NOT resolve to one
+/// module by itself (see step 6 of [`resolve_full_path`]); the caller
+/// picks, or reports the list.
+pub fn module_candidates(input: &str) -> Vec<String> {
+    let needle = input.trim().trim_matches('/').to_ascii_lowercase();
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let all = discover_modules_cached();
+
+    // Typo'd namespace segment: `bluetoth` is edit-distance 1 from the
+    // `bluetooth` segment shared by 41 paths, but is NOT a substring of
+    // any of them, so the substring pass alone misses the exact case an
+    // operator fat-fingers. Only single-segment needles get this, and
+    // only when they are at least 4 chars (shorter needles produce
+    // spurious segment neighbours everywhere).
+    let typo_segments: std::collections::HashSet<String> = if needle.len() >= 4
+        && !needle.contains('/')
+    {
+        let threshold = if needle.len() >= 7 { 2 } else { 1 };
+        let mut segments = std::collections::BTreeSet::new();
+        for path in all {
+            for segment in path.split('/') {
+                if segment != needle
+                    && strsim::levenshtein(&needle, segment) <= threshold
+                {
+                    segments.insert(segment.to_string());
+                }
+            }
+        }
+        segments.into_iter().collect()
+    } else {
+        std::collections::HashSet::new()
+    };
+
+    all.iter()
+        .filter(|path| {
+            let lower = path.to_ascii_lowercase();
+            lower.contains(&needle)
+                || lower
+                    .split('/')
+                    .any(|segment| typo_segments.contains(segment))
+        })
+        .cloned()
+        .collect()
+}
+
+/// All module paths whose LEAF segment equals `input` exactly. More than
+/// one result means a bare-leaf `use` is ambiguous: `resolve_full_path`
+/// (like `module::find`) returns the first match, and the shell warns
+/// with this list instead of silently selecting one. Empty for inputs
+/// containing `/` (a path fragment is not a leaf lookup).
+pub fn ambiguous_leaf_matches(input: &str) -> Vec<String> {
+    let leaf = input.trim().to_ascii_lowercase();
+    if leaf.is_empty() || leaf.contains('/') {
+        return Vec::new();
+    }
+    discover_modules_cached()
+        .iter()
+        .filter(|path| path.rsplit('/').next().unwrap_or(path.as_str()) == leaf)
+        .cloned()
+        .collect()
 }
 
 /// Suggest the module path closest to `input`.
@@ -363,6 +455,33 @@ pub fn suggest_module(input: &str) -> Option<String> {
     suffix_matches.sort();
     if let Some(first) = suffix_matches.first() {
         return Some((*first).clone());
+    }
+
+    // Segment-level typo (`bluetoth`): compare against individual path
+    // segments, not whole paths. A whole-path Levenshtein from `bluetoth`
+    // to `exploits/bluetooth/wpair` is ~15 edits — far past any sane
+    // threshold — so the namespace the operator clearly meant produced NO
+    // suggestion at all. The closest segment (distance ≤ 2) maps back to
+    // the first path containing it.
+    if lower.len() >= 4 && !lower.contains('/') {
+        let mut segments = std::collections::BTreeSet::new();
+        for path in all {
+            for segment in path.split('/') {
+                segments.insert(segment.to_ascii_lowercase());
+            }
+        }
+        let closest = segments
+            .iter()
+            .map(|segment| (segment, strsim::levenshtein(&lower, segment)))
+            .min_by_key(|&(_, dist)| dist);
+        if let Some((segment, dist)) = closest
+            && dist <= 2
+            && let Some(path) = all
+                .iter()
+                .find(|m| m.split('/').any(|s| s.eq_ignore_ascii_case(segment)))
+        {
+            return Some(path.clone());
+        }
     }
 
     // Fall back to the closest edit distance. The threshold scales with the

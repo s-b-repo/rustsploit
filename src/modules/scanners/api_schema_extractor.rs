@@ -66,10 +66,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let url = format!("{}{}", base_url, path);
         match tokio::time::timeout(timeout, client.get(&url).send()).await {
             Ok(Ok(resp)) => {
-                let body = resp.text().await.unwrap_or_else(|e| {
-                    tracing::trace!("body read failed: {}", e);
-                    String::new()
-                });
+                let body = match crate::utils::network::read_http_body_text_capped(
+                    resp,
+                    crate::utils::safe_io::DEFAULT_BODY_CAP,
+                )
+                .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        tracing::trace!("body read failed: {}", e);
+                        String::new()
+                    }
+                };
                 if body.contains("\"swagger\"")
                     || body.contains("\"openapi\"")
                     || body.contains("\"paths\"")

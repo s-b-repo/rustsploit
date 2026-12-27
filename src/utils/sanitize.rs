@@ -39,15 +39,17 @@ pub fn sanitize_string_input(input: &str) -> Result<String> {
     Ok(sanitized)
 }
 
-/// Best-effort scrub of free-text scan data (host notes, service banners,
-/// loot descriptions, etc.) for safe storage, export, and terminal display.
-pub fn scrub_stored_text(input: &str) -> String {
-    const MAX_STORED_FIELD: usize = 4096;
-    // Strip ANSI escape SEQUENCES whole (CSI `ESC[..letter`, OSC `ESC]..BEL`):
-    // filtering control chars one by one leaves the printable remainder
-    // (`[2J`) behind, which is still terminal-active when replayed.
+/// Strip ANSI escape sequences (CSI `ESC[..letter`, OSC `ESC]..BEL`, and
+/// two-byte escapes) and their trailing final bytes from a string.
+///
+/// Filtering control characters one by one is not enough: it removes the ESC
+/// and leaves the printable remainder (`[A` from an up-arrow keypress, `[2J`
+/// from a clear-screen sequence) behind. On a plain line reader with no
+/// line-editing library, an arrow key therefore arrived as `[A` and a REPL
+/// answered `unknown command '[A'`. Removing the whole sequence makes the
+/// line come out empty instead.
+pub fn strip_ansi_sequences(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
-    let mut kept = 0usize;
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '\u{1b}' {
@@ -76,15 +78,23 @@ pub fn scrub_stored_text(input: &str) -> String {
             }
             continue;
         }
-        if !c.is_control() && !is_dangerous_format_char(c) {
-            out.push(c);
-            kept += 1;
-            if kept >= MAX_STORED_FIELD {
-                break;
-            }
-        }
+        out.push(c);
     }
     out
+}
+
+/// Best-effort scrub of free-text scan data (host notes, service banners,
+/// loot descriptions, etc.) for safe storage, export, and terminal display.
+pub fn scrub_stored_text(input: &str) -> String {
+    const MAX_STORED_FIELD: usize = 4096;
+    // Strip ANSI escape SEQUENCES whole first: filtering control chars one by
+    // one leaves the printable remainder (`[2J`) behind, which is still
+    // terminal-active when replayed.
+    strip_ansi_sequences(input)
+        .chars()
+        .filter(|c| !c.is_control() && !is_dangerous_format_char(*c))
+        .take(MAX_STORED_FIELD)
+        .collect()
 }
 
 /// Validate a file path for safety: rejects path traversal, null bytes,
@@ -558,7 +568,10 @@ mod tests {
     #[test]
     fn sanitize_host_handles_case_and_userinfo() {
         assert_eq!(sanitize_host("HTTP://example.com"), "example.com"); // audit-allow: test
-        assert_eq!(sanitize_host("HTTPS://user:pass@Example.COM/x"), "example.com"); // audit-allow: test
+        assert_eq!(
+            sanitize_host("HTTPS://user:pass@Example.COM/x"),
+            "example.com"
+        ); // audit-allow: test
         assert_eq!(sanitize_host("http://example.com:8080/a"), "example.com"); // audit-allow: test
         // IPv6 forms still work, bracketed and bare.
         assert_eq!(sanitize_host("https://[2001:db8::1]:8443/x"), "2001:db8::1"); // audit-allow: test
@@ -580,11 +593,23 @@ mod tests {
     /// still hit the default-port lookup.
     #[test]
     fn build_base_url_brackets_ipv6_for_every_scheme() {
-        assert_eq!(build_base_url("https", "2001:db8::1", 8443), "https://[2001:db8::1]:8443"); // audit-allow: test
-        assert_eq!(build_base_url("HTTPS", "2001:db8::1", 443), "https://[2001:db8::1]"); // audit-allow: test
-        assert_eq!(build_base_url("ftp", "2001:db8::1", 21), "ftp://[2001:db8::1]:21"); // audit-allow: test
+        assert_eq!(
+            build_base_url("https", "2001:db8::1", 8443),
+            "https://[2001:db8::1]:8443"
+        ); // audit-allow: test
+        assert_eq!(
+            build_base_url("HTTPS", "2001:db8::1", 443),
+            "https://[2001:db8::1]"
+        ); // audit-allow: test
+        assert_eq!(
+            build_base_url("ftp", "2001:db8::1", 21),
+            "ftp://[2001:db8::1]:21"
+        ); // audit-allow: test
         assert_eq!(build_base_url("https", "[::1]", 443), "https://[::1]"); // audit-allow: test
-        assert_eq!(build_base_url("https", "example.com", 443), "https://example.com"); // audit-allow: test
+        assert_eq!(
+            build_base_url("https", "example.com", 443),
+            "https://example.com"
+        ); // audit-allow: test
         let parsed = Url::parse(&build_base_url("https", "2001:db8::1", 8443));
         assert!(parsed.is_ok(), "URL must parse"); // audit-allow: test
     }
@@ -619,10 +644,8 @@ mod tests {
     #[test]
     fn validate_safe_file_path_rejects_symlinked_ancestor() {
         use std::os::unix::fs::symlink;
-        let base = std::env::temp_dir().join(format!(
-            "rustsploit-symlink-test-{}",
-            std::process::id()
-        ));
+        let base =
+            std::env::temp_dir().join(format!("rustsploit-symlink-test-{}", std::process::id()));
         let target = base.join("real");
         let link = base.join("link");
         if let Err(e) = std::fs::create_dir_all(&target) {
@@ -654,5 +677,26 @@ mod tests {
     fn validate_safe_file_path_accepts_plain_paths() {
         assert!(validate_safe_file_path("loot/creds.txt").is_ok()); // audit-allow: test
         assert!(validate_safe_file_path("../etc/passwd").is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn strip_ansi_sequences_removes_arrow_keys_whole() {
+        // Up arrow: ESC [ A. The old control-character filter removed only
+        // the ESC, leaving `[A` — which a REPL reported as a command.
+        assert_eq!(strip_ansi_sequences("\u{1b}[A"), ""); // audit-allow: test
+        assert_eq!(strip_ansi_sequences("scan\u{1b}[A"), "scan"); // audit-allow: test
+        // CSI with parameters and a final byte.
+        assert_eq!(strip_ansi_sequences("\u{1b}[2Jhelp"), "help"); // audit-allow: test
+        // OSC title sequence terminated by BEL / ST.
+        assert_eq!(strip_ansi_sequences("\u{1b}]0;x\u{7}ok"), "ok"); // audit-allow: test
+        assert_eq!(strip_ansi_sequences("\u{1b}]0;x\u{1b}\\ok"), "ok"); // audit-allow: test
+        // Plain text is untouched.
+        assert_eq!(strip_ansi_sequences("exploit all"), "exploit all"); // audit-allow: test
+    }
+
+    #[test]
+    fn scrub_stored_text_still_strips_sequences_and_controls() {
+        assert_eq!(scrub_stored_text("\u{1b}[2Jphone\n"), "phone"); // audit-allow: test
+        assert_eq!(scrub_stored_text("a\tb"), "ab"); // audit-allow: test
     }
 }

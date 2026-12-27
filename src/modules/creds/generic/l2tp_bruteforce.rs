@@ -10,7 +10,7 @@
 //! `xl2tpd-attack`).
 
 use crate::module::{ModuleCtx, ModuleOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
@@ -39,12 +39,8 @@ pub fn info() -> ModuleInfo {
 }
 
 pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
-    let target = ctx
-        .target
-        .as_single()
-        .context("l2tp_bruteforce requires a single-host target")?;
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "l2tp",
             default_port: DEFAULT_PORT,
@@ -145,8 +141,16 @@ async fn detect(host: &str, port: u16, timeout: Duration) -> LoginResult {
     // authorized, 5 = unsupported version), and treating any control packet as
     // success reported a "valid credential" on a gateway that told us to go
     // away. Walk the AVPs for attribute 0 before deciding.
-    if n >= 12 && (buf[0] & 0xC0) == 0xC0 && (buf[1] & 0x0F) == 2 {
-        match l2tp_message_type(&buf[..n]) {
+    let header_ok = match buf.get(..2) {
+        Some([b0, b1]) => (*b0 & 0xC0) == 0xC0 && (*b1 & 0x0F) == 2,
+        _ => false,
+    };
+    if n >= 12 && header_ok {
+        let msg_bytes: &[u8] = match buf.get(..n) {
+            Some(b) => b,
+            None => &[],
+        };
+        match l2tp_message_type(msg_bytes) {
             Some(2) => LoginResult::Success, // SCCRP — tunnel control accepted
             Some(mt) => {
                 tracing::debug!("l2tp {host}:{port}: control reply message-type {mt}");
@@ -174,7 +178,7 @@ fn l2tp_message_type(msg: &[u8]) -> Option<u16> {
     let mut off = 12usize;
     while off + 6 <= msg.len() {
         let flags_len = u16::from_be_bytes([msg[off], msg[off + 1]]);
-        let len = (flags_len & 0x03FF) as usize;
+        let len = usize::from(flags_len & 0x03FF);
         let hidden = flags_len & 0x4000 != 0;
         let attr = u16::from_be_bytes([msg[off + 4], msg[off + 5]]);
         // A hidden AVP carries a 4-octet offset before its (encrypted) value.
@@ -216,7 +220,7 @@ fn build_sccrq() -> Vec<u8> {
     let total_len = 12 + avps.len();
     hdr.push(0xC8); // T=1, L=1, S=0, O=0, P=0, version high bits
     hdr.push(0x02); // version low bits: 2
-    hdr.extend_from_slice(&(total_len as u16).to_be_bytes());
+    hdr.extend_from_slice(&u16::try_from(total_len).unwrap_or(u16::MAX).to_be_bytes());
     hdr.extend_from_slice(&0u16.to_be_bytes()); // tunnel id
     hdr.extend_from_slice(&0u16.to_be_bytes()); // session id
     hdr.extend_from_slice(&0u16.to_be_bytes()); // Ns
@@ -227,7 +231,7 @@ fn build_sccrq() -> Vec<u8> {
 
 fn avp_mandatory(vendor: u16, attribute: u16, value: &[u8]) -> Vec<u8> {
     let mut avp = Vec::with_capacity(6 + value.len());
-    let len = (6 + value.len()) as u16;
+    let len = u16::try_from(6 + value.len()).unwrap_or(u16::MAX);
     // Flags: M=1 H=0, length high bits
     let flags_len = 0x8000 | len;
     avp.extend_from_slice(&flags_len.to_be_bytes());

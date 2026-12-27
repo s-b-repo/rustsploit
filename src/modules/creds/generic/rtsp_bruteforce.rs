@@ -42,13 +42,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("rtsp_bruteforce requires a single-host target")?;
-    // Resolve host/port (honours `setg port` and a `host:port` target).
-    let effective_port = crate::tenant::resolve()
-        .global_options()
-        .try_get("port")
-        .and_then(|v| v.trim().parse::<u16>().ok())
-        .unwrap_or(DEFAULT_PORT);
-    let (host, port) = crate::utils::creds_helper::parse_host_port(target, effective_port)?;
+    // Resolve host/port (honours per-request/`setg port` and a `host:port`
+    // target) via the shared resolver every creds module uses.
+    let (host, port) = crate::utils::creds_helper::parse_host_port(
+        target,
+        creds_helper::effective_port(DEFAULT_PORT),
+    )?;
 
     // Baseline: one DESCRIBE with NO credentials. A camera that answers 200 to
     // an anonymous request on the configured path serves an open stream — a
@@ -67,7 +66,13 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .global_options()
         .try_get("rtsp_path")
         .unwrap_or_else(|| "/".to_string());
-    let anonymous_status = describe_status(&host, port, &path, None, timeout).await;
+    // Prompt-harvest dry run: no network work against the placeholder host —
+    // the helper call below only drives prompts and returns.
+    let anonymous_status = if ctx.prompt_only {
+        None
+    } else {
+        describe_status(&host, port, &path, None, timeout).await
+    };
     let server_enforces_auth = match anonymous_status {
         Some(code) => {
             if code != 401 {
@@ -90,7 +95,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     };
 
     creds_helper::run(
-        target,
+        ctx,
         CredsRun {
             service_name: "rtsp",
             default_port: DEFAULT_PORT,
@@ -156,7 +161,10 @@ async fn describe_status(
     if n < 12 {
         return None;
     }
-    let text = String::from_utf8_lossy(&buf[..n]);
+    let text = match buf.get(..n) {
+        Some(bytes) => String::from_utf8_lossy(bytes).to_string(),
+        None => return None,
+    };
     let status_line = text.lines().next().unwrap_or("").trim();
     status_line
         .strip_prefix("RTSP/1.0 ")
@@ -237,7 +245,15 @@ async fn probe(
     // of the retry path and the consecutive-error lockout/give-up heuristics, so a
     // live-but-rejecting host isn't mistaken for a dead/erroring one. Only a reply
     // that isn't an RTSP status line at all (wrong service, garbage) is an error.
-    let text = String::from_utf8_lossy(&buf[..n]);
+    let text = match buf.get(..n) {
+        Some(bytes) => String::from_utf8_lossy(bytes).to_string(),
+        None => {
+            return LoginResult::Error {
+                message: "response slice out of range".to_string(),
+                retryable: false,
+            };
+        }
+    };
     // Use lines() to handle both \r\n and \n line endings. Some RTSP servers
     // (especially embedded/cheap cameras) only send \n separators, which the
     // old split("\r\n") would treat as one giant line and fail to parse.

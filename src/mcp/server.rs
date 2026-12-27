@@ -1,15 +1,17 @@
 use std::sync::Arc;
 
 use anyhow::Context;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use rmcp::{
     ErrorData as McpError, ServerHandler,
     model::{
-        AnnotateAble, CallToolRequestParams, CallToolResult, Content, Implementation,
-        InitializeResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
-        RawResource, ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents,
-        ServerCapabilities, ServerInfo, Tool,
+        AnnotateAble, CallToolRequestParams, CallToolResult, Content, GetPromptRequestParams,
+        GetPromptResult, Implementation, InitializeResult, ListPromptsResult,
+        ListResourceTemplatesResult, ListResourcesResult, ListToolsResult, PaginatedRequestParams,
+        Prompt, PromptArgument, PromptMessage, PromptMessageRole, RawResource, RawResourceTemplate,
+        ReadResourceRequestParams, ReadResourceResult, Resource, ResourceContents,
+        ResourceTemplate, ServerCapabilities, ServerInfo, Tool, ToolAnnotations,
     },
     serve_server,
     service::{RequestContext, RoleServer},
@@ -78,6 +80,164 @@ pub async fn run_mcp_server() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Parse a `--mcp-http` bind value: `HOST:PORT` or a bare `PORT` (loopback).
+fn parse_http_bind(bind: &str) -> anyhow::Result<std::net::SocketAddr> {
+    let trimmed = bind.trim();
+    match trimmed.parse::<std::net::SocketAddr>() {
+        Ok(addr) => return Ok(addr),
+        Err(e) => {
+            tracing::debug!(
+                "--mcp-http '{}' is not a socket address ({}); trying bare port",
+                trimmed,
+                e
+            );
+        }
+    }
+    let port_text = match trimmed.strip_prefix(':') {
+        Some(rest) => rest,
+        None => trimmed,
+    };
+    match port_text.parse::<u16>() {
+        Ok(port) => Ok(std::net::SocketAddr::from((
+            std::net::Ipv4Addr::LOCALHOST,
+            port,
+        ))),
+        Err(e) => Err(anyhow::anyhow!(
+            "Invalid --mcp-http address '{}' ({}; expected HOST:PORT, :PORT, or PORT)",
+            bind,
+            e
+        )),
+    }
+}
+
+/// Constant-time Bearer token check for `--mcp-http`. Equalizes lengths
+/// before calling `ct_eq` so response timing does not leak token length.
+fn bearer_token_matches(header_value: &str, expected: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let supplied = match header_value.strip_prefix("Bearer ") {
+        Some(tok) => tok.as_bytes(),
+        None => return false,
+    };
+    let expected_b = expected.as_bytes();
+    let max_len = supplied.len().max(expected_b.len());
+    let mut padded_supplied = vec![0u8; max_len];
+    let mut padded_expected = vec![0u8; max_len];
+    padded_supplied[..supplied.len()].copy_from_slice(supplied);
+    padded_expected[..expected_b.len()].copy_from_slice(expected_b);
+    padded_supplied.ct_eq(&padded_expected).unwrap_u8() == 1 && supplied.len() == expected_b.len()
+}
+
+/// Axum middleware enforcing `Authorization: Bearer <token>` on `/mcp` when a
+/// token is configured (always required on non-loopback binds; opt-in via
+/// `RUSTSPLOIT_MCP_TOKEN` on loopback binds).
+async fn mcp_bearer_auth(
+    axum::Extension(expected): axum::Extension<Arc<Option<String>>>,
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> Result<axum::response::Response, axum::http::StatusCode> {
+    let Some(expected_token) = expected.as_deref() else {
+        return Ok(next.run(req).await);
+    };
+    let auth_header = match req.headers().get(axum::http::header::AUTHORIZATION) {
+        Some(v) => match v.to_str() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                tracing::debug!("MCP Authorization header is not valid UTF-8: {e}");
+                return Err(axum::http::StatusCode::UNAUTHORIZED);
+            }
+        },
+        None => None,
+    };
+    match auth_header {
+        Some(val) if bearer_token_matches(val, expected_token) => Ok(next.run(req).await),
+        _ => Err(axum::http::StatusCode::UNAUTHORIZED),
+    }
+}
+
+/// Run the MCP server over Streamable HTTP (the remote-agent transport).
+///
+/// Authentication uses `RUSTSPLOIT_MCP_TOKEN` (Bearer token). On loopback
+/// binds, auth is optional unless `RUSTSPLOIT_MCP_TOKEN` is set. On
+/// non-loopback binds, auth is always enforced: if `RUSTSPLOIT_MCP_TOKEN` is
+/// unset, a fresh random token is generated at startup and printed once to
+/// stderr. rmcp's loopback-only `allowed_hosts` default (DNS-rebinding defence)
+/// is kept for loopback binds and disabled only when binding non-loopback.
+pub async fn run_mcp_server_http(bind: &str) -> anyhow::Result<()> {
+    use rmcp::transport::streamable_http_server::{
+        StreamableHttpServerConfig, StreamableHttpService, session::local::LocalSessionManager,
+    };
+
+    let addr = parse_http_bind(bind)?;
+    let loopback = addr.ip().is_loopback();
+
+    let env_token = match std::env::var("RUSTSPLOIT_MCP_TOKEN") {
+        Ok(v) if !v.trim().is_empty() => Some(v),
+        Ok(_) => None,
+        Err(std::env::VarError::NotPresent) => None,
+        Err(e) => {
+            tracing::warn!("RUSTSPLOIT_MCP_TOKEN unreadable ({e}); treating as unset");
+            None
+        }
+    };
+
+    let mut config = StreamableHttpServerConfig::default();
+    let bearer_token = if !loopback {
+        config = config.disable_allowed_hosts();
+        match env_token {
+            Some(tok) => {
+                eprintln!(
+                    "[MCP] Binding MCP HTTP on {} with Bearer auth from RUSTSPLOIT_MCP_TOKEN.",
+                    addr
+                );
+                Some(tok)
+            }
+            None => {
+                let generated = crate::pq_channel::generate_enrollment_token();
+                eprintln!(
+                    "[MCP] WARNING: non-loopback bind on {} requires Bearer authentication.\n\
+                     [MCP] Generated session token (set RUSTSPLOIT_MCP_TOKEN to choose your own):\n\
+                     [MCP]   Authorization: Bearer {}",
+                    addr, generated
+                );
+                Some(generated)
+            }
+        }
+    } else {
+        if env_token.is_some() {
+            eprintln!(
+                "[MCP] Binding MCP HTTP on {} with Bearer auth from RUSTSPLOIT_MCP_TOKEN.",
+                addr
+            );
+        }
+        env_token
+    };
+
+    let service = StreamableHttpService::<RustsploitHandler, LocalSessionManager>::new(
+        || Ok(RustsploitHandler),
+        Arc::new(LocalSessionManager::default()),
+        config,
+    );
+    let mcp_routes = axum::Router::new()
+        .nest_service("/mcp", service)
+        .layer(axum::middleware::from_fn(mcp_bearer_auth))
+        .layer(axum::Extension(Arc::new(bearer_token)));
+    let router = axum::Router::new()
+        .route("/health", axum::routing::get(|| async { "ok" }))
+        .merge(mcp_routes);
+
+    let listener = tokio::net::TcpListener::bind(addr)
+        .await
+        .with_context(|| format!("Failed to bind MCP HTTP server on {}", addr))?;
+    eprintln!(
+        "[MCP] RustSploit MCP server listening (Streamable HTTP) on http://{}/mcp",
+        addr
+    );
+    axum::serve(listener, router)
+        .await
+        .context("MCP HTTP server failed")?;
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Handler — adapts the existing tool/resource registry to rmcp's traits.
 // ---------------------------------------------------------------------------
@@ -92,19 +252,28 @@ impl ServerHandler for RustsploitHandler {
         let capabilities = ServerCapabilities::builder()
             .enable_tools()
             .enable_resources()
+            .enable_prompts()
             .build();
 
         InitializeResult::new(capabilities)
-            .with_server_info(Implementation::new(
-                "rustsploit-mcp",
-                env!("CARGO_PKG_VERSION"),
-            ))
+            .with_server_info(
+                Implementation::new("rustsploit-mcp", env!("CARGO_PKG_VERSION"))
+                    .with_title("RustSploit"),
+            )
             .with_instructions(
                 "RustSploit offensive-security framework over MCP. Discover modules with \
-                 `list_modules` / `search_modules` / `module_info`, set a scope with \
-                 `set_target`, then execute with `run_module` (set `background: true` for \
-                 long-running scans and poll `list_jobs`). Live engagement state is exposed \
-                 as resources under the `rustsploit:///` URI scheme.",
+                 `list_modules` / `search_modules`, then call `module_info` before running \
+                 anything: it returns the module's capabilities (target_kind: network, radio \
+                 or local) and the exact option keys to pass via `run_module`'s `prompts` map. \
+                 Set a scope with `set_target`, then execute with `run_module` (set \
+                 `background: true` for long-running scans and poll `list_jobs`). Results carry \
+                 MCP structuredContent: for run_module, `findings[]` (target/kind/message/data) \
+                 is the verdict — prefer it over parsing the text log. Live engagement state is \
+                 exposed as resources under the `rustsploit:///` URI scheme, including the \
+                 `rustsploit:///module/{path}` and `rustsploit:///host/{ip}` templates. The \
+                 `assess_target` / `run_module_safely` / `summarize_engagement` prompts encode \
+                 the recommended workflows. Only run modules against targets you are authorized \
+                 to test.",
             )
     }
 
@@ -156,7 +325,7 @@ impl ServerHandler for RustsploitHandler {
             None => super::tools::call_tool(&name, arguments).await,
         };
 
-        Ok(to_rmcp_tool_result(result))
+        Ok(to_rmcp_tool_result(&name, result))
     }
 
     async fn list_resources(
@@ -189,42 +358,36 @@ impl ServerHandler for RustsploitHandler {
         // forever — the same budget as a tool call, since a read performs the
         // same store walks.
         let content = match module_timeout() {
-            Some(dur) => match tokio::time::timeout(
-                dur,
-                super::resources::read_resource(&request.uri),
-            )
-            .await
-            {
-                Ok(Ok(Some(content))) => Some(content),
-                Ok(Ok(None)) => None,
-                Ok(Err(reason)) => {
-                    tracing::warn!(
-                        "resource {} could not be serialized: {}",
-                        request.uri,
-                        reason
-                    );
-                    return Err(McpError::internal_error(
-                        format!("Failed to read resource {}: {}", request.uri, reason),
-                        None,
-                    ));
+            Some(dur) => {
+                match tokio::time::timeout(dur, super::resources::read_resource(&request.uri)).await
+                {
+                    Ok(Ok(Some(content))) => Some(content),
+                    Ok(Ok(None)) => None,
+                    Ok(Err(e)) => {
+                        tracing::warn!("resource {} could not be read: {:#}", request.uri, e);
+                        return Err(McpError::internal_error(
+                            format!("Failed to read resource {}: {:#}", request.uri, e),
+                            None,
+                        ));
+                    }
+                    Err(elapsed) => {
+                        tracing::debug!("resource read {} timed out: {}", request.uri, elapsed);
+                        return Err(McpError::internal_error(
+                            format!(
+                                "Resource {} timed out after {} seconds",
+                                request.uri,
+                                dur.as_secs()
+                            ),
+                            None,
+                        ));
+                    }
                 }
-                Err(elapsed) => {
-                    tracing::debug!("resource read {} timed out: {}", request.uri, elapsed);
-                    return Err(McpError::internal_error(
-                        format!(
-                            "Resource {} timed out after {} seconds",
-                            request.uri,
-                            dur.as_secs()
-                        ),
-                        None,
-                    ));
-                }
-            },
+            }
             None => super::resources::read_resource(&request.uri)
                 .await
-                .map_err(|reason| {
+                .map_err(|e| {
                     McpError::internal_error(
-                        format!("Failed to read resource {}: {}", request.uri, reason),
+                        format!("Failed to read resource {}: {:#}", request.uri, e),
                         None,
                     )
                 })?,
@@ -246,6 +409,55 @@ impl ServerHandler for RustsploitHandler {
         };
         Ok(ReadResourceResult::new(vec![contents]))
     }
+
+    async fn list_resource_templates(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListResourceTemplatesResult, McpError> {
+        let templates = super::resources::all_resource_templates()
+            .into_iter()
+            .map(to_rmcp_resource_template)
+            .collect();
+        Ok(ListResourceTemplatesResult::with_all_items(templates))
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, McpError> {
+        let prompts = super::prompts::all_prompts()
+            .iter()
+            .map(to_rmcp_prompt)
+            .collect();
+        Ok(ListPromptsResult::with_all_items(prompts))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResult, McpError> {
+        match super::prompts::get_prompt(&request.name, request.arguments.as_ref()) {
+            Some((description, texts)) => {
+                let messages = texts
+                    .into_iter()
+                    .map(|text| PromptMessage::new_text(PromptMessageRole::User, text))
+                    .collect();
+                Ok(GetPromptResult::new(messages).with_description(description))
+            }
+            // Unknown prompt name, or a required argument was not supplied:
+            // both are caller errors (-32602), not server failures.
+            None => Err(McpError::invalid_params(
+                format!(
+                    "Unknown prompt '{}' or missing required argument",
+                    request.name
+                ),
+                None,
+            )),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -254,6 +466,9 @@ impl ServerHandler for RustsploitHandler {
 
 /// Map an internal tool descriptor to an rmcp `Tool`. The hand-authored
 /// `inputSchema` JSON is reused verbatim (rmcp expects a JSON-Schema object).
+/// Behaviour hints and the output schema are attached from the classification
+/// tables in `tools.rs` so clients get approval-grade metadata and a
+/// validation contract for `structuredContent`.
 fn to_rmcp_tool(t: super::types::Tool) -> Tool {
     let schema: Map<String, Value> = match t.input_schema {
         Value::Object(map) => map,
@@ -261,22 +476,98 @@ fn to_rmcp_tool(t: super::types::Tool) -> Tool {
         // than panicking so the rest of the tool list still loads.
         _ => Map::new(),
     };
-    Tool::new(t.name, t.description, Arc::new(schema))
+    let mut tool = Tool::new(t.name.clone(), t.description, Arc::new(schema));
+    if let Some(hints) = super::tools::tool_hints(&t.name) {
+        tool = tool.with_annotations(
+            ToolAnnotations::new()
+                .read_only(hints.read_only)
+                .destructive(hints.destructive)
+                .idempotent(hints.idempotent)
+                .open_world(hints.open_world),
+        );
+    }
+    if let Some(output_schema) = super::tools::tool_output_schema(&t.name)
+        && let Value::Object(map) = output_schema
+    {
+        tool = tool.with_raw_output_schema(Arc::new(map));
+    }
+    tool
 }
 
-/// Map an internal tool result to rmcp's `CallToolResult`. All internal content
-/// blocks are text; `is_error` selects the error vs. success constructor.
-fn to_rmcp_tool_result(r: super::types::ToolResult) -> CallToolResult {
+/// Coerce a structured payload to the JSON object `structuredContent`
+/// requires: objects pass through, arrays (the historical list-tool shape)
+/// wrap under `items`, scalars under `value`.
+fn as_structured_object(value: Value) -> Value {
+    match value {
+        Value::Object(_) => value,
+        Value::Array(_) => json!({ "items": value }),
+        other => json!({ "value": other }),
+    }
+}
+
+/// Map an internal tool result to rmcp's `CallToolResult`. The text blocks
+/// stay as they always were; when the handler produced a structured payload
+/// it rides along as `structuredContent`. A schema-bearing tool whose result
+/// has no structured payload (an argument-validation error) gets a minimal
+/// `{"error": …}` object synthesised, so the result still conforms to the
+/// advertised `outputSchema` instead of omitting the field entirely.
+fn to_rmcp_tool_result(name: &str, r: super::types::ToolResult) -> CallToolResult {
+    let mut first_text = String::new();
     let content: Vec<Content> = r
         .content
         .into_iter()
-        .map(|c| Content::text(c.text))
+        .enumerate()
+        .map(|(i, c)| {
+            if i == 0 {
+                first_text = c.text.clone();
+            }
+            Content::text(c.text)
+        })
         .collect();
-    if r.is_error == Some(true) {
+    let structured = match r.structured {
+        Some(value) => Some(as_structured_object(value)),
+        None => {
+            if super::tools::tool_output_schema(name).is_some() {
+                let message = if first_text.is_empty() {
+                    format!("tool '{}' failed without details", name)
+                } else {
+                    first_text
+                };
+                Some(json!({ "error": message }))
+            } else {
+                None
+            }
+        }
+    };
+    let mut result = if r.is_error == Some(true) {
         CallToolResult::error(content)
     } else {
         CallToolResult::success(content)
-    }
+    };
+    result.structured_content = structured;
+    result
+}
+
+/// Map an internal prompt descriptor to an rmcp `Prompt`.
+fn to_rmcp_prompt(def: &super::prompts::PromptDef) -> Prompt {
+    let arguments: Vec<PromptArgument> = def
+        .arguments
+        .iter()
+        .map(|a| {
+            PromptArgument::new(a.name)
+                .with_description(a.description)
+                .with_required(a.required)
+        })
+        .collect();
+    Prompt::new(def.name, Some(def.description), Some(arguments)).with_title(def.title)
+}
+
+/// Map an internal resource-template descriptor to an rmcp `ResourceTemplate`.
+fn to_rmcp_resource_template(t: super::types::ResourceTemplate) -> ResourceTemplate {
+    RawResourceTemplate::new(t.uri_template, t.name)
+        .with_description(t.description)
+        .with_mime_type(t.mime_type)
+        .no_annotation()
 }
 
 /// Map an internal resource descriptor to an rmcp `Resource`.
@@ -285,4 +576,19 @@ fn to_rmcp_resource(res: super::types::Resource) -> Resource {
         .with_description(res.description)
         .with_mime_type(res.mime_type)
         .no_annotation()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bearer_token_check_is_strict() {
+        assert!(bearer_token_matches("Bearer s3cr3t-tok", "s3cr3t-tok")); // audit-allow: test
+        assert!(!bearer_token_matches("Bearer wrong", "s3cr3t-tok")); // audit-allow: test
+        assert!(!bearer_token_matches("Bearer s3cr3t-tok-extra", "s3cr3t-tok")); // audit-allow: test
+        assert!(!bearer_token_matches("Basic s3cr3t-tok", "s3cr3t-tok")); // audit-allow: test
+        assert!(!bearer_token_matches("s3cr3t-tok", "s3cr3t-tok")); // audit-allow: test
+        assert!(!bearer_token_matches("Bearer ", "s3cr3t-tok")); // audit-allow: test
+    }
 }

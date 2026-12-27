@@ -2,12 +2,13 @@
 //!
 //! NOTE (verified): this API is currently UNWIRED — nothing outside this
 //! module calls `Database`/`open_default` (engagement state lives in
-//! `workspace`/`cred_store`). It is kept compiling and hardened (FK on,
-//! 0600 file) rather than deleted, since removal needs the `main.rs`
-//! `mod database;` declaration dropped by its owner.
+//! `workspace`/`cred_store`, and `CredStore` supports encrypted storage via
+//! `RUSTSPLOIT_CRED_PASSPHRASE`). Kept compiling and hardened (FK on, symlink
+//! refusal, 0600 file, no `.` fallback when `$HOME` is unset) rather than
+//! deleted, since removal needs the `main.rs` `mod database;` declaration
+//! dropped by its owner.
 
 use anyhow::{Context, Result};
-use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -19,6 +20,20 @@ pub struct Database {
 impl Database {
     #[cfg(feature = "db")]
     pub fn open(path: &std::path::Path) -> Result<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                anyhow::bail!(
+                    "refusing to open sqlite database through symlink: {}",
+                    path.display()
+                );
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e))
+                    .with_context(|| format!("stat sqlite database {}", path.display()));
+            }
+        }
         let conn = rusqlite::Connection::open(path).context("failed to open sqlite database")?;
         // Foreign keys are OFF by SQLite default: without this pragma the
         // services.host_id REFERENCES was decorative and REPLACE-ing a host
@@ -163,10 +178,7 @@ impl Database {
 pub type SharedDb = Arc<Mutex<Database>>;
 
 pub fn open_default() -> Result<SharedDb> {
-    let mut path = std::env::var("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("."));
-    path.push(".rustsploit");
+    let mut path = crate::config::rustsploit_home_dir()?;
     // Owner-only directory: the database inside holds plaintext passwords.
     #[cfg(unix)]
     {

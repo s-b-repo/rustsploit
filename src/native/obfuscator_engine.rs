@@ -36,7 +36,7 @@ use std::io::Write as _;
 fn safe_capacity(input_len: usize, factor: usize) -> usize {
     input_len
         .saturating_mul(factor)
-        .min(HARD_MAX_OUTPUT_BYTES as usize)
+        .min(usize::try_from(HARD_MAX_OUTPUT_BYTES).unwrap_or(usize::MAX))
 }
 
 // ---------------------------------------------------------------------------
@@ -133,7 +133,21 @@ pub const ALL_METHOD_IDS: &[&str] = &[
 /// a 64-byte fudge for fixed headers (gzip preamble, encoder padding).
 pub fn predict_output_size(method: &Method, input_len: usize) -> usize {
     let factor = growth_factor(method);
-    let predicted = (input_len as f64 * factor).ceil() as usize;
+    // Float→int `as` saturates in Rust, but go through u128 + try_from so
+    // the saturation to usize::MAX is explicit and checked.
+    let input_len_f = match u32::try_from(input_len) {
+        Ok(small) => f64::from(small),
+        Err(overflow) => {
+            tracing::trace!("predict_output_size: input_len {input_len} exceeds u32 ({overflow})");
+            let hi_raw = u64::try_from(input_len).unwrap_or(u64::MAX) >> 32;
+            let lo_raw = u64::try_from(input_len).unwrap_or(u64::MAX) & 0xFFFF_FFFF;
+            let hi = f64::from(u32::try_from(hi_raw).unwrap_or(u32::MAX));
+            let lo = f64::from(u32::try_from(lo_raw).unwrap_or(u32::MAX));
+            hi * 4_294_967_296.0 + lo
+        }
+    };
+    let predicted_f = (input_len_f * factor).ceil();
+    let predicted = usize::try_from(predicted_f as u128).unwrap_or(usize::MAX);
     predicted.saturating_add(64)
 }
 
@@ -201,18 +215,18 @@ pub fn instantiate(id: &str) -> Result<Method> {
             let mut k = vec![0u8; 16];
             rng.fill(k.as_mut_slice());
             // Reject all-zero keys (degenerates to identity).
-            if k.iter().all(|&b| b == 0) {
-                k[0] = 0x5a;
+            if k.iter().all(|&b| b == 0)
+                && let Some(first) = k.first_mut()
+            {
+                *first = 0x5a;
             }
             Method::XorMulti(k)
         }
         "xor1" => {
             let mut b = [0u8; 1];
             rng.fill(b.as_mut_slice());
-            if b[0] == 0 {
-                b[0] = 0x5a;
-            }
-            Method::Xor1(b[0])
+            let [byte] = b;
+            Method::Xor1(if byte == 0 { 0x5a } else { byte })
         }
         "b16" | "hex" => Method::B16,
         "b32" => Method::B32,
@@ -228,8 +242,10 @@ pub fn instantiate(id: &str) -> Result<Method> {
             let mut k = vec![0u8; 16];
             rng.fill(k.as_mut_slice());
             // Reject all-zero keys (degenerates to a deterministic, weak stream).
-            if k.iter().all(|&b| b == 0) {
-                k[0] = 0x5a;
+            if k.iter().all(|&b| b == 0)
+                && let Some(first) = k.first_mut()
+            {
+                *first = 0x5a;
             }
             Method::Rc4(k)
         }
@@ -239,16 +255,19 @@ pub fn instantiate(id: &str) -> Result<Method> {
             let mut b = [0u8; 1];
             loop {
                 rng.fill(b.as_mut_slice());
-                if b[0] != 0 {
+                let [byte] = b;
+                if byte != 0 {
                     break;
                 }
             }
-            Method::Caesar(b[0])
+            let [byte] = b;
+            Method::Caesar(byte)
         }
         "bitrot" => {
             let mut b = [0u8; 1];
             rng.fill(b.as_mut_slice());
-            let shift = (b[0] % 7) + 1; // 1..=7
+            let [raw_byte] = b;
+            let shift = (raw_byte % 7) + 1; // 1..=7
             Method::BitRot(shift)
         }
         "vigenere" => {
@@ -261,13 +280,16 @@ pub fn instantiate(id: &str) -> Result<Method> {
                 .map(|_| {
                     let mut b = [0u8; 1];
                     rng.fill(b.as_mut_slice());
-                    alphabet[(b[0] as usize) % alphabet.len()]
+                    let [byte] = b;
+                    alphabet[usize::from(byte) % alphabet.len()]
                 })
                 .collect();
             // Defense-in-depth: if every byte is 'a' or 'A' (shift 0), force
             // one byte to a different shift.
-            if key.iter().all(|&b| b == b'a' || b == b'A') {
-                key[0] = b'b';
+            if key.iter().all(|&b| b == b'a' || b == b'A')
+                && let Some(first) = key.first_mut()
+            {
+                *first = b'b';
             }
             Method::Vigenere(key)
         }
@@ -278,16 +300,21 @@ pub fn instantiate(id: &str) -> Result<Method> {
             // Random byte-permutation table (Fisher-Yates).
             let mut tbl = [0u8; 256];
             for (i, b) in tbl.iter_mut().enumerate() {
-                *b = i as u8;
+                // `i` enumerates a 256-entry table, so it always fits.
+                *b = u8::try_from(i).unwrap_or(0);
             }
             for i in (1..256).rev() {
                 let mut buf = [0u8; 4];
                 rng.fill(buf.as_mut_slice());
-                let j = (u32::from_le_bytes(buf) as usize) % (i + 1);
+                let j = usize::try_from(u32::from_le_bytes(buf)).unwrap_or(0) % (i + 1);
                 tbl.swap(i, j);
             }
             // Reject identity permutation (extremely unlikely but possible).
-            if tbl.iter().enumerate().all(|(i, &b)| b == i as u8) {
+            if tbl
+                .iter()
+                .enumerate()
+                .all(|(i, &b)| b == u8::try_from(i).unwrap_or(0))
+            {
                 tbl.swap(0, 1);
             }
             Method::CharSubst(Box::new(tbl))
@@ -370,7 +397,10 @@ fn caesar(input: &[u8], shift: u8) -> Vec<u8> {
 }
 
 fn bit_rotate_left(input: &[u8], shift: u8) -> Vec<u8> {
-    input.iter().map(|&b| b.rotate_left(shift as u32)).collect()
+    input
+        .iter()
+        .map(|&b| b.rotate_left(u32::from(shift)))
+        .collect()
 }
 
 fn vigenere(input: &[u8], key: &[u8]) -> Result<Vec<u8>> {
@@ -409,21 +439,22 @@ fn rc4(input: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     // Standard RC4 KSA + PRGA.
     let mut s: [u8; 256] = [0; 256];
     for (i, b) in s.iter_mut().enumerate() {
-        *b = i as u8;
+        // `i` enumerates the 256-byte state, so it always fits.
+        *b = u8::try_from(i).unwrap_or(0);
     }
     let key_len = key.len();
     let mut j: usize = 0;
     for i in 0..256 {
-        j = (j + s[i] as usize + key[i % key_len] as usize) & 0xff;
+        j = (j + usize::from(s[i]) + usize::from(key[i % key_len])) & 0xff;
         s.swap(i, j);
     }
     let mut out = Vec::with_capacity(input.len());
     let (mut i, mut j) = (0usize, 0usize);
     for &byte in input {
         i = (i + 1) & 0xff;
-        j = (j + s[i] as usize) & 0xff;
+        j = (j + usize::from(s[i])) & 0xff;
         s.swap(i, j);
-        let k = s[(s[i] as usize + s[j] as usize) & 0xff];
+        let k = s[(usize::from(s[i]) + usize::from(s[j])) & 0xff];
         out.push(byte ^ k);
     }
     Ok(out)
@@ -463,11 +494,19 @@ fn ascii85_encode(input: &[u8]) -> Vec<u8> {
         let mut n = u32::from_be_bytes(padded);
         let mut chars = [0u8; 5];
         for c in chars.iter_mut().rev() {
-            *c = (n % 85) as u8 + 33;
+            *c = u8::try_from(n % 85).unwrap_or(0) + 33;
             n /= 85;
         }
         let take = chunk.len() + 1;
-        out.extend_from_slice(&chars[..take]);
+        match chars.get(..take) {
+            Some(prefix) => out.extend_from_slice(prefix),
+            None => {
+                tracing::warn!(
+                    "ascii85 take {take} out of range for chunk len {}",
+                    chunk.len()
+                );
+            }
+        }
     }
     out
 }
@@ -480,7 +519,7 @@ fn base91_encode(input: &[u8]) -> Vec<u8> {
     let mut buf: u32 = 0;
     let mut bits: u32 = 0;
     for &b in input {
-        buf |= (b as u32) << bits;
+        buf |= u32::from(b) << bits;
         bits += 8;
         if bits > 13 {
             let mut v = buf & 0x1fff;
@@ -492,14 +531,14 @@ fn base91_encode(input: &[u8]) -> Vec<u8> {
                 buf >>= 14;
                 bits -= 14;
             }
-            out.push(TABLE[(v as usize) % 91]);
-            out.push(TABLE[(v as usize / 91) % 91]);
+            out.push(TABLE[usize::try_from(v).unwrap_or(0) % 91]);
+            out.push(TABLE[(usize::try_from(v).unwrap_or(0) / 91) % 91]);
         }
     }
     if bits > 0 {
-        out.push(TABLE[(buf as usize) % 91]);
+        out.push(TABLE[usize::try_from(buf).unwrap_or(0) % 91]);
         if bits > 7 || buf > 90 {
-            out.push(TABLE[(buf as usize / 91) % 91]);
+            out.push(TABLE[(usize::try_from(buf).unwrap_or(0) / 91) % 91]);
         }
     }
     out
@@ -545,7 +584,7 @@ fn utf16le_encode(input: &[u8]) -> Vec<u8> {
 }
 
 fn char_subst(input: &[u8], table: &[u8; 256]) -> Vec<u8> {
-    input.iter().map(|&b| table[b as usize]).collect()
+    input.iter().map(|&b| table[usize::from(b)]).collect()
 }
 
 fn ansi_escape_encode(input: &[u8]) -> Vec<u8> {
@@ -607,7 +646,7 @@ fn ensure_chunk_permutation(method: &mut Method, len: usize) {
         for i in (1..p.len()).rev() {
             let mut buf = [0u8; 4];
             rng.fill(buf.as_mut_slice());
-            let j = (u32::from_le_bytes(buf) as usize) % (i + 1);
+            let j = usize::try_from(u32::from_le_bytes(buf)).unwrap_or(0) % (i + 1);
             p.swap(i, j);
         }
         *perm = p;
@@ -1496,15 +1535,17 @@ mod tests {
             let patterns: [Vec<u8>; 3] = [
                 vec![0u8; n],
                 vec![0xFFu8; n],
-                (0..n).map(|i| ((i * 31 + 7) % 251) as u8).collect(),
+                (0..n)
+                    .map(|i| u8::try_from((i * 31 + 7) % 251).unwrap_or(0))
+                    .collect(),
             ];
             for data in &patterns {
                 let encoded_len = base91_encode(data).len();
                 let predicted = predict_output_size(&Method::B91, n);
-                assert!( // audit-allow: test
-                    predicted >= encoded_len,
-                    "predicted {predicted} < actual {encoded_len} for n={n}"
-                );
+                if predicted < encoded_len {
+                    let msg = format!("predicted {predicted} < actual {encoded_len} for n={n}");
+                    panic!("{msg}"); // audit-allow: test
+                }
             }
         }
     }

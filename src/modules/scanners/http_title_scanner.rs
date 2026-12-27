@@ -17,8 +17,8 @@ use std::time::{Duration, Instant};
 /// Compiled once; a compile failure of the hardcoded pattern is surfaced as
 /// an error at use time instead of panicking during static init.
 fn title_regex() -> Result<&'static Regex> {
-    static RE: OnceLock<std::result::Result<Regex, String>> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>").map_err(|e| e.to_string()))
+    static RE: OnceLock<std::result::Result<Regex, regex::Error>> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"(?is)<title\b[^>]*>(.*?)</title>"))
         .as_ref()
         .map_err(|e| anyhow!("title regex failed to compile: {}", e))
 }

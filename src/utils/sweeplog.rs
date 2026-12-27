@@ -15,8 +15,8 @@ use std::time::Instant;
 use tokio::io::AsyncWriteExt;
 
 /// Where the sweep log lives for the active tenant.
-fn log_path() -> PathBuf {
-    crate::tenant::resolve().base_dir().join("sweeps.log")
+fn log_path() -> anyhow::Result<PathBuf> {
+    Ok(crate::tenant::resolve().base_dir()?.join("sweeps.log"))
 }
 
 /// Append one event. Failures are reported, never silent — a log that quietly
@@ -48,7 +48,13 @@ pub async fn record(
     };
     line.push('\n');
 
-    let path = log_path();
+    let path = match log_path() {
+        Ok(p) => p,
+        Err(e) => {
+            crate::meprintln!("[!] Sweep log unavailable: {e:#}");
+            return;
+        }
+    };
     if let Some(parent) = path.parent()
         && let Err(e) = tokio::fs::create_dir_all(parent).await
     {
@@ -66,7 +72,10 @@ pub async fn record(
     match opts.open(&path).await {
         Ok(mut f) => {
             if let Err(e) = f.write_all(line.as_bytes()).await {
-                crate::meprintln!("[!] Failed to append to sweep log '{}': {e}", path.display());
+                crate::meprintln!(
+                    "[!] Failed to append to sweep log '{}': {e}",
+                    path.display()
+                );
             }
         }
         Err(e) => crate::meprintln!("[!] Cannot open sweep log '{}': {e}", path.display()),
@@ -76,7 +85,13 @@ pub async fn record(
 /// Read the last `limit` entries (newest last), for the `sweeps` shell
 /// command. Corrupt lines are reported rather than skipped silently.
 pub async fn tail(limit: usize) -> Vec<serde_json::Value> {
-    let path = log_path();
+    let path = match log_path() {
+        Ok(p) => p,
+        Err(e) => {
+            crate::meprintln!("[!] Sweep log unavailable: {e:#}");
+            return Vec::new();
+        }
+    };
     let contents = match tokio::fs::read_to_string(&path).await {
         Ok(c) => c,
         Err(e) => {

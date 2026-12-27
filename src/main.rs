@@ -1,5 +1,3 @@
-use std::process;
-
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
 use colored::*;
@@ -28,13 +26,13 @@ pub mod events;
 pub mod exclusions;
 pub mod export;
 pub mod global_options;
-pub mod options;
 pub mod jobs;
 pub mod loot;
 pub mod mcp;
 pub mod module;
 pub mod module_info;
 pub mod nmap_import;
+pub mod options;
 pub mod output;
 pub mod pq_channel;
 pub mod pq_middleware;
@@ -93,7 +91,13 @@ async fn validate_bind_address(addr: &str) -> Result<String> {
     // resolves everywhere (or nowhere) is reported here rather than as a bind
     // failure. `lookup_host` accepts IP literals too, so the IPv4 fast path is
     // unchanged.
-    let lookup = format!("{}:{}", host, port);
+    // Bracket bare IPv6 hosts so the returned string is a valid bind address
+    // (`[::1]:8080`, not `::1:8080` which `TcpListener::bind` rejects).
+    let lookup = if host.contains(':') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    };
     let mut resolved = match tokio::time::timeout(
         BIND_RESOLVE_TIMEOUT,
         tokio::net::lookup_host((host.as_str(), port)),
@@ -145,9 +149,9 @@ fn split_bind_address(addr: &str) -> Result<(String, u16)> {
             Some((inner, after)) => {
                 let port = match after.trim_start_matches(':') {
                     "" => DEFAULT_API_PORT,
-                    p => p.parse::<u16>().with_context(|| {
-                        format!("Invalid port in bind address '{}'", addr)
-                    })?,
+                    p => p
+                        .parse::<u16>()
+                        .with_context(|| format!("Invalid port in bind address '{}'", addr))?,
                 };
                 (inner.to_string(), port)
             }
@@ -232,7 +236,11 @@ fn validate_template_category(category: &str) -> Result<()> {
 fn template_scheme(template: &crate::frameworks::Template, source: &str, port: u16) -> String {
     // 1. An absolute URL in the template (or its source) names its own scheme,
     //    and that is what the matcher/extractor ran against.
-    for probe in [source, template.name.as_str(), template.description.as_str()] {
+    for probe in [
+        source,
+        template.name.as_str(),
+        template.description.as_str(),
+    ] {
         if let Some(scheme) = url_scheme_of(probe) {
             return scheme;
         }
@@ -256,40 +264,32 @@ fn template_scheme(template: &crate::frameworks::Template, source: &str, port: u
 fn url_scheme_of(text: &str) -> Option<String> {
     let idx = text.find("://")?;
     let scheme = &text[..idx];
-    match scheme {
-        "https" => Some("https".to_string()),
-        "http" => Some("http".to_string()),
-        _ => None,
+    if scheme.eq_ignore_ascii_case("https") {
+        Some("https".to_string())
+    } else if scheme.eq_ignore_ascii_case("http") {
+        Some("http".to_string())
+    } else {
+        None
     }
 }
 
-/// Returns the path to the PQ host key file.
-fn pq_host_key_path(custom: Option<&str>) -> std::path::PathBuf {
+/// Returns the path to the PQ host key file. Fails closed when `$HOME` is
+/// unset and no explicit `--pq-host-key` path was provided (no `/tmp` fallback).
+fn pq_host_key_path(custom: Option<&str>) -> Result<std::path::PathBuf> {
     if let Some(p) = custom {
-        std::path::PathBuf::from(p)
+        Ok(std::path::PathBuf::from(p))
     } else {
-        // Refuse to fall back to CWD for security-sensitive key material —
-        // CWD may be world-readable or an attacker-controlled directory.
-        let home = home::home_dir().unwrap_or_else(|| {
-            eprintln!(
-                "[!] $HOME not set — PQ host key will use /tmp/.rustsploit (insecure fallback)"
-            );
-            std::path::PathBuf::from("/tmp")
-        });
-        home.join(".rustsploit").join("pq_host_key")
+        Ok(config::rustsploit_home_dir()?.join("pq_host_key"))
     }
 }
 
-/// Returns the path to the PQ authorized keys file.
-fn pq_authorized_keys_path(custom: Option<&str>) -> std::path::PathBuf {
+/// Returns the path to the PQ authorized keys file. Fails closed when `$HOME`
+/// is unset and no explicit `--pq-authorized-keys` path was provided.
+fn pq_authorized_keys_path(custom: Option<&str>) -> Result<std::path::PathBuf> {
     if let Some(p) = custom {
-        std::path::PathBuf::from(p)
+        Ok(std::path::PathBuf::from(p))
     } else {
-        let home = home::home_dir().unwrap_or_else(|| {
-            eprintln!("[!] $HOME not set — PQ authorized keys will use /tmp/.rustsploit (insecure fallback)");
-            std::path::PathBuf::from("/tmp")
-        });
-        home.join(".rustsploit").join("pq_authorized_keys")
+        Ok(config::rustsploit_home_dir()?.join("pq_authorized_keys"))
     }
 }
 
@@ -299,26 +299,40 @@ fn pq_authorized_keys_path(custom: Option<&str>) -> std::path::PathBuf {
 // docs/perf/io_uring-migration-plan.md for why (tokio-uring's !Send I/O types
 // are incompatible with the Send-based Module dispatch).
 #[tokio::main]
-async fn main() {
-    if let Err(e) = run().await {
-        eprintln!("{} {}", "❌".red(), e);
-        process::exit(1);
+async fn main() -> std::process::ExitCode {
+    match run().await {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{} {}", "❌".red(), e);
+            std::process::ExitCode::FAILURE
+        }
     }
 }
 
 async fn run() -> Result<()> {
+    // Parse CLI first: the tracing sink depends on the transport. In MCP
+    // stdio mode stdout IS the JSON-RPC channel — the startup TLS warning
+    // below (and any other early tracing line) was written to stdout before
+    // `run_mcp_server` isolates the protocol fd, corrupting the first line
+    // of the stream and failing strict clients' handshake outright (ours
+    // included: `McpClient` JSON-parses every line). Logs go to stderr in
+    // that mode; every other mode keeps the historical stdout sink.
+    let cli_args = cli::Cli::parse();
+
     // Initialize structured logging
     let filter = if std::env::var("RUST_LOG").is_ok() {
         EnvFilter::from_default_env()
     } else {
         EnvFilter::new("warn")
     };
-    tracing_subscriber::fmt()
+    let subscriber = tracing_subscriber::fmt()
         .with_env_filter(filter)
-        .with_target(false)
-        .init();
-
-    let cli_args = cli::Cli::parse();
+        .with_target(false);
+    if cli_args.mcp {
+        subscriber.with_writer(std::io::stderr).init();
+    } else {
+        subscriber.init();
+    }
 
     tracing::debug!("CLI arguments parsed successfully");
 
@@ -529,8 +543,12 @@ async fn run() -> Result<()> {
 
     // API server mode — PQ-encrypted, no TLS, no API keys
     if cli_args.api {
-        let host_key_path = pq_host_key_path(cli_args.pq_host_key.as_deref());
-        let auth_keys_path = pq_authorized_keys_path(cli_args.pq_authorized_keys.as_deref());
+        let host_key_path = pq_host_key_path(cli_args.pq_host_key.as_deref())
+            .context("Cannot resolve PQ host key path (set $HOME or pass --pq-host-key)")?;
+        let auth_keys_path = pq_authorized_keys_path(cli_args.pq_authorized_keys.as_deref())
+            .context(
+                "Cannot resolve PQ authorized keys path (set $HOME or pass --pq-authorized-keys)",
+            )?;
 
         let interface = cli_args
             .interface
@@ -549,6 +567,13 @@ async fn run() -> Result<()> {
             cli_args.pq_key_passphrase.as_deref(),
         )
         .await?;
+        return Ok(());
+    }
+
+    // MCP server mode (Streamable HTTP variant for remote agents)
+    if let Some(ref bind) = cli_args.mcp_http {
+        tracing::debug!("Starting MCP server on Streamable HTTP ({})...", bind);
+        mcp::run_mcp_server_http(bind).await?;
         return Ok(());
     }
 
@@ -581,13 +606,78 @@ async fn run() -> Result<()> {
         println!("{} Global target set to: {}", "✓".green(), target);
     }
 
+    // Load ephemeral TOML config profile (`--config`) without mutating
+    // persisted `~/.rustsploit/global_options.json`.
+    let loaded_config = match cli_args.config.as_deref() {
+        Some(cfg_path) => {
+            let (contents, mod_cfg) = crate::profiles::load_run_config(
+                std::path::Path::new(cfg_path),
+                config::ModuleConfig {
+                    api_mode: false,
+                    ..Default::default()
+                },
+            )?;
+            if let Some(ref cfg_target) = contents.target {
+                crate::module::Target::parse(cfg_target).with_context(|| {
+                    format!(
+                        "Invalid __target '{}' in config profile '{}'",
+                        cfg_target, cfg_path
+                    )
+                })?;
+            }
+            Some((cfg_path.to_string(), contents, mod_cfg))
+        }
+        None => None,
+    };
+
+    let effective_module = cli_args.module.clone().or_else(|| {
+        loaded_config
+            .as_ref()
+            .and_then(|(_, contents, _)| contents.module.clone())
+    });
+
     // Handle subcommands from CLI
     if let Some(cmd) = &cli_args.command {
         tracing::debug!("Executing subcommand: {}", cmd);
-        commands::handle_command(cmd, &cli_args).await?;
+        if let Some((_cfg_path, contents, mod_cfg)) = loaded_config {
+            let target_hint = cli_args
+                .target
+                .clone()
+                .or_else(|| config::GLOBAL_CONFIG.get_target())
+                .or(contents.target);
+            let run_target = target_hint.clone().unwrap_or_else(String::new);
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let (res, _ctx) = crate::context::run_with_context_target_and_cancel(
+                mod_cfg,
+                run_target,
+                cancel,
+                || async {
+                    if cli_args.module.is_some() {
+                        commands::handle_command(cmd, &cli_args).await
+                    } else if let Some(ref profile_module) = contents.module {
+                        let stripped = match cmd.as_str() {
+                            "exploit" => profile_module.trim_start_matches("exploits/"),
+                            "scanner" => profile_module.trim_start_matches("scanners/"),
+                            "creds" => profile_module.trim_start_matches("creds/"),
+                            "plugins" => profile_module.trim_start_matches("plugins/"),
+                            "osint" => profile_module.trim_start_matches("osint/"),
+                            _ => profile_module.as_str(),
+                        };
+                        let target = target_hint.unwrap_or_else(String::new);
+                        commands::run_module(stripped, &target, cli_args.verbose).await
+                    } else {
+                        commands::handle_command(cmd, &cli_args).await
+                    }
+                },
+            )
+            .await;
+            res?;
+        } else {
+            commands::handle_command(cmd, &cli_args).await?;
+        }
     }
-    // Run module directly if both -m and -t are provided
-    else if let Some(ref module) = cli_args.module {
+    // Run module directly if `-m` (or profile `__module`) is provided
+    else if let Some(ref module) = effective_module {
         // `--plan` dry-run: the scheduler prints the resolved scan plan and
         // dispatches nothing.
         if cli_args.plan {
@@ -603,20 +693,49 @@ async fn run() -> Result<()> {
                 return Err(anyhow!("--resume was already requested for this run"));
             }
         }
-        if let Some(ref target) = cli_args.target {
+        let target_opt = cli_args
+            .target
+            .clone()
+            .or_else(|| config::GLOBAL_CONFIG.get_target())
+            .or_else(|| {
+                loaded_config
+                    .as_ref()
+                    .and_then(|(_, contents, _)| contents.target.clone())
+            });
+        let targetless_ok = crate::module::find(module)
+            .map(|m| m.capabilities().effective_target_kind())
+            .is_some_and(|kind| !kind.is_network());
+        if let Some(target) = target_opt {
             tracing::debug!("Running module '{}' against '{}'", module, target);
-            commands::run_module(module, target, cli_args.verbose).await?;
-        } else if let Some(target) = config::GLOBAL_CONFIG.get_target() {
-            tracing::debug!(
-                "Running module '{}' against global target '{}'",
-                module,
-                target
-            );
-            commands::run_module(module, &target, cli_args.verbose).await?;
+            if let Some((_cfg_path, _contents, mod_cfg)) = loaded_config {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let (res, _ctx) = crate::context::run_with_context_target_and_cancel(
+                    mod_cfg,
+                    target.clone(),
+                    cancel,
+                    || async { commands::run_module(module, &target, cli_args.verbose).await },
+                )
+                .await;
+                res?;
+            } else {
+                commands::run_module(module, &target, cli_args.verbose).await?;
+            }
+        } else if targetless_ok && loaded_config.is_some() {
+            if let Some((_cfg_path, _contents, mod_cfg)) = loaded_config {
+                let cancel = tokio_util::sync::CancellationToken::new();
+                let (res, _ctx) = crate::context::run_with_context_target_and_cancel(
+                    mod_cfg,
+                    String::new(),
+                    cancel,
+                    || async { commands::run_module(module, "", cli_args.verbose).await },
+                )
+                .await;
+                res?;
+            }
         } else {
             // `-m` without a target: the module could not run, so it must not be
-            // silently dropped. Preselect it in the shell (honouring `-r`) and
-            // say plainly that nothing was executed.
+            // silently dropped. Preselect it in the shell (honouring `-r` and
+            // `--config`) and say plainly that nothing was executed.
             eprintln!(
                 "{}",
                 format!(
@@ -631,6 +750,7 @@ async fn run() -> Result<()> {
                 cli_args.verbose,
                 module,
                 cli_args.resource.as_deref(),
+                cli_args.config.as_deref(),
             )
             .await?;
         }
@@ -638,8 +758,13 @@ async fn run() -> Result<()> {
     // Launch interactive shell
     else {
         tracing::debug!("Launching interactive shell...");
-        if let Some(ref rc) = cli_args.resource {
-            shell::interactive_shell_with_resource(cli_args.verbose, Some(rc)).await?;
+        if cli_args.resource.is_some() || cli_args.config.is_some() {
+            shell::interactive_shell_with_config(
+                cli_args.verbose,
+                cli_args.resource.as_deref(),
+                cli_args.config.as_deref(),
+            )
+            .await?;
         } else {
             shell::interactive_shell(cli_args.verbose).await?;
         }
@@ -661,6 +786,7 @@ async fn launch_shell_with_module_selected(
     verbose: bool,
     module: &str,
     resource: Option<&str>,
+    config_file: Option<&str>,
 ) -> Result<()> {
     // Validate up front rather than letting the shell's `use` handler discover a
     // typo: `-m exploits/typo` used to launch a shell that printed nothing about
@@ -715,7 +841,8 @@ async fn launch_shell_with_module_selected(
     drop(file);
 
     let script_path_str = script_path.to_string_lossy().to_string();
-    let result = shell::interactive_shell_with_resource(verbose, Some(&script_path_str)).await;
+    let result =
+        shell::interactive_shell_with_config(verbose, Some(&script_path_str), config_file).await;
     // Clean up the synthesized script; a failed removal only leaks a file inside
     // the process's own temp directory, so it is traced rather than surfaced
     // over the shell's own exit status.
@@ -747,7 +874,8 @@ mod tests {
     #[test]
     fn template_category_validation() {
         for good in ["exploits", "scanners", "post_exploitation", "osint-2", "a"] {
-            assert!(validate_template_category(good).is_ok(), "{good} must be accepted"); // audit-allow: test
+            let accepted = validate_template_category(good).is_ok();
+            assert!(accepted, "{good} must be accepted"); // audit-allow: test
         }
         for bad in [
             "",
@@ -764,10 +892,8 @@ mod tests {
             "exploits\0.rs",
             &"x".repeat(65),
         ] {
-            assert!( // audit-allow: test
-                validate_template_category(bad).is_err(),
-                "{bad:?} must be rejected"
-            ); // audit-allow: test
+            let rejected = validate_template_category(bad).is_err();
+            assert!(rejected, "{bad:?} must be rejected"); // audit-allow: test
         }
     }
 
@@ -802,6 +928,22 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn validate_bind_address_brackets_ipv6() {
+        let got = validate_bind_address("::1")
+            .await
+            .unwrap_or_else(|e| panic!("bare ::1 must validate: {e}")); // audit-allow: test
+        assert_eq!(got, "[::1]:8080"); // audit-allow: test
+        let got2 = validate_bind_address("[::1]:9443")
+            .await
+            .unwrap_or_else(|e| panic!("bracketed ::1 must validate: {e}")); // audit-allow: test
+        assert_eq!(got2, "[::1]:9443"); // audit-allow: test
+        let got_v4 = validate_bind_address("127.0.0.1:9000")
+            .await
+            .unwrap_or_else(|e| panic!("ipv4 must validate: {e}")); // audit-allow: test
+        assert_eq!(got_v4, "127.0.0.1:9000"); // audit-allow: test
+    }
+
     /// The run-template scheme must come from an absolute URL in the template
     /// when one is present, and from the conventional port map otherwise —
     /// never from `port == 443` alone, which ran an 8443 HTTPS template over
@@ -810,11 +952,11 @@ mod tests {
     fn run_template_scheme_from_template_url() {
         let source = "http:\n  - raw:\n      - |\n          GET /latest/meta-data/ HTTP/1.1";
         // An HTTPS URL anywhere in the template (or its source) wins.
-        let tpl = crate::frameworks::Template::from_source(source)
-            .unwrap_or_else(|e| panic!("{e}")); // audit-allow: test
+        let tpl =
+            crate::frameworks::Template::from_source(source).unwrap_or_else(|e| panic!("{e}")); // audit-allow: test
         let https_src = "info:\n  name: Demo\n  reference:\n    - https://example.com/advisory\nhttp:\n  - raw:\n      - |\n          GET / HTTP/1.1";
-        let tpl_https = crate::frameworks::Template::from_source(https_src)
-            .unwrap_or_else(|e| panic!("{e}")); // audit-allow: test
+        let tpl_https =
+            crate::frameworks::Template::from_source(https_src).unwrap_or_else(|e| panic!("{e}")); // audit-allow: test
         assert_eq!(template_scheme(&tpl_https, https_src, 8443), "https"); // audit-allow: test
         // Conventional HTTPS ports, including the ones `port == 443` missed.
         for port in [443u16, 8443, 9443] {

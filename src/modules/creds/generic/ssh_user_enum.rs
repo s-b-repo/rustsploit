@@ -216,11 +216,18 @@ fn validated_samples(raw: &str) -> usize {
     match raw.trim().parse::<usize>() {
         Ok(n) if n >= 3 => n.min(20),
         Ok(n) => {
-            crate::meprintln!("[!] samples={n} is too small (minimum 3) — using {}", DEFAULT_SAMPLES);
+            crate::meprintln!(
+                "[!] samples={n} is too small (minimum 3) — using {}",
+                DEFAULT_SAMPLES
+            );
             DEFAULT_SAMPLES
         }
         Err(e) => {
-            crate::meprintln!("[!] invalid samples '{}': {e} — using {}", raw, DEFAULT_SAMPLES);
+            crate::meprintln!(
+                "[!] invalid samples '{}': {e} — using {}",
+                raw,
+                DEFAULT_SAMPLES
+            );
             DEFAULT_SAMPLES
         }
     }
@@ -235,7 +242,11 @@ fn validated_timeout_secs(raw: &str) -> u64 {
             clamped
         }
         Err(e) => {
-            crate::meprintln!("[!] invalid timeout '{}': {e} — using {}s", raw, DEFAULT_TIMEOUT_SECS);
+            crate::meprintln!(
+                "[!] invalid timeout '{}': {e} — using {}s",
+                raw,
+                DEFAULT_TIMEOUT_SECS
+            );
             DEFAULT_TIMEOUT_SECS
         }
     }
@@ -245,13 +256,36 @@ fn validated_threshold(raw: &str) -> f64 {
     match raw.trim().parse::<f64>() {
         Ok(v) if v.is_finite() && (1.0..=10.0).contains(&v) => v,
         Ok(v) => {
-            let clamped = if v.is_finite() { v.clamp(1.0, 10.0) } else { TIMING_THRESHOLD };
+            let clamped = if v.is_finite() {
+                v.clamp(1.0, 10.0)
+            } else {
+                TIMING_THRESHOLD
+            };
             crate::meprintln!("[!] threshold={v} out of range (1.0..=10.0) — using {clamped}");
             clamped
         }
         Err(e) => {
-            crate::meprintln!("[!] invalid threshold '{}': {e} — using {}", raw, TIMING_THRESHOLD);
+            crate::meprintln!(
+                "[!] invalid threshold '{}': {e} — using {}",
+                raw,
+                TIMING_THRESHOLD
+            );
             TIMING_THRESHOLD
+        }
+    }
+}
+
+/// Sample-count length as f64 (checked conversion; sample counts are
+/// operator-clamped far below u32::MAX, the saturation is defensive).
+fn len_f64(xs: &[f64]) -> f64 {
+    match u32::try_from(xs.len()) {
+        Ok(n) => f64::from(n),
+        Err(e) => {
+            tracing::warn!(
+                "sample count {len} exceeds u32 ({e}); saturating",
+                len = xs.len()
+            );
+            f64::from(u32::MAX)
         }
     }
 }
@@ -260,7 +294,7 @@ fn mean(xs: &[f64]) -> f64 {
     if xs.is_empty() {
         return 0.0;
     }
-    xs.iter().sum::<f64>() / xs.len() as f64
+    xs.iter().sum::<f64>() / len_f64(xs)
 }
 
 /// Sample standard deviation (n-1). Zero for fewer than two samples.
@@ -268,7 +302,7 @@ fn stddev(xs: &[f64], mean: f64) -> f64 {
     if xs.len() < 2 {
         return 0.0;
     }
-    let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (xs.len() as f64 - 1.0);
+    let var = xs.iter().map(|x| (x - mean).powi(2)).sum::<f64>() / (len_f64(xs) - 1.0);
     var.sqrt()
 }
 
@@ -461,13 +495,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("[*] Target: {}", host).cyan());
 
     // Get parameters
-    let port: u16 = cfg_prompt_default("ssh_port", "SSH Port", "22")
+    let port: u16 = match cfg_prompt_default("ssh_port", "SSH Port", "22")
         .await?
         .parse()
-        .unwrap_or(DEFAULT_SSH_PORT);
-    let samples = validated_samples(
-        &cfg_prompt_default("samples", "Samples per username", "5").await?,
-    );
+    {
+        Ok(p) => p,
+        Err(e) => {
+            crate::meprintln!("[!] Invalid SSH port ({e}) — using {DEFAULT_SSH_PORT}");
+            DEFAULT_SSH_PORT
+        }
+    };
+    let samples =
+        validated_samples(&cfg_prompt_default("samples", "Samples per username", "5").await?);
     let timeout = validated_timeout_secs(
         &cfg_prompt_default("timeout", "Connection timeout (seconds)", "10").await?,
     );
@@ -516,6 +555,49 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         return Err(anyhow!("No usernames to test"));
     }
 
+    // Save prompts BEFORE enumeration: harvestable up front, and the
+    // basename validation happens before the (slow) timing run, not after
+    // it. An invalid name downgrades to loot-only saving, never an abort.
+    let save_path: Option<String> = if cfg_prompt_yes_no(
+        "save_results",
+        "Save valid users to file?",
+        true,
+    )
+    .await?
+    {
+        let raw_output_path =
+            cfg_prompt_default("output_file", "Output file", "valid_ssh_users.txt").await?;
+        // Reduce the operator/config-supplied path to its basename and
+        // reject empty or dot-prefixed names. A value like
+        // `../../etc/cron.d/x` (which can reach run() via
+        // custom_prompts/options in API/multi-tenant mode) would
+        // otherwise truncate arbitrary writable paths (same defence as
+        // ssh_spray's output file).
+        match std::path::Path::new(&raw_output_path).file_name() {
+            Some(name) => {
+                let output_path = name.to_string_lossy().into_owned();
+                if output_path.is_empty() || output_path.starts_with('.') {
+                    crate::meprintln!(
+                        "[!] Invalid output file name '{}' (must be a plain, non-dotfile name in the current directory) — results kept in loot only",
+                        output_path
+                    );
+                    None
+                } else {
+                    Some(output_path)
+                }
+            }
+            None => {
+                crate::meprintln!(
+                    "[!] Invalid output file '{}' (no filename component) — results kept in loot only",
+                    raw_output_path
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     crate::mprintln!();
     crate::mprintln!(
         "{}",
@@ -546,41 +628,14 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Save results?
     if !valid_users.is_empty()
-        && cfg_prompt_yes_no("save_results", "Save valid users to file?", true).await?
+        && let Some(ref output_path) = save_path
     {
-        let raw_output_path =
-            cfg_prompt_default("output_file", "Output file", "valid_ssh_users.txt").await?;
-        // Reduce the operator/config-supplied path to its basename and reject
-        // empty or dot-prefixed names. A value like `../../etc/cron.d/x` (which
-        // can reach run() via custom_prompts/options in API/multi-tenant mode)
-        // would otherwise truncate arbitrary writable paths (same defence as
-        // ssh_spray's output file).
-        // A bad filename must not throw away the findings the run just produced —
-        // report it and keep the ModuleOutcome (the findings already went to
-        // loot via the scheduler).
-        let output_path = match std::path::Path::new(&raw_output_path).file_name() {
-            Some(name) => name.to_string_lossy().into_owned(),
-            None => {
-                crate::meprintln!(
-                    "[!] Invalid output file '{}' (no filename component) — results kept in loot only",
-                    raw_output_path
-                );
-                return Ok(outcome);
-            }
-        };
-        if output_path.is_empty() || output_path.starts_with('.') {
-            crate::meprintln!(
-                "[!] Invalid output file name '{}' (must be a plain, non-dotfile name in the current directory) — results kept in loot only",
-                output_path
-            );
-            return Ok(outcome);
-        }
         let mut file = match {
             use std::os::unix::fs::OpenOptionsExt;
             let mut opts = std::fs::OpenOptions::new();
             opts.write(true).create(true).truncate(true);
             opts.mode(0o600);
-            opts.open(&output_path)
+            opts.open(output_path)
         } {
             Ok(f) => f,
             Err(e) => {

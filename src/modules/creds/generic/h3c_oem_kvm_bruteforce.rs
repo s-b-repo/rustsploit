@@ -195,17 +195,32 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         normalized
     };
 
-    let port =
-        cfg_prompt_int_range("port", "Target port", DEFAULT_PORT as i64, 1, 65535).await? as u16;
+    let port: u16 = match u16::try_from(
+        cfg_prompt_int_range("port", "Target port", i64::from(DEFAULT_PORT), 1, 65535).await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("port out of range ({e}); using {DEFAULT_PORT}");
+            DEFAULT_PORT
+        }
+    };
     let path = cfg_prompt_default("path", "API path", DEFAULT_PATH).await?;
-    let timeout_secs = cfg_prompt_int_range(
-        "timeout",
-        "Per-attempt timeout (seconds)",
-        DEFAULT_TIMEOUT_SECS as i64,
-        1,
-        60,
-    )
-    .await? as u64;
+    let timeout_secs: u64 = match u64::try_from(
+        cfg_prompt_int_range(
+            "timeout",
+            "Per-attempt timeout (seconds)",
+            i64::try_from(DEFAULT_TIMEOUT_SECS).unwrap_or(10),
+            1,
+            60,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("timeout out of range ({e}); using {DEFAULT_TIMEOUT_SECS}");
+            DEFAULT_TIMEOUT_SECS
+        }
+    };
     let use_defaults = cfg_prompt_yes_no(
         "use_defaults",
         "Try the built-in default credential list?",
@@ -495,7 +510,11 @@ async fn attempt_pair(
                     }
                     // Exponential backoff with jitter, via the shared helper so a larger
                     // MAX_TRANSIENT_RETRIES can never overflow the shift.
-                    let backoff = crate::utils::backoff_delay(250, (attempt - 1) as u32, 16);
+                    let backoff = crate::utils::backoff_delay(
+                        250,
+                        u32::try_from(attempt - 1).unwrap_or(u32::MAX),
+                        16,
+                    );
                     tokio::time::sleep(backoff).await;
                     continue;
                 }
@@ -705,7 +724,10 @@ fn extract_token(body: &str) -> Option<String> {
     if value_start >= bytes.len() {
         return None;
     }
-    let rest = &after[value_start..];
+    let rest: &str = match after.get(value_start..) {
+        Some(s) => s,
+        None => return None,
+    };
     if let Some(stripped) = rest.strip_prefix('"') {
         let val: String = stripped.chars().take_while(|c| *c != '"').collect();
         if val.is_empty() { None } else { Some(val) }

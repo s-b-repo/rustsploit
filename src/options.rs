@@ -283,31 +283,37 @@ pub fn is_framework_key(raw: &str) -> bool {
 }
 
 /// Validate a value against the spec's shape. Returns a human-readable error.
-pub fn validate(spec: &OptionSpec, value: &str) -> Result<(), String> {
+pub fn validate(spec: &OptionSpec, value: &str) -> anyhow::Result<()> {
     let trimmed = value.trim();
     match spec.kind {
         OptionKind::Port => match trimmed.parse::<u16>() {
-            Ok(0) => Err(format!("'{}' must be a port 1-65535 (0 clears only source_port)", spec.key)),
+            Ok(0) => Err(anyhow::anyhow!(
+                "'{}' must be a port 1-65535 (0 clears only source_port)",
+                spec.key
+            )),
             Ok(_) => Ok(()),
-            Err(e) => Err(format!(
+            Err(e) => Err(anyhow::anyhow!(
                 "'{}' expects a port 1-65535, got '{}' ({e})",
-                spec.key, value
+                spec.key,
+                value
             )),
         },
         OptionKind::UInt => match trimmed.parse::<u64>() {
             Ok(_) => Ok(()),
-            Err(e) => Err(format!(
+            Err(e) => Err(anyhow::anyhow!(
                 "'{}' expects a non-negative integer, got '{}' ({e})",
-                spec.key, value
+                spec.key,
+                value
             )),
         },
         OptionKind::Bool => {
             if is_bool_literal(trimmed) {
                 Ok(())
             } else {
-                Err(format!(
+                Err(anyhow::anyhow!(
                     "'{}' expects y/n, got '{}'",
-                    spec.key, value
+                    spec.key,
+                    value
                 ))
             }
         }
@@ -316,7 +322,7 @@ pub fn validate(spec: &OptionSpec, value: &str) -> Result<(), String> {
             if choices.iter().any(|c| *c == lower) {
                 Ok(())
             } else {
-                Err(format!(
+                Err(anyhow::anyhow!(
                     "'{}' expects one of [{}], got '{}'",
                     spec.key,
                     choices.join(", "),

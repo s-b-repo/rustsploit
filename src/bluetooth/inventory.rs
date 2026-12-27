@@ -169,7 +169,7 @@ pub fn inventory_path() -> Result<std::path::PathBuf> {
         return Ok(PathBuf::from(h).join("bluetooth_inventory.json"));
     }
     Ok(crate::tenant::resolve()
-        .base_dir()
+        .base_dir()?
         .join("bluetooth_inventory.json"))
 }
 

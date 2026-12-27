@@ -96,10 +96,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let mut wire = crate::bluetooth::parse_mac(&target)?;
     wire.reverse();
-    let mut sock = HciSocket::open(
-        crate::bluetooth::adapter::adapter_index() as u16,
-        hci::HCI_CHANNEL_RAW,
-    )?;
+    let adapter_idx = u16::try_from(crate::bluetooth::adapter::adapter_index())
+        .map_err(|e| anyhow::anyhow!("bluetooth adapter index out of range: {e}"))?;
+    let mut sock = HciSocket::open(adapter_idx, hci::HCI_CHANNEL_RAW)?;
 
     crate::mprintln!(
         "[*] Legacy pairing attack on {target} with {} candidate PINs.",
@@ -112,7 +111,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             break;
         }
         if seeded_pin && i == 0 {
-            crate::mprintln!("  [*] ({}/{}) trying pre-seeded pin_candidate (redacted)", i + 1, pins.len());
+            crate::mprintln!(
+                "  [*] ({}/{}) trying pre-seeded pin_candidate (redacted)",
+                i + 1,
+                pins.len()
+            );
         } else {
             crate::mprintln!("  [*] ({}/{}) trying PIN '{}'", i + 1, pins.len(), pin);
         }

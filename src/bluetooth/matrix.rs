@@ -29,6 +29,7 @@ pub const MATRIX: &[MatrixRow] = &[
             "scanners/bluetooth/ble_scan",
             "scanners/bluetooth/gatt_enumerate",
             "exploits/bluetooth/wpair",
+            "exploits/bluetooth/fastpair_attack",
         ],
         rationale: "Fast Pair provider — WhisperPair KBP bypass chain applies",
     },

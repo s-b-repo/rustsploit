@@ -22,25 +22,45 @@ pub struct LootStore {
     entries: RwLock<Vec<LootEntry>>,
     index_path: PathBuf,
     loot_dir: PathBuf,
+    persist_disabled_reason: Option<String>,
 }
 
 impl LootStore {
     fn new() -> Self {
-        let base = home::home_dir()
-            .unwrap_or_else(|| PathBuf::from("."))
-            .join(".rustsploit");
-        Self::with_base_dir(base)
+        match crate::config::rustsploit_home_dir() {
+            Ok(base) => Self::with_base_dir(base),
+            Err(e) => {
+                eprintln!("[!] Loot store running in-memory only (disk writes disabled): {e}");
+                Self {
+                    entries: RwLock::new(Vec::new()),
+                    index_path: PathBuf::new(),
+                    loot_dir: PathBuf::new(),
+                    persist_disabled_reason: Some(e.to_string()),
+                }
+            }
+        }
     }
 
     /// Create a loot store under a custom base directory.
     pub(crate) fn with_base_dir(base: PathBuf) -> Self {
         let loot_dir = base.join("loot");
-        use std::os::unix::fs::DirBuilderExt;
-        if let Err(e) = std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&loot_dir)
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::DirBuilderExt;
+            if let Err(e) = std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&loot_dir)
+            {
+                eprintln!(
+                    "[!] Failed to create loot directory {}: {}",
+                    loot_dir.display(),
+                    e
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        if let Err(e) = std::fs::create_dir_all(&loot_dir) {
             eprintln!(
                 "[!] Failed to create loot directory {}: {}",
                 loot_dir.display(),
@@ -48,9 +68,23 @@ impl LootStore {
             );
         }
 
+        let loot_dir = std::fs::canonicalize(&loot_dir).unwrap_or(loot_dir);
+
         let index_path = base.join("loot_index.json");
         let entries = if index_path.exists() {
-            match std::fs::read_to_string(&index_path) {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.read(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.custom_flags(crate::native::io::O_NOFOLLOW);
+            }
+            let read_res = opts.open(&index_path).and_then(|mut f| {
+                let mut s = String::new();
+                std::io::Read::read_to_string(&mut f, &mut s)?;
+                Ok(s)
+            });
+            match read_res {
                 Ok(contents) => match serde_json::from_str(&contents) {
                     Ok(data) => data,
                     Err(e) => {
@@ -61,6 +95,17 @@ impl LootStore {
                         let backup = index_path.with_extension("json.bak");
                         if let Err(e) = std::fs::copy(&index_path, &backup) {
                             eprintln!("[!] Failed to backup corrupted loot index: {}", e);
+                        } else {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                if let Err(e) = std::fs::set_permissions(
+                                    &backup,
+                                    std::fs::Permissions::from_mode(0o600),
+                                ) {
+                                    eprintln!("[!] Failed to tighten loot index backup perms: {}", e);
+                                }
+                            }
                         }
                         Vec::new()
                     }
@@ -85,6 +130,7 @@ impl LootStore {
             entries: RwLock::new(entries),
             index_path,
             loot_dir,
+            persist_disabled_reason: None,
         }
     }
 
@@ -105,6 +151,10 @@ impl LootStore {
         data: &[u8],
         source_module: &str,
     ) -> Option<String> {
+        if let Some(ref reason) = self.persist_disabled_reason {
+            eprintln!("[!] Refusing to store loot on disk: {reason}");
+            return None;
+        }
         // Validate size
         if data.len() > Self::MAX_LOOT_SIZE {
             eprintln!(
@@ -150,31 +200,59 @@ impl LootStore {
         let filename = format!("{}_{}.{}", id, safe_type, ext);
         let file_path = self.loot_dir.join(&filename);
 
-        // Verify the resolved path is within loot_dir (prevent traversal)
-        if !file_path.starts_with(&self.loot_dir) {
-            eprintln!("[!] Loot path escapes loot directory");
+        // Verify both the lexical path and the canonicalized loot directory
+        // (rejecting parent-directory symlinks that bypass lexical `starts_with`).
+        let canon_dir = match std::fs::canonicalize(&self.loot_dir) {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!(
+                    "[!] Failed to resolve loot directory {}: {}",
+                    self.loot_dir.display(),
+                    e
+                );
+                return None;
+            }
+        };
+        if !file_path.starts_with(&self.loot_dir) || canon_dir != self.loot_dir {
+            eprintln!("[!] Loot path escapes loot directory (or loot dir was replaced by a symlink)");
             return None;
         }
+        let file_path = canon_dir.join(&filename);
 
         {
-            // P1-7: O_NOFOLLOW + create-with-mode atomically. A symlink raced
-            // into the loot dir would otherwise redirect the write outside it.
+            // P1-7: O_NOFOLLOW + O_EXCL + create-with-mode atomically. A symlink
+            // raced into the loot dir would otherwise redirect the write outside it.
             let mut opts = tokio::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true).mode(0o600);
+            opts.write(true).create_new(true);
             #[cfg(unix)]
             {
-                opts.custom_flags(libc::O_NOFOLLOW);
+                opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
             }
-            let file = match opts.open(&file_path).await {
+            let mut file = match opts.open(&file_path).await {
                 Ok(f) => f,
                 Err(e) => {
                     eprintln!("[!] Failed to create loot file: {}", e);
                     return None;
                 }
             };
-            let mut file = file;
             if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, data).await {
                 eprintln!("[!] Failed to write loot data: {}", e);
+                drop(file);
+                if let Err(rm_err) = tokio::fs::remove_file(&file_path).await
+                    && rm_err.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::debug!("failed to remove partial loot file {}: {rm_err}", file_path.display());
+                }
+                return None;
+            }
+            if let Err(e) = file.sync_all().await {
+                eprintln!("[!] Failed to sync loot data: {}", e);
+                drop(file);
+                if let Err(rm_err) = tokio::fs::remove_file(&file_path).await
+                    && rm_err.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::debug!("failed to remove unsynced loot file {}: {rm_err}", file_path.display());
+                }
                 return None;
             }
         }
@@ -192,7 +270,8 @@ impl LootStore {
             timestamp: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
         };
 
-        // P1-1: hold the write lock across the disk save.
+        // P1-1: hold the write lock across the disk save. Roll back both the
+        // in-memory vector and the just-written loot file if saving fails.
         {
             let mut entries = self.entries.write().await;
             // Re-check the cap under the write lock. The earlier read-lock check
@@ -215,7 +294,18 @@ impl LootStore {
             }
             entries.push(entry);
             let snapshot = entries.clone();
-            self.save_locked(&snapshot).await;
+            if !self.save_locked(&snapshot).await {
+                entries.pop();
+                if let Err(e) = tokio::fs::remove_file(&file_path).await
+                    && e.kind() != std::io::ErrorKind::NotFound
+                {
+                    tracing::debug!(
+                        "failed to remove loot file after index save failure {}: {e}",
+                        file_path.display()
+                    );
+                }
+                return None;
+            }
         }
         Some(id)
     }
@@ -299,49 +389,64 @@ impl LootStore {
             return false;
         }
         let snapshot = entries.clone();
-        self.save_locked(&snapshot).await;
-        true
+        self.save_locked(&snapshot).await
     }
 
     /// Clear all loot entries and remove loot files from disk.
     ///
-    /// File-first, like `delete()`: the loot files are removed BEFORE the
-    /// index is rewritten. The old order erased the index first, so a crash
-    /// (or a failed unlink) in between orphaned every loot file on disk
-    /// with no index entry left to name it. A non-ENOENT unlink failure
-    /// aborts the clear with the index intact so the caller can retry.
+    /// Holds the write lock across file deletion and index rewriting so a
+    /// concurrent `add()` cannot slip in between and have its entry wiped from
+    /// memory while its file is orphaned on disk.
     pub async fn clear(&self) {
-        let filenames: Vec<String> = {
-            let entries = self.entries.read().await;
-            entries.iter().map(|e| e.filename.clone()).collect()
-        };
-        for fname in &filenames {
+        let mut entries = self.entries.write().await;
+        let filenames: Vec<String> = entries.iter().map(|e| e.filename.clone()).collect();
+        let mut removed_ids = std::collections::HashSet::new();
+        for (idx, fname) in filenames.iter().enumerate() {
             if let Some(path) = self.file_path(fname) {
                 match tokio::fs::remove_file(&path).await {
-                    Ok(_) => {}
+                    Ok(_) => {
+                        removed_ids.insert(idx);
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         tracing::debug!(path = %path.display(), "loot file already gone during clear");
+                        removed_ids.insert(idx);
                     }
                     Err(e) => {
                         eprintln!(
-                            "[!] Failed to remove loot file {}: {} — loot index preserved",
+                            "[!] Failed to remove loot file {}: {} — loot index preserved for remaining entries",
                             path.display(),
                             e
                         );
+                        // Drop only entries whose files were already removed, and persist.
+                        let mut i = 0usize;
+                        entries.retain(|_| {
+                            let keep = !removed_ids.contains(&i);
+                            i += 1;
+                            keep
+                        });
+                        let snapshot = entries.clone();
+                        if !self.save_locked(&snapshot).await {
+                            tracing::warn!("loot clear aborted before finishing; index save failed");
+                        }
                         return;
                     }
                 }
+            } else {
+                removed_ids.insert(idx);
             }
         }
-        let mut entries = self.entries.write().await;
         entries.clear();
-        self.save_locked(&entries).await;
+        if !self.save_locked(&entries).await {
+            tracing::warn!("loot clear removed files but failed to persist empty index");
+        }
     }
 
     /// Get the full path to a loot file.
-    /// Returns None if the filename contains path separators or traversal.
+    /// Returns None if the filename is empty, `.`, or contains path separators or traversal.
     pub fn file_path(&self, filename: &str) -> Option<PathBuf> {
-        if filename.contains('/')
+        if filename.is_empty()
+            || filename == "."
+            || filename.contains('/')
             || filename.contains('\\')
             || filename.contains("..")
             || filename.contains('\0')
@@ -360,44 +465,18 @@ impl LootStore {
         &self.loot_dir
     }
 
-    async fn save_locked(&self, entries: &[LootEntry]) {
-        let tmp = self.index_path.with_extension("json.tmp");
-        let json = match serde_json::to_string_pretty(entries) {
-            Ok(j) => j,
-            Err(e) => {
-                eprintln!("[!] Failed to serialize loot index: {}", e);
-                return;
-            }
-        };
-        // P1-7: O_NOFOLLOW + create-with-mode atomically.
-        let mut opts = tokio::fs::OpenOptions::new();
-        opts.write(true).create(true).truncate(true).mode(0o600);
-        #[cfg(unix)]
+    async fn save_locked(&self, entries: &[LootEntry]) -> bool {
+        if let Some(ref reason) = self.persist_disabled_reason {
+            eprintln!("[!] Refusing to persist loot index: {reason}");
+            return false;
+        }
+        if let Err(e) =
+            crate::utils::persistence::atomic_write_json(&self.index_path, &entries).await
         {
-            opts.custom_flags(libc::O_NOFOLLOW);
+            eprintln!("[!] Failed to persist loot index: {e:#}");
+            return false;
         }
-        let file = match opts.open(&tmp).await {
-            Ok(f) => f,
-            Err(e) => {
-                eprintln!("[!] Failed to write loot index: {}", e);
-                return;
-            }
-        };
-        let mut file = file;
-        if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, json.as_bytes()).await {
-            eprintln!("[!] Failed to write loot index data: {}", e);
-            return;
-        }
-        // fsync BEFORE the rename: without it a crash can leave the renamed
-        // index empty or stale (the cred store already syncs; this was the
-        // odd one out). Only rename once the bytes are durable.
-        if let Err(e) = file.sync_all().await {
-            eprintln!("[!] Failed to sync loot index: {}", e);
-            return;
-        }
-        if let Err(e) = tokio::fs::rename(&tmp, &self.index_path).await {
-            eprintln!("[!] Failed to rename loot index: {}", e);
-        }
+        true
     }
 
     /// Display loot table.

@@ -525,23 +525,39 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         cfg_prompt_existing_file("user_list", "User list file (email addresses)").await?;
     let pass_file = cfg_prompt_existing_file("password_list", "Password list file").await?;
 
-    let delay_secs: u64 = cfg_prompt_int_range(
-        "delay_secs",
-        "Delay between rounds (seconds, lockout evasion)",
-        DEFAULT_DELAY_SECS as i64,
-        0,
-        300,
-    )
-    .await? as u64;
+    let delay_secs: u64 = match u64::try_from(
+        cfg_prompt_int_range(
+            "delay_secs",
+            "Delay between rounds (seconds, lockout evasion)",
+            i64::try_from(DEFAULT_DELAY_SECS).unwrap_or(5),
+            0,
+            300,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("delay_secs out of range ({e}); using {DEFAULT_DELAY_SECS}");
+            DEFAULT_DELAY_SECS
+        }
+    };
 
-    let concurrency: usize = cfg_prompt_int_range(
-        "concurrency",
-        "Max concurrent connections per round",
-        DEFAULT_CONCURRENCY as i64,
-        1,
-        100,
-    )
-    .await? as usize;
+    let concurrency: usize = match usize::try_from(
+        cfg_prompt_int_range(
+            "concurrency",
+            "Max concurrent connections per round",
+            i64::try_from(DEFAULT_CONCURRENCY).unwrap_or(10),
+            1,
+            100,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("concurrency out of range ({e}); using {DEFAULT_CONCURRENCY}");
+            DEFAULT_CONCURRENCY
+        }
+    };
 
     let mode_str =
         cfg_prompt_default("spray_mode", "Spray mode (activesync/ews/smtp/all)", "all").await?;
@@ -556,14 +572,22 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let verbose = cfg_prompt_yes_no("verbose", "Verbose output?", false).await?;
 
-    let timeout_secs: u64 = cfg_prompt_int_range(
-        "timeout",
-        "Connection timeout (seconds)",
-        DEFAULT_TIMEOUT_SECS as i64,
-        1,
-        120,
-    )
-    .await? as u64;
+    let timeout_secs: u64 = match u64::try_from(
+        cfg_prompt_int_range(
+            "timeout",
+            "Connection timeout (seconds)",
+            i64::try_from(DEFAULT_TIMEOUT_SECS).unwrap_or(15),
+            1,
+            120,
+        )
+        .await?,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!("timeout out of range ({e}); using {DEFAULT_TIMEOUT_SECS}");
+            DEFAULT_TIMEOUT_SECS
+        }
+    };
 
     // --- Load wordlists ---
     let users = load_lines(&users_file)?;

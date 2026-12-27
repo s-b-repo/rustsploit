@@ -91,7 +91,7 @@ These rules are enforced across the entire codebase:
 - **All prompts must use `cfg_prompt_*()` variants** (from `src/utils/prompt.rs`), not raw `prompt_*()` functions. The `cfg_prompt_*` functions check API custom_prompts and global options before falling back to interactive stdin, which is required for API compatibility.
 - **All network connections must use framework wrappers** (`tcp_connect_str`, `tcp_connect_addr`, `blocking_tcp_connect`, `udp_bind`) — never raw `TcpStream::connect` or `UdpSocket::bind`. Third-party libraries must receive pre-connected streams.
 - **No error swallowing.** Every `Err(_)` must capture the error variable and log/display it. No `let _ = <result>`.
-- See [`BAD_PATTERNS.md`](BAD_PATTERNS.md) for the complete 136-pattern audit checklist, enforced by `scripts/audit-bad-patterns.sh --strict` (the only sanctioned exemption is an inline `// audit-allow: <reason>` comment).
+- See [`BAD_PATTERNS.md`](BAD_PATTERNS.md) for the complete 190-pattern audit checklist, enforced by `scripts/audit-bad-patterns.sh --strict` (the only sanctioned exemption is an inline `// audit-allow: <reason>` comment).
 
 ## Code Style
 

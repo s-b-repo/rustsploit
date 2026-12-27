@@ -155,36 +155,59 @@ impl RetryState {
 /// progress and force a full re-scan.
 /// Read one line into `buf` (bytes up to and including `\n`, or EOF), capped
 /// at `max` bytes; the remainder of an over-long line is consumed so the next
-/// call starts at a line boundary. Returns bytes consumed (0 = EOF).
+/// call starts at a line boundary. Returns `(bytes_consumed, truncated)` where
+/// `bytes_consumed == 0` means EOF.
 ///
-/// Replaces `reader.take(..).read_until(..)`: `Take` does not implement
-/// `BufRead`, and an uncapped `read_until` allocated the whole line (one
-/// crafted line could be gigabytes).
+/// Uses `fill_buf()`/`consume()` so scanning a multi-hundred-MB checkpoint
+/// operates on buffer slices instead of one `read()` call per byte.
 fn read_line_capped<R: std::io::BufRead>(
     reader: &mut R,
     buf: &mut Vec<u8>,
     max: usize,
-) -> std::io::Result<usize> {
+) -> std::io::Result<(usize, bool)> {
     let mut total = 0usize;
+    let mut truncated = false;
     loop {
-        let mut byte = [0u8; 1];
-        let n = reader.read(&mut byte)?;
-        if n == 0 {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
             break;
         }
-        total += n;
-        if total <= max {
-            buf.push(byte[0]);
+        let (take, found_nl) = match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        if buf.len() < max {
+            let room = max - buf.len();
+            let copy_len = take.min(room);
+            if let Some(chunk) = available.get(..copy_len) {
+                buf.extend_from_slice(chunk);
+            }
+            if copy_len < take {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
         }
-        if byte[0] == b'\n' {
+        total = total.saturating_add(take);
+        reader.consume(take);
+        if found_nl {
             break;
         }
     }
-    Ok(total)
+    Ok((total, truncated))
 }
 
 fn load_from_path(path: &Path) -> Result<Checkpoint> {
-    let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
     let mut reader = std::io::BufReader::new(file);
     // Line-buffered read with a hard byte budget, so neither a single huge
     // line nor a huge file can allocate unboundedly.
@@ -192,9 +215,15 @@ fn load_from_path(path: &Path) -> Result<Checkpoint> {
     let mut truncated = false;
 
     let mut header_bytes: Vec<u8> = Vec::with_capacity(256);
-    if let Err(e) = read_line_capped(&mut reader, &mut header_bytes, MAX_CHECKPOINT_LINE_BYTES) {
-        return Err(anyhow::Error::from(e))
-            .with_context(|| format!("read header of {}", path.display()));
+    let (_hdr_len, hdr_truncated) =
+        read_line_capped(&mut reader, &mut header_bytes, MAX_CHECKPOINT_LINE_BYTES)
+            .with_context(|| format!("read header of {}", path.display()))?;
+    if hdr_truncated {
+        bail!(
+            "header of checkpoint {} exceeded {} byte limit",
+            path.display(),
+            MAX_CHECKPOINT_LINE_BYTES
+        );
     }
     budget = budget.saturating_sub(header_bytes.len() as u64);
     let header_line = String::from_utf8_lossy(&header_bytes);
@@ -202,23 +231,36 @@ fn load_from_path(path: &Path) -> Result<Checkpoint> {
         .with_context(|| format!("parse header of {}", path.display()))?;
 
     let mut processed: Vec<String> = Vec::new();
+    let mut dropped_overlong = 0usize;
     while budget > 0 && processed.len() < MAX_CHECKPOINT_LINES {
         let mut line_bytes: Vec<u8> = Vec::with_capacity(64);
-        match read_line_capped(&mut reader, &mut line_bytes, MAX_CHECKPOINT_LINE_BYTES) {
-            Ok(0) => break,
-            Ok(_) => {}
-            Err(e) => {
-                return Err(anyhow::Error::from(e))
-                    .with_context(|| format!("read entries of {}", path.display()));
-            }
+        let (consumed, line_truncated) =
+            read_line_capped(&mut reader, &mut line_bytes, MAX_CHECKPOINT_LINE_BYTES)
+                .with_context(|| format!("read entries of {}", path.display()))?;
+        if consumed == 0 {
+            break;
         }
-        budget = budget.saturating_sub(line_bytes.len() as u64);
+        budget = budget.saturating_sub(consumed as u64);
+        if line_truncated {
+            // Skip malformed over-long lines instead of keeping a chopped
+            // prefix as if it were a valid target entry.
+            dropped_overlong += 1;
+            continue;
+        }
         let line = String::from_utf8_lossy(&line_bytes);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         processed.push(trimmed.to_string());
+    }
+    if dropped_overlong > 0 {
+        tracing::warn!(
+            "checkpoint {} skipped {} over-long line(s) exceeding {} bytes",
+            path.display(),
+            dropped_overlong,
+            MAX_CHECKPOINT_LINE_BYTES
+        );
     }
     // A file stopped at the cap (or line cap) may have had more entries; the
     // operator must know a resume could re-scan hosts.
@@ -345,40 +387,46 @@ impl CheckpointWriter {
         // below may unlink in `finish()`.
         let owner = OwnershipGuard::acquire(path.clone())?;
 
-        let exists = path.exists();
-        // The single `O_NOFOLLOW` append handle is opened on the FIRST flush
-        // (see `flush`), still under ownership: a symlink swapped in
-        // afterwards is rejected at that open time instead of being silently
-        // followed by `append`. (It used to be opened eagerly here, but `open`
-        // is a sync fn — the scheduler calls it without `.await` — so the
-        // async tokio open could not run in it.)
-        let handle: Option<tokio::fs::File> = None;
-
-        let cp = if exists {
-            let loaded = load_from_path(&path)?;
-            // Header verification (bug 2.1 / improvement I16): the caller must
-            // match what the file says it belongs to. This is what stops a
-            // stale or cross-target scan_id from skipping another scan's hosts.
-            if loaded.module != module || loaded.target != target {
-                return Err(anyhow!(
-                    "checkpoint '{}' belongs to a different scan (module '{}', target '{}') than this run (module '{}', target '{}') — refusing to resume a mismatched checkpoint; use a different --resume id",
-                    scan_id,
-                    loaded.module,
-                    loaded.target,
-                    module,
-                    target
-                ));
+        let (exists, cp) = match load_from_path(&path) {
+            Ok(loaded) => {
+                // Header verification (bug 2.1 / improvement I16): the caller must
+                // match what the file says it belongs to. This is what stops a
+                // stale or cross-target scan_id from skipping another scan's hosts.
+                if loaded.module != module || loaded.target != target {
+                    return Err(anyhow!(
+                        "checkpoint '{}' belongs to a different scan (module '{}', target '{}') than this run (module '{}', target '{}') — refusing to resume a mismatched checkpoint; use a different --resume id",
+                        scan_id,
+                        loaded.module,
+                        loaded.target,
+                        module,
+                        target
+                    ));
+                }
+                (true, loaded)
             }
-            loaded
-        } else {
-            Checkpoint {
-                scan_id: scan_id.to_string(),
-                module: module.to_string(),
-                target: target.to_string(),
-                started: chrono::Utc::now().to_rfc3339(),
-                processed: Vec::new(),
+            Err(e)
+                if e.chain().any(|cause| {
+                    cause
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|ioe| ioe.kind() == std::io::ErrorKind::NotFound)
+                }) =>
+            {
+                (
+                    false,
+                    Checkpoint {
+                        scan_id: scan_id.to_string(),
+                        module: module.to_string(),
+                        target: target.to_string(),
+                        started: chrono::Utc::now().to_rfc3339(),
+                        processed: Vec::new(),
+                    },
+                )
             }
+            Err(e) => return Err(e),
         };
+        // The single `O_NOFOLLOW` append handle is opened on the FIRST flush
+        // (see `flush`), still under ownership.
+        let handle: Option<tokio::fs::File> = None;
         let seen: HashSet<String> = cp.processed.iter().cloned().collect();
         let persisted = cp.processed.len();
         Ok(Self {
@@ -508,7 +556,7 @@ async fn open_append_handle(path: &Path) -> Result<tokio::fs::File> {
             .create(true)
             .append(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(crate::native::io::O_NOFOLLOW)
             .open(path)
             .with_context(|| format!("open {} for append", path.display()))?;
         return Ok(tokio::fs::File::from_std(file));
@@ -907,7 +955,7 @@ async fn write_marker(path: &Path, content: &str) {
             .create(true)
             .truncate(true)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
+            .custom_flags(crate::native::io::O_NOFOLLOW)
             .open(&tmp)
         {
             Ok(f) => tokio::fs::File::from_std(f),
@@ -1189,5 +1237,24 @@ mod tests {
         r.on_failure();
         assert!(!r.due()); // audit-allow: test
         assert_eq!(r.attempts, 1); // audit-allow: test
+    }
+
+    #[test]
+    fn read_line_capped_flags_overlong_and_preserves_next_line() {
+        let data = b"1234567890abcdef\nnext\n";
+        let mut cursor = std::io::BufReader::new(&data[..]);
+        let mut buf = Vec::new();
+        let (consumed, truncated) =
+            read_line_capped(&mut cursor, &mut buf, 8).unwrap_or_else(|e| panic!("{e}")); // audit-allow: test
+        assert!(truncated); // audit-allow: test
+        assert_eq!(consumed, 17); // audit-allow: test
+        assert_eq!(buf, b"12345678"); // audit-allow: test
+
+        buf.clear();
+        let (consumed2, truncated2) =
+            read_line_capped(&mut cursor, &mut buf, 8).unwrap_or_else(|e| panic!("{e}")); // audit-allow: test
+        assert!(!truncated2); // audit-allow: test
+        assert_eq!(consumed2, 5); // audit-allow: test
+        assert_eq!(buf, b"next\n"); // audit-allow: test
     }
 }

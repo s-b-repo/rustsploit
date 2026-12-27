@@ -18,3 +18,6 @@ pub mod dos_utils;
 
 // Shared IPv4 header construction for the raw-packet DoS modules.
 pub mod ip_packet;
+
+// Raw-mode terminal primitives for the shell arrow-key picker.
+pub mod termios;

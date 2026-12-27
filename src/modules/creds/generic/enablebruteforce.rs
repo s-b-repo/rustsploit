@@ -53,17 +53,22 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
     raise_ulimit().await?;
     let mut outcome = ModuleOutcome::ok();
-    if let Ok((soft, hard)) = get_current_limits() {
-        outcome.findings.push(Finding {
-            target: "localhost".to_string(),
-            kind: FindingKind::Note,
-            message: format!("File descriptor limits — soft: {}, hard: {}", soft, hard),
-            data: Some(serde_json::json!({
-                "soft_limit": soft,
-                "hard_limit": hard,
-                "target_limit": TARGET_FILE_LIMIT,
-            })),
-        });
+    match get_current_limits() {
+        Ok((soft, hard)) => {
+            outcome.findings.push(Finding {
+                target: "localhost".to_string(),
+                kind: FindingKind::Note,
+                message: format!("File descriptor limits — soft: {}, hard: {}", soft, hard),
+                data: Some(serde_json::json!({
+                    "soft_limit": soft,
+                    "hard_limit": hard,
+                    "target_limit": TARGET_FILE_LIMIT,
+                })),
+            });
+        }
+        Err(e) => {
+            crate::meprintln!("[!] Could not read back final limits for the finding: {e:#}");
+        }
     }
     Ok(outcome)
 }

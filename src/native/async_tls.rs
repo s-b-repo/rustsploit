@@ -31,30 +31,52 @@ struct NoVerify;
 impl ServerCertVerifier for NoVerify {
     fn verify_server_cert(
         &self,
-        _end_entity: &CertificateDer<'_>,
-        _intermediates: &[CertificateDer<'_>],
-        _server_name: &ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: UnixTime,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
     ) -> Result<ServerCertVerified, tokio_rustls::rustls::Error> {
+        // Deliberately unverified (pentest tool): trace-level record of what
+        // was accepted so a debug run shows which peer certs were waved through.
+        tracing::trace!(
+            "async_tls NoVerify accepting cert for {} ({} bytes, {} intermediates, ocsp {} bytes, now {})",
+            server_name.to_str(),
+            end_entity.len(),
+            intermediates.len(),
+            ocsp_response.len(),
+            now.as_secs()
+        );
         Ok(ServerCertVerified::assertion())
     }
 
     fn verify_tls12_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        tracing::trace!(
+            "async_tls NoVerify accepting TLS1.2 signature (msg {} bytes, cert {} bytes, scheme {:?})",
+            message.len(),
+            cert.len(),
+            dss.scheme
+        );
         Ok(HandshakeSignatureValid::assertion())
     }
 
     fn verify_tls13_signature(
         &self,
-        _message: &[u8],
-        _cert: &CertificateDer<'_>,
-        _dss: &DigitallySignedStruct,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, tokio_rustls::rustls::Error> {
+        tracing::trace!(
+            "async_tls NoVerify accepting TLS1.3 signature (msg {} bytes, cert {} bytes, scheme {:?})",
+            message.len(),
+            cert.len(),
+            dss.scheme
+        );
         Ok(HandshakeSignatureValid::assertion())
     }
 
@@ -86,11 +108,25 @@ impl ServerCertVerifier for NoVerify {
 /// let tls_stream = connector.connect(server_name, tcp_stream).await?;
 /// ```
 pub fn make_dangerous_tls_connector() -> TlsConnector {
-    let config = ClientConfig::builder()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerify))
-        .with_no_client_auth();
-    TlsConnector::from(Arc::new(config))
+    TlsConnector::from(shared_dangerous_config())
+}
+
+/// Shared process-wide dangerous-verify config. Building a `ClientConfig`
+/// (crypto provider setup, verifier Arc) per connection was pure overhead
+/// for modules that dial in loops; the config is immutable after build, so
+/// one instance serves every connector.
+fn shared_dangerous_config() -> Arc<ClientConfig> {
+    static CONFIG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            Arc::new(
+                ClientConfig::builder()
+                    .dangerous()
+                    .with_custom_certificate_verifier(Arc::new(NoVerify))
+                    .with_no_client_auth(),
+            )
+        })
+        .clone()
 }
 
 /// Perform a TLS handshake with the dangerous (no-verify) connector while

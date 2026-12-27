@@ -259,7 +259,12 @@ pub fn build_kbp_payload(
     let mut payload = Vec::with_capacity(80);
     payload.extend_from_slice(&encrypted);
     payload.extend_from_slice(seeker_pub64);
-    debug_assert_eq!(payload.len(), 80);
+    if payload.len() != 80 {
+        anyhow::bail!(
+            "KBP payload must be 80 bytes (16-byte encrypted block + 64-byte seeker key), got {}",
+            payload.len()
+        );
+    }
     Ok(payload)
 }
 

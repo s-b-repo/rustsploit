@@ -88,10 +88,18 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 .collect::<Vec<_>>()
                 .join(" ")
                 .to_lowercase();
-            let body = resp.text().await.unwrap_or_else(|e| {
-                tracing::trace!("body read failed: {}", e);
-                String::new()
-            });
+            let body = match crate::utils::network::read_http_body_text_capped(
+                resp,
+                crate::utils::safe_io::DEFAULT_BODY_CAP,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::trace!("body read failed: {}", e);
+                    String::new()
+                }
+            };
             let body_lower = body.to_lowercase();
 
             for (name, cookie_sig, body_sigs) in TECH_SIGNATURES {

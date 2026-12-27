@@ -1,5 +1,5 @@
-use std::collections::HashSet;
 use std::collections::HashMap;
+use std::collections::HashSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -44,20 +44,22 @@ const WS_IDLE_TIMEOUT_SECS: u64 = 900;
 /// WebSocket connection slots: process-wide and per-tenant.
 struct WsSlots {
     total: AtomicUsize,
-    per_tenant: Mutex<HashMap<String, usize>>,
+    // `std::sync::Mutex`: never held across `.await`, so `Drop` releases both
+    // `total` and `per_tenant` atomically without `try_lock()` leaking slots.
+    per_tenant: std::sync::Mutex<HashMap<String, usize>>,
 }
 
 impl WsSlots {
     fn new() -> Self {
         Self {
             total: AtomicUsize::new(0),
-            per_tenant: Mutex::new(HashMap::new()),
+            per_tenant: std::sync::Mutex::new(HashMap::new()),
         }
     }
 
     /// Claim one slot for `tenant`, or `None` when a cap is already full.
     async fn claim(self: &Arc<Self>, tenant: &str) -> Option<WsSlotGuard> {
-        let mut per_tenant = self.per_tenant.lock().await;
+        let mut per_tenant = self.per_tenant.lock().unwrap_or_else(|e| e.into_inner());
         let current = per_tenant.get(tenant).copied().unwrap_or(0);
         if current >= MAX_CONNECTIONS_PER_TENANT {
             tracing::debug!(
@@ -99,28 +101,17 @@ impl WsSlots {
         })
     }
 
-    /// Release a slot. Called from `Drop` (and from the failed-upgrade path,
-    /// which is NOT async), so it never awaits: a busy map lock is reported and
-    /// recovery happens through the process exit.
+    /// Release a slot atomically under the per-tenant lock (called from `Drop`
+    /// and the failed-upgrade callback).
     fn release(&self, tenant: &str) {
-        self.total.fetch_sub(1, Ordering::AcqRel);
-        match self.per_tenant.try_lock() {
-            Ok(mut per_tenant) => {
-                if let Some(count) = per_tenant.get_mut(tenant) {
-                    *count = count.saturating_sub(1);
-                    if *count == 0 {
-                        per_tenant.remove(tenant);
-                    }
-                }
-            }
-            Err(e) => {
-                tracing::warn!(
-                    "WS slot release for '{}' could not take the per-tenant lock: {}",
-                    tenant,
-                    e
-                );
+        let mut per_tenant = self.per_tenant.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(count) = per_tenant.get_mut(tenant) {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                per_tenant.remove(tenant);
             }
         }
+        self.total.fetch_sub(1, Ordering::AcqRel);
     }
 }
 
@@ -344,15 +335,28 @@ async fn handle_ws(
     let (outbound_tx, mut outbound_rx) = tokio::sync::mpsc::channel::<Vec<u8>>(256);
 
     // First frame on the wire: the per-connection nonce (16 bytes, plaintext).
-    // Future TS clients will read these bytes and feed them into their
-    // `derive_ws_subsession(role=Client, …)` call so both ends produce
-    // matching chain keys. If this send fails the peer is gone — bail out.
-    if let Err(e) = ws_tx
-        .send(Message::Binary(connection_nonce.to_vec().into()))
-        .await
+    // Bound this initial send just like `writer_handle` so a client that
+    // completes the handshake and never reads cannot hold a WS slot forever.
+    match tokio::time::timeout(
+        std::time::Duration::from_secs(WS_SEND_TIMEOUT_SECS),
+        ws_tx.send(Message::Binary(connection_nonce.to_vec().into())),
+    )
+    .await
     {
-        tracing::debug!("WS connection-nonce send failed for {}: {}", addr, e);
-        return;
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::debug!("WS connection-nonce send failed for {}: {}", addr, e);
+            return;
+        }
+        Err(elapsed) => {
+            tracing::info!(
+                "WS connection-nonce send timed out after {}s ({}) — evicting slow reader {}",
+                WS_SEND_TIMEOUT_SECS,
+                elapsed,
+                addr
+            );
+            return;
+        }
     }
 
     let writer_sub = sub.clone();
@@ -689,8 +693,11 @@ async fn handle_ws(
                         continue;
                     }
                 };
-                let mut jobs = reader_jobs.lock().await;
-                if jobs.len() >= 100 {
+                let at_cap = {
+                    let jobs = reader_jobs.lock().await;
+                    jobs.len() >= 100 && !jobs.contains(&job_id)
+                };
+                if at_cap {
                     let resp = json!({"id": req_id, "error": {"code": "SUB_LIMIT", "message": "Max 100 job subscriptions per connection"}});
                     match serde_json::to_vec(&resp) {
                         Ok(bytes) => {
@@ -702,10 +709,8 @@ async fn handle_ws(
                         Err(e) => tracing::warn!("failed to serialize SUB_LIMIT response: {e}"),
                     }
                 } else {
-                    // Send the ack BEFORE inserting: if the send fails the
-                    // client never learns it's subscribed, so we must not
-                    // keep server-side state for a subscription it doesn't
-                    // know about.
+                    // Send the ack without holding `reader_jobs` across `.await`
+                    // so a full outbound buffer cannot stall `event_handle`.
                     let resp = json!({"id": req_id, "result": {"subscribed": job_id}});
                     let bytes = match serde_json::to_vec(&resp) {
                         Ok(b) => b,
@@ -718,7 +723,10 @@ async fn handle_ws(
                         tracing::trace!("RPC response channel closed: {e}");
                         break;
                     }
-                    jobs.insert(job_id);
+                    let mut jobs = reader_jobs.lock().await;
+                    if jobs.len() < 100 {
+                        jobs.insert(job_id);
+                    }
                 }
             } else {
                 // Missing/non-numeric jobId: a JSON-RPC client keyed by req_id
@@ -1024,7 +1032,21 @@ async fn rpc_set_target(params: &Value) -> RpcResult {
         ));
     }
     let stored = s.global_options().get("__target").await;
-    Ok(json!({"target": stored, "size": 1}))
+    let size = match stored.as_deref() {
+        None | Some("") => 0u64,
+        Some(t) if t.contains(',') => {
+            u64::try_from(t.split(',').filter(|p| !p.trim().is_empty()).count()).unwrap_or(u64::MAX)
+        }
+        Some(t) if t.contains('/') => match crate::utils::parse_subnet(t) {
+            Ok(net) => u64::try_from(crate::utils::subnet_host_count(&net)).unwrap_or(u64::MAX),
+            Err(e) => {
+                tracing::debug!("subnet size estimate: parse failed for {:?}: {}", t, e);
+                1
+            }
+        },
+        Some(_) => 1,
+    };
+    Ok(json!({"target": stored, "size": size}))
 }
 
 async fn rpc_clear_target() -> RpcResult {
@@ -1070,7 +1092,7 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
             // metacharacter check again.
             if let Err(msg) = crate::api::validate_prompt_key_and_value(k, v.as_str().unwrap_or(""))
             {
-                return Err(rpc_err("INVALID_INPUT", msg));
+                return Err(rpc_err("INVALID_INPUT", msg.to_string()));
             }
         }
     }
@@ -1237,6 +1259,7 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
     let module_config = crate::config::ModuleConfig {
         api_mode: true,
         custom_prompts,
+        timeout_secs: None,
     };
 
     // SSRF TOCTOU mitigation: the module (or background job) re-resolves
@@ -1283,7 +1306,7 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
         // bruteforce) therefore starved every other tenant and every other
         // request, and a wedged module held its caller's connection open
         // forever. The permit is released by Drop, including on cancellation.
-        let _permit = match crate::rate_limit::acquire_foreground_run().await {
+        let permit = match crate::rate_limit::acquire_foreground_run().await {
             Ok(permit) => permit,
             Err((code, msg)) => return Err(rpc_err(&code, msg)),
         };
@@ -1343,6 +1366,9 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
             None => run.await,
         };
 
+        // Release the foreground-run slot as soon as the run itself is done
+        // (before response serialization); early returns above drop it too.
+        drop(permit);
         let stdout = output_buf.drain_stdout();
         let stderr = output_buf.drain_stderr();
         drop(run_ctx);
@@ -1401,6 +1427,23 @@ async fn rpc_check_module(params: &Value) -> RpcResult {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    // Same pre-dispatch re-resolution and foreground concurrency/timeout bounds
+    // as `rpc_run_module`, so `POST /api/modules/<m>/check` cannot bypass them.
+    let pinned_ips = match crate::api::ssrf_pre_dispatch(target).await {
+        Ok(ips) => ips,
+        Err((code, msg)) => return Err(rpc_err(code, msg)),
+    };
+    if pinned_ips.is_empty() {
+        tracing::debug!(
+            "target '{}' resolved to no addresses (mass-scan keyword or radio address)",
+            target
+        );
+    }
+    let permit = match crate::rate_limit::acquire_foreground_run().await {
+        Ok(permit) => permit,
+        Err((code, msg)) => return Err(rpc_err(&code, msg)),
+    };
+
     let output_buf = crate::output::OutputBuffer::new();
     let buf_clone = output_buf.clone();
     let target_owned = target.to_string();
@@ -1409,9 +1452,10 @@ async fn rpc_check_module(params: &Value) -> RpcResult {
     let module_config = crate::config::ModuleConfig {
         api_mode: true,
         custom_prompts: std::collections::HashMap::new(),
+        timeout_secs: None,
     };
 
-    let (result, run_ctx) = crate::context::run_with_context_target(
+    let run = crate::context::run_with_context_target(
         module_config,
         target_owned.clone(),
         || async move {
@@ -1421,9 +1465,43 @@ async fn rpc_check_module(params: &Value) -> RpcResult {
                 })
                 .await
         },
-    )
-    .await;
+    );
+    let deadline = crate::rate_limit::foreground_run_timeout();
+    let (result, run_ctx) = match deadline {
+        Some(timeout) => match tokio::time::timeout(timeout, run).await {
+            Ok(pair) => pair,
+            Err(elapsed) => {
+                tracing::warn!(
+                    "foreground check_module '{}' against '{}' exceeded the {}s deadline ({})",
+                    module,
+                    target,
+                    timeout.as_secs(),
+                    elapsed
+                );
+                let mut partial = output_buf.drain_stdout();
+                let stderr_partial = output_buf.drain_stderr();
+                if !stderr_partial.is_empty() {
+                    partial.push_str("\n--- stderr ---\n");
+                    partial.push_str(&stderr_partial);
+                }
+                return Err(rpc_err(
+                    crate::rate_limit::FOREGROUND_TIMEOUT,
+                    format!(
+                        "Module check exceeded the {}s foreground deadline{}",
+                        timeout.as_secs(),
+                        if partial.is_empty() {
+                            String::new()
+                        } else {
+                            format!("\n--- partial output ---\n{}", partial)
+                        }
+                    ),
+                ));
+            }
+        },
+        None => run.await,
+    };
 
+    drop(permit);
     let stdout = output_buf.drain_stdout();
     let stderr = output_buf.drain_stderr();
     drop(run_ctx);
@@ -1487,21 +1565,24 @@ async fn rpc_list_options() -> RpcResult {
 /// entire request before any write (below), and so the rules are unit-testable.
 /// It intentionally performs NO I/O: the destination check lives in
 /// `api::validate_option_destination` because it resolves DNS.
-fn validate_option_entry(key: &str, value: &str) -> Result<(), String> {
+fn validate_option_entry(key: &str, value: &str) -> anyhow::Result<()> {
     if key.is_empty() || key.len() > 256 {
-        return Err(format!("Option key '{}' invalid (1-256 chars)", key));
+        return Err(anyhow::anyhow!(
+            "Option key '{}' invalid (1-256 chars)",
+            key
+        ));
     }
     // Reserved keys (e.g. `__target`) must only be written through their
     // dedicated validated RPC (set_target runs SSRF/format checks); allowing them
     // here would let a caller set the target bypassing those checks.
     if key.starts_with("__") {
-        return Err(format!(
+        return Err(anyhow::anyhow!(
             "Option key '{}' is reserved; use the dedicated RPC",
             key
         ));
     }
     if value.len() > 4096 {
-        return Err(format!("Value for '{}' too long (max 4096)", key));
+        return Err(anyhow::anyhow!("Value for '{}' too long (max 4096)", key));
     }
     Ok(())
 }
@@ -1531,7 +1612,7 @@ async fn rpc_set_option(params: &Value) -> RpcResult {
             }
         };
         if let Err(msg) = validate_option_entry(key, value) {
-            return Err(rpc_err("INVALID_INPUT", msg));
+            return Err(rpc_err("INVALID_INPUT", msg.to_string()));
         }
         // Persisted options feed `cfg_prompt_*` with a precedence ABOVE the
         // request target, so a stored destination is a stored SSRF vector: it
@@ -1573,7 +1654,10 @@ async fn rpc_set_option(params: &Value) -> RpcResult {
         // canonicalised here too (the shell and this RPC used to disagree,
         // which is how a file ended up holding both "PORT" and "port").
         if let Err(e) = s.global_options().set_checked(key, value).await {
-            return Err(rpc_err("OPTION_ERROR", format!("Failed to set '{}': {}", key, e)));
+            return Err(rpc_err(
+                "OPTION_ERROR",
+                format!("Failed to set '{}': {}", key, e),
+            ));
         }
         set_count += 1;
     }
@@ -1696,6 +1780,12 @@ async fn rpc_add_cred(params: &Value) -> RpcResult {
 
     if host.len() > 4096 || username.len() > 4096 || secret.len() > 4096 || service.len() > 4096 {
         return Err(rpc_err("INVALID_INPUT", "Field exceeds max length (4096)"));
+    }
+    if source.is_empty() || source.len() > 256 {
+        return Err(rpc_err(
+            "INVALID_INPUT",
+            "source_module must be 1-256 characters",
+        ));
     }
 
     let cred_type = match params
@@ -1860,19 +1950,24 @@ async fn rpc_creds_import(params: &Value) -> RpcResult {
     for entry in entries {
         let host = entry.get("host").and_then(|v| v.as_str()).unwrap_or("");
         if host.is_empty() || host.len() > 4096 {
-            errors.push(json!({"entry": redacted_entry(entry), "error": "Invalid or missing host"}));
+            errors
+                .push(json!({"entry": redacted_entry(entry), "error": "Invalid or missing host"}));
             continue;
         }
 
         let port = entry.get("port").and_then(|v| v.as_u64()).unwrap_or(0);
         if port == 0 || port > 65535 {
-            errors.push(json!({"entry": redacted_entry(entry), "error": "Invalid port (1-65535 required)"}));
+            errors.push(
+                json!({"entry": redacted_entry(entry), "error": "Invalid port (1-65535 required)"}),
+            );
             continue;
         }
 
         let username = entry.get("username").and_then(|v| v.as_str()).unwrap_or("");
         if username.is_empty() || username.len() > 4096 {
-            errors.push(json!({"entry": redacted_entry(entry), "error": "Invalid or missing username"}));
+            errors.push(
+                json!({"entry": redacted_entry(entry), "error": "Invalid or missing username"}),
+            );
             continue;
         }
 
@@ -2076,9 +2171,10 @@ async fn rpc_add_host_note(params: &Value) -> RpcResult {
 
 async fn rpc_clear_hosts() -> RpcResult {
     let s = crate::tenant::resolve();
-    s.workspace().clear_hosts().await.map_err(|e| {
-        rpc_err("INTERNAL", format!("Failed to clear hosts: {e:#}"))
-    })?;
+    s.workspace()
+        .clear_hosts()
+        .await
+        .map_err(|e| rpc_err("INTERNAL", format!("Failed to clear hosts: {e:#}")))?;
     Ok(json!({"cleared": true}))
 }
 
@@ -2286,6 +2382,12 @@ async fn rpc_add_loot(params: &Value) -> RpcResult {
     if description.len() > 4096 {
         return Err(rpc_err("INVALID_INPUT", "description too long (max 4096)"));
     }
+    if source.is_empty() || source.len() > 256 {
+        return Err(rpc_err(
+            "INVALID_INPUT",
+            "source_module must be 1-256 characters",
+        ));
+    }
     const MAX_LOOT_DATA: usize = 100 * 1024 * 1024;
     if data.len() > MAX_LOOT_DATA {
         return Err(rpc_err(
@@ -2470,11 +2572,7 @@ async fn rpc_set_job_limit(params: &Value) -> RpcResult {
 // ── Spool ────────────────────────────────────────────────────────────
 
 async fn rpc_spool_status() -> RpcResult {
-    let tenant_id = crate::tenant::CURRENT_TENANT
-        .try_with(|t| t.clone())
-        .ok()
-        .or_else(crate::context::current_tenant_id)
-        .unwrap_or_default();
+    let tenant_id = crate::context::current_tenant_id_or_empty();
     // Only report active if the spool is owned by the requesting tenant
     // (exact owner match, not a filename prefix that '_' could collide on).
     let is_mine = crate::spool::SPOOL.owner().as_deref() == Some(tenant_id.as_str());
@@ -2514,37 +2612,23 @@ async fn rpc_spool_start(params: &Value) -> RpcResult {
             "Filename must be alphanumeric with _ - . only",
         ));
     }
-    let tenant_id = crate::tenant::CURRENT_TENANT
-        .try_with(|t| t.clone())
-        .ok()
-        .or_else(crate::context::current_tenant_id)
-        .unwrap_or_default();
-    // The spool is a single process-global sink. Refuse to start over a spool
-    // that this tenant does not own (another tenant's, or a shell's) — otherwise
-    // this start would stop their spool (denial) and capture their output.
-    if crate::spool::SPOOL.is_active()
-        && crate::spool::SPOOL.owner().as_deref() != Some(tenant_id.as_str())
-    {
-        return Err(rpc_err(
+    let tenant_id = crate::context::current_tenant_id_or_empty();
+    // Keep the tenant prefix in the on-disk filename so different tenants' spool
+    // files never collide; ownership itself is checked and claimed atomically
+    // inside `SPOOL.start_if_unowned_or_same` under the write lock.
+    let scoped_filename = format!("{}_{}", tenant_id, filename);
+    match crate::spool::SPOOL.start_if_unowned_or_same(&scoped_filename, &tenant_id) {
+        Ok(true) => Ok(json!({"started": filename})),
+        Ok(false) => Err(rpc_err(
             "SPOOL_BUSY",
             "Another session is currently spooling; try again later",
-        ));
-    }
-    // Keep the tenant prefix in the on-disk filename so different tenants' spool
-    // files never collide; ownership itself is tracked explicitly via `owner`.
-    let scoped_filename = format!("{}_{}", tenant_id, filename);
-    match crate::spool::SPOOL.start(&scoped_filename, Some(&tenant_id)) {
-        Ok(_) => Ok(json!({"started": filename})),
+        )),
         Err(e) => Err(rpc_err("SPOOL_ERROR", format!("{:#}", e))),
     }
 }
 
 async fn rpc_spool_stop() -> RpcResult {
-    let tenant_id = crate::tenant::CURRENT_TENANT
-        .try_with(|t| t.clone())
-        .ok()
-        .or_else(crate::context::current_tenant_id)
-        .unwrap_or_default();
+    let tenant_id = crate::context::current_tenant_id_or_empty();
     if !crate::spool::SPOOL.is_active() {
         return Err(rpc_err("SPOOL_ERROR", "Spool is not active"));
     }
@@ -2564,12 +2648,10 @@ async fn rpc_spool_stop() -> RpcResult {
 // ── Results ──────────────────────────────────────────────────────────
 
 async fn rpc_list_results() -> RpcResult {
-    let tenant_id = crate::tenant::CURRENT_TENANT
-        .try_with(|t| t.clone())
-        .ok()
-        .or_else(crate::context::current_tenant_id)
-        .unwrap_or_default();
-    let results_dir = crate::config::results_dir().join(&tenant_id);
+    let tenant_id = crate::context::current_tenant_id_or_empty();
+    let results_dir = crate::config::try_results_dir()
+        .map_err(|e| rpc_err("IO_ERROR", format!("Results directory unavailable: {e:#}")))?
+        .join(&tenant_id);
     // Async metadata probe instead of the blocking `Path::exists()`: an Err
     // (missing dir or unreadable) means "no results", matching the old check.
     if tokio::fs::metadata(&results_dir).await.is_err() {
@@ -2609,12 +2691,10 @@ async fn rpc_get_result(params: &Value) -> RpcResult {
     if !crate::api::validate_result_filename(filename) {
         return Err(rpc_err("INVALID_INPUT", "Invalid result filename"));
     }
-    let tenant_id = crate::tenant::CURRENT_TENANT
-        .try_with(|t| t.clone())
-        .ok()
-        .or_else(crate::context::current_tenant_id)
-        .unwrap_or_default();
-    let tenant_results_dir = crate::config::results_dir().join(&tenant_id);
+    let tenant_id = crate::context::current_tenant_id_or_empty();
+    let tenant_results_dir = crate::config::try_results_dir()
+        .map_err(|e| rpc_err("IO_ERROR", format!("Results directory unavailable: {e:#}")))?
+        .join(&tenant_id);
     let path = tenant_results_dir.join(filename);
     // Path traversal protection: verify resolved path stays within the tenant's results dir
     let canonical_path = tokio::fs::canonicalize(&path).await.map_err(|e| {
@@ -2632,15 +2712,44 @@ async fn rpc_get_result(params: &Value) -> RpcResult {
             "Path traversal detected in result filename",
         ));
     }
-    let meta = tokio::fs::symlink_metadata(&path)
+    // Open the original path with O_NOFOLLOW after verifying canonical containment
+    // so symlinks (even inside `canonical_dir`) are rejected atomically at open time.
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    open_opts.custom_flags(crate::native::io::O_NOFOLLOW);
+    let mut file = open_opts.open(&path).await.map_err(|e| {
+        #[cfg(unix)]
+        if e.raw_os_error() == Some(crate::native::io::ELOOP) {
+            return rpc_err("SECURITY", "Symlink result files are not allowed");
+        }
+        rpc_err("IO_ERROR", e.to_string())
+    })?;
+    let file_meta = file
+        .metadata()
         .await
         .map_err(|e| rpc_err("IO_ERROR", e.to_string()))?;
-    if meta.file_type().is_symlink() {
-        return Err(rpc_err("SECURITY", "Symlink result files are not allowed"));
+    if !file_meta.is_file() {
+        return Err(rpc_err("INVALID_INPUT", "Result path is not a regular file"));
     }
-    let content = tokio::fs::read_to_string(&path)
+    // Match the 10 MiB response envelope cap in `pq_middleware` (leave room for
+    // JSON escaping) so an enormous result file cannot OOM the API server.
+    const MAX_RESULT_READ_BYTES: usize = 8 * 1024 * 1024;
+    let max_bytes_u64 = u64::try_from(MAX_RESULT_READ_BYTES).unwrap_or(u64::MAX);
+    if file_meta.len() > max_bytes_u64 {
+        return Err(rpc_err(
+            "INVALID_INPUT",
+            format!(
+                "Result file exceeds {} byte read limit",
+                MAX_RESULT_READ_BYTES
+            ),
+        ));
+    }
+    let bytes = crate::utils::safe_io::read_async_capped(&mut file, MAX_RESULT_READ_BYTES)
         .await
         .map_err(|e| rpc_err("IO_ERROR", e.to_string()))?;
+    let content =
+        String::from_utf8(bytes).map_err(|e| rpc_err("IO_ERROR", format!("invalid UTF-8: {e}")))?;
     Ok(json!({"filename": filename, "content": content, "size": content.len()}))
 }
 
@@ -2670,9 +2779,21 @@ async fn rpc_export(params: &Value) -> RpcResult {
                 .map_err(|e| rpc_err("EXPORT_ERROR", e.to_string()))?;
             Ok(json!({"format": "summary", "data": summary}))
         }
+        "html" => {
+            let html = crate::export::export_html_string()
+                .await
+                .map_err(|e| rpc_err("EXPORT_ERROR", e.to_string()))?;
+            Ok(json!({"format": "html", "data": html}))
+        }
+        "sarif" => {
+            let sarif = crate::export::export_sarif_string()
+                .await
+                .map_err(|e| rpc_err("EXPORT_ERROR", e.to_string()))?;
+            Ok(json!({"format": "sarif", "data": sarif}))
+        }
         _ => Err(rpc_err(
             "INVALID_INPUT",
-            "format must be json, csv, or summary",
+            "format must be json, csv, summary, html, or sarif",
         )),
     }
 }
@@ -2690,7 +2811,8 @@ mod tests {
         assert!(validate_option_entry("port", "2323").is_ok()); // audit-allow: test
         // Reserved transport state.
         for key in ["__target", "__", "__anything"] {
-            assert!( // audit-allow: test
+            assert!(
+                // audit-allow: test
                 validate_option_entry(key, "x").is_err(),
                 "{key} must be refused"
             ); // audit-allow: test
@@ -2717,7 +2839,8 @@ mod tests {
                 None => panic!("per-tenant cap must admit MAX_CONNECTIONS_PER_TENANT"), // audit-allow: test
             }
         }
-        assert!( // audit-allow: test
+        assert!(
+            // audit-allow: test
             slots.claim(&tenant).await.is_none(),
             "one more slot for the same tenant must be refused"
         ); // audit-allow: test
@@ -2729,7 +2852,7 @@ mod tests {
         assert!(slots.claim(&tenant).await.is_some()); // audit-allow: test
         drop(held);
         assert_eq!(slots.total.load(Ordering::Acquire), 0); // audit-allow: test
-        let per_tenant = slots.per_tenant.lock().await;
+        let per_tenant = slots.per_tenant.lock().unwrap_or_else(|e| e.into_inner());
         assert!(per_tenant.is_empty(), "tenant entries must be cleaned up"); // audit-allow: test
     }
 
@@ -2738,15 +2861,16 @@ mod tests {
     #[test]
     fn run_module_prompts_reject_shell_metacharacters() {
         for bad in ["$(id)", "`id`", "a|b", "x;y", "a\nb", "${HOME}"] {
-            let err = crate::api::validate_prompt_key_and_value("cmd", bad)
-                .expect_err("shell metacharacters must be rejected"); // audit-allow: test
+            let verdict = crate::api::validate_prompt_key_and_value("cmd", bad);
+            let err = verdict.unwrap_err().to_string(); // audit-allow: test
             assert!(err.contains("Shell metacharacters")); // audit-allow: test
         }
         for key in ["port", "output_file", "user", "a"] {
             assert!(crate::api::validate_prompt_key_and_value(key, "8080").is_ok()); // audit-allow: test
         }
         for key in ["port-x", "port.x", "", "port x"] {
-            assert!( // audit-allow: test
+            assert!(
+                // audit-allow: test
                 crate::api::validate_prompt_key_and_value(key, "8080").is_err(),
                 "{key:?} must be refused"
             ); // audit-allow: test

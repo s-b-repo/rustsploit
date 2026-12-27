@@ -41,11 +41,17 @@ impl TenantData {
     /// could not be produced made every later save fail opaquely while the
     /// tenant looked healthy.
     fn new(base_dir: PathBuf) -> anyhow::Result<Self> {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .recursive(true)
-            .create(&base_dir)
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .recursive(true)
+                .create(&base_dir)
+                .with_context(|| format!("creating tenant directory {}", base_dir.display()))?;
+        }
+        #[cfg(not(unix))]
+        std::fs::create_dir_all(&base_dir)
             .with_context(|| format!("creating tenant directory {}", base_dir.display()))?;
         Ok(Self {
             workspace: Workspace::with_base_dir(base_dir.clone()),
@@ -230,7 +236,7 @@ impl TenantRegistry {
         // Disk I/O outside the registry write lock; a failure here propagates to the
         // caller (the PQ handshake layer refuses the connection) instead of
         // silently building a tenant over a directory that does not exist.
-        let base_dir = tenant_base_dir_sanitized(&sanitized);
+        let base_dir = tenant_base_dir_sanitized(&sanitized)?;
         let data = Arc::new(TenantData::new(base_dir)?);
         let mut tenants = self.tenants.write().unwrap_or_else(|e| e.into_inner());
         // Prefer a racing winner's Arc so every caller shares ONE store; our
@@ -271,12 +277,10 @@ fn sanitize_tenant_name(name: &str) -> String {
         .collect::<String>()
 }
 
-fn tenant_base_dir_sanitized(sanitized_name: &str) -> PathBuf {
-    home::home_dir()
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join(".rustsploit")
+fn tenant_base_dir_sanitized(sanitized_name: &str) -> anyhow::Result<PathBuf> {
+    Ok(crate::config::rustsploit_home_dir()?
         .join("tenants")
-        .join(sanitized_name)
+        .join(sanitized_name))
 }
 
 /// Resolved store references for the current request. Holds the Arc alive
@@ -317,13 +321,12 @@ impl Stores {
     }
 
     /// The active tenant's on-disk root (or the process-global `~/.rustsploit`
-    /// in shell mode). Used for per-tenant artifacts like the sweep log.
-    pub fn base_dir(&self) -> PathBuf {
+    /// in shell mode). Fails closed when `$HOME` is unset rather than falling
+    /// back to `.`.
+    pub fn base_dir(&self) -> anyhow::Result<PathBuf> {
         match &self.tenant {
-            Some(t) => t.base_dir.clone(),
-            None => home::home_dir()
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join(".rustsploit"),
+            Some(t) => Ok(t.base_dir.clone()),
+            None => crate::config::rustsploit_home_dir(),
         }
     }
 
@@ -333,6 +336,15 @@ impl Stores {
             None => &crate::jobs::JOB_MANAGER,
         }
     }
+}
+
+/// Current tenant identity, checking the task-local `CURRENT_TENANT` first and
+/// falling back to `RunContext::tenant_id` (matching `resolve()`).
+pub(crate) fn current_tenant_id() -> Option<String> {
+    CURRENT_TENANT
+        .try_with(|t| t.clone())
+        .ok()
+        .or_else(crate::context::current_tenant_id)
 }
 
 /// Resolve the current tenant context and return store references.
@@ -349,10 +361,7 @@ impl Stores {
 /// handshake layer is responsible for rejecting connections before they
 /// get this far, so this path is defence-in-depth.
 pub fn resolve() -> Stores {
-    let tenant_id = CURRENT_TENANT
-        .try_with(|t| t.clone())
-        .ok()
-        .or_else(crate::context::current_tenant_id);
+    let tenant_id = current_tenant_id();
     let tenant = tenant_id.map(|id| match REGISTRY.get_or_create(&id) {
         Ok(data) => data,
         Err(e) => {
