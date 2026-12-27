@@ -20,7 +20,7 @@ use std::time::Duration;
 /// `"timed out …"` message so callers can categorise it the same way they
 /// categorise a transport error, without depending on the HTTP client having
 /// its own deadline configured.
-pub async fn probe_origin(
+pub(crate) async fn probe_origin(
     client: &Client,
     scheme: &str,
     origin_ip: &str,
@@ -28,7 +28,8 @@ pub async fn probe_origin(
     host_header: &str,
     timeout: Duration,
 ) -> anyhow::Result<reqwest::Response> {
-    let url = format!("{}://{}:{}/", scheme, origin_ip, port);
+    let host = crate::utils::target::bracket_ipv6_host(origin_ip);
+    let url = format!("{}://{}:{}/", scheme.trim(), host, port);
     match tokio::time::timeout(timeout, client.get(&url).header("Host", host_header).send()).await {
         Ok(Ok(resp)) => Ok(resp),
         Ok(Err(e)) => Err(anyhow::Error::from(e).context("origin request failed")),
@@ -43,14 +44,9 @@ mod tests {
 
     #[tokio::test]
     #[cfg_attr(miri, ignore)] // real loopback socket + reqwest; Miri has no host sockets
-    async fn probe_origin_hits_real_listener() {
-        // Deterministic success path: an async loopback listener serves one
-        // canned HTTP/1.1 200 and then returns. Every wait is bounded, so the
-        // test can never hang (the previous blocking-accept version could).
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("bind loopback");
-        let addr = listener.local_addr().expect("local_addr");
+    async fn probe_origin_hits_real_listener() -> anyhow::Result<()> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
         let server = tokio::spawn(async move {
             match tokio::time::timeout(Duration::from_secs(5), listener.accept()).await {
                 Ok(Ok((mut sock, _))) => {
@@ -68,14 +64,7 @@ mod tests {
             }
         });
 
-        // reqwest is built with the `rustls-no-provider` feature, so a raw
-        // `reqwest::Client::new()` needs the process-default rustls CryptoProvider
-        // installed first or rustls panics at build time with "No provider set".
-        // Production reaches this client through `utils::network::build_http_client*`,
-        // which installs the ring provider; a raw client in a test must install it
-        // itself (idempotent, guarded by a `std::sync::Once`).
-        crate::utils::network::ensure_crypto_provider();
-        let client = reqwest::Client::new();
+        let client = crate::utils::build_http_client(Duration::from_secs(5))?;
         let result = probe_origin(
             &client,
             "http",
@@ -86,29 +75,20 @@ mod tests {
         )
         .await;
 
-        // Bound the join so a stuck server thread can never hang the test.
         match tokio::time::timeout(Duration::from_secs(5), server).await {
             Ok(Ok(())) => {}
             Ok(Err(e)) => tracing::debug!("server task error: {e}"),
             Err(elapsed) => tracing::debug!("server task join timed out: {elapsed}"),
         }
 
-        assert_eq!(result.ok().map(|r| r.status().as_u16()), Some(200));
+        assert_eq!(result.ok().map(|r| r.status().as_u16()), Some(200)); // audit-allow: test
+        Ok(())
     }
 
     #[tokio::test]
     #[cfg_attr(miri, ignore)] // real loopback socket + reqwest; Miri has no host sockets
-    async fn probe_origin_closed_port_completes_within_timeout() {
-        // Unreachable-origin path: nothing (deterministically) listens on port
-        // 9 (discard). Assert only that the probe COMPLETES inside its deadline
-        // — the exact outcome varies (ECONNREFUSED, or a sandbox transparent
-        // proxy answering) but it must never hang.
-        // See the sibling test: with the `rustls-no-provider` feature a raw
-        // `reqwest::Client::new()` panics at build time with "No provider set"
-        // unless the process-default rustls CryptoProvider is installed first.
-        // Idempotent (guarded by a `std::sync::Once`).
-        crate::utils::network::ensure_crypto_provider();
-        let client = reqwest::Client::new();
+    async fn probe_origin_closed_port_completes_within_timeout() -> anyhow::Result<()> {
+        let client = crate::utils::build_http_client(Duration::from_secs(2))?;
         let started = std::time::Instant::now();
         let result = probe_origin(
             &client,
@@ -119,10 +99,9 @@ mod tests {
             Duration::from_secs(2),
         )
         .await;
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "probe must not hang"
-        );
+        let ok = started.elapsed() < Duration::from_secs(5);
+        assert!(ok, "probe must not hang"); // audit-allow: test
         drop(result);
+        Ok(())
     }
 }

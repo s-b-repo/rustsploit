@@ -50,11 +50,18 @@ const PRIME_FACTORS: [u64; 5] = [2, 3, 5, 131, 364_289];
 /// never overflow.
 #[inline]
 fn mulmod(a: u64, b: u64, m: u64) -> u64 {
-    ((a as u128 * b as u128) % m as u128) as u64
+    if m == 0 {
+        return 0;
+    }
+    let rem = (u128::from(a) * u128::from(b)) % u128::from(m);
+    u64::try_from(rem).unwrap_or(0)
 }
 
 /// `base^exp mod m` by square-and-multiply.
 fn powmod(mut base: u64, mut exp: u64, m: u64) -> u64 {
+    if m <= 1 {
+        return 0;
+    }
     let mut acc = 1u64;
     base %= m;
     while exp > 0 {
@@ -87,7 +94,7 @@ fn find_primitive_root() -> Result<u64> {
 }
 
 /// Stateless permutation of the entire IPv4 address space (see module docs).
-pub struct CyclicIp {
+pub(crate) struct CyclicIp {
     generator: u64,
     start: u64,
     current: u64,
@@ -99,7 +106,7 @@ impl CyclicIp {
     /// Build an iterator whose permutation starts at `seed` (any `u64`, mapped
     /// into the group's `1..=P-1` range). Deterministic for a given seed, which
     /// makes the permutation reproducible (and unit-testable).
-    pub fn with_seed(seed: u64) -> Result<Self> {
+    pub(crate) fn with_seed(seed: u64) -> Result<Self> {
         let generator = find_primitive_root()?;
         // Group elements are 1..=P-1; fold the seed into that range.
         let start = seed % (P - 1) + 1;
@@ -114,8 +121,8 @@ impl CyclicIp {
 
     /// Build an iterator from a fresh random start, so each run walks the space
     /// in a different pseudo-random order.
-    pub fn random() -> Result<Self> {
-        let seed: u64 = rand::random();
+    pub(crate) fn random() -> Result<Self> {
+        let seed: u64 = rand::random(); // audit-allow: non-security random start offset for IPv4 permutation
         Self::with_seed(seed)
     }
 }
@@ -141,8 +148,10 @@ impl Iterator for CyclicIp {
                 self.started = true;
             }
             let val = self.current; // 1..=P-1
-            if (1..=IPV4_SPACE).contains(&val) {
-                return Some(Ipv4Addr::from((val - 1) as u32));
+            if (1..=IPV4_SPACE).contains(&val)
+                && let Ok(raw) = u32::try_from(val - 1)
+            {
+                return Some(Ipv4Addr::from(raw));
             }
             // val in (2^32, P-1]: not a real address — skip, keep cycling.
         }
@@ -155,9 +164,9 @@ impl Iterator for CyclicIp {
 /// network (`.0`) and broadcast (`.255`) host addresses. Finer ranges
 /// (RFC1918 172.16/12, link-local, Cloudflare, ...) are handled by the
 /// operator's exclusion set, not here.
-pub fn is_reserved_ipv4(a: Ipv4Addr) -> bool {
-    let o = a.octets();
-    o[0] == 0 || o[0] == 10 || o[0] == 127 || o[0] >= 224 || o[3] == 0 || o[3] == 255
+pub(crate) fn is_reserved_ipv4(a: Ipv4Addr) -> bool {
+    let [first, _, _, last] = a.octets();
+    first == 0 || first == 10 || first == 127 || first >= 224 || last == 0 || last == 255
 }
 
 /// Total count of public IPv4 addresses reachable by the cyclic scanner under
@@ -170,7 +179,7 @@ pub fn is_reserved_ipv4(a: Ipv4Addr) -> bool {
 ///     are skipped — so each of the 65,536 `/24`s contributes 254 hosts.
 ///
 /// Result: `(256 - 35) * 65_536 * 254 = 3_678_797_824` host addresses.
-pub const fn total_public_ipv4_count() -> u64 {
+pub(crate) const fn total_public_ipv4_count() -> u64 {
     let reserved_slash8 = 1u64           // 0/8
         + 1                              // 10/8
         + 1                              // 127/8
@@ -230,11 +239,8 @@ mod tests {
         let mut seen = HashSet::new();
         for _ in 0..200_000 {
             let a = it.next().expect("space not exhausted this early"); // audit-allow: test
-            assert!(
-                // audit-allow: test
-                seen.insert(a),
-                "duplicate address {a} in permutation prefix"
-            );
+            let inserted = seen.insert(a);
+            assert!(inserted, "duplicate address {a}"); // audit-allow: test
         }
     }
 
@@ -262,8 +268,8 @@ mod tests {
         let mut counted: u64 = 0;
         // Counting all 2^32 addresses in a Rust test takes ~10s on a laptop,
         // which is fine for `cargo test` and keeps the invariant honest.
-        for raw in 0u64..=u32::MAX as u64 {
-            let addr = Ipv4Addr::from(raw as u32);
+        for raw in 0u32..=u32::MAX {
+            let addr = Ipv4Addr::from(raw);
             if !is_reserved_ipv4(addr) {
                 counted += 1;
             }

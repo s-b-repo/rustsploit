@@ -25,7 +25,7 @@ pub(crate) const MAX_MODULE_PATH_LENGTH: usize = 512;
 
 /// Sanitize an arbitrary string value: strip null bytes, control characters,
 /// and enforce maximum length.
-pub fn sanitize_string_input(input: &str) -> Result<String> {
+pub(crate) fn sanitize_string_input(input: &str) -> Result<String> {
     if input.len() > MAX_COMMAND_LENGTH {
         return Err(anyhow!("Input too long (max {} chars)", MAX_COMMAND_LENGTH));
     }
@@ -48,7 +48,7 @@ pub fn sanitize_string_input(input: &str) -> Result<String> {
 /// line-editing library, an arrow key therefore arrived as `[A` and a REPL
 /// answered `unknown command '[A'`. Removing the whole sequence makes the
 /// line come out empty instead.
-pub fn strip_ansi_sequences(input: &str) -> String {
+pub(crate) fn strip_ansi_sequences(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(c) = chars.next() {
@@ -72,6 +72,13 @@ pub fn strip_ansi_sequences(input: &str) -> String {
                         prev_esc = n == '\u{1b}';
                     }
                 }
+                Some('O') => {
+                    // SS3 (application cursor/function keys like `ESC O A`):
+                    // consume the trailing final byte so it doesn't leak as text.
+                    if chars.next().is_none() {
+                        break;
+                    }
+                }
                 Some(_) | None => {
                     // Two-byte escape (or trailing ESC): drop it.
                 }
@@ -85,7 +92,7 @@ pub fn strip_ansi_sequences(input: &str) -> String {
 
 /// Best-effort scrub of free-text scan data (host notes, service banners,
 /// loot descriptions, etc.) for safe storage, export, and terminal display.
-pub fn scrub_stored_text(input: &str) -> String {
+pub(crate) fn scrub_stored_text(input: &str) -> String {
     const MAX_STORED_FIELD: usize = 4096;
     // Strip ANSI escape SEQUENCES whole first: filtering control chars one by
     // one leaves the printable remainder (`[2J`) behind, which is still
@@ -99,7 +106,7 @@ pub fn scrub_stored_text(input: &str) -> String {
 
 /// Validate a file path for safety: rejects path traversal, null bytes,
 /// control characters, symlinks, and excessively long paths.
-pub fn validate_safe_file_path(path: &str) -> Result<String> {
+pub(crate) fn validate_safe_file_path(path: &str) -> Result<String> {
     let sanitized = sanitize_string_input(path)?;
     let trimmed = sanitized.trim();
     if trimmed.is_empty() {
@@ -139,10 +146,13 @@ pub fn validate_safe_file_path(path: &str) -> Result<String> {
                 // can be a symlink yet.
             }
             Err(e) => {
-                tracing::debug!(
-                    "symlink_metadata('{}') failed while validating path: {e}",
+                // Fail closed on non-NotFound errors (e.g. ELOOP symlink loops,
+                // EACCES on parent directories, ENOTDIR) instead of silently
+                // accepting a path whose symlink status could not be verified.
+                return Err(anyhow!(
+                    "Cannot verify path safety at '{}': {e}",
                     ancestor.display()
-                );
+                ));
             }
         }
         match ancestor.parent() {
@@ -158,7 +168,7 @@ pub fn validate_safe_file_path(path: &str) -> Result<String> {
 // ============================================================
 
 /// Simple target sanitization - trims and validates basic format.
-pub fn sanitize_target_simple(input: &str) -> std::result::Result<String, &'static str> {
+pub(crate) fn sanitize_target_simple(input: &str) -> std::result::Result<String, &'static str> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return Err("Target cannot be empty.");
@@ -168,9 +178,9 @@ pub fn sanitize_target_simple(input: &str) -> std::result::Result<String, &'stat
     }
     if trimmed
         .chars()
-        .any(|c| c.is_control() || is_bidi_control(c))
+        .any(|c| c.is_control() || is_dangerous_format_char(c))
     {
-        return Err("Target cannot contain control or bidirectional format characters.");
+        return Err("Target cannot contain control or dangerous format characters.");
     }
     Ok(trimmed.to_string())
 }
@@ -216,7 +226,7 @@ fn is_dangerous_format_char(c: char) -> bool {
 }
 
 /// Validates and sanitizes command input to prevent injection attacks and DoS.
-pub fn validate_command_input(command: &str) -> Result<String> {
+pub(crate) fn validate_command_input(command: &str) -> Result<String> {
     let trimmed = command.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("Command cannot be empty"));
@@ -233,15 +243,17 @@ pub fn validate_command_input(command: &str) -> Result<String> {
     }
     if trimmed
         .chars()
-        .any(|c| c.is_control() && c != '\t' && c != '\n')
+        .any(|c| (c.is_control() && c != '\t' && c != '\n') || is_dangerous_format_char(c))
     {
-        return Err(anyhow!("Command input contains control characters"));
+        return Err(anyhow!(
+            "Command input contains control or dangerous format characters"
+        ));
     }
     Ok(trimmed.to_string())
 }
 
 /// Validates file path to prevent path traversal attacks.
-pub fn validate_file_path(path: &str, allow_absolute: bool) -> Result<String> {
+pub(crate) fn validate_file_path(path: &str, allow_absolute: bool) -> Result<String> {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("File path cannot be empty"));
@@ -253,27 +265,46 @@ pub fn validate_file_path(path: &str, allow_absolute: bool) -> Result<String> {
             trimmed.len()
         ));
     }
-    if Path::new(trimmed)
+    if trimmed.contains('\x00') {
+        return Err(anyhow!("File path cannot contain null bytes"));
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_control() || is_dangerous_format_char(c))
+    {
+        return Err(anyhow!(
+            "File path cannot contain control or dangerous format characters"
+        ));
+    }
+    let path_obj = Path::new(trimmed);
+    if path_obj
         .components()
         .any(|c| matches!(c, Component::ParentDir))
     {
         return Err(anyhow!("Path traversal detected: '..' not allowed"));
     }
-    if trimmed.chars().any(|c| c.is_control()) {
-        return Err(anyhow!("File path cannot contain control characters"));
-    }
+    let has_windows_drive = trimmed
+        .as_bytes()
+        .get(..2)
+        .is_some_and(|b| b.first().is_some_and(u8::is_ascii_alphabetic) && b.get(1) == Some(&b':'));
     if !allow_absolute
-        && (trimmed.starts_with('/') || (cfg!(windows) && trimmed.chars().nth(1) == Some(':')))
+        && (path_obj.is_absolute()
+            || path_obj.has_root()
+            || trimmed.starts_with('/')
+            || trimmed.starts_with('\\')
+            || has_windows_drive)
     {
         return Err(anyhow!("Absolute paths not allowed"));
-    }
-    if trimmed.contains('\x00') {
-        return Err(anyhow!("File path cannot contain null bytes"));
     }
     #[cfg(windows)]
     {
         const INVALID_CHARS: &[char] = &['<', '>', ':', '"', '|', '?', '*'];
-        if trimmed.chars().any(|c| INVALID_CHARS.contains(&c)) {
+        let check_slice = if allow_absolute && has_windows_drive {
+            trimmed.get(2..).unwrap_or("")
+        } else {
+            trimmed
+        };
+        if check_slice.chars().any(|c| INVALID_CHARS.contains(&c)) {
             return Err(anyhow!("File path contains invalid characters for Windows"));
         }
     }
@@ -281,7 +312,7 @@ pub fn validate_file_path(path: &str, allow_absolute: bool) -> Result<String> {
 }
 
 /// Validates URL input to prevent injection and ensure proper format.
-pub fn validate_url(url: &str, allowed_schemes: Option<&[&str]>) -> Result<String> {
+pub(crate) fn validate_url(url: &str, allowed_schemes: Option<&[&str]>) -> Result<String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
         return Err(anyhow!("URL cannot be empty"));
@@ -325,7 +356,7 @@ pub fn validate_url(url: &str, allowed_schemes: Option<&[&str]>) -> Result<Strin
 // ============================================================
 
 /// Escapes shell metacharacters in a command string.
-pub fn escape_shell_command(cmd: &str) -> String {
+pub(crate) fn escape_shell_command(cmd: &str) -> String {
     let mut escaped = String::with_capacity(cmd.len().saturating_mul(2));
     for ch in cmd.chars() {
         match ch {
@@ -356,16 +387,19 @@ pub fn escape_shell_command(cmd: &str) -> String {
 /// bare `$`, which the shell then treats as command substitution. To make the
 /// shell see `\$`, the JS source must contain `\\$`, so the shell metachar
 /// escapes below emit **two** backslashes.
-pub fn escape_js_command(cmd: &str, escape_shell_meta: bool) -> String {
+pub(crate) fn escape_js_command(cmd: &str, escape_shell_meta: bool) -> String {
     let mut escaped = String::with_capacity(cmd.len().saturating_mul(2));
     for ch in cmd.chars() {
         match ch {
             '\\' => escaped.push_str("\\\\"),
             '"' => escaped.push_str("\\\""),
             '\'' => escaped.push_str("\\'"),
+            '\0' => escaped.push_str("\\x00"),
             '\n' => escaped.push_str("\\n"),
             '\r' => escaped.push_str("\\r"),
             '\t' => escaped.push_str("\\t"),
+            '\u{2028}' => escaped.push_str("\\u2028"),
+            '\u{2029}' => escaped.push_str("\\u2029"),
             ch if escape_shell_meta
                 && matches!(
                     ch,
@@ -409,38 +443,51 @@ pub fn escape_js_command(cmd: &str, escape_shell_meta: bool) -> String {
 /// `dmarc_candidates` (parts.len() < 2) skipped the org-domain fallback and
 /// the module queried a bogus DNS name, reporting a false negative instead of
 /// an error. Bracketed and bare forms are both resolved now.
-pub fn sanitize_host(target: &str) -> String {
+pub(crate) fn sanitize_host(target: &str) -> String {
     use std::str::FromStr;
     let t = target.trim();
-    // Lowercase first, then strip the scheme case-insensitively: an
-    // uppercase `HTTP://…` used to survive as the host "HTTP".
+    // Lowercase first, then strip any URI scheme (`scheme://`) case-insensitively:
+    // an uppercase `HTTP://…` or non-HTTP scheme like `ftp://…` must not leak
+    // the scheme name as the host.
     let lowered = t.to_ascii_lowercase();
-    let mut t = lowered
-        .strip_prefix("https://")
-        .or_else(|| lowered.strip_prefix("http://"))
-        .unwrap_or(&lowered)
-        .to_string();
-    // Strip any path component, then any `user:pass@` userinfo — that used
-    // to leave "user" as the host.
-    t.truncate(t.find('/').unwrap_or(t.len()));
-    if let Some(at) = t.rfind('@') {
-        t = t[at + 1..].to_string();
-    }
+    let without_scheme = if let Some((scheme, rest)) = lowered.split_once("://") {
+        let valid_scheme = scheme.len() >= 2
+            && scheme
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
+        if valid_scheme { rest } else { &lowered }
+    } else {
+        &lowered
+    };
+    // Strip path, query, and fragment components before userinfo/port parsing.
+    let authority = without_scheme
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or(without_scheme);
+    // Strip any `user:pass@` userinfo — that used to leave "user" as the host.
+    let host_port = match authority.rsplit_once('@') {
+        Some((_userinfo, host)) => host,
+        None => authority,
+    };
     // `[v6]` / `[v6]:port` — the bracketed form is the unambiguous one.
-    if let Some(rest) = t.strip_prefix('[') {
+    if let Some(rest) = host_port.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest).to_string();
     }
     // Bare IPv6 literal: leave it whole (a port cannot follow without brackets).
-    if std::net::Ipv6Addr::from_str(&t).is_ok() {
-        return t;
+    if std::net::Ipv6Addr::from_str(host_port).is_ok() {
+        return host_port.to_string();
     }
     // `host:port` — a single colon means port, not address.
-    t.split(':').next().unwrap_or(&t).to_string()
+    host_port.split(':').next().unwrap_or(host_port).to_string()
 }
 
 /// Extract the registrable domain from a hostname. Handles multi-part ccTLDs
 /// like .co.za, .co.uk, .com.au, .co.jp, .co.nz.
-pub fn registrable_domain(host: &str) -> String {
+pub(crate) fn registrable_domain(host: &str) -> String {
     // Lowercase first and strip the trailing root dot: DNS is case-insensitive
     // and "Example.COM" used to come back as "Example.COM", while
     // "example.com." produced a bogus two-label match against the empty
@@ -450,63 +497,70 @@ pub fn registrable_domain(host: &str) -> String {
         h.pop();
     }
     if h.is_empty() {
-        return host.trim().to_string();
+        return String::new();
+    }
+    // IP literals (bare or bracketed, including IPv4-mapped IPv6) have no
+    // registrable domain — return them intact rather than slicing into octets.
+    let unbracketed = h
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(&h);
+    if unbracketed.parse::<std::net::IpAddr>().is_ok() {
+        return unbracketed.to_string();
     }
     let parts: Vec<&str> = h.split('.').collect();
-    if parts.len() < 2 {
-        return h;
-    }
-    let tld = parts[parts.len() - 1].to_string();
-    let multi_part_tlds: &[&[&str]] = &[
-        &["co", "za"],
-        &["ac", "za"],
-        &["gov", "za"],
-        &["org", "za"],
-        &["nom", "za"],
-        &["alt", "za"],
-        &["school", "za"],
-        &["co", "uk"],
-        &["org", "uk"],
-        &["ac", "uk"],
-        &["gov", "uk"],
-        &["com", "au"],
-        &["net", "au"],
-        &["org", "au"],
-        &["gov", "au"],
-        &["co", "jp"],
-        &["co", "nz"],
-        &["co", "in"],
+    const MULTI_PART_TLDS: &[(&str, &str)] = &[
+        ("co", "za"),
+        ("ac", "za"),
+        ("gov", "za"),
+        ("org", "za"),
+        ("nom", "za"),
+        ("alt", "za"),
+        ("school", "za"),
+        ("co", "uk"),
+        ("org", "uk"),
+        ("ac", "uk"),
+        ("gov", "uk"),
+        ("com", "au"),
+        ("net", "au"),
+        ("org", "au"),
+        ("gov", "au"),
+        ("co", "jp"),
+        ("co", "nz"),
+        ("co", "in"),
     ];
-    let has_multi = tld.len() == 2
-        && parts.len() >= 3
-        && multi_part_tlds
-            .iter()
-            .any(|e| e[1] == tld && parts[parts.len() - 2] == e[0]);
-    if has_multi && parts.len() >= 3 {
-        format!(
-            "{}.{}.{}",
-            parts[parts.len() - 3],
-            parts[parts.len() - 2],
-            parts[parts.len() - 1]
-        )
-    } else {
-        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    match parts.as_slice() {
+        [.., third, second, tld]
+            if tld.len() == 2 && MULTI_PART_TLDS.contains(&(*second, *tld)) =>
+        {
+            format!("{third}.{second}.{tld}")
+        }
+        [.., second, tld] => format!("{second}.{tld}"),
+        _ => h,
     }
 }
 
 /// Build a properly-formed base URL, omitting the port when it matches the
 /// scheme default (443 for https, 80 for http).
-pub fn build_base_url(scheme: &str, host: &str, port: u16) -> String {
+pub(crate) fn build_base_url(scheme: &str, host: &str, port: u16) -> String {
     // Lowercase the scheme before the default-port lookup: `HTTPS` used to
     // miss the 443 match and emit a needless "HTTPS://host:443".
     let scheme = scheme.trim().to_ascii_lowercase();
     // IPv6 literals must be bracketed inside a URL authority for EVERY
     // scheme — `Url::parse` rejects "ftp://2001:db8::1:21" outright, and
     // the old early-return skipped bracketing for unknown schemes.
-    let host = if host.contains(':') && !host.starts_with('[') {
-        format!("[{}]", host)
+    // Only bracket genuine IPv6 literals so non-IPv6 inputs containing ':'
+    // are not corrupted into `[host:port]`.
+    let host_trimmed = host.trim();
+    let is_bare_ipv6 = !host_trimmed.starts_with('[')
+        && (host_trimmed.parse::<std::net::Ipv6Addr>().is_ok()
+            || host_trimmed
+                .split_once('%')
+                .is_some_and(|(addr, _)| addr.parse::<std::net::Ipv6Addr>().is_ok()));
+    let host = if is_bare_ipv6 {
+        format!("[{}]", host_trimmed)
     } else {
-        host.to_string()
+        host_trimmed.to_string()
     };
     let default_port = match scheme.as_str() {
         "https" => 443u16,
@@ -568,11 +622,13 @@ mod tests {
     #[test]
     fn sanitize_host_handles_case_and_userinfo() {
         assert_eq!(sanitize_host("HTTP://example.com"), "example.com"); // audit-allow: test
-        assert_eq!(
-            sanitize_host("HTTPS://user:pass@Example.COM/x"),
-            "example.com"
-        ); // audit-allow: test
+        let got = sanitize_host("HTTPS://user:pass@Example.COM/x");
+        assert_eq!(got, "example.com"); // audit-allow: test
         assert_eq!(sanitize_host("http://example.com:8080/a"), "example.com"); // audit-allow: test
+        let ftp_host = sanitize_host("ftp://files.example.com:21/pub");
+        assert_eq!(ftp_host, "files.example.com"); // audit-allow: test
+        let q_host = sanitize_host("https://example.com?foo=bar#frag");
+        assert_eq!(q_host, "example.com"); // audit-allow: test
         // IPv6 forms still work, bracketed and bare.
         assert_eq!(sanitize_host("https://[2001:db8::1]:8443/x"), "2001:db8::1"); // audit-allow: test
         assert_eq!(sanitize_host("2001:db8::1"), "2001:db8::1"); // audit-allow: test
@@ -587,31 +643,32 @@ mod tests {
         assert_eq!(registrable_domain("example.com."), "example.com"); // audit-allow: test
         assert_eq!(registrable_domain("sub.Example.co.uk"), "example.co.uk"); // audit-allow: test
         assert_eq!(registrable_domain("a.b.example.com"), "example.com"); // audit-allow: test
+        assert_eq!(registrable_domain("192.168.1.1"), "192.168.1.1"); // audit-allow: test
+        assert_eq!(registrable_domain("..."), ""); // audit-allow: test
     }
 
     /// IPv6 must be bracketed for every scheme, and an uppercase HTTPS must
     /// still hit the default-port lookup.
     #[test]
     fn build_base_url_brackets_ipv6_for_every_scheme() {
-        assert_eq!(
-            build_base_url("https", "2001:db8::1", 8443),
-            "https://[2001:db8::1]:8443"
-        ); // audit-allow: test
-        assert_eq!(
-            build_base_url("HTTPS", "2001:db8::1", 443),
-            "https://[2001:db8::1]"
-        ); // audit-allow: test
-        assert_eq!(
-            build_base_url("ftp", "2001:db8::1", 21),
-            "ftp://[2001:db8::1]:21"
-        ); // audit-allow: test
+        let u1 = build_base_url("https", "2001:db8::1", 8443);
+        assert_eq!(u1, "https://[2001:db8::1]:8443"); // audit-allow: test
+        let u2 = build_base_url("HTTPS", "2001:db8::1", 443);
+        assert_eq!(u2, "https://[2001:db8::1]"); // audit-allow: test
+        let u3 = build_base_url("ftp", "2001:db8::1", 21);
+        assert_eq!(u3, "ftp://[2001:db8::1]:21"); // audit-allow: test
         assert_eq!(build_base_url("https", "[::1]", 443), "https://[::1]"); // audit-allow: test
-        assert_eq!(
-            build_base_url("https", "example.com", 443),
-            "https://example.com"
-        ); // audit-allow: test
+        let u4 = build_base_url("https", "example.com", 443);
+        assert_eq!(u4, "https://example.com"); // audit-allow: test
         let parsed = Url::parse(&build_base_url("https", "2001:db8::1", 8443));
         assert!(parsed.is_ok(), "URL must parse"); // audit-allow: test
+    }
+
+    #[test]
+    fn validate_file_path_rejects_unc_and_bidi() {
+        assert!(validate_file_path("\\\\server\\share\\x", false).is_err()); // audit-allow: test
+        assert!(validate_file_path("loot/file\u{202E}txt", false).is_err()); // audit-allow: test
+        assert!(validate_file_path("loot/ok.txt", false).is_ok()); // audit-allow: test
     }
 
     /// `file://` (and every other non-http(s) scheme) must be rejected even
@@ -690,8 +747,19 @@ mod tests {
         // OSC title sequence terminated by BEL / ST.
         assert_eq!(strip_ansi_sequences("\u{1b}]0;x\u{7}ok"), "ok"); // audit-allow: test
         assert_eq!(strip_ansi_sequences("\u{1b}]0;x\u{1b}\\ok"), "ok"); // audit-allow: test
+        // SS3 application-mode arrow key: ESC O A.
+        assert_eq!(strip_ansi_sequences("\u{1b}OA"), ""); // audit-allow: test
+        assert_eq!(strip_ansi_sequences("help\u{1b}OB"), "help"); // audit-allow: test
         // Plain text is untouched.
         assert_eq!(strip_ansi_sequences("exploit all"), "exploit all"); // audit-allow: test
+    }
+
+    #[test]
+    fn js_escape_neutralizes_nul_and_line_separators() {
+        let escaped = escape_js_command("a\0b\u{2028}c\u{2029}d", false);
+        assert_eq!(escaped, "a\\x00b\\u2028c\\u2029d"); // audit-allow: test
+        assert_eq!(registrable_domain("[::ffff:192.0.2.1]"), "::ffff:192.0.2.1"); // audit-allow: test
+        assert!(sanitize_target_simple("host\u{200B}.com").is_err()); // audit-allow: test
     }
 
     #[test]

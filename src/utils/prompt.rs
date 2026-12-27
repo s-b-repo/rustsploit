@@ -9,13 +9,15 @@
 // never stall the tokio runtime (background jobs, API server, etc.
 // continue to make progress while the user is typing).
 
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 
-use super::sanitize::{sanitize_string_input, strip_ansi_sequences, validate_safe_file_path};
+use super::sanitize::{
+    MAX_COMMAND_LENGTH, sanitize_string_input, strip_ansi_sequences, validate_safe_file_path,
+};
 
 // ============================================================
 // INTERACTIVE PROMPTS
@@ -40,9 +42,56 @@ async fn read_safe_input() -> Result<Option<String>> {
     // read already off-thread.
     let raw = tokio::task::spawn_blocking(|| -> std::io::Result<Option<String>> {
         std::io::stdout().flush()?;
-        let mut s = String::new();
-        let n = std::io::stdin().read_line(&mut s)?;
-        if n == 0 { Ok(None) } else { Ok(Some(s)) }
+        // Cap single-line read so a hostile/piped stdin without newlines cannot
+        // allocate unbounded memory before `sanitize_string_input` runs. When a
+        // line exceeds the cap, drain the remainder through `\n` so leftover
+        // bytes never leak into a subsequent prompt.
+        const MAX_RAW_LINE_BYTES: usize = MAX_COMMAND_LENGTH.saturating_mul(4);
+        let stdin = std::io::stdin(); // audit-allow: interactive prompt stdin read inside spawn_blocking
+        let mut handle = stdin.lock();
+        let mut raw_bytes: Vec<u8> = Vec::new();
+        let mut overflowed = false;
+        let mut read_any = false;
+        loop {
+            let available = handle.fill_buf()?;
+            if available.is_empty() {
+                break;
+            }
+            read_any = true;
+            let nl_pos = available.iter().position(|&b| b == b'\n');
+            let (take_len, found_nl) = match nl_pos {
+                Some(pos) => (pos + 1, true),
+                None => (available.len(), false),
+            };
+            if !overflowed {
+                if raw_bytes.len().saturating_add(take_len) > MAX_RAW_LINE_BYTES {
+                    overflowed = true;
+                    raw_bytes.clear();
+                } else if let Some(chunk) = available.get(..take_len) {
+                    raw_bytes.extend_from_slice(chunk);
+                }
+            }
+            handle.consume(take_len);
+            if found_nl {
+                break;
+            }
+        }
+        if !read_any {
+            return Ok(None);
+        }
+        if overflowed {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Input line exceeds {MAX_RAW_LINE_BYTES}-byte safety cap"),
+            ));
+        }
+        let s = String::from_utf8(raw_bytes).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("Input is not valid UTF-8: {e}"),
+            )
+        })?;
+        Ok(Some(s))
     })
     .await
     .context("Blocking task panicked")?
@@ -66,7 +115,7 @@ async fn read_safe_input() -> Result<Option<String>> {
 const MAX_PROMPT_RETRIES: usize = 100;
 
 /// Prompts the user for input, ensuring it is not empty.
-pub async fn prompt_required(msg: &str) -> Result<String> {
+pub(crate) async fn prompt_required(msg: &str) -> Result<String> {
     // Bound the retry loop so a closed/looping stdin can't pin a worker.
     for _ in 0..MAX_PROMPT_RETRIES {
         print!("{}", format!("{}: ", msg).cyan().bold());
@@ -88,14 +137,14 @@ pub async fn prompt_required(msg: &str) -> Result<String> {
 /// Like [`prompt_required`], but returns a pre-supplied value when one is
 /// available and never touches stdin. Used by commands that accept both a
 /// one-shot form (`services add <host> <port> <svc>`) and an interactive one.
-pub async fn prompt_required_or(msg: &str, pre: Option<&str>) -> Result<String> {
+pub(crate) async fn prompt_required_or(msg: &str, pre: Option<&str>) -> Result<String> {
     match pre {
         Some(v) => Ok(v.to_string()),
         None => prompt_required(msg).await,
     }
 }
 
-pub async fn prompt_default(msg: &str, default: &str) -> Result<String> {
+pub(crate) async fn prompt_default(msg: &str, default: &str) -> Result<String> {
     print!("{}", format!("{} [{}]: ", msg, default).cyan().bold());
     let Some(input) = read_safe_input().await? else {
         return Ok(default.to_string());
@@ -116,7 +165,7 @@ pub async fn prompt_default(msg: &str, default: &str) -> Result<String> {
 /// returns `None` at EOF so the caller can end its loop.
 ///
 /// `Ok(Some(default))` is returned for an empty line, `Ok(None)` for EOF.
-pub async fn prompt_line_eof(msg: &str, default: &str) -> Result<Option<String>> {
+pub(crate) async fn prompt_line_eof(msg: &str, default: &str) -> Result<Option<String>> {
     print!("{}", format!("{} [{}]: ", msg, default).cyan().bold());
     Ok(read_safe_input()
         .await?
@@ -124,7 +173,7 @@ pub async fn prompt_line_eof(msg: &str, default: &str) -> Result<Option<String>>
 }
 
 /// Prompts the user for a yes/no answer.
-pub async fn prompt_yes_no(msg: &str, default_yes: bool) -> Result<bool> {
+pub(crate) async fn prompt_yes_no(msg: &str, default_yes: bool) -> Result<bool> {
     let default = if default_yes { "y" } else { "n" };
     for _ in 0..MAX_PROMPT_RETRIES {
         print!("{}", format!("{} (y/n) [{}]: ", msg, default).cyan().bold());
@@ -152,7 +201,7 @@ pub async fn prompt_yes_no(msg: &str, default_yes: bool) -> Result<bool> {
 /// prompt — cancelling a yes/no question must not abort the module run
 /// that asked it. Never used in API/batch mode: callers there resolve to
 /// defaults before reaching interactive input, and this helper re-checks.
-pub async fn prompt_yes_no_interactive(msg: &str, default_yes: bool) -> Result<bool> {
+pub(crate) async fn prompt_yes_no_interactive(msg: &str, default_yes: bool) -> Result<bool> {
     let picker_ok = crate::utils::picker::picker_available()
         && !crate::config::get_module_config().api_mode
         && !crate::context::is_batch_active();
@@ -168,9 +217,29 @@ pub async fn prompt_yes_no_interactive(msg: &str, default_yes: bool) -> Result<b
     prompt_yes_no(msg, default_yes).await
 }
 
-pub async fn prompt_int_range(msg: &str, default: i64, min: i64, max: i64) -> Result<i64> {
+pub(crate) async fn prompt_int_range(msg: &str, default: i64, min: i64, max: i64) -> Result<i64> {
+    if min > max {
+        return Err(anyhow!(
+            "Invalid integer range for '{}': min ({}) > max ({})",
+            msg,
+            min,
+            max
+        ));
+    }
+    let default_str = default.to_string();
     for _ in 0..MAX_PROMPT_RETRIES {
-        let input = prompt_default(msg, &default.to_string()).await?;
+        let Some(input) = prompt_line_eof(msg, &default_str).await? else {
+            if (min..=max).contains(&default) {
+                return Ok(default);
+            }
+            return Err(anyhow!(
+                "stdin closed and default {} is outside {}..={} for '{}'",
+                default,
+                min,
+                max,
+                msg
+            ));
+        };
         match input.trim().parse::<i64>() {
             Ok(n) if n >= min && n <= max => return Ok(n),
             _ => crate::mprintln!(
@@ -185,10 +254,16 @@ pub async fn prompt_int_range(msg: &str, default: i64, min: i64, max: i64) -> Re
     ))
 }
 
-pub async fn prompt_port(msg: &str, default: u16) -> Result<u16> {
+pub(crate) async fn prompt_port(msg: &str, default: u16) -> Result<u16> {
+    let default_str = default.to_string();
     for _ in 0..MAX_PROMPT_RETRIES {
-        let input = prompt_default(msg, &default.to_string()).await?;
-        match input.parse::<u16>() {
+        let Some(input) = prompt_line_eof(msg, &default_str).await? else {
+            if default > 0 {
+                return Ok(default);
+            }
+            return Err(anyhow!("stdin closed and default port is 0 for '{}'", msg));
+        };
+        match input.trim().parse::<u16>() {
             Ok(n) if n > 0 => return Ok(n),
             _ => crate::mprintln!("{}", "Please enter a valid port (1-65535).".yellow()),
         }
@@ -201,7 +276,7 @@ pub async fn prompt_port(msg: &str, default: u16) -> Result<u16> {
 
 /// Prompts for an existing file path.
 /// Validates against path traversal, symlinks, and control characters.
-pub async fn prompt_existing_file(msg: &str) -> Result<String> {
+pub(crate) async fn prompt_existing_file(msg: &str) -> Result<String> {
     for _ in 0..MAX_PROMPT_RETRIES {
         let candidate = prompt_required(msg).await?;
         match validate_safe_file_path(&candidate) {
@@ -231,7 +306,7 @@ pub async fn prompt_existing_file(msg: &str) -> Result<String> {
 }
 
 /// Prompts for a wordlist file path.
-pub async fn prompt_wordlist(msg: &str) -> Result<String> {
+pub(crate) async fn prompt_wordlist(msg: &str) -> Result<String> {
     prompt_existing_file(msg).await
 }
 
@@ -265,8 +340,13 @@ where
             return Some(Ok(val.clone()));
         }
         let result = fallback().await;
-        if let Ok(ref val) = result {
-            crate::context::cache_insert(&mut guard, key.to_string(), val.clone());
+        match &result {
+            Ok(val) => {
+                if !crate::context::cache_insert(&mut guard, key.to_string(), val.clone()) {
+                    tracing::debug!("batch prompt cache full; '{key}' was not cached");
+                }
+            }
+            Err(e) => tracing::debug!("batch prompt '{key}' failed (not cached): {e}"),
         }
         return Some(result);
     }
@@ -281,8 +361,13 @@ where
         return Some(Ok(val.clone()));
     }
     let result = fallback().await;
-    if let Ok(ref val) = result {
-        crate::context::cache_insert(&mut guard, key.to_string(), val.clone());
+    match &result {
+        Ok(val) => {
+            if !crate::context::cache_insert(&mut guard, key.to_string(), val.clone()) {
+                tracing::debug!("task prompt cache full; '{key}' was not cached");
+            }
+        }
+        Err(e) => tracing::debug!("task prompt '{key}' failed (not cached): {e}"),
     }
     Some(result)
 }
@@ -300,7 +385,7 @@ where
 /// `ModuleCtx::target` non-empty so the module body reaches its prompts; it
 /// is NOT a target the operator chose and must never be persisted or handed
 /// back as a prompt answer.
-pub const PROMPT_HARVEST_PLACEHOLDER_TARGET: &str = "0.0.0.1";
+pub(crate) const PROMPT_HARVEST_PLACEHOLDER_TARGET: &str = "0.0.0.1";
 
 /// Persisting is restricted to the pre-batch prompt-harvest dry run
 /// (`context::is_prompt_harvest()`). Ordinary single-target runs used to hit
@@ -333,7 +418,7 @@ async fn persist_prompt_answer(key: &str, value: &str) {
 
 /// Config-aware required prompt.
 /// Priority: custom_prompts > run_context target > global_options > interactive stdin
-pub async fn cfg_prompt_required(key: &str, msg: &str) -> Result<String> {
+pub(crate) async fn cfg_prompt_required(key: &str, msg: &str) -> Result<String> {
     let config = crate::config::get_module_config();
     if let Some(val) = config.custom_prompts.get(key) {
         let sanitized =
@@ -374,21 +459,22 @@ pub async fn cfg_prompt_required(key: &str, msg: &str) -> Result<String> {
     if let Some(result) =
         cached_prompt(key, || async move { prompt_required(&msg_owned).await }).await
     {
-        if let Ok(ref val) = result {
-            persist_prompt_answer(key, val).await;
-        }
-        return result;
+        return match result {
+            Ok(val) => {
+                persist_prompt_answer(key, &val).await;
+                Ok(val)
+            }
+            Err(e) => Err(e),
+        };
     }
-    let result = prompt_required(msg).await;
-    if let Ok(ref val) = result {
-        persist_prompt_answer(key, val).await;
-    }
-    result
+    let val = prompt_required(msg).await?;
+    persist_prompt_answer(key, &val).await;
+    Ok(val)
 }
 
 /// Config-aware prompt with default value.
 /// Priority: custom_prompts > global_options > interactive stdin
-pub async fn cfg_prompt_default(key: &str, msg: &str, default: &str) -> Result<String> {
+pub(crate) async fn cfg_prompt_default(key: &str, msg: &str, default: &str) -> Result<String> {
     let config = crate::config::get_module_config();
     if let Some(val) = config.custom_prompts.get(key) {
         let sanitized =
@@ -418,28 +504,29 @@ pub async fn cfg_prompt_default(key: &str, msg: &str, default: &str) -> Result<S
     })
     .await
     {
-        if let Ok(ref val) = result {
-            persist_prompt_answer(key, val).await;
-        }
-        return result;
+        return match result {
+            Ok(val) => {
+                persist_prompt_answer(key, &val).await;
+                Ok(val)
+            }
+            Err(e) => Err(e),
+        };
     }
-    let result = prompt_default(msg, default).await;
-    if let Ok(ref val) = result {
-        persist_prompt_answer(key, val).await;
-    }
-    result
+    let val = prompt_default(msg, default).await?;
+    persist_prompt_answer(key, &val).await;
+    Ok(val)
 }
 
 /// Config-aware yes/no prompt.
 /// Priority: custom_prompts > global_options > interactive stdin
-pub async fn cfg_prompt_yes_no(key: &str, msg: &str, default_yes: bool) -> Result<bool> {
+pub(crate) async fn cfg_prompt_yes_no(key: &str, msg: &str, default_yes: bool) -> Result<bool> {
     let config = crate::config::get_module_config();
     if let Some(val) = config.custom_prompts.get(key) {
         let sanitized =
             sanitize_string_input(val).with_context(|| format!("Invalid value for '{}'", key))?;
         match sanitized.to_lowercase().trim() {
-            "y" | "yes" | "true" | "1" => return Ok(true),
-            "n" | "no" | "false" | "0" => return Ok(false),
+            "y" | "yes" | "true" | "1" | "on" => return Ok(true),
+            "n" | "no" | "false" | "0" | "off" => return Ok(false),
             other if !other.is_empty() && config.api_mode => {
                 return Err(anyhow!(
                     "Invalid boolean value for '{}': '{}'. Use y/n/yes/no/true/false/1/0.",
@@ -452,10 +539,19 @@ pub async fn cfg_prompt_yes_no(key: &str, msg: &str, default_yes: bool) -> Resul
     }
     // Check global options (setg)
     if let Some(val) = crate::tenant::resolve().global_options().get(key).await {
-        match val.to_lowercase().trim() {
-            "y" | "yes" | "true" | "1" => return Ok(true),
-            "n" | "no" | "false" | "0" => return Ok(false),
-            _ => {} // fall through
+        let sanitized = sanitize_string_input(&val)
+            .with_context(|| format!("Invalid global option for '{}'", key))?;
+        match sanitized.to_lowercase().trim() {
+            "y" | "yes" | "true" | "1" | "on" => return Ok(true),
+            "n" | "no" | "false" | "0" | "off" => return Ok(false),
+            other if !other.is_empty() => {
+                tracing::warn!(
+                    "Ignoring invalid global boolean option '{}' = '{}'",
+                    key,
+                    other
+                );
+            }
+            _ => {}
         }
     }
     if config.api_mode || crate::context::is_batch_active() {
@@ -473,22 +569,21 @@ pub async fn cfg_prompt_yes_no(key: &str, msg: &str, default_yes: bool) -> Resul
     })
     .await
     {
-        if let Ok(ref val) = result {
-            persist_prompt_answer(key, val).await;
-        }
-        return result.map(|v| v == "y");
+        let val = result?;
+        persist_prompt_answer(key, &val).await;
+        return Ok(matches!(
+            val.trim().to_ascii_lowercase().as_str(),
+            "y" | "yes" | "true" | "1" | "on"
+        ));
     }
-    let result = prompt_yes_no_interactive(msg, default_yes).await;
-    if let Ok(val) = result {
-        persist_prompt_answer(key, if val { "y" } else { "n" }).await;
-        return Ok(val);
-    }
-    result
+    let val = prompt_yes_no_interactive(msg, default_yes).await?;
+    persist_prompt_answer(key, if val { "y" } else { "n" }).await;
+    Ok(val)
 }
 
 /// Config-aware port prompt.
 /// Priority: custom_prompts > global_options > interactive stdin
-pub async fn cfg_prompt_port(key: &str, msg: &str, default: u16) -> Result<u16> {
+pub(crate) async fn cfg_prompt_port(key: &str, msg: &str, default: u16) -> Result<u16> {
     let config = crate::config::get_module_config();
     if let Some(val) = config.custom_prompts.get(key) {
         let sanitized =
@@ -513,7 +608,14 @@ pub async fn cfg_prompt_port(key: &str, msg: &str, default: u16) -> Result<u16> 
         if !trimmed.is_empty() {
             match trimmed.parse::<u16>() {
                 Ok(p) if p > 0 => return Ok(p),
-                _ => {} // fall through to interactive
+                Ok(_) => tracing::warn!("Ignoring global port option '{}' = '0'", key),
+                Err(e) => {
+                    tracing::warn!(
+                        "Ignoring invalid global port option '{}' = '{}': {e}",
+                        key,
+                        trimmed
+                    );
+                }
             }
         }
     }
@@ -528,25 +630,28 @@ pub async fn cfg_prompt_port(key: &str, msg: &str, default: u16) -> Result<u16> 
     })
     .await
     {
-        if let Ok(ref val) = result {
-            persist_prompt_answer(key, val).await;
-        }
         let val = result?;
-        return val
+        let port = val
+            .trim()
             .parse::<u16>()
-            .map_err(|e| anyhow!("Invalid cached port value for '{}': {e}", key));
+            .map_err(|e| anyhow!("Invalid cached port value for '{}': {e}", key))?;
+        if port == 0 {
+            return Err(anyhow!(
+                "Invalid cached port for '{}': port cannot be 0",
+                key
+            ));
+        }
+        persist_prompt_answer(key, &val).await;
+        return Ok(port);
     }
-    let result = prompt_port(msg, default).await;
-    if let Ok(val) = result {
-        persist_prompt_answer(key, &val.to_string()).await;
-        return Ok(val);
-    }
-    result
+    let val = prompt_port(msg, default).await?;
+    persist_prompt_answer(key, &val.to_string()).await;
+    Ok(val)
 }
 
 /// Config-aware file path prompt (validates file exists).
 /// Priority: custom_prompts > global_options > interactive stdin
-pub async fn cfg_prompt_existing_file(key: &str, msg: &str) -> Result<String> {
+pub(crate) async fn cfg_prompt_existing_file(key: &str, msg: &str) -> Result<String> {
     let config = crate::config::get_module_config();
     if let Some(val) = config.custom_prompts.get(key)
         && !val.is_empty()
@@ -567,6 +672,11 @@ pub async fn cfg_prompt_existing_file(key: &str, msg: &str) -> Result<String> {
         if Path::new(&safe_path).is_file() {
             return Ok(safe_path);
         }
+        tracing::warn!(
+            "Global file option '{}' points at missing/non-file path '{}'",
+            key,
+            safe_path
+        );
     }
     if config.api_mode || crate::context::is_batch_active() {
         return Err(anyhow!(
@@ -584,27 +694,32 @@ pub async fn cfg_prompt_existing_file(key: &str, msg: &str) -> Result<String> {
     )
     .await
     {
-        if let Ok(ref val) = result {
-            persist_prompt_answer(key, val).await;
-        }
-        return result;
+        let val = result?;
+        persist_prompt_answer(key, &val).await;
+        return Ok(val);
     }
-    let result = prompt_existing_file(msg).await;
-    if let Ok(ref val) = result {
-        persist_prompt_answer(key, val).await;
-    }
-    result
+    let val = prompt_existing_file(msg).await?;
+    persist_prompt_answer(key, &val).await;
+    Ok(val)
 }
 
 /// Config-aware integer range prompt.
 /// Priority: custom_prompts > global_options > interactive stdin
-pub async fn cfg_prompt_int_range(
+pub(crate) async fn cfg_prompt_int_range(
     key: &str,
     msg: &str,
     default: i64,
     min: i64,
     max: i64,
 ) -> Result<i64> {
+    if min > max {
+        return Err(anyhow!(
+            "Invalid integer range for '{}': min ({}) > max ({})",
+            key,
+            min,
+            max
+        ));
+    }
     let config = crate::config::get_module_config();
     if let Some(val) = config.custom_prompts.get(key) {
         let sanitized =
@@ -640,12 +755,26 @@ pub async fn cfg_prompt_int_range(
     // Check global options (setg)
     if let Some(val) = crate::tenant::resolve().global_options().get(key).await {
         let trimmed = val.trim();
-        if !trimmed.is_empty()
-            && let Ok(n) = trimmed.parse::<i64>()
-            && n >= min
-            && n <= max
-        {
-            return Ok(n);
+        if !trimmed.is_empty() {
+            match trimmed.parse::<i64>() {
+                Ok(n) if n >= min && n <= max => return Ok(n),
+                Ok(n) => {
+                    tracing::warn!(
+                        "Ignoring global option '{}' = {} (outside {}..={})",
+                        key,
+                        n,
+                        min,
+                        max
+                    );
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Ignoring non-integer global option '{}' = '{}': {e}",
+                        key,
+                        trimmed
+                    );
+                }
+            }
         }
     }
     if config.api_mode || crate::context::is_batch_active() {
@@ -659,20 +788,26 @@ pub async fn cfg_prompt_int_range(
     })
     .await
     {
-        if let Ok(ref val) = result {
-            persist_prompt_answer(key, val).await;
-        }
         let val = result?;
-        return val
+        let parsed = val
+            .trim()
             .parse::<i64>()
-            .map_err(|e| anyhow!("Invalid cached int value for '{}': {e}", key));
+            .map_err(|e| anyhow!("Invalid cached int value for '{}': {e}", key))?;
+        if parsed < min || parsed > max {
+            return Err(anyhow!(
+                "Cached value {} for '{}' is outside {}..={}",
+                parsed,
+                key,
+                min,
+                max
+            ));
+        }
+        persist_prompt_answer(key, &val).await;
+        return Ok(parsed);
     }
-    let result = prompt_int_range(msg, default, min, max).await;
-    if let Ok(val) = result {
-        persist_prompt_answer(key, &val.to_string()).await;
-        return Ok(val);
-    }
-    result
+    let val = prompt_int_range(msg, default, min, max).await?;
+    persist_prompt_answer(key, &val.to_string()).await;
+    Ok(val)
 }
 
 /// Config-aware output file prompt.
@@ -687,7 +822,7 @@ pub async fn cfg_prompt_int_range(
 /// the rest of a run's output (`results_sink`) already goes. An interactive
 /// console run is unchanged: it still writes a relative filename in the CWD,
 /// because that is what the operator typed.
-pub async fn cfg_prompt_output_file(key: &str, msg: &str, default: &str) -> Result<String> {
+pub(crate) async fn cfg_prompt_output_file(key: &str, msg: &str, default: &str) -> Result<String> {
     let raw = cfg_prompt_default(key, msg, default).await?;
     let filename = match Path::new(&raw).file_name() {
         Some(n) => n.to_string_lossy().to_string(),
@@ -707,43 +842,37 @@ pub async fn cfg_prompt_output_file(key: &str, msg: &str, default: &str) -> Resu
     if filename.len() > 255 {
         return Err(anyhow!("Output filename too long (max 255 chars)"));
     }
-    // A bare filename has no directory, so it resolves against the CWD. Only
-    // redirect when nobody is there to answer the prompt — an API/MCP/background
-    // run, a mass-scan batch run, or the prompt-harvest dry run (which mounts a
-    // placeholder host purely to collect the module's prompts, so any file it
-    // writes is wasted work).
-    let has_dir = Path::new(&filename)
-        .parent()
-        .is_some_and(|p| !p.as_os_str().is_empty());
-    if !has_dir {
-        let no_operator = crate::config::get_module_config().api_mode
-            || crate::utils::is_batch_mode()
-            || crate::context::is_prompt_harvest();
-        if no_operator {
-            let loot_dir = crate::tenant::resolve()
-                .loot_store()
-                .loot_directory()
-                .clone();
-            if loot_dir.as_os_str().is_empty() {
-                return Err(anyhow::anyhow!(
-                    "$HOME is not set — refusing to redirect output '{}' into the current directory",
-                    filename
-                ));
-            }
-            let redirected = loot_dir.join(&filename);
-            crate::meprintln!(
-                "[*] No operator to choose an output path — writing to {}",
-                redirected.display()
-            );
-            return Ok(redirected.to_string_lossy().into_owned());
+    // `file_name()` guarantees `filename` has no directory components, so it
+    // would otherwise resolve against the CWD. Redirect when nobody is there
+    // to choose a location — an API/MCP/background run, a mass-scan batch run,
+    // or the prompt-harvest dry run.
+    let no_operator = crate::config::get_module_config().api_mode
+        || crate::utils::is_batch_mode()
+        || crate::context::is_prompt_harvest();
+    if no_operator {
+        let loot_dir = crate::tenant::resolve()
+            .loot_store()
+            .loot_directory()
+            .clone();
+        if loot_dir.as_os_str().is_empty() {
+            return Err(anyhow::anyhow!(
+                "$HOME is not set — refusing to redirect output '{}' into the current directory",
+                filename
+            ));
         }
+        let redirected = loot_dir.join(&filename);
+        crate::meprintln!(
+            "[*] No operator to choose an output path — writing to {}",
+            redirected.display()
+        );
+        return Ok(redirected.to_string_lossy().into_owned());
     }
     Ok(filename)
 }
 
 /// Config-aware wordlist prompt.
 /// Priority: custom_prompts > global_options > interactive stdin
-pub async fn cfg_prompt_wordlist(key: &str, msg: &str) -> Result<String> {
+pub(crate) async fn cfg_prompt_wordlist(key: &str, msg: &str) -> Result<String> {
     let config = crate::config::get_module_config();
     if let Some(val) = config.custom_prompts.get(key)
         && !val.is_empty()
@@ -758,10 +887,17 @@ pub async fn cfg_prompt_wordlist(key: &str, msg: &str) -> Result<String> {
     // Check global options (setg)
     if let Some(val) = crate::tenant::resolve().global_options().get(key).await
         && !val.is_empty()
-        && let Ok(safe_path) = validate_safe_file_path(&val)
-        && Path::new(&safe_path).is_file()
     {
-        return Ok(safe_path);
+        let safe_path = validate_safe_file_path(&val)
+            .with_context(|| format!("Invalid global wordlist path for '{}'", key))?;
+        if Path::new(&safe_path).is_file() {
+            return Ok(safe_path);
+        }
+        tracing::warn!(
+            "Global wordlist option '{}' points at missing/non-file path '{}'",
+            key,
+            safe_path
+        );
     }
     if config.api_mode || crate::context::is_batch_active() {
         return Err(anyhow!(
@@ -776,14 +912,22 @@ pub async fn cfg_prompt_wordlist(key: &str, msg: &str) -> Result<String> {
     if let Some(result) =
         cached_prompt(key, || async move { prompt_wordlist(&msg_owned).await }).await
     {
-        if let Ok(ref val) = result {
-            persist_prompt_answer(key, val).await;
-        }
-        return result;
+        let val = result?;
+        persist_prompt_answer(key, &val).await;
+        return Ok(val);
     }
-    let result = prompt_wordlist(msg).await;
-    if let Ok(ref val) = result {
-        persist_prompt_answer(key, val).await;
+    let val = prompt_wordlist(msg).await?;
+    persist_prompt_answer(key, &val).await;
+    Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn int_range_rejects_inverted_bounds() {
+        assert!(prompt_int_range("bad", 5, 10, 1).await.is_err()); // audit-allow: test
+        assert!(cfg_prompt_int_range("bad", "bad", 5, 10, 1).await.is_err()); // audit-allow: test
     }
-    result
 }

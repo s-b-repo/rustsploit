@@ -97,7 +97,7 @@ impl TaskScope {
 
 /// Spawn a task that inherits the caller's run context, tenant identity and
 /// output buffer. Semantically `tokio::spawn`, minus the task-local trap.
-pub fn spawn_scoped<F>(future: F) -> tokio::task::JoinHandle<F::Output>
+pub(crate) fn spawn_scoped<F>(future: F) -> tokio::task::JoinHandle<F::Output>
 where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
@@ -109,7 +109,7 @@ where
 /// Spawn a task with an explicit cancellation race, inheriting task-locals
 /// like [`spawn_scoped`]. The task is joined by the caller, so a panic is
 /// surfaced as a `JoinError` instead of being absorbed by a dropped handle.
-pub fn spawn_scoped_joinset<F>(joinset: &mut tokio::task::JoinSet<()>, future: F)
+pub(crate) fn spawn_scoped_joinset<F>(joinset: &mut tokio::task::JoinSet<()>, future: F)
 where
     F: Future<Output = ()> + Send + 'static,
 {
@@ -138,20 +138,16 @@ mod tests {
                 }
             })
             .await;
-        assert!(
-            // audit-allow: test
-            inside_scoped,
-            "spawn_scoped dropped the OUTPUT_BUFFER task-local"
-        );
+        assert!(inside_scoped, "spawn_scoped lost OUTPUT_BUFFER"); // audit-allow: test
 
-        let inside_bare =
-            tokio::spawn(async { crate::output::OUTPUT_BUFFER.try_with(|b| b.clone()).is_ok() })
-                .await
-                .expect("bare spawn failed"); // audit-allow: test
-        assert!(
-            // audit-allow: test
-            !inside_bare,
-            "control: a bare tokio::spawn unexpectedly saw the task-local"
-        );
+        let inside_bare = match tokio::spawn(async {
+            crate::output::OUTPUT_BUFFER.try_with(|b| b.clone()).is_ok()
+        })
+        .await
+        {
+            Ok(v) => v,
+            Err(e) => panic!("bare spawn failed: {e}"), // audit-allow: test
+        };
+        assert!(!inside_bare, "bare tokio::spawn saw task-local"); // audit-allow: test
     }
 }

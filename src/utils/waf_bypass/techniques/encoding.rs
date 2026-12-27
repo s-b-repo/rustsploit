@@ -2,7 +2,7 @@ use anyhow::{Context, Result};
 
 use super::Technique;
 
-pub fn encode_payload(payload: &[u8], technique: Technique) -> Result<Vec<u8>> {
+pub(crate) fn encode_payload(payload: &[u8], technique: Technique) -> Result<Vec<u8>> {
     let s = std::str::from_utf8(payload).context("payload is not valid UTF-8")?;
     let encoded = match technique {
         Technique::UrlEncodeSpecials => url_encode_specials(s),
@@ -36,21 +36,14 @@ fn url_encode_specials(s: &str) -> String {
 }
 
 fn url_encode_double(s: &str) -> String {
-    s.chars()
-        .map(|c| match c {
-            '\'' => "%2527".into(),
-            '"' => "%2522".into(),
-            '<' => "%253C".into(),
-            '>' => "%253E".into(),
-            ' ' => "%2520".into(),
-            '\0' => "%2500".into(),
-            '\n' => "%250A".into(),
-            '\r' => "%250D".into(),
-            ';' => "%253B".into(),
-            '%' => "%2525".into(),
-            other => format!("%25{:02X}", other as u8),
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len().saturating_mul(5));
+    for byte in s.bytes() {
+        use std::fmt::Write;
+        if let Err(e) = write!(out, "%25{:02X}", byte) {
+            tracing::trace!("url_encode_double formatting failed: {e}");
+        }
+    }
+    out
 }
 
 fn unicode_normalize(s: &str) -> String {

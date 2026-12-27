@@ -3,7 +3,7 @@ use std::time::Duration;
 use super::techniques::Technique;
 
 #[derive(Debug, Clone)]
-pub struct WafBypassConfig {
+pub(crate) struct WafBypassConfig {
     pub enabled: bool,
     pub mode: BypassMode,
     pub max_retries: u32,
@@ -13,7 +13,7 @@ pub struct WafBypassConfig {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum BypassMode {
+pub(crate) enum BypassMode {
     Off,
     Incremental,
     Adaptive,
@@ -34,60 +34,87 @@ impl Default for WafBypassConfig {
 }
 
 impl WafBypassConfig {
-    pub async fn from_global_options() -> Self {
+    pub(crate) async fn from_global_options() -> Self {
         let tenant = crate::tenant::resolve();
         let opts = tenant.global_options();
 
         let enabled = opts
             .get("waf_bypass")
             .await
-            .map(|v| v == "true" || v == "1")
+            .map(|v| {
+                matches!(
+                    v.trim().to_ascii_lowercase().as_str(),
+                    "true" | "1" | "y" | "yes" | "on"
+                )
+            })
             .unwrap_or(false);
 
-        let mode = match opts.get("waf_bypass_mode").await.as_deref() {
+        let mode = match opts
+            .get("waf_bypass_mode")
+            .await
+            .map(|v| v.trim().to_ascii_lowercase())
+            .as_deref()
+        {
             Some("adaptive") => BypassMode::Adaptive,
             Some("exhaustive") => BypassMode::Exhaustive,
             Some("incremental") | None => BypassMode::Incremental,
             Some("off") => BypassMode::Off,
-            _ => BypassMode::Incremental,
+            Some(other) => {
+                tracing::warn!("Unknown waf_bypass_mode '{other}', defaulting to incremental");
+                BypassMode::Incremental
+            }
         };
 
         let max_retries = opts
             .get("waf_bypass_retries")
             .await
-            .and_then(|v| v.parse::<u32>().ok())
+            .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(5);
 
         let timeout = opts
             .get("waf_bypass_timeout")
             .await
-            .and_then(|v| v.parse::<u64>().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .filter(|&secs| secs > 0)
             .map(Duration::from_secs)
             .unwrap_or(Duration::from_secs(10));
 
         let techniques = match opts.get("waf_bypass_techniques").await.as_deref() {
-            Some("all") | None => Technique::all().to_vec(),
-            Some(s) if s.is_empty() => Technique::all().to_vec(),
+            Some(s) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("all") => {
+                Technique::all().to_vec()
+            }
+            None => Technique::all().to_vec(),
             Some(s) => {
                 let mut techs: Vec<Technique> = Vec::new();
+                let mut push_unique = |t: Technique| {
+                    if !techs.contains(&t) {
+                        techs.push(t);
+                    }
+                };
                 for part in s.split(',') {
-                    match part.trim() {
-                        "get_body" => techs.push(Technique::GetBodySmuggle),
+                    match part.trim().to_ascii_lowercase().as_str() {
+                        "" => {}
+                        "get_body" => push_unique(Technique::GetBodySmuggle),
                         "encoding" | "url_encode" => {
-                            techs.push(Technique::UrlEncodeSpecials);
-                            techs.push(Technique::DoubleUrlEncode);
-                            techs.push(Technique::UnicodeNormalize);
+                            push_unique(Technique::UrlEncodeSpecials);
+                            push_unique(Technique::DoubleUrlEncode);
+                            push_unique(Technique::UnicodeNormalize);
                         }
-                        "method_override" => techs.push(Technique::MethodOverride),
-                        "content_type" => techs.push(Technique::ContentTypeSpoof),
-                        "header_smuggle" => techs.push(Technique::HeaderSmuggle),
-                        "chunked" => techs.push(Technique::ChunkedTe),
-                        "desync" => techs.push(Technique::Desync),
-                        "http10" => techs.push(Technique::Http10Downgrade),
-                        "websocket" => techs.push(Technique::WebSocketUpgrade),
-                        "param_pollution" => techs.push(Technique::ParamPollution),
-                        "case_whitespace" => techs.push(Technique::CaseWhitespace),
-                        _ => {}
+                        "url_encode_specials" => push_unique(Technique::UrlEncodeSpecials),
+                        "double_url_encode" => push_unique(Technique::DoubleUrlEncode),
+                        "unicode_normalize" => push_unique(Technique::UnicodeNormalize),
+                        "method_override" => push_unique(Technique::MethodOverride),
+                        "content_type" => push_unique(Technique::ContentTypeSpoof),
+                        "header_smuggle" => push_unique(Technique::HeaderSmuggle),
+                        "chunked" => push_unique(Technique::ChunkedTe),
+                        "desync" => push_unique(Technique::Desync),
+                        "http10" => push_unique(Technique::Http10Downgrade),
+                        "websocket" => push_unique(Technique::WebSocketUpgrade),
+                        "param_pollution" => push_unique(Technique::ParamPollution),
+                        "case_whitespace" => push_unique(Technique::CaseWhitespace),
+                        other => {
+                            tracing::warn!("Unknown waf_bypass_techniques entry '{other}' ignored");
+                        }
                     }
                 }
                 if techs.is_empty() {

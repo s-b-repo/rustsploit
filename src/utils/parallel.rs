@@ -33,11 +33,11 @@ use futures::stream::{self, StreamExt};
 
 /// Boxed, dynamic, Send-bound future. Use this as the `Vec`'s element type
 /// when building a batch of work for [`run_buffered`].
-pub type BoxFut<R> = Pin<Box<dyn Future<Output = R> + Send>>;
+pub(crate) type BoxFut<R> = Pin<Box<dyn Future<Output = R> + Send>>; // audit-allow: type-erased future for futures::stream::buffered
 
 /// Run a batch of futures with at most `max_concurrency` polling at the
 /// same time. Returns results **in input order**.
-pub async fn run_buffered<R>(work: Vec<BoxFut<R>>, max_concurrency: usize) -> Vec<R>
+pub(crate) async fn run_buffered<R>(work: Vec<BoxFut<R>>, max_concurrency: usize) -> Vec<R>
 where
     R: Send + 'static,
 {
@@ -49,7 +49,10 @@ where
 /// when the caller doesn't care about input ordering and can benefit from
 /// progressing on fastest-completing work first (e.g. scanners that emit hits
 /// as they land).
-pub async fn run_buffered_unordered<R>(work: Vec<BoxFut<R>>, max_concurrency: usize) -> Vec<R>
+pub(crate) async fn run_buffered_unordered<R>(
+    work: Vec<BoxFut<R>>,
+    max_concurrency: usize,
+) -> Vec<R>
 where
     R: Send + 'static,
 {
@@ -73,6 +76,6 @@ mod tests {
             })
             .collect();
         let out = run_buffered(work, 4).await;
-        assert_eq!(out, vec![6, 4, 2, 0]);
+        assert_eq!(out, vec![6, 4, 2, 0]); // audit-allow: test
     }
 }

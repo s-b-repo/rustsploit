@@ -1,6 +1,5 @@
 use anyhow::{Context, Result};
-use colored::*;
-use futures::stream::{FuturesUnordered, StreamExt};
+use colored::Colorize;
 use rand::RngExt;
 use std::collections::HashMap;
 use std::future::Future;
@@ -11,7 +10,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{Mutex, Semaphore};
 
 /// Standard IP exclusion ranges for mass scanning (private, reserved, CDN, DNS).
-pub const EXCLUDED_RANGES: &[&str] = &[
+pub(crate) const EXCLUDED_RANGES: &[&str] = &[
     "10.0.0.0/8",
     "127.0.0.0/8",
     "172.16.0.0/12",
@@ -47,7 +46,7 @@ pub const EXCLUDED_RANGES: &[&str] = &[
 
 /// Standard statistics tracking for bruteforce modules.
 /// Provides real-time progress with ETA, percentage, speed, and lockout detection.
-pub struct BruteforceStats {
+pub(crate) struct BruteforceStats {
     total_attempts: AtomicU64,
     successful_attempts: AtomicU64,
     failed_attempts: AtomicU64,
@@ -60,7 +59,7 @@ pub struct BruteforceStats {
 }
 
 impl BruteforceStats {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             total_attempts: AtomicU64::new(0),
             successful_attempts: AtomicU64::new(0),
@@ -75,11 +74,11 @@ impl BruteforceStats {
     }
 
     /// Set the total expected number of attempts (enables percentage + ETA display).
-    pub fn set_total(&self, n: u64) {
+    pub(crate) fn set_total(&self, n: u64) {
         self.total_expected.store(n, Ordering::Relaxed);
     }
 
-    pub fn record_attempt(&self, success: bool, error: bool) {
+    pub(crate) fn record_attempt(&self, success: bool, error: bool) {
         self.total_attempts.fetch_add(1, Ordering::Relaxed);
         if error {
             self.error_attempts.fetch_add(1, Ordering::Relaxed);
@@ -93,24 +92,24 @@ impl BruteforceStats {
         }
     }
 
-    pub fn record_success(&self) {
+    pub(crate) fn record_success(&self) {
         self.record_attempt(true, false);
     }
 
-    pub fn record_failure(&self) {
+    pub(crate) fn record_failure(&self) {
         self.record_attempt(false, false);
     }
 
-    pub fn record_retry(&self) {
+    pub(crate) fn record_retry(&self) {
         self.retried_attempts.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Returns true if consecutive errors exceed the threshold (possible lockout).
-    pub fn is_lockout_likely(&self, threshold: u64) -> bool {
+    pub(crate) fn is_lockout_likely(&self, threshold: u64) -> bool {
         self.consecutive_errors.load(Ordering::Relaxed) >= threshold
     }
 
-    pub async fn record_error_detail(&self, msg: String) {
+    pub(crate) async fn record_error_detail(&self, msg: String) {
         let mut guard = self.unique_errors.lock().await;
         // Cap distinct messages: a host whose errors embed unique data
         // (addresses, timestamps, banners) would otherwise grow this map
@@ -123,12 +122,12 @@ impl BruteforceStats {
         *guard.entry(msg).or_insert(0) += 1;
     }
 
-    pub async fn record_error(&self, msg: String) {
+    pub(crate) async fn record_error(&self, msg: String) {
         self.record_attempt(false, true);
         self.record_error_detail(msg).await;
     }
 
-    pub fn print_progress(&self) {
+    pub(crate) fn print_progress(&self) {
         let total = self.total_attempts.load(Ordering::Acquire);
         let success = self.successful_attempts.load(Ordering::Acquire);
         let errors = self.error_attempts.load(Ordering::Acquire);
@@ -171,7 +170,7 @@ impl BruteforceStats {
         }
     }
 
-    pub async fn print_final(&self) {
+    pub(crate) async fn print_final(&self) {
         crate::mprintln!();
         let total = self.total_attempts.load(Ordering::Acquire);
         let success = self.successful_attempts.load(Ordering::Acquire);
@@ -225,7 +224,7 @@ impl BruteforceStats {
 /// `base_ms` — base delay in milliseconds (e.g. 500)
 /// `attempt` — retry attempt number (0-indexed, delay doubles each time)
 /// `max_multiplier` — cap on the 2^attempt multiplier (e.g. 8 = max 8x base)
-pub fn backoff_delay(base_ms: u64, attempt: u32, max_multiplier: u64) -> Duration {
+pub(crate) fn backoff_delay(base_ms: u64, attempt: u32, max_multiplier: u64) -> Duration {
     let multiplier = (1u64 << attempt.min(16)).min(max_multiplier);
     let backoff = base_ms.saturating_mul(multiplier);
     let jitter = if backoff > 0 {
@@ -236,7 +235,7 @@ pub fn backoff_delay(base_ms: u64, attempt: u32, max_multiplier: u64) -> Duratio
     Duration::from_millis(backoff.saturating_add(jitter))
 }
 
-pub fn generate_random_public_ip(exclusions: &[ipnetwork::IpNetwork]) -> Option<IpAddr> {
+pub(crate) fn generate_random_public_ip(exclusions: &[ipnetwork::IpNetwork]) -> Option<IpAddr> {
     let mut rng = rand::rng();
     const MAX_ATTEMPTS: u32 = 500_000;
     for _ in 0..MAX_ATTEMPTS {
@@ -301,27 +300,29 @@ pub fn generate_random_public_ip(exclusions: &[ipnetwork::IpNetwork]) -> Option<
 
 /// Check if a target string is a CIDR subnet (e.g. "192.168.8.0/21").
 /// Any valid CIDR notation (including 0.0.0.0/0) is treated as a subnet target.
-pub fn is_subnet_target(target: &str) -> bool {
-    if !target.contains('/') {
+pub(crate) fn is_subnet_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    if !trimmed.contains('/') {
         return false;
     }
-    target.parse::<ipnetwork::IpNetwork>().is_ok()
+    trimmed.parse::<ipnetwork::IpNetwork>().is_ok()
 }
 
 /// Parse a CIDR string into an IpNetwork for lazy iteration.
 /// Does NOT allocate a Vec — callers iterate with `network.iter()`.
 /// This handles ANY subnet size (/0 through /32) without OOM risk.
-pub fn parse_subnet(target: &str) -> Result<ipnetwork::IpNetwork, anyhow::Error> {
-    let network: ipnetwork::IpNetwork = target
+pub(crate) fn parse_subnet(target: &str) -> Result<ipnetwork::IpNetwork, anyhow::Error> {
+    let trimmed = target.trim();
+    let network: ipnetwork::IpNetwork = trimmed
         .parse()
-        .map_err(|e| anyhow::anyhow!("Invalid CIDR '{}': {}", target, e))?;
+        .map_err(|e| anyhow::anyhow!("Invalid CIDR '{}': {}", trimmed, e))?;
     Ok(network)
 }
 
 /// Get the number of host IPs in a network (for display purposes).
-pub fn subnet_host_count(net: &ipnetwork::IpNetwork) -> u128 {
+pub(crate) fn subnet_host_count(net: &ipnetwork::IpNetwork) -> u128 {
     match net.size() {
-        ipnetwork::NetworkSize::V4(n) => n as u128,
+        ipnetwork::NetworkSize::V4(n) => u128::from(n),
         ipnetwork::NetworkSize::V6(n) => n,
     }
 }
@@ -335,17 +336,18 @@ pub fn subnet_host_count(net: &ipnetwork::IpNetwork) -> u128 {
 /// paths. Bare "0.0.0.0" is an operator alias for the full-internet sweep
 /// (2026-06-09, reversing the earlier M45 single-host rule); the scheduler
 /// still gates the actual sweep behind an advisory + confirmation.
-pub fn is_mass_scan_target(target: &str) -> bool {
-    let lower = target.trim().to_ascii_lowercase();
-    target == "random"
-        || target == "0.0.0.0/0"
-        || target == "0.0.0.0"
+pub(crate) fn is_mass_scan_target(target: &str) -> bool {
+    let trimmed = target.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower == "random"
+        || trimmed == "0.0.0.0/0"
+        || trimmed == "0.0.0.0"
         || lower == "seq"
         || lower == "sequential"
         || lower.starts_with("seq:")
         || lower.starts_with("sequential:")
-        || is_subnet_target(target)
-        || std::path::Path::new(target).is_file()
+        || is_subnet_target(trimmed)
+        || std::path::Path::new(trimmed).is_file()
 }
 
 // MassScanConfig and run_mass_scan removed in v0.5.1 — universal mass-scan
@@ -358,7 +360,7 @@ pub fn is_mass_scan_target(target: &str) -> bool {
 
 /// Result of a single login attempt.
 #[derive(Debug)]
-pub enum LoginResult {
+pub(crate) enum LoginResult {
     /// Authentication succeeded.
     Success,
     /// Authentication was explicitly rejected. Do not retry.
@@ -369,7 +371,7 @@ pub enum LoginResult {
 
 /// Credential combination strategy.
 #[derive(Clone, Copy, Debug)]
-pub enum ComboMode {
+pub(crate) enum ComboMode {
     /// Pair user\[i\] with pass\[i\], cycling the shorter list.
     Linear,
     /// Full cross product: every user × every password.
@@ -400,18 +402,38 @@ pub(crate) enum StopMode {
     All,
 }
 
-/// Resolve the stop mode from `setg cred_stop_mode`, falling back to the config's
-/// `stop_on_success` (true => Host, false => All) when unset/unknown.
-pub(crate) fn resolve_stop_mode(default_stop_on_success: bool) -> StopMode {
+/// Hard cap on collected error rows across a run (including streamed batches)
+/// so an erroring host over a multi-million item run cannot exhaust RAM.
+pub(crate) const MAX_RECORDED_ERRORS: usize = 10_000;
+
+/// Append `src` into `dst` without exceeding [`MAX_RECORDED_ERRORS`].
+pub(crate) fn extend_errors_capped(
+    dst: &mut Vec<(String, String, String, String)>,
+    src: Vec<(String, String, String, String)>,
+) {
+    let remaining = MAX_RECORDED_ERRORS.saturating_sub(dst.len());
+    if remaining > 0 {
+        dst.extend(src.into_iter().take(remaining));
+    }
+}
+
+/// Releases an atomic pause flag unconditionally on drop so a panic, abort, or
+/// early return inside the pause holder can never leave workers parked forever.
+struct PauseGuard<'a>(&'a AtomicBool);
+
+impl Drop for PauseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+fn parse_stop_mode(raw: Option<String>, default_stop_on_success: bool) -> StopMode {
     let fallback = if default_stop_on_success {
         StopMode::Host
     } else {
         StopMode::All
     };
-    match crate::tenant::resolve()
-        .global_options()
-        .try_get("cred_stop_mode")
-    {
+    match raw {
         Some(v) => match v.trim().to_lowercase().as_str() {
             "host" | "first" => StopMode::Host,
             "user" | "peruser" | "per_user" => StopMode::User,
@@ -425,6 +447,16 @@ pub(crate) fn resolve_stop_mode(default_stop_on_success: bool) -> StopMode {
     }
 }
 
+/// Async version of [`resolve_stop_mode`] using `.get().await` so concurrent
+/// option writes never race with a `try_read` miss.
+pub(crate) async fn resolve_stop_mode_async(default_stop_on_success: bool) -> StopMode {
+    let raw = crate::tenant::resolve()
+        .global_options()
+        .get("cred_stop_mode")
+        .await;
+    parse_stop_mode(raw, default_stop_on_success)
+}
+
 /// Generate credential pairs with full combo mode control.
 /// - Linear: pairs user\[i\] with pass\[i\], cycling the shorter list.
 /// - Combo: full cross product (user × pass).
@@ -432,17 +464,36 @@ pub(crate) fn resolve_stop_mode(default_stop_on_success: bool) -> StopMode {
 ///
 /// Output is hard-capped at `MAX_COMBOS` entries; if the requested combo count
 /// exceeds the cap, a warning is printed and the remainder is dropped.
-pub fn generate_combos_mode(
+pub(crate) fn generate_combos_mode(
     usernames: &[String],
     passwords: &[String],
     mode: ComboMode,
+) -> Vec<(String, String)> {
+    generate_combos_mode_offset(usernames, passwords, mode, 0)
+}
+
+/// Like [`generate_combos_mode`], but for [`ComboMode::Linear`] starts the
+/// username index at `pass_offset % usernames.len()` so streamed password
+/// batches preserve continuous 1:1 pairing instead of restarting at user 0 on
+/// every batch.
+fn generate_combos_mode_offset(
+    usernames: &[String],
+    passwords: &[String],
+    mode: ComboMode,
+    pass_offset: usize,
 ) -> Vec<(String, String)> {
     if usernames.is_empty() || passwords.is_empty() {
         return Vec::new();
     }
     let requested = match mode {
         ComboMode::Combo | ComboMode::Spray => usernames.len().saturating_mul(passwords.len()),
-        ComboMode::Linear => std::cmp::max(usernames.len(), passwords.len()),
+        ComboMode::Linear => {
+            if pass_offset == 0 {
+                std::cmp::max(usernames.len(), passwords.len())
+            } else {
+                passwords.len()
+            }
+        }
     };
     let cap = requested.min(MAX_COMBOS);
     if requested > MAX_COMBOS {
@@ -478,9 +529,11 @@ pub fn generate_combos_mode(
         }
         ComboMode::Linear => {
             for i in 0..cap {
-                let u = &usernames[i % usernames.len()];
-                let p = &passwords[i % passwords.len()];
-                combos.push((u.clone(), p.clone()));
+                let user_idx = pass_offset.wrapping_add(i) % usernames.len();
+                let pass_idx = i % passwords.len();
+                if let (Some(u), Some(p)) = (usernames.get(user_idx), passwords.get(pass_idx)) {
+                    combos.push((u.clone(), p.clone()));
+                }
             }
         }
     }
@@ -489,30 +542,26 @@ pub fn generate_combos_mode(
 
 /// Load user:pass credential pairs from a file (one pair per line, colon-separated).
 /// Uses streaming for large files to avoid OOM with huge credential lists.
-pub fn load_credential_file(path: &str) -> Result<Vec<(String, String)>> {
+pub(crate) fn load_credential_file(path: &str) -> Result<Vec<(String, String)>> {
     let mut combos = Vec::new();
     if crate::utils::wordlist::should_stream(path) {
-        // The "streaming" branch still accumulates every parsed pair into a
-        // single in-memory Vec, so a multi-GB credential file would OOM the
-        // process. Enforce a hard entry cap: once we hit MAX_COMBOS, stop
-        // accumulating and warn, mirroring generate_combos_mode's behaviour.
+        // Stop reading the file as soon as MAX_COMBOS is reached instead of
+        // scanning the rest of a multi-GB file only to discard it.
         let mut capped = false;
-        crate::utils::load_lines_batched(
+        crate::utils::load_lines_batched_until(
             path,
             crate::utils::wordlist::DEFAULT_BATCH_SIZE,
             |batch| {
-                if capped {
-                    return;
-                }
                 for line in batch {
                     if combos.len() >= MAX_COMBOS {
                         capped = true;
-                        break;
+                        return false;
                     }
                     if let Some((user, pass)) = line.split_once(':') {
                         combos.push((user.to_string(), pass.to_string()));
                     }
                 }
+                true
             },
         )?;
         if capped {
@@ -527,10 +576,25 @@ pub fn load_credential_file(path: &str) -> Result<Vec<(String, String)>> {
         }
     } else {
         let lines = crate::utils::load_lines(path)?;
+        let mut capped = false;
         for line in lines {
+            if combos.len() >= MAX_COMBOS {
+                capped = true;
+                break;
+            }
             if let Some((user, pass)) = line.split_once(':') {
                 combos.push((user.to_string(), pass.to_string()));
             }
+        }
+        if capped {
+            crate::meprintln!(
+                "{}",
+                format!(
+                    "[!] Credential file cap reached: truncated to {} pairs. Split the file or use a smaller list.",
+                    MAX_COMBOS
+                )
+                .yellow()
+            );
         }
     }
     Ok(combos)
@@ -545,7 +609,7 @@ pub fn load_credential_file(path: &str) -> Result<Vec<(String, String)>> {
 ///
 /// Examples: `1:4:a1` = 1–4 chars of [a-z0-9]; `6:8:A1!@#` = 6–8 chars of
 /// [A-Z0-9] plus the literals `!`, `@`, `#`.
-pub fn generate_mask_passwords(spec: &str) -> Result<Vec<String>> {
+pub(crate) fn generate_mask_passwords(spec: &str) -> Result<Vec<String>> {
     let mut it = spec.splitn(3, ':');
     let (min_s, max_s, charset_s) = match (it.next(), it.next(), it.next()) {
         (Some(a), Some(b), Some(c)) => (a, b, c),
@@ -621,17 +685,23 @@ pub fn generate_mask_passwords(spec: &str) -> Result<Vec<String>> {
                 capped = true;
                 break 'lengths;
             }
-            out.push(idx.iter().map(|&i| charset[i]).collect());
+            out.push(
+                idx.iter()
+                    .filter_map(|&i| charset.get(i).copied())
+                    .collect(),
+            );
             // Increment the odometer; `carry` stays true while a position wraps.
             let mut carry = true;
             let mut pos = len;
             while carry && pos > 0 {
                 pos -= 1;
-                idx[pos] += 1;
-                if idx[pos] == charset.len() {
-                    idx[pos] = 0;
-                } else {
-                    carry = false;
+                if let Some(digit) = idx.get_mut(pos) {
+                    *digit += 1;
+                    if *digit == charset.len() {
+                        *digit = 0;
+                    } else {
+                        carry = false;
+                    }
                 }
             }
             // A carry that survives past position 0 means this length is done.
@@ -654,10 +724,11 @@ pub fn generate_mask_passwords(spec: &str) -> Result<Vec<String>> {
 }
 
 /// Whether streaming-bruteforce batch resume is enabled (`setg bruteforce_resume y`).
-fn bruteforce_resume_enabled() -> bool {
+async fn bruteforce_resume_enabled() -> bool {
     match crate::tenant::resolve()
         .global_options()
-        .try_get("bruteforce_resume")
+        .get("bruteforce_resume")
+        .await
     {
         Some(v) => matches!(
             v.trim().to_lowercase().as_str(),
@@ -747,7 +818,8 @@ fn bruteforce_resume_key(
     // And the wordlist CONTENT, not just its name+size (same-size different
     // bytes previously resolved to the same key). Stream the digest through a
     // buffered reader — hashing a multi-GB list must not slurp it into memory.
-    let content = match std::fs::File::open(pass_path) {
+    let opened = std::fs::File::open(pass_path); // audit-allow: called inside spawn_blocking
+    let content = match opened {
         Ok(f) => {
             let mut reader = std::io::BufReader::with_capacity(256 * 1024, f);
             let mut file_hasher = Sha256::new();
@@ -804,7 +876,7 @@ fn bruteforce_resume_key(
 /// combo/cross/spray were recognized, so `creds_helper`'s default `cartesian`
 /// silently fell through to `Linear` — a 5×1000 run did 1000 attempts instead
 /// of 5000 across ~15 harness modules.
-pub fn parse_combo_mode(input: &str) -> ComboMode {
+pub(crate) fn parse_combo_mode(input: &str) -> ComboMode {
     match input.trim().to_lowercase().as_str() {
         "combo" | "cross" | "cartesian" => ComboMode::Combo,
         "spray" | "password_spray" => ComboMode::Spray,
@@ -815,7 +887,7 @@ pub fn parse_combo_mode(input: &str) -> ComboMode {
 
 /// Common configuration for the bruteforce engine.
 #[derive(Clone)]
-pub struct BruteforceConfig {
+pub(crate) struct BruteforceConfig {
     pub target: String,
     pub port: u16,
     pub concurrency: usize,
@@ -830,7 +902,7 @@ pub struct BruteforceConfig {
 }
 
 /// Results from a bruteforce run.
-pub struct BruteforceResult {
+pub(crate) struct BruteforceResult {
     /// Successful credentials: (display_addr, username, password).
     pub found: Vec<(String, String, String)>,
     /// Errored attempts: (display_addr, username, password, error_message).
@@ -839,7 +911,7 @@ pub struct BruteforceResult {
 
 impl BruteforceResult {
     /// Print found credentials to console.
-    pub fn print_found(&self) {
+    pub(crate) fn print_found(&self) {
         if self.found.is_empty() {
             crate::mprintln!("{}", "[-] No credentials found.".yellow());
         } else {
@@ -869,7 +941,7 @@ type BruteforceErrorList = Arc<Mutex<Vec<(String, String, String, String)>>>;
 ///
 /// Handles: concurrency limiting, progress reporting, retry with backoff,
 /// lockout detection, credential storage, and result collection.
-pub async fn run_bruteforce<F, Fut>(
+pub(crate) async fn run_bruteforce<F, Fut>(
     config: &BruteforceConfig,
     combos: Vec<(String, String)>,
     try_login: F,
@@ -900,11 +972,26 @@ fn engine_cancelled(
 /// multi-batch driver (the streaming path) can give up ACROSS batches: when the
 /// engine trips `abort` (host blocking/dead, no success), the driver stops
 /// feeding it the rest of the wordlist instead of re-pausing every batch.
-pub async fn run_bruteforce_with_abort<F, Fut>(
+pub(crate) async fn run_bruteforce_with_abort<F, Fut>(
     config: &BruteforceConfig,
     combos: Vec<(String, String)>,
     try_login: F,
     abort: Arc<AtomicBool>,
+) -> Result<BruteforceResult>
+where
+    F: Fn(String, u16, String, String) -> Fut + Send + Sync + 'static + Clone,
+    Fut: Future<Output = LoginResult> + Send,
+{
+    let found_users = Arc::new(Mutex::new(std::collections::HashSet::new()));
+    run_bruteforce_inner(config, combos, try_login, abort, found_users).await
+}
+
+async fn run_bruteforce_inner<F, Fut>(
+    config: &BruteforceConfig,
+    combos: Vec<(String, String)>,
+    try_login: F,
+    abort: Arc<AtomicBool>,
+    found_users: Arc<Mutex<std::collections::HashSet<String>>>,
 ) -> Result<BruteforceResult>
 where
     F: Fn(String, u16, String, String) -> Fut + Send + Sync + 'static + Clone,
@@ -916,22 +1003,15 @@ where
     // combo purely to hash them, which multilplies across a 10M-combo list.
     let combos = {
         let mut seen: std::collections::HashSet<&(String, String)> =
-            std::collections::HashSet::new();
-        let mut keep = vec![false; combos.len()];
-        for (idx, combo) in combos.iter().enumerate() {
-            keep[idx] = seen.insert(combo);
+            std::collections::HashSet::with_capacity(combos.len());
+        let mut keep = Vec::with_capacity(combos.len());
+        for combo in &combos {
+            keep.push(seen.insert(combo));
         }
-        let mut pos = 0usize;
+        let mut keep_iter = keep.into_iter();
         combos
             .into_iter()
-            .filter(|_| {
-                let keep_it = match keep.get(pos) {
-                    Some(k) => *k,
-                    None => false,
-                };
-                pos += 1;
-                keep_it
-            })
+            .filter(|_| keep_iter.next().unwrap_or(false))
             .collect::<Vec<(String, String)>>()
     };
 
@@ -945,7 +1025,7 @@ where
         anyhow::bail!("No credential combinations to test");
     }
 
-    let display_addr = format!("{}:{}", config.target, config.port);
+    let display_addr = crate::utils::network::format_host_port(&config.target, config.port);
     crate::mprintln!("\n[*] Starting brute-force on {}", display_addr);
     crate::mprintln!("{}", format!("[*] Total attempts: {}", total).cyan());
     crate::mprintln!();
@@ -965,26 +1045,25 @@ where
     // Stop granularity (host / per-user / find-all). `found_users` backs per-user
     // mode: once a username's password is found, further attempts for that user
     // are skipped while other users keep going.
-    let stop_mode = resolve_stop_mode(config.stop_on_success);
-    let found_users: Arc<Mutex<std::collections::HashSet<String>>> =
-        Arc::new(Mutex::new(std::collections::HashSet::new()));
+    let stop_mode = resolve_stop_mode_async(config.stop_on_success).await;
     let semaphore = Arc::new(Semaphore::new(
         config.concurrency.clamp(1, Semaphore::MAX_PERMITS),
     ));
 
-    // Progress reporter
+    // Progress reporter (scoped so background/API jobs capture output properly
+    // and live carriage-return updates stay suppressed in headless/batch modes).
     let stats_p = stats.clone();
     let stop_p = stop.clone();
-    let progress_handle = tokio::spawn(async move {
+    let progress_handle = crate::utils::spawn::spawn_scoped(async move {
+        let show_live =
+            !crate::utils::is_batch_mode() && !crate::config::get_module_config().api_mode;
         loop {
             if stop_p.load(Ordering::Relaxed) {
                 break;
             }
-            stats_p.print_progress();
-            // Sleep the 2 s progress interval in slices so engine shutdown
-            // (which awaits this handle) is not delayed by up to a full
-            // interval after the last attempt — that tail latency repeated
-            // per batch on the streaming path.
+            if show_live {
+                stats_p.print_progress();
+            }
             let mut slept = Duration::ZERO;
             while slept < Duration::from_secs(2) && !stop_p.load(Ordering::Relaxed) {
                 tokio::time::sleep(Duration::from_millis(100)).await;
@@ -993,9 +1072,16 @@ where
         }
     });
 
-    let mut tasks = FuturesUnordered::new();
+    let mut tasks = tokio::task::JoinSet::new();
 
     for (user, pass) in combos {
+        // Reclaim finished task handles continuously so memory stays O(concurrency)
+        // instead of growing to O(combos.len()).
+        while let Some(res) = tasks.try_join_next() {
+            if let Err(e) = res {
+                crate::meprintln!("[!] Task join error: {}", e);
+            }
+        }
         if engine_cancelled(&abort, &cancel_token) {
             break;
         }
@@ -1003,31 +1089,50 @@ where
             break;
         }
 
-        // 4.22: the lockout pause must also gate the DISPATCH loop. The pause
-        // flag was only consulted by workers that had already started, so the
-        // driver kept spawning (and the semaphore kept admitting) fresh
-        // attempts throughout the 30 s pause — exactly the burst the pause is
-        // supposed to suppress. Park here until the pause clears before
-        // taking a permit, so no new attempt can start while paused.
         while paused.load(Ordering::Acquire) {
-            if engine_cancelled(&abort, &cancel_token) {
+            if engine_cancelled(&abort, &cancel_token)
+                || (stop_mode == StopMode::Host && stop.load(Ordering::Relaxed))
+            {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(500)).await;
+            match &cancel_token {
+                Some(tok) => {
+                    tokio::select! {
+                        () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                        () = tok.cancelled() => break,
+                    }
+                }
+                None => tokio::time::sleep(Duration::from_millis(500)).await,
+            }
         }
-        if engine_cancelled(&abort, &cancel_token) {
+        if engine_cancelled(&abort, &cancel_token)
+            || (stop_mode == StopMode::Host && stop.load(Ordering::Relaxed))
+        {
             break;
         }
 
-        // Acquire the permit BEFORE tokio::spawn so the spawn rate is gated by
-        // concurrency, not just runtime parallelism. Otherwise a 100M-combo
-        // wordlist would materialize 100M task structs immediately.
-        let permit = match semaphore.clone().acquire_owned().await {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!("bruteforce semaphore closed, stopping: {e}");
-                break;
+        // Acquire the permit interruptibly BEFORE spawning so cancellation
+        // unwinds promptly even when all concurrency slots are busy.
+        let permit = match &cancel_token {
+            Some(tok) => {
+                tokio::select! {
+                    acquired = semaphore.clone().acquire_owned() => match acquired {
+                        Ok(p) => p,
+                        Err(e) => {
+                            tracing::debug!("bruteforce semaphore closed, stopping: {e}");
+                            break;
+                        }
+                    },
+                    () = tok.cancelled() => break,
+                }
             }
+            None => match semaphore.clone().acquire_owned().await {
+                Ok(p) => p,
+                Err(e) => {
+                    tracing::debug!("bruteforce semaphore closed, stopping: {e}");
+                    break;
+                }
+            },
         };
 
         let target = config.target.clone();
@@ -1055,174 +1160,242 @@ where
         // bruteforce running as a background job or under an API request keeps
         // per-attempt output in the captured buffer instead of leaking it to
         // the real stdout / process-global spool.
-        tasks.push(crate::utils::spawn::spawn_scoped(async move {
+        crate::utils::spawn::spawn_scoped_joinset(&mut tasks, async move {
             // The permit is held for the whole attempt (including retries) by
             // keeping it in scope until the body completes; `drop` at the end
             // makes the release explicit instead of relying on scope exit.
             let body = async move {
-            if engine_cancelled(&abort_c, &cancel_token_c) { return; }
-            if stop_mode == StopMode::Host && stop_c.load(Ordering::Relaxed) { return; }
-            // Per-user mode: skip a username once its password has been found.
-            if stop_mode == StopMode::User && found_users_c.lock().await.contains(&user) { return; }
-
-            let mut retries = 0usize;
-            loop {
-                // 4.22: re-check the pause at the TOP of every iteration, not
-                // just once at worker start. A retrying worker used to `continue`
-                // straight back into `try_login` with no pause check, so a
-                // single connection-erroring credential kept hammering the
-                // host through the entire 30 s lockout pause. Parking here
-                // also means the in-flight worker stops as soon as the pause
-                // is raised instead of finishing its current (retrying)
-                // sequence first.
-                while paused_c.load(Ordering::Acquire) {
-                    if engine_cancelled(&abort_c, &cancel_token_c) {
-                        return;
-                    }
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                }
                 if engine_cancelled(&abort_c, &cancel_token_c) {
                     return;
                 }
-                let result = try_login_c(target.clone(), port, user.clone(), pass.clone()).await;
+                if stop_mode == StopMode::Host && stop_c.load(Ordering::Relaxed) {
+                    return;
+                }
+                // Per-user mode: skip a username once its password has been found.
+                if stop_mode == StopMode::User && found_users_c.lock().await.contains(&user) {
+                    return;
+                }
 
-                match result {
-                    LoginResult::Success => {
-                        crate::mprintln!("\r{}", format!("[+] {} -> {}:{}", display, user, pass).green().bold());
-                        if crate::cred_store::store_credential(crate::cred_store::NewCred {
-                            host: &target, port, service, username: &user, secret: &pass,
-                            cred_type: crate::cred_store::CredType::Password,
-                            source_module: source,
-                        }).await.is_none() {
-                            eprintln!("[!] Failed to store credential for {}:{}@{}", user, pass, target);
+                let mut retries = 0usize;
+                loop {
+                    // 4.22: re-check the pause at the TOP of every iteration, not
+                    // just once at worker start. A retrying worker used to `continue`
+                    // straight back into `try_login` with no pause check, so a
+                    // single connection-erroring credential kept hammering the
+                    // host through the entire 30 s lockout pause. Parking here
+                    // also means the in-flight worker stops as soon as the pause
+                    // is raised instead of finishing its current (retrying)
+                    // sequence first.
+                    while paused_c.load(Ordering::Acquire) {
+                        if engine_cancelled(&abort_c, &cancel_token_c)
+                            || (stop_mode == StopMode::Host && stop_c.load(Ordering::Relaxed))
+                        {
+                            return;
                         }
-                        found_c.lock().await.push((display.clone(), user.clone(), pass.clone()));
-                        stats_c.record_success();
-                        match stop_mode {
-                            // Stop the whole host on the first valid credential.
-                            StopMode::Host => stop_c.store(true, Ordering::Relaxed),
-                            // Remember this user so other workers skip it, but keep
-                            // testing the remaining usernames.
-                            StopMode::User => {
-                                found_users_c.lock().await.insert(user.clone());
-                            }
-                            // Find-all: keep going.
-                            StopMode::All => {}
-                        }
-                        break;
-                    }
-                    LoginResult::AuthFailed => {
-                        stats_c.record_failure();
-                        if verbose {
-                            crate::mprintln!("\r{}", format!("[-] {} -> {}:{}", display, user, pass).dimmed());
-                        }
-                        break;
-                    }
-                    LoginResult::Error { message, retryable } => {
-                        if retryable && retries < max_retries {
-                            retries += 1;
-                            stats_c.record_retry();
-                            if verbose {
-                                crate::mprintln!("\r{}", format!(
-                                    "[!] {} -> {}:{} retry {}/{} - {}",
-                                    display, user, pass, retries, max_retries, message
-                                ).yellow());
-                            }
-                            let backoff = backoff_delay(
-                                500,
-                                u32::try_from(retries - 1).unwrap_or(u32::MAX),
-                                8,
-                            );
-                            // Sleep interruptibly: a cancelled run must not sit
-                            // out the backoff before noticing.
-                            match &cancel_token_c {
-                                Some(tok) => {
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(backoff) => {}
-                                        _ = tok.cancelled() => return,
-                                    }
+                        match &cancel_token_c {
+                            Some(tok) => {
+                                tokio::select! {
+                                    () = tokio::time::sleep(Duration::from_millis(500)) => {}
+                                    () = tok.cancelled() => return,
                                 }
-                                None => tokio::time::sleep(backoff).await,
                             }
-                            continue;
+                            None => tokio::time::sleep(Duration::from_millis(500)).await,
                         }
-                        stats_c.record_error(message.clone()).await;
-                        if stats_c.is_lockout_likely(10) && !paused_c.swap(true, Ordering::AcqRel) {
-                            let pauses = lockout_pauses_c.fetch_add(1, Ordering::Relaxed) + 1;
-                            // Give up (medusa-style) once repeated pauses make no
-                            // progress: a dead host / wrong protocol / hard block
-                            // shouldn't pause-and-grind the whole wordlist forever.
-                            if pauses >= MAX_LOCKOUT_PAUSES && found_c.lock().await.is_empty() {
+                    }
+                    if engine_cancelled(&abort_c, &cancel_token_c)
+                        || (stop_mode == StopMode::Host && stop_c.load(Ordering::Relaxed))
+                    {
+                        return;
+                    }
+                    let result =
+                        try_login_c(target.clone(), port, user.clone(), pass.clone()).await;
+
+                    match result {
+                        LoginResult::Success => {
+                            crate::mprintln!(
+                                "\r{}",
+                                format!("[+] {} -> {}:{}", display, user, pass)
+                                    .green()
+                                    .bold()
+                            );
+                            if crate::cred_store::store_credential(crate::cred_store::NewCred {
+                                host: &target,
+                                port,
+                                service,
+                                username: &user,
+                                secret: &pass,
+                                cred_type: crate::cred_store::CredType::Password,
+                                source_module: source,
+                            })
+                            .await
+                            .is_none()
+                            {
                                 crate::meprintln!(
+                                    "[!] Failed to store credential for {}@{}",
+                                    user,
+                                    target
+                                );
+                            }
+                            found_c.lock().await.push((
+                                display.clone(),
+                                user.clone(),
+                                pass.clone(),
+                            ));
+                            stats_c.record_success();
+                            match stop_mode {
+                                // Stop the whole host on the first valid credential.
+                                StopMode::Host => stop_c.store(true, Ordering::Relaxed),
+                                // Remember this user so other workers skip it, but keep
+                                // testing the remaining usernames.
+                                StopMode::User => {
+                                    found_users_c.lock().await.insert(user.clone());
+                                }
+                                // Find-all: keep going.
+                                StopMode::All => {}
+                            }
+                            break;
+                        }
+                        LoginResult::AuthFailed => {
+                            stats_c.record_failure();
+                            if verbose {
+                                crate::mprintln!(
+                                    "\r{}",
+                                    format!("[-] {} -> {}:{}", display, user, pass).dimmed()
+                                );
+                            }
+                            break;
+                        }
+                        LoginResult::Error { message, retryable } => {
+                            if retryable && retries < max_retries {
+                                retries += 1;
+                                stats_c.record_retry();
+                                if verbose {
+                                    crate::mprintln!(
+                                        "\r{}",
+                                        format!(
+                                            "[!] {} -> {}:{} retry {}/{} - {}",
+                                            display, user, pass, retries, max_retries, message
+                                        )
+                                        .yellow()
+                                    );
+                                }
+                                let backoff = backoff_delay(
+                                    500,
+                                    u32::try_from(retries - 1).unwrap_or(u32::MAX),
+                                    8,
+                                );
+                                // Sleep interruptibly: a cancelled run must not sit
+                                // out the backoff before noticing.
+                                match &cancel_token_c {
+                                    Some(tok) => {
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(backoff) => {}
+                                            _ = tok.cancelled() => return,
+                                        }
+                                    }
+                                    None => tokio::time::sleep(backoff).await,
+                                }
+                                continue;
+                            }
+                            stats_c.record_error(message.clone()).await;
+                            if stats_c.is_lockout_likely(10)
+                                && !paused_c.swap(true, Ordering::AcqRel)
+                            {
+                                let pause_guard = PauseGuard(&paused_c);
+                                let pauses = lockout_pauses_c.fetch_add(1, Ordering::Relaxed) + 1;
+                                // Give up (medusa-style) once repeated pauses make no
+                                // progress: a dead host / wrong protocol / hard block
+                                // shouldn't pause-and-grind the whole wordlist forever.
+                                if pauses >= MAX_LOCKOUT_PAUSES && found_c.lock().await.is_empty() {
+                                    crate::meprintln!(
                                     "\n{}",
                                     format!(
                                         "[!] Giving up on {} — {} lockout pauses, no success (host blocking/down?)",
                                         display, pauses
                                     ).red().bold()
                                 );
-                                abort_c.store(true, Ordering::Relaxed);
-                                paused_c.store(false, Ordering::Release);
-                                break;
-                            }
-                            crate::meprintln!(
+                                    abort_c.store(true, Ordering::Relaxed);
+                                    drop(pause_guard);
+                                    break;
+                                }
+                                crate::meprintln!(
                                 "\n{}",
                                 format!(
                                     "[!] WARNING: 10+ consecutive errors — possible rate limiting. Pausing 30s... (pause {}/{})",
                                     pauses, MAX_LOCKOUT_PAUSES
                                 ).red().bold()
                             );
-                            // Interruptible 30 s pause: cancellation (or the
-                            // caller aborting) ends the run now, not in 30 s.
-                            match &cancel_token_c {
-                                Some(tok) => {
-                                    tokio::select! {
-                                        _ = tokio::time::sleep(Duration::from_secs(30)) => {}
-                                        _ = tok.cancelled() => {
-                                            paused_c.store(false, Ordering::Release);
-                                            return;
+                                // Interruptible 30 s pause: cancellation (or the
+                                // caller aborting) ends the run now, not in 30 s.
+                                match &cancel_token_c {
+                                    Some(tok) => {
+                                        tokio::select! {
+                                            _ = tokio::time::sleep(Duration::from_secs(30)) => {}
+                                            _ = tok.cancelled() => {
+                                                drop(pause_guard);
+                                                return;
+                                            }
                                         }
                                     }
+                                    None => tokio::time::sleep(Duration::from_secs(30)).await,
                                 }
-                                None => tokio::time::sleep(Duration::from_secs(30)).await,
+                                stats_c.consecutive_errors.store(0, Ordering::Relaxed);
+                                drop(pause_guard);
                             }
-                            stats_c.consecutive_errors.store(0, Ordering::Relaxed);
-                            paused_c.store(false, Ordering::Release);
+                            {
+                                let mut err_guard = errors_c.lock().await;
+                                if err_guard.len() < MAX_RECORDED_ERRORS {
+                                    err_guard.push((
+                                        display.clone(),
+                                        user.clone(),
+                                        pass.clone(),
+                                        message.clone(),
+                                    ));
+                                }
+                            }
+                            if verbose {
+                                crate::mprintln!(
+                                    "\r{}",
+                                    format!(
+                                        "[?] {} -> {}:{} error: {}",
+                                        display, user, pass, message
+                                    )
+                                    .yellow()
+                                );
+                            }
+                            break;
                         }
-                        errors_c.lock().await.push((display.clone(), user.clone(), pass.clone(), message.clone()));
-                        if verbose {
-                            crate::mprintln!("\r{}", format!("[?] {} -> {}:{} error: {}", display, user, pass, message).yellow());
-                        }
-                        break;
                     }
                 }
-            }
 
-            if delay_ms > 0 || jitter_ms > 0 {
-                let jitter = if jitter_ms > 0 {
-                    rand::rng().random_range(0..=jitter_ms)
-                } else { 0 };
-                // `delay_ms + jitter` overflowed for delay_ms near u64::MAX and
-                // panic'd in debug / wrapped in release; the cap is `u64::MAX`
-                // ms anyway, so saturate.
-                let throttle = Duration::from_millis(delay_ms.saturating_add(jitter));
-                match &cancel_token_c {
-                    Some(tok) => {
-                        tokio::select! {
-                            _ = tokio::time::sleep(throttle) => {}
-                            _ = tok.cancelled() => {}
+                if delay_ms > 0 || jitter_ms > 0 {
+                    let jitter = if jitter_ms > 0 {
+                        rand::rng().random_range(0..=jitter_ms)
+                    } else {
+                        0
+                    };
+                    // `delay_ms + jitter` overflowed for delay_ms near u64::MAX and
+                    // panic'd in debug / wrapped in release; the cap is `u64::MAX`
+                    // ms anyway, so saturate.
+                    let throttle = Duration::from_millis(delay_ms.saturating_add(jitter));
+                    match &cancel_token_c {
+                        Some(tok) => {
+                            tokio::select! {
+                                _ = tokio::time::sleep(throttle) => {}
+                                _ = tok.cancelled() => {}
+                            }
                         }
+                        None => tokio::time::sleep(throttle).await,
                     }
-                    None => tokio::time::sleep(throttle).await,
                 }
-            }
             };
             body.await;
             drop(permit);
-        }));
+        });
     }
 
     // Wait for remaining tasks
-    while let Some(res) = tasks.next().await {
+    while let Some(res) = tasks.join_next().await {
         if let Err(e) = res {
             crate::meprintln!("[!] Task join error: {}", e);
         }
@@ -1230,7 +1403,7 @@ where
 
     stop.store(true, Ordering::Relaxed);
     if let Err(e) = progress_handle.await {
-        eprintln!("[!] Task join failed: {}", e);
+        crate::meprintln!("[!] Progress task join failed: {}", e);
     }
     stats.print_final().await;
 
@@ -1248,48 +1421,59 @@ where
 /// generated and processed in batches rather than materializing the full cross
 /// product in memory (and without tripping the 100 MB `load_lines` hard cap).
 /// For normal-sized wordlists, falls back to the standard `run_bruteforce`.
-pub async fn run_bruteforce_streaming<F, Fut>(
+/// Wordlist inputs for [`run_bruteforce_streaming_with_state`].
+pub(crate) struct StreamingInputs<'a> {
+    pub usernames: Arc<Vec<String>>,
+    pub password_file: Option<&'a str>,
+    pub passwords: Vec<String>,
+    pub mode: ComboMode,
+    pub extra_combos: Vec<(String, String)>,
+}
+
+/// Shared cross-pass state for [`run_bruteforce_streaming_with_state`].
+pub(crate) struct StreamingState {
+    pub abort: Arc<AtomicBool>,
+    pub found_users: Arc<Mutex<std::collections::HashSet<String>>>,
+}
+
+impl StreamingState {
+    pub(crate) fn new() -> Self {
+        Self {
+            abort: Arc::new(AtomicBool::new(false)),
+            found_users: Arc::new(Mutex::new(std::collections::HashSet::new())),
+        }
+    }
+}
+
+pub(crate) async fn run_bruteforce_streaming<F, Fut>(
     config: &BruteforceConfig,
-    usernames: Arc<Vec<String>>,
-    password_file: Option<&str>,
-    passwords: Vec<String>,
-    mode: ComboMode,
-    extra_combos: Vec<(String, String)>,
+    inputs: StreamingInputs<'_>,
     try_login: F,
+    state: StreamingState,
 ) -> Result<BruteforceResult>
 where
     F: Fn(String, u16, String, String) -> Fut + Send + Sync + 'static + Clone,
     Fut: Future<Output = LoginResult> + Send,
 {
-    let needs_streaming = password_file
-        .map(|p| crate::utils::file_size(p) > crate::utils::STREAMING_THRESHOLD)
-        .unwrap_or(false);
-
-    if !needs_streaming {
+    let StreamingInputs {
+        usernames,
+        password_file,
+        passwords,
+        mode,
+        extra_combos,
+    } = inputs;
+    let StreamingState { abort, found_users } = state;
+    let Some(pass_path) =
+        password_file.filter(|p| crate::utils::file_size(p) >= crate::utils::STREAMING_THRESHOLD)
+    else {
         let mut combos = generate_combos_mode(&usernames, &passwords, mode);
         combos.extend(extra_combos);
-        return run_bruteforce(config, combos, try_login).await;
-    }
-
-    let pass_path = match password_file {
-        Some(p) => p,
-        None => {
-            return run_bruteforce(
-                config,
-                generate_combos_mode(&usernames, &passwords, mode),
-                try_login,
-            )
-            .await;
-        }
+        return run_bruteforce_inner(config, combos, try_login, abort, found_users).await;
     };
+    let size_mb = crate::utils::file_size(pass_path) / (1024 * 1024);
     crate::mprintln!(
         "{}",
-        format!(
-            "[*] Large wordlist detected ({:.0} MB), using streaming mode",
-            f64::from(u32::try_from(crate::utils::file_size(pass_path)).unwrap_or(u32::MAX))
-                / (1024.0 * 1024.0)
-        )
-        .cyan()
+        format!("[*] Large wordlist detected ({size_mb} MB), using streaming mode").cyan()
     );
 
     let mut aggregate = BruteforceResult {
@@ -1322,30 +1506,38 @@ where
         })
     });
 
-    // Shared across batches so a host the engine gives up on (medusa-style) is
-    // not re-attempted batch after batch — the give-up propagates the whole run.
-    let abort = Arc::new(AtomicBool::new(false));
     // Run-context cancellation, polled between batches/sub-chunks below: the
     // engine checks it per attempt, the driver must check it per batch or a
     // cancelled multi-GB stream keeps feeding batches nobody wants.
     let cancel_token = crate::context::cancellation_token();
-    // Honour the stop mode for the cross-batch early-out: only Host mode stops
-    // streaming after the first success; user/all modes keep streaming.
-    let stop_after_first = resolve_stop_mode(config_ref.stop_on_success) == StopMode::Host;
+    // Honour the stop mode across streamed batches: Host stops after first
+    // success, User stops testing already-found users (and halts once every
+    // username has been found), All tests everything.
+    let stop_mode = resolve_stop_mode_async(config_ref.stop_on_success).await;
+    let stop_after_first = stop_mode == StopMode::Host;
 
-    // Optional batch-level resume (`setg bruteforce_resume y`): skip the batches
-    // a prior interrupted run already completed. The reader still streams every
-    // batch in order (the file is read sequentially); we just don't re-attempt
-    // batches at or below the recorded high-water index.
-    let resume_key = if bruteforce_resume_enabled() {
-        Some(bruteforce_resume_key(
-            config_ref.target.as_str(),
-            config_ref.port,
-            pass_path,
-            mode_val,
-            &usernames,
-            config_ref,
-        ))
+    // Optional batch-level resume (`setg bruteforce_resume y`): compute the
+    // content digest off the async executor via `spawn_blocking` so hashing a
+    // multi-GB file never stalls tokio workers.
+    let resume_key = if bruteforce_resume_enabled().await {
+        let target_owned = config_ref.target.clone();
+        let port_val = config_ref.port;
+        let path_owned = pass_path.to_string();
+        let users_clone = Arc::clone(&usernames);
+        let cfg_clone = config_ref.clone();
+        let key = tokio::task::spawn_blocking(move || {
+            bruteforce_resume_key(
+                &target_owned,
+                port_val,
+                &path_owned,
+                mode_val,
+                &users_clone,
+                &cfg_clone,
+            )
+        })
+        .await
+        .context("bruteforce resume key task panicked")?;
+        Some(key)
     } else {
         None
     };
@@ -1366,22 +1558,34 @@ where
     }
 
     let mut batch_idx = 0usize;
-    while let Some(pass_batch) = batch_rx.recv().await {
+    let mut pass_offset = 0usize;
+    let mut all_users_found = false;
+    loop {
+        let next_batch = match &cancel_token {
+            Some(tok) => {
+                tokio::select! {
+                    b = batch_rx.recv() => b,
+                    () = tok.cancelled() => None,
+                }
+            }
+            None => batch_rx.recv().await,
+        };
+        let Some(pass_batch) = next_batch else {
+            break;
+        };
         batch_idx += 1;
         if batch_idx <= resume_from {
-            // Already attempted in a prior run — skip without re-trying.
+            // Already attempted in a prior run — skip while keeping the Linear
+            // password offset aligned with the original stream.
+            pass_offset = pass_offset.saturating_add(pass_batch.len());
             continue;
         }
-        // 4.26: a single 500k-password batch crossed with a multi-thousand-user
-        // list materialised millions of CLONED (String, String) pairs in one
-        // `generate_combos_mode` Vec — i.e. exactly the memory blow-up the
-        // streaming path exists to avoid. Slice each password batch into
-        // sub-chunks that bound the materialised combo count, and process the
-        // sub-chunks sequentially so only one bounded Vec is live at a time.
-        // The abort/stop checks move inside the sub-chunk loop so a host the
-        // engine gives up on stops mid-batch instead of at the batch edge.
-        let sub_chunk = MAX_COMBOS / usernames.len().max(1);
-        let sub_chunk = sub_chunk.clamp(1_000, 50_000);
+        // Bound each materialized sub-chunk to at most SUB_CHUNK_COMBO_BUDGET
+        // pairs without clamping above MAX_COMBOS / usernames.len() (which
+        // previously truncated and silently dropped passwords when usernames
+        // exceeded 10,000 entries).
+        const SUB_CHUNK_COMBO_BUDGET: usize = 500_000;
+        let sub_chunk = (SUB_CHUNK_COMBO_BUDGET / usernames.len().max(1)).clamp(1, 50_000);
         let mut processed = 0usize;
         while processed < pass_batch.len() {
             if engine_cancelled(&abort, &cancel_token) {
@@ -1414,13 +1618,46 @@ where
                     break;
                 }
             };
-            let combos = generate_combos_mode(&usernames, pass_slice, mode_val);
+            let combos = if stop_mode == StopMode::User {
+                let done = found_users.lock().await;
+                let remaining_users: Vec<String> = usernames
+                    .iter()
+                    .filter(|u| !done.contains(*u))
+                    .cloned()
+                    .collect();
+                if remaining_users.is_empty() {
+                    all_users_found = true;
+                    break;
+                }
+                match mode_val {
+                    ComboMode::Linear => {
+                        generate_combos_mode_offset(&usernames, pass_slice, mode_val, pass_offset)
+                            .into_iter()
+                            .filter(|(u, _)| !done.contains(u))
+                            .collect()
+                    }
+                    ComboMode::Combo | ComboMode::Spray => {
+                        generate_combos_mode(&remaining_users, pass_slice, mode_val)
+                    }
+                }
+            } else {
+                generate_combos_mode_offset(&usernames, pass_slice, mode_val, pass_offset)
+            };
             processed = end;
-            let result =
-                run_bruteforce_with_abort(config_ref, combos, try_login_ref.clone(), abort.clone())
-                    .await?;
+            pass_offset = pass_offset.saturating_add(pass_slice.len());
+            if combos.is_empty() {
+                continue;
+            }
+            let result = run_bruteforce_inner(
+                config_ref,
+                combos,
+                try_login_ref.clone(),
+                abort.clone(),
+                found_users.clone(),
+            )
+            .await?;
             aggregate.found.extend(result.found);
-            aggregate.errors.extend(result.errors);
+            extend_errors_capped(&mut aggregate.errors, result.errors);
         }
         if engine_cancelled(&abort, &cancel_token) {
             crate::mprintln!(
@@ -1433,52 +1670,57 @@ where
             );
             break;
         }
+        if (stop_after_first && !aggregate.found.is_empty()) || all_users_found {
+            // Host (or every username in per-user mode) is done — drop any
+            // prior marker without writing a new one, then exit cleanly.
+            if let Some(k) = &resume_key {
+                crate::checkpoint::clear_bruteforce_marker(k).await;
+            }
+            break;
+        }
         // Batch fully attempted — record it so an interrupted run resumes here.
         if let Some(k) = &resume_key {
             crate::checkpoint::write_bruteforce_marker(k, batch_idx).await;
         }
-        if stop_after_first && !aggregate.found.is_empty() {
-            // Host is done — drop the marker so a later run starts fresh.
-            if let Some(k) = &resume_key {
-                crate::checkpoint::clear_bruteforce_marker(k).await;
-            }
-            return Ok(aggregate);
-        }
     }
 
-    // The reader task is a `spawn_blocking` worker parked inside
-    // `blocking_send` on a BOUNDED channel (capacity 2). `break` above leaves
-    // `batch_rx` alive, so that send never fails and the reader never
-    // completes — and the `await` below then hangs forever on the
-    // "host gave up" path, past the point where the operator has already been
-    // told the run stopped. Dropping the receiver is the documented handshake
-    // `load_lines_batched_until` uses to notice the consumer is gone, so the
-    // send returns `Err`, the reader unwinds, and this await terminates.
-    // (The `return Ok(aggregate)` path above is unaffected: it dropped the
-    // receiver on return, which is why only the abort path deadlocked.)
     drop(batch_rx);
     reader_handle
         .await
         .context("batch reader task panicked")??;
 
-    if !extra_combos.is_empty() && !engine_cancelled(&abort, &cancel_token) {
+    if (stop_after_first && !aggregate.found.is_empty()) || all_users_found {
+        return Ok(aggregate);
+    }
+
+    let pending_extra = if stop_mode == StopMode::User {
+        let done = found_users.lock().await;
+        extra_combos
+            .into_iter()
+            .filter(|(u, _)| !done.contains(u))
+            .collect()
+    } else {
+        extra_combos
+    };
+    if !pending_extra.is_empty() && !engine_cancelled(&abort, &cancel_token) {
         crate::mprintln!(
             "{}",
             format!(
                 "[*] Processing {} extra combos from credential file",
-                extra_combos.len()
+                pending_extra.len()
             )
             .cyan()
         );
-        let result = run_bruteforce_with_abort(
+        let result = run_bruteforce_inner(
             config_ref,
-            extra_combos,
+            pending_extra,
             try_login_ref.clone(),
             abort.clone(),
+            found_users.clone(),
         )
         .await?;
         aggregate.found.extend(result.found);
-        aggregate.errors.extend(result.errors);
+        extend_errors_capped(&mut aggregate.errors, result.errors);
     }
 
     // Clean completion (not aborted): the wordlist is exhausted, so drop the
@@ -1763,5 +2005,18 @@ mod bruteforce_gap_tests {
         if elapsed >= Duration::from_millis(1500) {
             panic!("cancellation took too long to wind down: {elapsed:?}"); // audit-allow: test
         }
+    }
+
+    #[test]
+    fn linear_offset_preserves_continuous_pairing_across_batches() {
+        let users = vec!["u0".to_string(), "u1".to_string(), "u2".to_string()];
+        let b1 = vec!["p0".to_string(), "p1".to_string()];
+        let b2 = vec!["p2".to_string(), "p3".to_string()];
+        let c1 = generate_combos_mode_offset(&users, &b1, ComboMode::Linear, 0);
+        let c2 = generate_combos_mode_offset(&users, &b2, ComboMode::Linear, b1.len());
+        assert_eq!(c1.len(), 3); // audit-allow: test
+        let pair0 = (String::from("u2"), String::from("p2"));
+        let pair1 = (String::from("u0"), String::from("p3"));
+        assert_eq!(c2, vec![pair0, pair1]); // audit-allow: test
     }
 }

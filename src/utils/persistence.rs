@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 /// Writes to a unique `<path>.tmp.<pid>.<seq>` with `O_EXCL` + `O_NOFOLLOW` +
 /// mode `0o600`, `sync_all()`s, then renames into place. Removes the temp file
 /// on failure.
-pub async fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> Result<()> {
+pub(crate) async fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> Result<()> {
     let json = serde_json::to_string_pretty(data).context("serializing JSON")?;
     atomic_write(path, json.as_bytes()).await
 }
@@ -31,17 +31,17 @@ pub async fn atomic_write_json<T: Serialize>(path: &Path, data: &T) -> Result<()
 /// `O_NOFOLLOW` additionally refuses a temp path whose final component is a
 /// symlink, so a symlink raced into place cannot redirect the write into a
 /// privileged path. Cleans up the temp file on any write/sync/rename failure.
-pub async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+pub(crate) async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::DirBuilderExt;
-            std::fs::DirBuilder::new()
+            tokio::fs::DirBuilder::new()
                 .mode(0o700)
                 .recursive(true)
                 .create(parent)
+                .await
                 .context("creating parent directory")?;
         }
         #[cfg(not(unix))]
@@ -55,11 +55,24 @@ pub async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     {
         opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
     }
-    let unique = tmp_path_for(path);
-    let mut file = opts
-        .open(&unique)
-        .await
-        .with_context(|| format!("creating temp file '{}'", unique.display()))?;
+    let mut unique;
+    let mut file;
+    let mut attempts = 0u32;
+    loop {
+        unique = tmp_path_for(path);
+        attempts = attempts.saturating_add(1);
+        match opts.open(&unique).await {
+            Ok(f) => {
+                file = f;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("creating temp file '{}'", unique.display())));
+            }
+        }
+    }
     let write_res: Result<()> = async {
         tokio::io::AsyncWriteExt::write_all(&mut file, data)
             .await

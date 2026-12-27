@@ -18,13 +18,13 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use colored::*;
+use colored::Colorize;
 use tokio::task::JoinHandle;
 
 /// Default per-worker flush threshold (matches the DoS modules' old
 /// `STATS_BATCH_SIZE`): accumulate this many items locally before folding into
 /// the shared `Counters`.
-pub const DEFAULT_BATCH_THRESHOLD: u64 = 5000;
+pub(crate) const DEFAULT_BATCH_THRESHOLD: u64 = 5000;
 
 // ============================================================================
 // COUNTERS + SNAPSHOT
@@ -33,7 +33,7 @@ pub const DEFAULT_BATCH_THRESHOLD: u64 = 5000;
 /// Shareable atomic counters. `Clone` is a cheap `Arc` bump — hand a clone to
 /// each worker and to the reporter.
 #[derive(Clone, Default)]
-pub struct Counters {
+pub(crate) struct Counters {
     items: Arc<AtomicU64>,
     bytes: Arc<AtomicU64>,
     errors: Arc<AtomicU64>,
@@ -41,7 +41,7 @@ pub struct Counters {
 
 /// Immutable point-in-time read of all three counters.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Snapshot {
+pub(crate) struct Snapshot {
     pub items: u64,
     pub bytes: u64,
     pub errors: u64,
@@ -51,7 +51,7 @@ impl Counters {
     /// Wrap three pre-existing `Arc<AtomicU64>` (e.g. a module's existing
     /// packets/bytes/errors counters threaded through `WorkerCtx`) so the
     /// reporter can read them without changing the worker plumbing.
-    pub fn from_parts(
+    pub(crate) fn from_parts(
         items: Arc<AtomicU64>,
         bytes: Arc<AtomicU64>,
         errors: Arc<AtomicU64>,
@@ -64,21 +64,21 @@ impl Counters {
     }
 
     #[inline]
-    pub fn add_items(&self, n: u64) {
+    pub(crate) fn add_items(&self, n: u64) {
         self.items.fetch_add(n, Ordering::Relaxed);
     }
     #[inline]
-    pub fn add_bytes(&self, n: u64) {
+    pub(crate) fn add_bytes(&self, n: u64) {
         self.bytes.fetch_add(n, Ordering::Relaxed);
     }
     #[inline]
-    pub fn add_errors(&self, n: u64) {
+    pub(crate) fn add_errors(&self, n: u64) {
         self.errors.fetch_add(n, Ordering::Relaxed);
     }
 
     /// Fold a whole [`Batch`] into the shared counters in one shot.
     #[inline]
-    pub fn add_batch(&self, b: &Batch) {
+    pub(crate) fn add_batch(&self, b: &Batch) {
         if b.items > 0 {
             self.add_items(b.items);
         }
@@ -91,7 +91,7 @@ impl Counters {
     }
 
     #[inline]
-    pub fn snapshot(&self) -> Snapshot {
+    pub(crate) fn snapshot(&self) -> Snapshot {
         Snapshot {
             items: self.items.load(Ordering::Relaxed),
             bytes: self.bytes.load(Ordering::Relaxed),
@@ -104,38 +104,38 @@ impl Counters {
 /// in its hot loop, `batch.flush_if_full(&counters, threshold)` each iteration,
 /// and `batch.flush(&counters)` once on exit.
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Batch {
+pub(crate) struct Batch {
     pub items: u64,
     pub bytes: u64,
     pub errors: u64,
 }
 
 impl Batch {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self::default()
     }
 
     /// Record one item carrying `bytes` payload.
     #[inline]
-    pub fn item(&mut self, bytes: u64) {
+    pub(crate) fn item(&mut self, bytes: u64) {
         self.items += 1;
         self.bytes += bytes;
     }
     #[inline]
-    pub fn error(&mut self) {
+    pub(crate) fn error(&mut self) {
         self.errors += 1;
     }
 
     /// Fold into the shared counters and reset.
     #[inline]
-    pub fn flush(&mut self, c: &Counters) {
+    pub(crate) fn flush(&mut self, c: &Counters) {
         c.add_batch(self);
         *self = Self::default();
     }
 
     /// Flush only once `items` reaches `threshold`. Returns true if it flushed.
     #[inline]
-    pub fn flush_if_full(&mut self, c: &Counters, threshold: u64) -> bool {
+    pub(crate) fn flush_if_full(&mut self, c: &Counters, threshold: u64) -> bool {
         if self.items >= threshold {
             self.flush(c);
             true
@@ -152,7 +152,7 @@ impl Batch {
 /// Lossless `u64` -> `f64` without an `as` cast (CLAUDE.md bans `as f64`).
 /// Values above 2^53 lose precision, but no counter approaches that in a run.
 #[inline]
-pub fn u64_to_f64(v: u64) -> f64 {
+pub(crate) fn u64_to_f64(v: u64) -> f64 {
     let hi = u32::try_from(v >> 32).unwrap_or(u32::MAX);
     let lo = u32::try_from(v & 0xFFFF_FFFF).unwrap_or(0);
     f64::from(hi) * 4_294_967_296.0 + f64::from(lo)
@@ -160,7 +160,7 @@ pub fn u64_to_f64(v: u64) -> f64 {
 
 /// items per second over `elapsed`, guarding divide-by-zero.
 #[inline]
-pub fn rate_per_sec(items: u64, elapsed: Duration) -> f64 {
+pub(crate) fn rate_per_sec(items: u64, elapsed: Duration) -> f64 {
     let secs = elapsed.as_secs_f64();
     if secs > 0.0 {
         u64_to_f64(items) / secs
@@ -171,7 +171,7 @@ pub fn rate_per_sec(items: u64, elapsed: Duration) -> f64 {
 
 /// `done / total * 100`, clamped to 0..=100; 0 when `total == 0`.
 #[inline]
-pub fn percent(done: u64, total: u64) -> f64 {
+pub(crate) fn percent(done: u64, total: u64) -> f64 {
     if total == 0 {
         0.0
     } else {
@@ -182,7 +182,7 @@ pub fn percent(done: u64, total: u64) -> f64 {
 /// Estimated time remaining given progress so far. Returns `Duration::ZERO`
 /// when it cannot be estimated (no progress yet, already complete, etc.).
 #[inline]
-pub fn eta(done: u64, total: u64, elapsed: Duration) -> Duration {
+pub(crate) fn eta(done: u64, total: u64, elapsed: Duration) -> Duration {
     let secs = elapsed.as_secs_f64();
     if done == 0 || total <= done || secs <= 0.0 {
         return Duration::ZERO;
@@ -202,7 +202,7 @@ pub fn eta(done: u64, total: u64, elapsed: Duration) -> Duration {
 
 /// Megabits per second for a byte total over `elapsed`.
 #[inline]
-pub fn mbps(bytes: u64, elapsed: Duration) -> f64 {
+pub(crate) fn mbps(bytes: u64, elapsed: Duration) -> f64 {
     let secs = elapsed.as_secs_f64();
     if secs > 0.0 {
         (u64_to_f64(bytes) * 8.0) / (secs * 1_000_000.0)
@@ -213,16 +213,17 @@ pub fn mbps(bytes: u64, elapsed: Duration) -> f64 {
 
 /// Bytes as mebibytes (MiB).
 #[inline]
-pub fn megabytes(bytes: u64) -> f64 {
+pub(crate) fn megabytes(bytes: u64) -> f64 {
     u64_to_f64(bytes) / (1024.0 * 1024.0)
 }
 
 /// Clock-style duration string for ETAs / elapsed: `HH:MM:SS` (or `MM:SS` under
 /// an hour). Matches the format the bruteforce/scan progress lines already used.
-pub fn format_duration(secs: f64) -> String {
-    // Guarded f64 -> u64: clamp to finite, non-negative, and well under 2^64.
+pub(crate) fn format_duration(secs: f64) -> String {
+    // Guarded f64 -> u64 via Duration::from_secs_f64: clamp to finite,
+    // non-negative, and well under Duration's max (no `as u64` cast).
     let total = if secs.is_finite() && secs > 0.0 {
-        secs.min(8.64e9) as u64
+        Duration::from_secs_f64(secs.min(8.64e9)).as_secs()
     } else {
         0
     };
@@ -242,7 +243,7 @@ pub fn format_duration(secs: f64) -> String {
 
 /// How the periodic line + final summary render.
 #[derive(Clone, Debug)]
-pub struct ReportConfig {
+pub(crate) struct ReportConfig {
     /// Live-line prefix, e.g. "[*] Packets".
     pub item_label: String,
     /// Summary noun, e.g. "Total Packets".
@@ -259,7 +260,7 @@ pub struct ReportConfig {
 
 impl ReportConfig {
     /// Preset matching every packet/byte flood: items + bytes + errors, 2s, pkt/s.
-    pub fn packet_flood(item_label_long: impl Into<String>) -> Self {
+    pub(crate) fn packet_flood(item_label_long: impl Into<String>) -> Self {
         Self {
             item_label: "[*] Packets".to_string(),
             item_label_long: item_label_long.into(),
@@ -294,7 +295,7 @@ fn render_live_line(cfg: &ReportConfig, s: &Snapshot, elapsed: Duration) -> Stri
 
 /// Spawn the periodic printer. Returns a `JoinHandle` the caller MUST `.abort()`
 /// after the run ends. The task stops itself when `stop` flips true.
-pub fn spawn_reporter(
+pub(crate) fn spawn_reporter(
     cfg: ReportConfig,
     counters: Counters,
     start: Instant,
@@ -304,26 +305,50 @@ pub fn spawn_reporter(
     // pinning a core and flooding the console. Clamp to a floor that still
     // reads as "live" but cannot spin.
     let interval = cfg.interval.max(Duration::from_millis(250));
-    tokio::spawn(async move {
+    let cancel_token = crate::context::cancellation_token();
+    crate::utils::spawn::spawn_scoped(async move {
+        let interactive_line =
+            !crate::utils::is_batch_mode() && !crate::config::get_module_config().api_mode;
         loop {
-            if stop.load(Ordering::Relaxed) {
+            if stop.load(Ordering::Relaxed)
+                || crate::context::is_cancelled()
+                || cancel_token
+                    .as_ref()
+                    .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+            {
                 break;
             }
-            tokio::time::sleep(interval).await;
+            let mut slept = Duration::ZERO;
+            let step = Duration::from_millis(100);
+            while slept < interval {
+                if stop.load(Ordering::Relaxed)
+                    || crate::context::is_cancelled()
+                    || cancel_token
+                        .as_ref()
+                        .is_some_and(tokio_util::sync::CancellationToken::is_cancelled)
+                {
+                    return;
+                }
+                let remaining = interval.saturating_sub(slept).min(step);
+                tokio::time::sleep(remaining).await;
+                slept += remaining;
+            }
             if stop.load(Ordering::Relaxed) {
                 break;
             }
             let s = counters.snapshot();
-            crate::mprint!("\r{}", render_live_line(&cfg, &s, start.elapsed()).dimmed());
-            if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
-                crate::meprintln!("[!] Flush failed: {e:#}");
+            if interactive_line {
+                crate::mprint!("\r{}", render_live_line(&cfg, &s, start.elapsed()).dimmed());
+                if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
+                    crate::meprintln!("[!] Flush failed: {e:#}");
+                }
             }
         }
     })
 }
 
 /// Print the `=== Attack Complete ===` summary block.
-pub fn print_summary(cfg: &ReportConfig, s: &Snapshot, elapsed: Duration) {
+pub(crate) fn print_summary(cfg: &ReportConfig, s: &Snapshot, elapsed: Duration) {
     crate::mprintln!("\n\n{}", "=== Attack Complete ===".green().bold());
     crate::mprintln!("  Duration:      {:.2}s", elapsed.as_secs_f64());
     crate::mprintln!("  {}: {}", cfg.item_label_long, s.items);

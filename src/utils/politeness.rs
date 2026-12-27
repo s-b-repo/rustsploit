@@ -22,10 +22,11 @@ use tokio::time::Instant as TokioInstant;
 static NEXT_SLOT: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 
 /// Effective probes-per-second ceiling from `setg politeness` (0 = unlimited).
-pub fn ceiling_pps() -> u64 {
+async fn ceiling_pps() -> u64 {
     crate::tenant::resolve()
         .global_options()
-        .try_get("politeness")
+        .get("politeness")
+        .await
         .and_then(|v| v.trim().parse::<u64>().ok())
         .unwrap_or(0)
 }
@@ -39,12 +40,12 @@ pub fn ceiling_pps() -> u64 {
 /// time and the pacer itself became the bottleneck (and a stale-target held
 /// slot outlived its target). Each caller now reserves a distinct slot
 /// spaced `min_interval` apart, then sleeps outside the critical section.
-pub async fn tick() {
-    let pps = ceiling_pps();
+pub(crate) async fn tick() {
+    let pps = ceiling_pps().await;
     if pps == 0 {
         return;
     }
-    let min_interval = Duration::from_secs_f64(1.0 / pps as f64);
+    let min_interval = Duration::from_nanos((1_000_000_000u64 / pps).max(1));
     let target = {
         let mut next = NEXT_SLOT.lock().await;
         let now = Instant::now();
@@ -57,7 +58,16 @@ pub async fn tick() {
     };
     let now = Instant::now();
     if target > now {
-        tokio::time::sleep_until(TokioInstant::from_std(target)).await;
+        let sleep_fut = tokio::time::sleep_until(TokioInstant::from_std(target));
+        match crate::context::cancellation_token() {
+            Some(tok) => {
+                tokio::select! {
+                    () = sleep_fut => {}
+                    () = tok.cancelled() => {}
+                }
+            }
+            None => sleep_fut.await,
+        }
     }
 }
 

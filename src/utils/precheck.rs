@@ -33,7 +33,7 @@ const PORT_OPTION_KEYS: &[&str] = &["port", "target_port"];
 ///
 /// Called from a module's `pre_check`. Errors carry the offending key and
 /// value so the failure names the fix, not just the symptom.
-pub async fn validate_common(ctx: &crate::module::ModuleCtx) -> Result<()> {
+pub(crate) async fn validate_common(ctx: &crate::module::ModuleCtx) -> Result<()> {
     for key in PORT_OPTION_KEYS {
         validate_port_key(ctx, key).await?;
     }
@@ -46,18 +46,18 @@ pub async fn validate_common(ctx: &crate::module::ModuleCtx) -> Result<()> {
         if value.is_empty() {
             continue;
         }
-        if std::path::Path::new(value).exists() {
+        // A bare wordlist name may resolve to a built-in catalogue entry.
+        if crate::utils::wordlist::catalogue().contains(&value) {
             continue;
         }
-        // A bare wordlist name may resolve to a built-in catalogue entry.
-        if crate::utils::wordlist::catalogue()
-            .iter()
-            .any(|name| *name == value)
-        {
+        let safe = crate::utils::sanitize::validate_safe_file_path(value).map_err(|e| {
+            anyhow::anyhow!("option '{}' has invalid file path '{value}': {e}", key)
+        })?;
+        if std::path::Path::new(&safe).is_file() {
             continue;
         }
         anyhow::bail!(
-            "option '{}' points at '{value}', which does not exist (and is not a built-in wordlist name)",
+            "option '{}' points at '{value}', which does not exist as a regular file (and is not a built-in wordlist name)",
             key
         );
     }
@@ -66,13 +66,13 @@ pub async fn validate_common(ctx: &crate::module::ModuleCtx) -> Result<()> {
 
 /// Validate plus a module-specific numeric range check, for the modules that
 /// prompt for their own bounded values (concurrency, timeout).
-pub async fn validate_common_with(
+pub(crate) async fn validate_common_with(
     ctx: &crate::module::ModuleCtx,
     numeric_keys: &[(&str, u64, u64)],
 ) -> Result<()> {
     validate_common(ctx).await?;
     for (key, min, max) in numeric_keys {
-        if let Some(raw) = ctx.options.get(*key) {
+        if let Some(raw) = ctx.options.get(key) {
             let value = raw.trim();
             if value.is_empty() {
                 continue;
@@ -94,7 +94,7 @@ pub async fn validate_common_with(
 
 /// Port-range validation for modules that prompt for their own service port
 /// (the value may arrive via API `custom_prompts` without any prompting).
-pub async fn validate_port_key(ctx: &crate::module::ModuleCtx, key: &str) -> Result<()> {
+pub(crate) async fn validate_port_key(ctx: &crate::module::ModuleCtx, key: &str) -> Result<()> {
     let Some(raw) = ctx.options.get(key) else {
         return Ok(());
     };
@@ -132,23 +132,21 @@ mod tests {
             .await
             .expect_err("missing file must fail"); // audit-allow: test
         let msg = err.to_string();
-        assert!(
-            msg.contains("password_wordlist"),
-            "error names the key: {msg}"
-        ); // audit-allow: test
+        let has_key = msg.contains("password_wordlist");
+        assert!(has_key, "error names the key: {msg}"); // audit-allow: test
     }
 
     /// A built-in wordlist name is accepted even though it is not a path.
     #[tokio::test]
     async fn builtin_wordlist_name_accepted() {
         let names = crate::utils::wordlist::catalogue();
-        let Some(first) = names.first() else {
+        let Some(&first) = names.first() else {
             return;
         };
         let mut ctx = crate::module::ModuleCtx::new(crate::module::Target::Single(
             "203.0.113.10".to_string(),
         ));
-        ctx.options.set("wordlist", first.clone());
+        ctx.options.set("wordlist", first);
         super::validate_common(&ctx)
             .await
             .expect("built-in wordlist name must validate"); // audit-allow: test
