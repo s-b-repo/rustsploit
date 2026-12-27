@@ -94,7 +94,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Firebase Config Scanner".to_string(),
         description: "Probes for exposed Firebase / Google Cloud configurations, \
@@ -187,7 +187,7 @@ fn is_storage_config(body: &str) -> Option<&'static str> {
 /// Result from probing a single Firebase path.
 type ProbeResult = (String, String, Option<(u16, String, String)>);
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -247,7 +247,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         {
                             Ok(b) => b,
                             Err(e) => {
-                                crate::meprintln!("[!] firebase body read failed for {}: {}", full, e);
+                                crate::meprintln!(
+                                    "[!] firebase body read failed for {}: {}",
+                                    full,
+                                    e
+                                );
                                 return (label, full, None);
                             }
                         };
@@ -411,7 +415,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             {
                                 Ok(b) => b,
                                 Err(e) => {
-                                    crate::meprintln!("[!] firebase RTDB body read failed for {}: {}", rtdb_url, e);
+                                    crate::meprintln!(
+                                        "[!] firebase RTDB body read failed for {}: {}",
+                                        rtdb_url,
+                                        e
+                                    );
                                     continue;
                                 }
                             };

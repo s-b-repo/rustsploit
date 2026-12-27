@@ -34,7 +34,7 @@ const DEFAULT_CREDENTIALS: &[(&str, &str)] = &[
     ("oracle", "oracle"),
 ];
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "SSH Brute Force".to_string(),
         description: "Brute-force SSH authentication using username/password wordlists. Supports default credential testing, combo mode, concurrent connections, and subnet/mass scanning.".to_string(),
@@ -46,7 +46,7 @@ pub fn info() -> crate::module_info::ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

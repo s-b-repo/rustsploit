@@ -6,7 +6,7 @@ const HEX_CHARS_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 /// Encode a single byte as a lowercase hex pair (e.g. `0xab` -> `[b'a', b'b']`).
 /// Avoids the `format!("{:02x}", b)` allocation in tight loops.
 #[inline]
-pub fn byte_to_lower(b: u8) -> [u8; 2] {
+pub(crate) fn byte_to_lower(b: u8) -> [u8; 2] {
     [
         HEX_CHARS_LOWER[usize::from(b >> 4)],
         HEX_CHARS_LOWER[usize::from(b & 0x0f)],
@@ -15,7 +15,7 @@ pub fn byte_to_lower(b: u8) -> [u8; 2] {
 
 /// Encode a single byte as an uppercase hex pair (e.g. `0xab` -> `[b'A', b'B']`).
 #[inline]
-pub fn byte_to_upper(b: u8) -> [u8; 2] {
+pub(crate) fn byte_to_upper(b: u8) -> [u8; 2] {
     [
         HEX_CHARS_UPPER[usize::from(b >> 4)],
         HEX_CHARS_UPPER[usize::from(b & 0x0f)],
@@ -24,35 +24,19 @@ pub fn byte_to_upper(b: u8) -> [u8; 2] {
 
 /// Encode bytes as a lowercase hex string.
 #[inline]
-pub fn encode(data: &[u8]) -> String {
-    let mut buf = vec![0u8; data.len().saturating_mul(2)];
-    encode_into(data, &mut buf);
-    // `encode_into` only writes bytes from `HEX_CHARS_LOWER` (ASCII, hence
-    // valid UTF-8 by construction). The lossy fallback is unreachable in
-    // practice and exists so this path needs no `unsafe`.
-    match String::from_utf8(buf) {
-        Ok(s) => s,
-        Err(e) => {
-            tracing::warn!("hex encode produced non-UTF8 bytes (impossible by construction): {e}");
-            String::from_utf8_lossy(e.as_bytes()).into_owned()
-        }
+pub(crate) fn encode(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().saturating_mul(2));
+    for &byte in data {
+        let [hi, lo] = byte_to_lower(byte);
+        out.push(char::from(hi));
+        out.push(char::from(lo));
     }
-}
-
-/// Encode `data` into the start of `out`. Writes at most `out.len() / 2`
-/// bytes, so an undersized `out` truncates instead of panicking; the sole
-/// caller passes an exactly-sized buffer.
-#[inline]
-fn encode_into(data: &[u8], out: &mut [u8]) {
-    for (i, &byte) in data.iter().take(out.len() / 2).enumerate() {
-        out[i * 2] = HEX_CHARS_LOWER[usize::from(byte >> 4)];
-        out[i * 2 + 1] = HEX_CHARS_LOWER[usize::from(byte & 0x0f)];
-    }
+    out
 }
 
 /// Decode a hex string into bytes. Accepts uppercase and lowercase.
 /// Returns `Err` on odd-length input or invalid hex characters.
-pub fn decode(hex: &str) -> Result<Vec<u8>, DecodeError> {
+pub(crate) fn decode(hex: &str) -> Result<Vec<u8>, DecodeError> {
     let bytes = hex.as_bytes();
     if !bytes.len().is_multiple_of(2) {
         return Err(DecodeError::OddLength);
@@ -80,10 +64,9 @@ fn nibble(b: u8) -> Result<u8, DecodeError> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DecodeError {
+pub(crate) enum DecodeError {
     OddLength,
-    /// The offending byte (as a byte, not a `char`: input may be non-UTF8
-    /// in the `&str`'s Latin-1 range after lossy upstream handling).
+    /// The first non-hex byte encountered (invalid ASCII or UTF-8 byte).
     InvalidByte(u8),
 }
 
@@ -104,7 +87,7 @@ mod tests {
 
     #[test]
     fn encode_decode_round_trip() {
-        // audit-allow: test
+        assert_eq!(encode(b""), ""); // audit-allow: test
         assert_eq!(encode(b"\x00\xff\xab\x10"), "00ffab10"); // audit-allow: test
         assert_eq!(decode("00FFab10"), Ok(vec![0x00, 0xff, 0xab, 0x10])); // audit-allow: test
         assert_eq!(decode(""), Ok(Vec::new())); // audit-allow: test
@@ -113,10 +96,23 @@ mod tests {
     }
 
     #[test]
+    fn encode_decode_all_bytes() {
+        let all: Vec<u8> = (0u8..=255).collect();
+        let encoded = encode(&all);
+        assert_eq!(encoded.len(), 512); // audit-allow: test
+        assert_eq!(decode(&encoded), Ok(all.clone())); // audit-allow: test
+        assert_eq!(decode(&encoded.to_ascii_uppercase()), Ok(all)); // audit-allow: test
+    }
+
+    #[test]
     fn decode_rejects_odd_and_invalid() {
-        // audit-allow: test
         assert_eq!(decode("abc"), Err(DecodeError::OddLength)); // audit-allow: test
         assert_eq!(decode("0g"), Err(DecodeError::InvalidByte(b'g'))); // audit-allow: test
         assert_eq!(decode("zz"), Err(DecodeError::InvalidByte(b'z'))); // audit-allow: test
+        // Multi-byte UTF-8 ("é" is 2 bytes: 0xc3, 0xa9) fails on first non-hex byte.
+        assert_eq!(decode("é"), Err(DecodeError::InvalidByte(0xc3))); // audit-allow: test
+        assert_eq!(DecodeError::OddLength.to_string(), "odd-length hex string"); // audit-allow: test
+        let invalid_msg = DecodeError::InvalidByte(b'g').to_string();
+        assert_eq!(invalid_msg, "invalid hex byte: 0x67"); // audit-allow: test
     }
 }

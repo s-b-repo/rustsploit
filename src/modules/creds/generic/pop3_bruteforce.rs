@@ -16,7 +16,7 @@ use crate::utils::creds_helper::{self, CredsRun};
 const DEFAULT_POP3_PORT: u16 = 110;
 const DEFAULT_POP3S_PORT: u16 = 995;
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "POP3 Brute Force".to_string(),
         description: "Brute-force POP3 authentication with SSL/TLS support. Tests credentials against POP3 mail servers with combo mode, retry logic, and subnet/mass scanning.".to_string(),
@@ -51,7 +51,7 @@ impl From<std::io::Error> for ProbeFailure {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let use_ssl = cfg_prompt_yes_no("use_ssl", "Use SSL/TLS (POP3S)?", false).await?;
     let default_port = if use_ssl {
         DEFAULT_POP3S_PORT

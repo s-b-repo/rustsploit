@@ -80,22 +80,57 @@ impl Pool {
     }
 }
 
-pub fn ring_count() -> usize {
+pub(crate) fn ring_count() -> usize {
     const DEFAULT_MAX_RINGS: usize = 16;
+    const HARD_MAX_RINGS: usize = 64;
     match std::env::var("RUSTSPLOIT_URING_RINGS")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
     {
-        Some(n) if n > 0 => n,
+        Some(n) if n > 0 => n.min(HARD_MAX_RINGS),
         _ => std::thread::available_parallelism()
             .map(|n| n.get().min(DEFAULT_MAX_RINGS))
             .unwrap_or(1),
     }
 }
 
+/// Probe whether the kernel permits `io_uring_setup` before calling
+/// `tokio_uring::start` (which panics — and aborts in release builds — when
+/// `io_uring` is disabled via seccomp or `kernel.io_uring_disabled`).
+///
+/// Passing `entries = 0, params = NULL` allocates zero kernel resources: a
+/// kernel that permits `io_uring` rejects it with `EINVAL`/`EFAULT`, whereas
+/// a kernel or seccomp filter that blocks `io_uring` returns `ENOSYS`,
+/// `EPERM`, or `EACCES`.
+fn io_uring_kernel_available() -> bool {
+    // SAFETY: `SYS_io_uring_setup` with 0 entries and a null params pointer
+    // fails immediately with an errno without allocating a ring or touching
+    // userspace memory.
+    let null_params = std::ptr::null_mut::<libc::c_void>(); // audit-allow: null params for non-allocating probe
+    let rc = unsafe { libc::syscall(libc::SYS_io_uring_setup, 0u32, null_params) }; // audit-allow: probe kernel io_uring availability
+    if rc >= 0 {
+        // Unexpectedly succeeded; close the fd so we never leak it.
+        // SAFETY: `rc` is a valid freshly returned fd.
+        let fd = i32::try_from(rc).unwrap_or(-1);
+        if fd >= 0 {
+            let closed = unsafe { libc::close(fd) }; // audit-allow: close unexpected probe fd
+            if closed < 0 {
+                tracing::debug!("close(fd) failed on io_uring probe fd");
+            }
+        }
+        return true;
+    }
+    let errno = io::Error::last_os_error().raw_os_error();
+    !matches!(errno, Some(libc::ENOSYS | libc::EPERM | libc::EACCES)) // audit-allow: kernel io_uring errno classification
+}
+
 fn pool() -> Option<&'static Pool> {
     static POOL: OnceLock<Option<Pool>> = OnceLock::new();
     POOL.get_or_init(|| {
+        if !io_uring_kernel_available() {
+            tracing::warn!("io_uring syscall disabled/blocked by kernel; using tokio connect");
+            return None;
+        }
         let n = ring_count();
         let mut rings = Vec::with_capacity(n);
         for idx in 0..n {
@@ -217,24 +252,24 @@ async fn connect_stream_once(addr: SocketAddr, timeout: Duration) -> io::Result<
                 format!("io_uring connect timed out: {e}"),
             )
         })??;
-    let raw_fd = stream.as_raw_fd();
+    let raw_fd = stream.as_raw_fd(); // audit-allow: io_uring to std::net::TcpStream fd handoff
     // SAFETY: F_DUPFD_CLOEXEC creates a new close-on-exec fd referring to the
     // same kernel socket so child processes never inherit live sockets.
     // The original fd is closed when `stream` drops; the dup survives.
-    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
+    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) }; // audit-allow: dup connected io_uring socket fd with CLOEXEC
     if dup_fd < 0 {
         return Err(io::Error::last_os_error());
     }
     drop(stream);
     // SAFETY: dup_fd is a valid, connected TCP socket fd.
-    Ok(unsafe { StdTcpStream::from_raw_fd(dup_fd) })
+    Ok(unsafe { StdTcpStream::from_raw_fd(dup_fd) }) // audit-allow: take ownership of freshly duped CLOEXEC socket fd
 }
 
 // =========================================================================
 // Async Public API (Send-safe, called from main runtime)
 // =========================================================================
 
-pub async fn probe(addr: SocketAddr, timeout: Duration) -> Option<bool> {
+pub(crate) async fn probe(addr: SocketAddr, timeout: Duration) -> Option<bool> {
     let tx = pool()?.pick()?;
     let (reply_tx, reply_rx) = oneshot::channel();
     if tx
@@ -248,16 +283,24 @@ pub async fn probe(addr: SocketAddr, timeout: Duration) -> Option<bool> {
         tracing::debug!(%addr, "io_uring ring stopped; falling back to tokio");
         return None;
     }
-    match reply_rx.await {
-        Ok(verdict) => verdict,
-        Err(e) => {
+    let wait = timeout.saturating_add(Duration::from_secs(5));
+    match tokio::time::timeout(wait, reply_rx).await {
+        Ok(Ok(verdict)) => verdict,
+        Ok(Err(e)) => {
             tracing::debug!(%addr, "io_uring probe reply lost ({e}); falling back to tokio");
+            None
+        }
+        Err(e) => {
+            tracing::debug!(%addr, "io_uring probe ring reply timed out ({e}); falling back to tokio");
             None
         }
     }
 }
 
-pub async fn connect(addr: SocketAddr, timeout: Duration) -> Option<io::Result<StdTcpStream>> {
+pub(crate) async fn connect(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Option<io::Result<StdTcpStream>> {
     let tx = pool()?.pick()?;
     let (reply_tx, reply_rx) = oneshot::channel();
     if tx
@@ -271,11 +314,16 @@ pub async fn connect(addr: SocketAddr, timeout: Duration) -> Option<io::Result<S
         tracing::debug!(%addr, "io_uring ring stopped; falling back to tokio");
         return None;
     }
-    match reply_rx.await {
-        Ok(Ok(std_stream)) => Some(std_stream.set_nonblocking(true).map(|()| std_stream)),
-        Ok(Err(e)) => Some(Err(e)),
-        Err(e) => {
+    let wait = timeout.saturating_add(Duration::from_secs(5));
+    match tokio::time::timeout(wait, reply_rx).await {
+        Ok(Ok(Ok(std_stream))) => Some(std_stream.set_nonblocking(true).map(|()| std_stream)),
+        Ok(Ok(Err(e))) => Some(Err(e)),
+        Ok(Err(e)) => {
             tracing::debug!(%addr, "io_uring connect reply lost ({e}); falling back to tokio");
+            None
+        }
+        Err(e) => {
+            tracing::debug!(%addr, "io_uring connect ring reply timed out ({e}); falling back to tokio");
             None
         }
     }
@@ -296,7 +344,10 @@ pub async fn connect(addr: SocketAddr, timeout: Duration) -> Option<io::Result<S
 /// which panicked with "Cannot start a runtime from within a runtime" for
 /// every module that called `blocking_tcp_connect` from inside an `async fn`
 /// (and, with `panic = "abort"`, killed the whole process).
-pub fn blocking_connect(addr: SocketAddr, timeout: Duration) -> Option<io::Result<StdTcpStream>> {
+pub(crate) fn blocking_connect(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> Option<io::Result<StdTcpStream>> {
     let tx = pool()?.pick()?;
     let (reply_tx, reply_rx) = std_mpsc::channel::<io::Result<StdTcpStream>>();
     if tx

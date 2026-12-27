@@ -1,5 +1,5 @@
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum WafVendor {
+pub(crate) enum WafVendor {
     Radware,
     Cloudflare,
     Shieldsquare,
@@ -12,7 +12,7 @@ pub enum WafVendor {
 }
 
 #[derive(Debug, Clone)]
-pub struct WafSignature {
+pub(crate) struct WafSignature {
     pub vendor: WafVendor,
     pub name: &'static str,
     pub headers: &'static [&'static str],
@@ -22,7 +22,7 @@ pub struct WafSignature {
 }
 
 impl WafSignature {
-    pub fn vendor_name(&self) -> &'static str {
+    pub(crate) fn vendor_name(&self) -> &'static str {
         match self.vendor {
             WafVendor::Radware => "Radware",
             WafVendor::Cloudflare => "Cloudflare",
@@ -37,7 +37,7 @@ impl WafSignature {
     }
 }
 
-pub fn known_signatures() -> &'static [WafSignature] {
+pub(crate) fn known_signatures() -> &'static [WafSignature] {
     &[
         WafSignature {
             vendor: WafVendor::Radware,
@@ -83,7 +83,7 @@ pub fn known_signatures() -> &'static [WafSignature] {
             headers: &["x-wa-info", "x-asm-", "server: bigip"],
             cookies: &[
                 "bigipserver",
-                "ts",
+                "ts01",
                 "f5_fullwt",
                 "lastmrh_session",
                 "mrhsession",
@@ -124,7 +124,12 @@ pub fn known_signatures() -> &'static [WafSignature] {
             name: "Unknown WAF",
             headers: &[],
             cookies: &[],
-            body_patterns: &["request blocked", "access denied", "waf", "firewall"],
+            body_patterns: &[
+                "request blocked",
+                "access denied",
+                "web application firewall",
+                "blocked by firewall",
+            ],
             status_codes: &[403, 406, 429, 503],
         },
     ]

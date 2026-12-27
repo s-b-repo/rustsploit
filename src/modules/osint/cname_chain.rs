@@ -81,7 +81,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "CNAME Chain Follower".to_string(),
         description: "Recursively follows CNAMEs for a single host (or a newline-separated file \
@@ -219,7 +219,7 @@ async fn resolve_host_chain(
     (host, chain, resolves, chain_error)
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -284,63 +284,63 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .await;
 
         for (host, chain, resolves, chain_error) in resolved {
-        let terminal = chain.last().cloned().unwrap_or_else(|| host.clone());
-        let provider = tag_provider(&terminal);
-        let chain_str = if chain.is_empty() {
-            "(none)".to_string()
-        } else {
-            chain.join(" -> ")
-        };
+            let terminal = chain.last().cloned().unwrap_or_else(|| host.clone());
+            let provider = tag_provider(&terminal);
+            let chain_str = if chain.is_empty() {
+                "(none)".to_string()
+            } else {
+                chain.join(" -> ")
+            };
 
-        // Only treat as dangling when the terminal A lookup *succeeded* and returned
-        // an empty answer (Some(false)). A transport error yields None (unknown) and
-        // must not be reported as a takeover candidate.
-        let dangling_tag = resolves == Some(false) && !chain.is_empty();
-        let lookup_failed = resolves.is_none();
-        if dangling_tag {
-            dangling += 1;
-        }
-        if provider.is_some() {
-            tagged += 1;
-        }
-
-        // A mid-chain CNAME lookup failure means the chain above is INCOMPLETE —
-        // surface it at operator-visible level (outside batch mode) and carry it
-        // into the finding message so a truncated chain is never authoritative.
-        let chain_error_suffix = match &chain_error {
-            Some(err) => {
-                if !is_batch_mode() {
-                    crate::mprintln!("{}", format!("[?] {host}: {err}").yellow());
-                }
-                format!("; CNAME follow interrupted ({err})")
+            // Only treat as dangling when the terminal A lookup *succeeded* and returned
+            // an empty answer (Some(false)). A transport error yields None (unknown) and
+            // must not be reported as a takeover candidate.
+            let dangling_tag = resolves == Some(false) && !chain.is_empty();
+            let lookup_failed = resolves.is_none();
+            if dangling_tag {
+                dangling += 1;
             }
-            None => String::new(),
-        };
+            if provider.is_some() {
+                tagged += 1;
+            }
 
-        let label = match (provider, dangling_tag) {
-            (_, true) => "[!!] DANGLING".red().bold().to_string(),
-            (Some(ref p), false) if lookup_failed => format!("[?] {} (resolution unknown)", p)
-                .yellow()
-                .to_string(),
-            (Some(ref p), false) => format!("[!] {}", p).yellow().to_string(),
-            (None, false) if lookup_failed => "[?]".yellow().to_string(),
-            (None, false) if chain.is_empty() => "[ ]".dimmed().to_string(),
-            (None, false) => "[+]".green().to_string(),
-        };
-        let resolves_str = match resolves {
-            Some(true) => "true",
-            Some(false) => "false",
-            None => "unknown",
-        };
-        crate::mprintln!(
-            "{} {} -> {} (resolves={})",
-            label,
-            host,
-            chain_str,
-            resolves_str
-        );
-        if dangling_tag {
-            outcome.findings.push(Finding {
+            // A mid-chain CNAME lookup failure means the chain above is INCOMPLETE —
+            // surface it at operator-visible level (outside batch mode) and carry it
+            // into the finding message so a truncated chain is never authoritative.
+            let chain_error_suffix = match &chain_error {
+                Some(err) => {
+                    if !is_batch_mode() {
+                        crate::mprintln!("{}", format!("[?] {host}: {err}").yellow());
+                    }
+                    format!("; CNAME follow interrupted ({err})")
+                }
+                None => String::new(),
+            };
+
+            let label = match (provider, dangling_tag) {
+                (_, true) => "[!!] DANGLING".red().bold().to_string(),
+                (Some(ref p), false) if lookup_failed => format!("[?] {} (resolution unknown)", p)
+                    .yellow()
+                    .to_string(),
+                (Some(ref p), false) => format!("[!] {}", p).yellow().to_string(),
+                (None, false) if lookup_failed => "[?]".yellow().to_string(),
+                (None, false) if chain.is_empty() => "[ ]".dimmed().to_string(),
+                (None, false) => "[+]".green().to_string(),
+            };
+            let resolves_str = match resolves {
+                Some(true) => "true",
+                Some(false) => "false",
+                None => "unknown",
+            };
+            crate::mprintln!(
+                "{} {} -> {} (resolves={})",
+                label,
+                host,
+                chain_str,
+                resolves_str
+            );
+            if dangling_tag {
+                outcome.findings.push(Finding {
                 target: host.clone(),
                 kind: FindingKind::Vulnerable,
                 message: format!(
@@ -348,33 +348,35 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 ),
                 data: None,
             });
-        } else if lookup_failed && !chain.is_empty() {
-            // CNAME chain exists but the terminal A lookup could not be determined
-            // (transport error). Surface as a Note so it can be re-checked rather than
-            // silently dropped or falsely flagged as a takeover.
-            outcome.findings.push(Finding {
+            } else if lookup_failed && !chain.is_empty() {
+                // CNAME chain exists but the terminal A lookup could not be determined
+                // (transport error). Surface as a Note so it can be re-checked rather than
+                // silently dropped or falsely flagged as a takeover.
+                outcome.findings.push(Finding {
                 target: host.clone(),
                 kind: FindingKind::Note,
                 message: format!("CNAME {host} -> {chain_str} (terminal resolution unconfirmed; A lookup failed, requires re-check){chain_error_suffix}"),
                 data: None,
             });
-        } else if let Some(p) = provider {
-            outcome.findings.push(Finding {
-                target: host.clone(),
-                kind: FindingKind::Note,
-                message: format!("CNAME {host} -> {chain_str} (provider: {p}){chain_error_suffix}"),
-                data: None,
-            });
-        } else if let Some(err) = chain_error {
-            // Chain was truncated by a transport error and nothing else was
-            // reported for this host — record an explicit Note.
-            outcome.findings.push(Finding {
-                target: host.clone(),
-                kind: FindingKind::Note,
-                message: format!("CNAME chain for {host} incomplete: {err}"),
-                data: None,
-            });
-        }
+            } else if let Some(p) = provider {
+                outcome.findings.push(Finding {
+                    target: host.clone(),
+                    kind: FindingKind::Note,
+                    message: format!(
+                        "CNAME {host} -> {chain_str} (provider: {p}){chain_error_suffix}"
+                    ),
+                    data: None,
+                });
+            } else if let Some(err) = chain_error {
+                // Chain was truncated by a transport error and nothing else was
+                // reported for this host — record an explicit Note.
+                outcome.findings.push(Finding {
+                    target: host.clone(),
+                    kind: FindingKind::Note,
+                    message: format!("CNAME chain for {host} incomplete: {err}"),
+                    data: None,
+                });
+            }
         } // per-host results in this batch
 
         if file_reader.is_none() {

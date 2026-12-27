@@ -49,51 +49,53 @@ struct Fingerprint {
 struct RecogParam {
     pos: usize,
     name: String,
-    value: String,
+    /// `Some(...)` for a literal/interpolated assignment (`value="..."` was
+    /// present in XML, even if empty); `None` for a regex capture group param.
+    value: Option<String>,
 }
 
 /// One named fingerprint database (e.g. the SSH banners DB).
-pub struct RecogDb {
+pub(crate) struct RecogDb {
     name: &'static str,
     fingerprints: Vec<Fingerprint>,
 }
 
 /// The outcome of matching a banner against a database.
 #[derive(Debug, Clone, Default)]
-pub struct RecogMatch {
+pub(crate) struct RecogMatch {
     pub matched: bool,
     pub fields: BTreeMap<String, String>,
 }
 
 impl RecogMatch {
     /// Convenience accessor for a field (e.g. `"service.product"`).
-    pub fn get(&self, key: &str) -> Option<&str> {
+    pub(crate) fn get(&self, key: &str) -> Option<&str> {
         self.fields.get(key).map(|s| s.as_str())
     }
 
     /// Detected product name, if any (`service.product`).
-    pub fn product(&self) -> Option<&str> {
+    pub(crate) fn product(&self) -> Option<&str> {
         self.get("service.product")
     }
 
     /// Detected version, if any (`service.version`).
-    pub fn version(&self) -> Option<&str> {
+    pub(crate) fn version(&self) -> Option<&str> {
         self.get("service.version")
     }
 
     /// Detected vendor, if any (`service.vendor`).
-    pub fn vendor(&self) -> Option<&str> {
+    pub(crate) fn vendor(&self) -> Option<&str> {
         self.get("service.vendor")
     }
 
     /// Detected OS product, if any (`os.product`).
-    pub fn os_product(&self) -> Option<&str> {
+    pub(crate) fn os_product(&self) -> Option<&str> {
         self.get("os.product")
     }
 
     /// A compact human-readable "product version" summary, falling back to
     /// whatever fields exist. Returns `None` when nothing useful was extracted.
-    pub fn summary(&self) -> Option<String> {
+    pub(crate) fn summary(&self) -> Option<String> {
         let product = self.product();
         let version = self.version();
         match (product, version) {
@@ -107,25 +109,24 @@ impl RecogMatch {
 
 impl RecogDb {
     /// Match a banner against this DB; first matching fingerprint wins.
-    pub fn match_banner(&self, banner: &str) -> RecogMatch {
+    pub(crate) fn match_banner(&self, banner: &str) -> RecogMatch {
+        let trimmed = banner.trim();
+        if trimmed.is_empty() {
+            return RecogMatch::default();
+        }
         // Recog typically matches against a single line; try the whole banner
         // first, then fall back to the first non-empty line so multi-line
         // greetings (e.g. an FTP 220-multiline banner) still resolve.
-        let candidates: [&str; 1] = [banner.trim()];
-        for candidate in candidates {
-            if let Some(m) = self.match_one(candidate) {
-                tracing::trace!(db = self.name, "recog: banner matched");
-                return m;
-            }
+        if let Some(m) = self.match_one(trimmed) {
+            tracing::trace!(db = self.name, "recog: banner matched");
+            return m;
         }
-        // Fall back to the first non-empty line.
-        if let Some(line) = banner.lines().map(|l| l.trim()).find(|l| !l.is_empty()) {
-            if line != banner.trim() {
-                if let Some(m) = self.match_one(line) {
-                    tracing::trace!(db = self.name, "recog: banner matched (first line)");
-                    return m;
-                }
-            }
+        if let Some(line) = banner.lines().map(str::trim).find(|l| !l.is_empty())
+            && line != trimmed
+            && let Some(m) = self.match_one(line)
+        {
+            tracing::trace!(db = self.name, "recog: banner matched (first line)");
+            return m;
         }
         RecogMatch::default()
     }
@@ -139,17 +140,15 @@ impl RecogDb {
 
             let mut fields: BTreeMap<String, String> = BTreeMap::new();
 
-            // Two passes, matching Recog semantics: a param carrying a non-empty
-            // `value` is a literal/interpolated assignment; a param with no
+            // Two passes, matching Recog semantics: a param carrying a `value`
+            // attribute is a literal/interpolated assignment; a param without
             // `value` reads regex capture group `pos`. Capture params must run
-            // first so that `{service.version}`-style placeholders in a literal
-            // (e.g. a `cpe23` template) resolve even when the literal param
-            // appears before its source field in the XML — and even when the
-            // template param also carries a `pos` attribute.
+            // first so `{service.version}`-style placeholders in a literal
+            // resolve even when the literal appears before its source field.
             //
             // Pass 1: capture-group params.
             for param in &fp.params {
-                if !param.value.is_empty() {
+                if param.value.is_some() {
                     continue;
                 }
                 // A non-participating optional group is simply skipped.
@@ -161,13 +160,24 @@ impl RecogDb {
                 }
             }
 
-            // Pass 2: literal / interpolated params.
+            // Pass 2a: plain literal params first so literal-to-literal
+            // placeholders resolve regardless of XML declaration order.
             for param in &fp.params {
-                if param.value.is_empty() {
-                    continue;
+                if let Some(ref raw_val) = param.value
+                    && !raw_val.contains('{')
+                {
+                    fields.insert(param.name.clone(), raw_val.clone());
                 }
-                let interpolated = interpolate(&param.value, &fields);
-                fields.insert(param.name.clone(), interpolated);
+            }
+
+            // Pass 2b: interpolated literal params.
+            for param in &fp.params {
+                if let Some(ref raw_val) = param.value
+                    && raw_val.contains('{')
+                {
+                    let interpolated = interpolate(raw_val, &fields);
+                    fields.insert(param.name.clone(), interpolated);
+                }
             }
 
             return Some(RecogMatch {
@@ -187,12 +197,10 @@ fn interpolate(value: &str, fields: &BTreeMap<String, String>) -> String {
     }
     let mut out = String::with_capacity(value.len());
     let mut rest = value;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
-        match after.find('}') {
-            Some(end) => {
-                let key = &after[..end];
+    while let Some((before, after)) = rest.split_once('{') {
+        out.push_str(before);
+        match after.split_once('}') {
+            Some((key, tail)) => {
                 match fields.get(key) {
                     Some(v) => out.push_str(v),
                     None => {
@@ -202,7 +210,7 @@ fn interpolate(value: &str, fields: &BTreeMap<String, String>) -> String {
                         out.push('}');
                     }
                 }
-                rest = &after[end + 1..];
+                rest = tail;
             }
             None => {
                 // Unbalanced brace — emit the remainder literally and stop.
@@ -235,7 +243,7 @@ fn parse_db(name: &'static str, xml: &str) -> RecogDb {
                 cur_pattern = read_pattern_attr(e, name);
                 cur_params.clear();
             }
-            Ok(Event::Empty(ref e)) if e.name().as_ref() == b"param" => {
+            Ok(Event::Empty(ref e) | Event::Start(ref e)) if e.name().as_ref() == b"param" => {
                 if let Some(param) = read_param(e, name) {
                     cur_params.push(param);
                 }
@@ -312,7 +320,7 @@ fn read_pattern_attr(e: &quick_xml::events::BytesStart, db: &str) -> Option<Stri
 fn read_param(e: &quick_xml::events::BytesStart, db: &str) -> Option<RecogParam> {
     let mut pos: Option<usize> = None;
     let mut pname: Option<String> = None;
-    let mut value = String::new();
+    let mut value: Option<String> = None;
 
     for attr in e.attributes() {
         let a = match attr {
@@ -342,7 +350,7 @@ fn read_param(e: &quick_xml::events::BytesStart, db: &str) -> Option<RecogParam>
             }
             b"value" => {
                 if let Some(v) = attr_value(&a, db) {
-                    value = v;
+                    value = Some(v);
                 }
             }
             _ => {}
@@ -384,7 +392,7 @@ static MYSQL_DB: Lazy<RecogDb> =
 
 /// Look up a fingerprint database by short name (`ssh`, `ftp`, `smtp`, `http`,
 /// `mysql`). Returns `None` for unknown names.
-pub fn db(name: &str) -> Option<&'static RecogDb> {
+pub(crate) fn db(name: &str) -> Option<&'static RecogDb> {
     match name {
         "ssh" => Some(&SSH_DB),
         "ftp" => Some(&FTP_DB),
@@ -397,7 +405,7 @@ pub fn db(name: &str) -> Option<&'static RecogDb> {
 
 /// Match a banner against the named database. If the database name is unknown
 /// the returned `RecogMatch` has `matched == false`.
-pub fn match_banner(db_name: &str, banner: &str) -> RecogMatch {
+pub(crate) fn match_banner(db_name: &str, banner: &str) -> RecogMatch {
     match db(db_name) {
         Some(database) => database.match_banner(banner),
         None => {
@@ -417,39 +425,35 @@ mod tests {
     #[test]
     fn ssh_openssh_with_os_comment() {
         let m = match_banner("ssh", "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6");
-        assert!(m.matched, "expected OpenSSH banner to match");
-        assert_eq!(m.product(), Some("OpenSSH"));
-        assert_eq!(m.version(), Some("8.9"));
-        assert_eq!(m.vendor(), Some("OpenBSD"));
-        assert_eq!(
-            m.get("service.cpe23"),
-            Some("cpe:/a:openbsd:openssh:8.9"),
-            "interpolated CPE should embed the extracted version"
-        );
+        assert!(m.matched, "expected OpenSSH banner to match"); // audit-allow: test
+        assert_eq!(m.product(), Some("OpenSSH")); // audit-allow: test
+        assert_eq!(m.version(), Some("8.9")); // audit-allow: test
+        assert_eq!(m.vendor(), Some("OpenBSD")); // audit-allow: test
+        assert_eq!(m.get("service.cpe23"), Some("cpe:/a:openbsd:openssh:8.9")); // audit-allow: test
     }
 
     #[test]
     fn ssh_openssh_no_comment() {
         let m = match_banner("ssh", "SSH-2.0-OpenSSH_7.4");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("OpenSSH"));
-        assert_eq!(m.version(), Some("7.4"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("OpenSSH")); // audit-allow: test
+        assert_eq!(m.version(), Some("7.4")); // audit-allow: test
     }
 
     #[test]
     fn ssh_dropbear() {
         let m = match_banner("ssh", "SSH-2.0-dropbear_2020.81");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("Dropbear SSH"));
-        assert_eq!(m.version(), Some("2020.81"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("Dropbear SSH")); // audit-allow: test
+        assert_eq!(m.version(), Some("2020.81")); // audit-allow: test
     }
 
     #[test]
     fn ssh_routeros_os_fields() {
         let m = match_banner("ssh", "SSH-2.0-ROSSSH");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("RouterOS"));
-        assert_eq!(m.os_product(), Some("RouterOS"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("RouterOS")); // audit-allow: test
+        assert_eq!(m.os_product(), Some("RouterOS")); // audit-allow: test
     }
 
     #[test]
@@ -458,29 +462,27 @@ mod tests {
             "ftp",
             "220 ProFTPD 1.3.5b Server (Debian) [::ffff:10.0.0.1]",
         );
-        assert!(m.matched, "expected ProFTPD banner to match");
-        assert_eq!(m.product(), Some("ProFTPD"));
-        assert_eq!(m.version(), Some("1.3.5b"));
-        assert_eq!(
-            m.get("service.cpe23"),
-            Some("cpe:/a:proftpd:proftpd:1.3.5b")
-        );
+        assert!(m.matched, "expected ProFTPD banner to match"); // audit-allow: test
+        assert_eq!(m.product(), Some("ProFTPD")); // audit-allow: test
+        assert_eq!(m.version(), Some("1.3.5b")); // audit-allow: test
+        let cpe = m.get("service.cpe23");
+        assert_eq!(cpe, Some("cpe:/a:proftpd:proftpd:1.3.5b")); // audit-allow: test
     }
 
     #[test]
     fn ftp_vsftpd() {
         let m = match_banner("ftp", "220 (vsFTPd 3.0.3)");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("vsftpd"));
-        assert_eq!(m.version(), Some("3.0.3"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("vsftpd")); // audit-allow: test
+        assert_eq!(m.version(), Some("3.0.3")); // audit-allow: test
     }
 
     #[test]
     fn ftp_pureftpd_no_version() {
         let m = match_banner("ftp", "220---------- Welcome to Pure-FTPd ----------");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("Pure-FTPd"));
-        assert_eq!(m.version(), None, "Pure-FTPd hides its version");
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("Pure-FTPd")); // audit-allow: test
+        assert_eq!(m.version(), None, "Pure-FTPd hides its version"); // audit-allow: test
     }
 
     #[test]
@@ -489,17 +491,17 @@ mod tests {
             "smtp",
             "220 mail.example.com ESMTP Exim 4.94.2 Mon, 01 Jan 2024 00:00:00 +0000",
         );
-        assert!(m.matched, "expected Exim banner to match");
-        assert_eq!(m.product(), Some("Exim"));
-        assert_eq!(m.version(), Some("4.94.2"));
-        assert_eq!(m.get("service.cpe23"), Some("cpe:/a:exim:exim:4.94.2"));
+        assert!(m.matched, "expected Exim banner to match"); // audit-allow: test
+        assert_eq!(m.product(), Some("Exim")); // audit-allow: test
+        assert_eq!(m.version(), Some("4.94.2")); // audit-allow: test
+        assert_eq!(m.get("service.cpe23"), Some("cpe:/a:exim:exim:4.94.2")); // audit-allow: test
     }
 
     #[test]
     fn smtp_postfix() {
         let m = match_banner("smtp", "220 mail.example.com ESMTP Postfix (Ubuntu)");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("Postfix"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("Postfix")); // audit-allow: test
     }
 
     #[test]
@@ -508,71 +510,78 @@ mod tests {
             "smtp",
             "220 mail.example.com ESMTP Sendmail 8.15.2/8.15.2; Mon, 1 Jan 2024 00:00:00 GMT",
         );
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("Sendmail"));
-        assert_eq!(m.version(), Some("8.15.2/8.15.2"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("Sendmail")); // audit-allow: test
+        assert_eq!(m.version(), Some("8.15.2/8.15.2")); // audit-allow: test
+    }
+
+    #[test]
+    fn smtp_hmailserver_esmtp() {
+        let m = match_banner("smtp", "220 mail ESMTP hMailServer");
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("hMailServer")); // audit-allow: test
     }
 
     #[test]
     fn http_apache_with_os() {
         let m = match_banner("http", "Apache/2.4.52 (Ubuntu)");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("HTTP Server"));
-        assert_eq!(m.vendor(), Some("Apache"));
-        assert_eq!(m.version(), Some("2.4.52"));
-        assert_eq!(m.os_product(), Some("Ubuntu"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("HTTP Server")); // audit-allow: test
+        assert_eq!(m.vendor(), Some("Apache")); // audit-allow: test
+        assert_eq!(m.version(), Some("2.4.52")); // audit-allow: test
+        assert_eq!(m.os_product(), Some("Ubuntu")); // audit-allow: test
     }
 
     #[test]
     fn http_nginx() {
         let m = match_banner("http", "nginx/1.18.0");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("nginx"));
-        assert_eq!(m.version(), Some("1.18.0"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("nginx")); // audit-allow: test
+        assert_eq!(m.version(), Some("1.18.0")); // audit-allow: test
     }
 
     #[test]
     fn http_iis_os_fields() {
         let m = match_banner("http", "Microsoft-IIS/10.0");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("IIS"));
-        assert_eq!(m.version(), Some("10.0"));
-        assert_eq!(m.os_product(), Some("Windows"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("IIS")); // audit-allow: test
+        assert_eq!(m.version(), Some("10.0")); // audit-allow: test
+        assert_eq!(m.os_product(), Some("Windows")); // audit-allow: test
     }
 
     #[test]
     fn mysql_mariadb() {
         let m = match_banner("mysql", "10.5.12-MariaDB-1:10.5.12+maria~focal");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("MariaDB"));
-        assert_eq!(m.version(), Some("10.5.12"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("MariaDB")); // audit-allow: test
+        assert_eq!(m.version(), Some("10.5.12")); // audit-allow: test
     }
 
     #[test]
     fn mysql_plain_version() {
         let m = match_banner("mysql", "5.7.38");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("MySQL"));
-        assert_eq!(m.version(), Some("5.7.38"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("MySQL")); // audit-allow: test
+        assert_eq!(m.version(), Some("5.7.38")); // audit-allow: test
     }
 
     #[test]
     fn unknown_db_does_not_match() {
         let m = match_banner("does-not-exist", "anything");
-        assert!(!m.matched);
-        assert!(m.summary().is_none());
+        assert!(!m.matched); // audit-allow: test
+        assert!(m.summary().is_none()); // audit-allow: test
     }
 
     #[test]
     fn non_matching_banner() {
         let m = match_banner("ssh", "not-an-ssh-banner-at-all");
-        assert!(!m.matched);
+        assert!(!m.matched); // audit-allow: test
     }
 
     #[test]
     fn summary_helper() {
         let m = match_banner("ssh", "SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6");
-        assert_eq!(m.summary().as_deref(), Some("OpenSSH 8.9"));
+        assert_eq!(m.summary().as_deref(), Some("OpenSSH 8.9")); // audit-allow: test
     }
 
     #[test]
@@ -589,26 +598,95 @@ mod tests {
             </fingerprint>
         </fingerprints>"#;
         let db = parse_db("test", xml);
-        assert_eq!(
-            db.fingerprints.len(),
-            1,
-            "broken fingerprint must be skipped"
-        );
+        assert_eq!(db.fingerprints.len(), 1); // audit-allow: test
         let m = db.match_banner("GOOD-1.2");
-        assert!(m.matched);
-        assert_eq!(m.product(), Some("Good"));
-        assert_eq!(m.version(), Some("1.2"));
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("Good")); // audit-allow: test
+        assert_eq!(m.version(), Some("1.2")); // audit-allow: test
     }
 
     #[test]
-    fn all_databases_load() {
+    fn empty_value_literal_param_does_not_capture_full_match() {
+        let xml = r#"<fingerprints matches="t">
+            <fingerprint pattern="^TEST-(.+)$">
+              <param pos="0" name="service.product" value=""/>
+              <param pos="1" name="service.version"/>
+            </fingerprint>
+        </fingerprints>"#;
+        let db = parse_db("test", xml);
+        let m = db.match_banner("TEST-1.0");
+        assert!(m.matched); // audit-allow: test
+        assert_eq!(m.product(), Some("")); // audit-allow: test
+        assert_eq!(m.version(), Some("1.0")); // audit-allow: test
+    }
+
+    #[test]
+    fn all_databases_load() -> anyhow::Result<()> {
         for name in ["ssh", "ftp", "smtp", "http", "mysql"] {
-            let database = db(name).expect("database should resolve");
-            assert!(
-                !database.fingerprints.is_empty(),
-                "db {} parsed zero fingerprints",
-                database.name
-            );
+            let database = db(name).ok_or_else(|| anyhow::anyhow!("db {name} missing"))?;
+            let nonempty = !database.fingerprints.is_empty();
+            assert!(nonempty, "db {} parsed zero", database.name); // audit-allow: test
         }
+        Ok(())
+    }
+
+    #[test]
+    fn all_xml_examples_match_their_fingerprints_and_attributes() -> anyhow::Result<()> {
+        let sources: [(&str, &str); 5] = [
+            ("ssh", include_str!("recog_db/ssh_banners.xml")),
+            ("ftp", include_str!("recog_db/ftp_banners.xml")),
+            ("smtp", include_str!("recog_db/smtp_banners.xml")),
+            ("http", include_str!("recog_db/http_servers.xml")),
+            ("mysql", include_str!("recog_db/mysql_banners.xml")),
+        ];
+        for (name, xml) in sources {
+            let database = db(name).ok_or_else(|| anyhow::anyhow!("db {name} missing"))?;
+            let mut reader = Reader::from_str(xml);
+            reader.config_mut().trim_text(true);
+            let mut buf = Vec::new();
+            let mut fp_count = 0usize;
+            let mut in_example = false;
+            let mut expected_attrs: Vec<(String, String)> = Vec::new();
+            let mut example_text = String::new();
+            loop {
+                match reader.read_event_into(&mut buf) {
+                    Ok(Event::Start(ref e)) if e.name().as_ref() == b"fingerprint" => {
+                        fp_count += 1;
+                    }
+                    Ok(Event::Start(ref e)) if e.name().as_ref() == b"example" => {
+                        in_example = true;
+                        expected_attrs.clear();
+                        example_text.clear();
+                        for attr in e.attributes() {
+                            let a = attr?;
+                            let k = std::str::from_utf8(a.key.as_ref())?.to_string();
+                            if let Some(v) = attr_value(&a, name) {
+                                expected_attrs.push((k, v));
+                            }
+                        }
+                    }
+                    Ok(Event::Text(ref t)) if in_example => {
+                        let raw = std::str::from_utf8(t.as_ref())?;
+                        example_text.push_str(&quick_xml::escape::unescape(raw)?);
+                    }
+                    Ok(Event::End(ref e)) if e.name().as_ref() == b"example" => {
+                        in_example = false;
+                        let m = database.match_banner(&example_text);
+                        assert!(m.matched, "{name} example failed: {example_text}"); // audit-allow: test
+                        for (k, want) in &expected_attrs {
+                            let got = m.get(k);
+                            let eq = got == Some(want.as_str());
+                            assert!(eq, "{name} '{example_text}' {k}: got {got:?}"); // audit-allow: test
+                        }
+                    }
+                    Ok(Event::Eof) => break,
+                    Err(e) => return Err(anyhow::anyhow!("{name} XML error: {e}")),
+                    _ => {}
+                }
+                buf.clear();
+            }
+            assert_eq!(database.fingerprints.len(), fp_count); // audit-allow: test
+        }
+        Ok(())
     }
 }

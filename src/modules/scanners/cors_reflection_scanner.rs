@@ -45,7 +45,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "CORS Reflection Scanner".to_string(),
         description:
@@ -105,7 +105,7 @@ fn origin_payloads(target_host: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

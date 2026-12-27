@@ -31,7 +31,7 @@ use crate::utils::bruteforce::backoff_delay;
 /// Configuration for [`with_backoff`]. Use [`BackoffConfig::default`] for
 /// a sensible 5-attempt / 30-second-cap policy.
 #[derive(Debug, Clone)]
-pub struct BackoffConfig {
+pub(crate) struct BackoffConfig {
     /// Base delay used when the server omits `Retry-After`. Scaled
     /// exponentially per attempt with jitter.
     pub base_ms: u64,
@@ -71,7 +71,7 @@ impl Default for BackoffConfig {
 impl BackoffConfig {
     /// Aggressive policy for endpoints that throttle hard (e.g. M365
     /// `GetCredentialType` past ~5 rps).
-    pub fn aggressive() -> Self {
+    pub(crate) fn aggressive() -> Self {
         Self {
             base_ms: 1_000,
             max_multiplier: 32,
@@ -86,7 +86,7 @@ impl BackoffConfig {
     /// Conservative one-shot policy: try the request, retry once if 429.
     /// Used by light-weight probes that prefer to skip a host rather than
     /// retry through a long Retry-After.
-    pub fn lenient() -> Self {
+    pub(crate) fn lenient() -> Self {
         Self {
             base_ms: 250,
             max_multiplier: 4,
@@ -112,15 +112,21 @@ fn is_throttle(status: StatusCode, retry_503: bool) -> bool {
 /// chrono (Cloudflare/AWS/Azure all use date format).
 fn parse_retry_after(value: &str) -> Option<Duration> {
     let trimmed = value.trim();
-    if let Ok(secs) = trimmed.parse::<u64>() {
-        return Some(Duration::from_secs(secs));
+    match trimmed.parse::<u64>() {
+        Ok(secs) => return Some(Duration::from_secs(secs)),
+        Err(e) => {
+            tracing::trace!(
+                "Retry-After '{}' is not an integer seconds value: {e}",
+                trimmed
+            );
+        }
     }
     chrono::DateTime::parse_from_rfc2822(trimmed)
         .ok()
         .map(|dt| {
             let delta = dt.signed_duration_since(chrono::Utc::now());
-            let secs = delta.num_seconds().max(1);
-            Duration::from_secs(secs as u64)
+            let secs = u64::try_from(delta.num_seconds().max(1)).unwrap_or(1);
+            Duration::from_secs(secs)
         })
 }
 
@@ -144,7 +150,7 @@ fn parse_retry_after(value: &str) -> Option<Duration> {
 ///     client.get("https://api.example.com/users").send().await
 /// }).await?;
 /// ```
-pub async fn with_backoff<F, Fut>(
+pub(crate) async fn with_backoff<F, Fut>(
     cfg: BackoffConfig,
     label: String,
     mut f: F,
@@ -186,12 +192,33 @@ where
         let retry_after = resp
             .headers()
             .get("retry-after")
-            .and_then(|v| v.to_str().ok())
+            .and_then(|v| match v.to_str() {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    tracing::trace!("non-UTF-8 Retry-After header ignored: {e}");
+                    None
+                }
+            })
             .and_then(parse_retry_after);
         let mut wait =
             retry_after.unwrap_or_else(|| backoff_delay(cfg.base_ms, attempt, cfg.max_multiplier));
         if wait > cfg.max_wait {
             wait = cfg.max_wait;
+        }
+        // Never sleep past the configured overall deadline: if the wait alone
+        // would exhaust the deadline, return the last throttled response now.
+        if let Some(dl) = deadline {
+            let remaining = dl.saturating_duration_since(tokio::time::Instant::now());
+            if remaining <= wait {
+                crate::meprintln!(
+                    "[~] throttle {}: wait {}ms exceeds remaining deadline {}ms, returning last response {}",
+                    label,
+                    wait.as_millis(),
+                    remaining.as_millis(),
+                    status.as_u16()
+                );
+                return Ok(resp);
+            }
         }
 
         if cfg.verbose {
@@ -212,9 +239,31 @@ where
                 )
             );
         }
-        // Drop the response so its connection returns to the pool before sleeping.
-        drop(resp);
-        sleep(wait).await;
+        // Race the backoff sleep against cooperative cancellation so a long
+        // Retry-After cannot hang a cancelled scan. On cancellation we return
+        // the last throttled response immediately; otherwise drop it before
+        // issuing the retry so its connection returns to the pool.
+        match crate::context::cancellation_token() {
+            Some(tok) => {
+                tokio::select! {
+                    () = sleep(wait) => {
+                        drop(resp);
+                    }
+                    () = tok.cancelled() => {
+                        crate::meprintln!(
+                            "[~] throttle {}: cancelled during backoff, returning last response {}",
+                            label,
+                            status.as_u16()
+                        );
+                        return Ok(resp);
+                    }
+                }
+            }
+            None => {
+                drop(resp);
+                sleep(wait).await;
+            }
+        }
         attempt += 1;
     }
 }

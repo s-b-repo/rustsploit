@@ -19,7 +19,7 @@ use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::network::{build_http_client, format_host_port, http_get_status_body};
 use crate::utils::{cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_port};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Ollama LLM Server Scanner".into(),
         description: "Fingerprints an Ollama instance: version via GET /api/version and the \
@@ -125,7 +125,7 @@ fn parse_models(body: &str) -> Vec<(String, Option<u64>)> {
     out
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

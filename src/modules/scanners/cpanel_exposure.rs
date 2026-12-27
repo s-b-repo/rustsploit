@@ -50,7 +50,7 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "cPanel / WHM / Webmail Exposure Detector".to_string(),
         description: "Probes the cPanel control-plane ports (2082/2083, 2086/2087, 2095/2096) \
@@ -69,7 +69,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

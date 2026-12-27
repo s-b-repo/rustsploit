@@ -13,145 +13,132 @@ use std::borrow::Cow;
 /// Every byte except alphanumerics and `-`, `_`, `.`, `~` is encoded.
 /// Returns `Cow::Borrowed` when no encoding is needed.
 #[inline(always)]
-pub fn encode(data: &str) -> Cow<'_, str> {
+pub(crate) fn encode(data: &str) -> Cow<'_, str> {
     encode_binary(data.as_bytes())
+}
+
+#[inline]
+fn is_unreserved(byte: u8) -> bool {
+    matches!(
+        byte,
+        b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~'
+    )
 }
 
 /// Percent-encode arbitrary bytes.
 #[inline]
-pub fn encode_binary(data: &[u8]) -> Cow<'_, str> {
-    // Fast path: an all-safe input borrows with NO allocation. (The
-    // previous flow allocated the escaped String up front and threw it
-    // away on the borrowed path — defeating the zero-copy contract on
-    // the common case.)
-    if data
-        .iter()
-        .all(|&c| matches!(c, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~'))
-    {
+pub(crate) fn encode_binary(data: &[u8]) -> Cow<'_, str> {
+    // Fast path: locate the first byte that needs escaping in a single scan.
+    // When every byte is unreserved ASCII, borrow with zero allocation.
+    let Some(first_unsafe) = data.iter().position(|&b| !is_unreserved(b)) else {
         match std::str::from_utf8(data) {
             Ok(s) => return Cow::Borrowed(s),
             Err(e) => {
-                // All-safe bytes are ASCII by construction, hence UTF-8;
-                // unreachable, but fall through to the owned encoding
-                // rather than panicking.
+                // Unreserved bytes are all ASCII, hence valid UTF-8 by
+                // construction; fall through to lossless owned encoding
+                // rather than panicking or returning an empty string.
                 tracing::debug!("url encode: all-safe bytes not UTF-8 ({e}); encoding owned");
+                let mut escaped = String::with_capacity(data.len().saturating_mul(3));
+                encode_bytes_into(data, &mut escaped);
+                return Cow::Owned(escaped);
             }
         }
+    };
+
+    // At least one byte needs `%XX` (+2 bytes over `data.len()`).
+    let mut escaped = String::with_capacity(data.len().saturating_add(2));
+    match data.split_at_checked(first_unsafe) {
+        Some((prefix, rest)) => {
+            push_ascii_run(prefix, &mut escaped);
+            encode_bytes_into(rest, &mut escaped);
+        }
+        None => {
+            tracing::debug!(
+                "url encode: split index {first_unsafe} out of range (len {}); encoding full slice",
+                data.len()
+            );
+            encode_bytes_into(data, &mut escaped);
+        }
     }
-    let mut escaped = String::with_capacity(data.len() | 15);
-    append_string(data, &mut escaped, true);
     Cow::Owned(escaped)
 }
 
-fn append_string(data: &[u8], escaped: &mut String, may_skip: bool) -> bool {
-    // The closure returns `Result<_, Infallible>`, so the only Err arm is
-    // uninhabited — the compiler verifies this match is exhaustive without
-    // any panic path. Cleaner than `.expect()` and provably no-panic.
-    match encode_into(data, may_skip, |s| {
-        escaped.push_str(s);
-        Ok::<_, std::convert::Infallible>(())
-    }) {
-        Ok(v) => v,
-        Err(never) => match never {},
-    }
-}
-
-fn encode_into<E>(
-    mut data: &[u8],
-    may_skip_write: bool,
-    mut push_str: impl FnMut(&str) -> Result<(), E>,
-) -> Result<bool, E> {
-    let mut pushed = false;
-    loop {
-        let ascii_len = data
-            .iter()
-            .take_while(|&&c| {
-                matches!(c, b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'-' | b'.' | b'_' | b'~')
-            })
-            .count();
-
-        let (safe, rest) = if ascii_len >= data.len() {
-            if !pushed && may_skip_write {
-                return Ok(true);
-            }
-            (data, &[][..])
-        } else {
-            // `ascii_len` counts bytes of `data`, so both slices exist by
-            // construction; the checked form keeps that panic-free.
-            match (data.get(..ascii_len), data.get(ascii_len..)) {
-                (Some(s), Some(r)) => (s, r),
-                _ => return Ok(false),
-            }
-        };
-        pushed = true;
-        if !safe.is_empty() {
-            // Safe bytes are guaranteed ASCII alphanumeric or `-._~` by the
-            // scan above, hence valid UTF-8; the lossy arm is unreachable
-            // and exists to avoid a panic path.
-            match std::str::from_utf8(safe) {
-                Ok(safe_str) => push_str(safe_str)?,
-                Err(e) => {
-                    tracing::debug!("url encode: safe run not UTF-8 ({e}); using lossy");
-                    let lossy = String::from_utf8_lossy(safe);
-                    push_str(&lossy)?;
-                }
-            }
-        }
-        if rest.is_empty() {
-            break;
-        }
-
-        match rest.split_first() {
-            Some((byte, rest)) => {
-                let enc = [b'%', to_hex_digit(byte >> 4), to_hex_digit(byte & 15)];
-                // Hex digits are always ASCII by construction.
-                match std::str::from_utf8(&enc) {
-                    Ok(hex_str) => push_str(hex_str)?,
-                    Err(e) => {
-                        tracing::debug!("url encode: escape triple not UTF-8 ({e}); using %3F");
-                        push_str("%3F")?;
-                    }
-                }
-                data = rest;
-            }
-            None => break,
-        }
-    }
-    Ok(false)
-}
-
 #[inline]
-fn to_hex_digit(digit: u8) -> u8 {
-    match digit {
-        0..=9 => b'0' + digit,
-        10..=255 => b'A' - 10 + digit,
+fn push_percent_encoded(byte: u8, out: &mut String) {
+    let [hi, lo] = super::hex::byte_to_upper(byte);
+    out.push('%');
+    out.push(char::from(hi));
+    out.push(char::from(lo));
+}
+
+fn push_ascii_run(run: &[u8], out: &mut String) {
+    if run.is_empty() {
+        return;
+    }
+    // Every byte in `run` matched `is_unreserved` (pure ASCII), hence valid
+    // UTF-8 by construction; percent-encoding is a lossless fallback.
+    match std::str::from_utf8(run) {
+        Ok(safe_str) => out.push_str(safe_str),
+        Err(e) => {
+            tracing::debug!("url encode: safe run not UTF-8 ({e}); percent-encoding");
+            for &b in run {
+                push_percent_encoded(b, out);
+            }
+        }
+    }
+}
+
+fn encode_bytes_into(mut data: &[u8], out: &mut String) {
+    while let Some((&byte, after_first)) = data.split_first() {
+        if is_unreserved(byte) {
+            let run_len = 1 + after_first
+                .iter()
+                .take_while(|&&b| is_unreserved(b))
+                .count();
+            match data.split_at_checked(run_len) {
+                Some((safe, rest)) => {
+                    push_ascii_run(safe, out);
+                    data = rest;
+                }
+                None => {
+                    push_ascii_run(data, out);
+                    break;
+                }
+            }
+        } else {
+            push_percent_encoded(byte, out);
+            data = after_first;
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{encode, encode_binary};
+    use std::borrow::Cow;
 
     #[test]
     fn encode_special() {
         let encoded = encode("hello world! foo@bar");
-        assert_eq!(encoded, "hello%20world%21%20foo%40bar");
+        assert_eq!(encoded, "hello%20world%21%20foo%40bar"); // audit-allow: test
     }
 
     #[test]
     fn borrow_when_clean() {
-        assert!(matches!(encode("pureascii"), Cow::Borrowed(_)));
+        assert!(matches!(encode("pureascii-._~09AZ"), Cow::Borrowed(_))); // audit-allow: test
+        assert!(matches!(encode(""), Cow::Borrowed(""))); // audit-allow: test
     }
 
     #[test]
     fn emoji() {
-        assert_eq!(encode("👾"), "%F0%9F%91%BE");
+        assert_eq!(encode("👾"), "%F0%9F%91%BE"); // audit-allow: test
     }
+
     #[test]
     fn binary_non_utf8_and_mixed() {
-        // audit-allow: test
         assert_eq!(encode_binary(&[0xff, b'a']), "%FFa"); // audit-allow: test
         assert_eq!(encode_binary(b"a b"), "a%20b"); // audit-allow: test
         assert_eq!(encode_binary(b""), ""); // audit-allow: test
+        assert_eq!(encode_binary(&[0x00, b'%', 0x7f, b'~']), "%00%25%7F~"); // audit-allow: test
     }
 }

@@ -22,11 +22,11 @@ use once_cell::sync::Lazy;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
-use tokio::io::AsyncReadExt;
+use tokio::io::AsyncBufReadExt;
 
 const FETCH_TIMEOUT_SECS: u64 = 120;
 const MAX_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB hard cap on any one list.
@@ -106,49 +106,41 @@ const KNOWN_LISTS: &[WordlistSpec] = &[
 ///   - Download failure (timeout, HTTP error, connection refused).
 ///   - Size cap exceeded (`MAX_BYTES`).
 ///   - Checksum mismatch — file is deleted and the call fails loudly.
-pub async fn resolve(name: &str) -> Result<PathBuf> {
+enum VerifyError {
+    ChecksumMismatch { expected: String, got: String },
+    Io(anyhow::Error),
+}
+
+pub(crate) async fn resolve(name: &str) -> Result<PathBuf> {
     let spec = lookup(name)?;
-    let dest = wordlist_dir()?.join(spec.local_name);
+    let dest = wordlist_dir().await?.join(spec.local_name);
 
     if dest.exists() {
         let check_path = dest.clone();
         let check_hash = spec.sha256.to_string();
-        let check_name = spec.name.to_string();
-        // 4.34: the verification error was thrown away (`.is_ok()`), so a
-        // cached file that could not be READ (permissions, disk error, a
-        // dangling symlink) was treated the same as a checksum MISMATCH:
-        // deleted, with a message claiming it was corrupt. Keep the actual
-        // error and only delete the file when the cache entry is genuinely
-        // stale/corrupt; a transient read failure must keep the valid file and
-        // surface the error.
-        let verified = tokio::task::spawn_blocking(move || {
-            verify_sha256(&check_path, &check_hash)
-                .with_context(|| format!("cached wordlist {} failed checksum check", check_name))
-        })
-        .await
-        .context("sha256 verify task panicked")?;
+        // Keep a typed distinction between a genuine checksum mismatch (delete
+        // the corrupt cache entry) and an I/O / permission error (preserve the
+        // cached file and surface the read error).
+        let verified = tokio::task::spawn_blocking(move || verify_sha256(&check_path, &check_hash))
+            .await
+            .context("sha256 verify task panicked")?;
         match verified {
             Ok(()) => return Ok(dest),
-            Err(e) => {
-                let is_checksum_mismatch = e
-                    .downcast_ref::<anyhow::Error>()
-                    .map(|inner| inner.to_string().starts_with("checksum mismatch"))
-                    .unwrap_or(false);
-                if !is_checksum_mismatch {
-                    // The file is (probably) fine — we just couldn't read it.
-                    // Do NOT delete a valid cache entry on a transient error.
-                    return Err(e.context(format!(
-                        "could not verify cached wordlist '{}' — keeping the cached file; retry later",
-                        dest.display()
-                    )));
-                }
-                // Genuinely corrupt/stale: delete so the next call re-downloads.
-                if let Err(rm) = std::fs::remove_file(&dest) {
+            Err(VerifyError::Io(e)) => {
+                return Err(e.context(format!(
+                    "could not verify cached wordlist '{}' — keeping the cached file; retry later",
+                    dest.display()
+                )));
+            }
+            Err(VerifyError::ChecksumMismatch { expected, got }) => {
+                if let Err(rm) = tokio::fs::remove_file(&dest).await {
                     tracing::warn!("failed to delete corrupt wordlist {:?}: {}", dest, rm);
                 }
                 anyhow::bail!(
-                    "cached wordlist {} failed checksum — deleted; re-run to re-download ({e:#})",
-                    spec.name
+                    "cached wordlist {} failed checksum (expected {}, got {}) — deleted; re-run to re-download",
+                    spec.name,
+                    expected,
+                    got
                 );
             }
         }
@@ -159,7 +151,7 @@ pub async fn resolve(name: &str) -> Result<PathBuf> {
 }
 
 /// List the names of every wordlist this build knows about.
-pub fn catalogue() -> Vec<&'static str> {
+pub(crate) fn catalogue() -> Vec<&'static str> {
     KNOWN_LISTS.iter().map(|w| w.name).collect()
 }
 
@@ -177,9 +169,11 @@ fn lookup(name: &str) -> Result<&'static WordlistSpec> {
         .filter(|n| strsim::levenshtein(n, name) <= 3)
         .collect();
     if close.is_empty() {
+        let available = catalogue().join(", ");
         Err(anyhow!(
-            "unknown wordlist '{}' (catalogue is empty until maintainer adds verified entries)",
-            name
+            "unknown wordlist '{}' (available: {})",
+            name,
+            available
         ))
     } else {
         Err(anyhow!(
@@ -190,16 +184,18 @@ fn lookup(name: &str) -> Result<&'static WordlistSpec> {
     }
 }
 
-fn wordlist_dir() -> Result<PathBuf> {
+async fn wordlist_dir() -> Result<PathBuf> {
     let home =
         home::home_dir().ok_or_else(|| anyhow!("cannot resolve $HOME for wordlist cache"))?;
     let dir = home.join(".rustsploit").join("wordlists");
-    std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
+    tokio::fs::create_dir_all(&dir)
+        .await
+        .with_context(|| format!("failed to create {}", dir.display()))?;
     // Best-effort: tighten perms (700) on Unix so other local users can't read
     // wordlists that may be sensitive (e.g. client-specific lists).
     #[cfg(unix)]
     {
-        if let Err(e) = crate::utils::privilege::set_secure_permissions(&dir, 0o700) {
+        if let Err(e) = crate::utils::privilege::set_secure_permissions_async(&dir, 0o700).await {
             tracing::debug!("could not chmod {}: {}", dir.display(), e);
         }
     }
@@ -209,8 +205,12 @@ fn wordlist_dir() -> Result<PathBuf> {
 async fn download_to(dest: &Path, spec: &WordlistSpec) -> Result<()> {
     use tokio::io::AsyncWriteExt;
 
-    let client = crate::utils::build_http_client(Duration::from_secs(FETCH_TIMEOUT_SECS))
-        .context("failed to build HTTP client for wordlist download")?;
+    // Strict TLS verification for trusted upstream wordlist downloads.
+    let client = crate::utils::network::build_http_client_with(
+        Duration::from_secs(FETCH_TIMEOUT_SECS),
+        crate::utils::network::HttpClientOpts::default(),
+    )
+    .context("failed to build HTTP client for wordlist download")?;
 
     let resp = client
         .get(spec.url)
@@ -236,33 +236,23 @@ async fn download_to(dest: &Path, spec: &WordlistSpec) -> Result<()> {
     // Write to a UNIQUE, non-following temp file first; rename only after the
     // checksum passes so a crashed / cancelled download never leaves a corrupt
     // cached file.
-    //
-    // 4.35: the old code wrote to the predictable `<dest>.tmp`. Two runs of the
-    // same list (a shell `wordlists` command plus a module that resolves the
-    // same name) opened the SAME path with `create(true)` (implicit truncate),
-    // interleaved their bytes, and produced a file that failed verification for
-    // both. It also followed a symlink planted at `<dest>.tmp`, letting anyone
-    // with write access to that directory make us clobber an arbitrary file.
-    // `O_EXCL` + `O_NOFOLLOW` refuse a pre-existing/symlinked target, and the
-    // unique suffix guarantees per-writer isolation. On failure the temp is
-    // removed before returning, so no half-written file is left behind.
     static DL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    // `file`/`tmp` are assigned inside the retry loop below (declared out here
-    // so they outlive it); each attempt uses a fresh unique temp name.
     let mut file;
     let mut tmp;
     let mut attempts = 0u32;
     loop {
-        tmp = dest.with_extension(format!(
-            "tmp.{}.{}",
+        let mut tmp_name = dest.as_os_str().to_os_string();
+        tmp_name.push(format!(
+            ".tmp.{}.{}",
             std::process::id(),
             DL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
+        tmp = PathBuf::from(tmp_name);
         let mut opts = tokio::fs::OpenOptions::new();
-        opts.write(true).create_new(true).mode(0o600);
+        opts.write(true).create_new(true);
         #[cfg(unix)]
         {
-            opts.custom_flags(libc::O_NOFOLLOW);
+            opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
         }
         attempts = attempts.saturating_add(1);
         match opts.open(&tmp).await {
@@ -270,9 +260,6 @@ async fn download_to(dest: &Path, spec: &WordlistSpec) -> Result<()> {
                 file = f;
                 break;
             }
-            // A pre-existing file (symlink, FIFO, hardlink, or a leftover from
-            // this same pid sequence) is refused rather than written through.
-            // The unique name makes retrying safe.
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => continue,
             Err(e) => {
                 return Err(
@@ -282,53 +269,81 @@ async fn download_to(dest: &Path, spec: &WordlistSpec) -> Result<()> {
         }
     }
 
-    let mut hasher = Sha256::new();
-    let mut total: u64 = 0;
-    let mut stream = resp.bytes_stream();
-    use futures_util::StreamExt;
-    while let Some(chunk) = stream.next().await {
-        let chunk = chunk.context("network read failed mid-download")?;
-        total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
-        if total > MAX_BYTES {
-            // Best-effort cleanup; ignore errors (we're already failing).
-            if let Err(e) = tokio::fs::remove_file(&tmp).await {
-                crate::meprintln!("[!] Failed to remove temp file: {}", e);
+    let download_res: Result<()> = async {
+        let mut hasher = Sha256::new();
+        let mut total: u64 = 0;
+        let mut stream = resp.bytes_stream();
+        let cancel_token = crate::context::cancellation_token();
+        use futures_util::StreamExt;
+        loop {
+            if crate::context::is_cancelled() {
+                anyhow::bail!("download of {} cancelled", spec.name);
             }
+            let next_chunk = match &cancel_token {
+                Some(tok) => {
+                    tokio::select! {
+                        c = stream.next() => c,
+                        () = tok.cancelled() => {
+                            anyhow::bail!("download of {} cancelled", spec.name);
+                        }
+                    }
+                }
+                None => stream.next().await,
+            };
+            let Some(chunk) = next_chunk else {
+                break;
+            };
+            let chunk = chunk.context("network read failed mid-download")?;
+            total = total.saturating_add(u64::try_from(chunk.len()).unwrap_or(u64::MAX));
+            if total > MAX_BYTES {
+                anyhow::bail!(
+                    "wordlist {} exceeded {}-byte cap mid-stream",
+                    spec.name,
+                    MAX_BYTES
+                );
+            }
+            hasher.update(&chunk);
+            file.write_all(&chunk).await.context("disk write failed")?;
+        }
+        file.flush()
+            .await
+            .context("flush downloaded wordlist failed")?;
+        file.sync_all()
+            .await
+            .context("sync downloaded wordlist failed")?;
+        drop(file);
+
+        let got = hex::encode(hasher.finalize());
+        if !got.eq_ignore_ascii_case(spec.sha256) {
             anyhow::bail!(
-                "wordlist {} exceeded {}-byte cap mid-stream",
+                "checksum mismatch for {}: expected {}, got {} (file rejected)",
                 spec.name,
-                MAX_BYTES
+                spec.sha256,
+                got
             );
         }
-        hasher.update(&chunk);
-        file.write_all(&chunk).await.context("disk write failed")?;
-    }
-    file.flush()
-        .await
-        .context("flush downloaded wordlist failed")?;
-    drop(file);
 
-    let got = hex::encode(hasher.finalize());
-    if !got.eq_ignore_ascii_case(spec.sha256) {
-        if let Err(e) = tokio::fs::remove_file(&tmp).await {
-            eprintln!("[!] Failed to remove temp file: {}", e);
-        }
-        anyhow::bail!(
-            "checksum mismatch for {}: expected {}, got {} (file rejected)",
-            spec.name,
-            spec.sha256,
-            got
+        tokio::fs::rename(&tmp, dest)
+            .await
+            .with_context(|| format!("rename {} -> {} failed", tmp.display(), dest.display()))?;
+        Ok(())
+    }
+    .await;
+
+    if download_res.is_err()
+        && let Err(rm_err) = tokio::fs::remove_file(&tmp).await
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        crate::meprintln!(
+            "[!] Failed to remove temp wordlist file '{}': {}",
+            tmp.display(),
+            rm_err
         );
     }
+    download_res?;
 
-    tokio::fs::rename(&tmp, dest)
-        .await
-        .with_context(|| format!("rename {} -> {} failed", tmp.display(), dest.display()))?;
     #[cfg(unix)]
     {
-        // We're already on a tokio runtime (the awaits above prove it), so use
-        // the async chmod variant — avoids stalling the executor on a blocking
-        // syscall while the rest of the download pipeline keeps running.
         if let Err(e) = crate::utils::privilege::set_secure_permissions_async(dest, 0o600).await {
             tracing::debug!("could not chmod {}: {}", dest.display(), e);
         }
@@ -336,23 +351,27 @@ async fn download_to(dest: &Path, spec: &WordlistSpec) -> Result<()> {
     Ok(())
 }
 
-fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
-    use std::io::Read;
-    let mut file =
-        std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
+fn verify_sha256(path: &Path, expected: &str) -> std::result::Result<(), VerifyError> {
+    let mut file = std::fs::File::open(path) // audit-allow: called inside spawn_blocking
+        .with_context(|| format!("could not open {}", path.display()))
+        .map_err(VerifyError::Io)?;
     let mut hasher = Sha256::new();
     let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut buf)
-            .with_context(|| format!("read failed on {}", path.display()))?;
+            .with_context(|| format!("read failed on {}", path.display()))
+            .map_err(VerifyError::Io)?;
         if n == 0 {
             break;
         }
         match buf.get(..n) {
             Some(bytes) => hasher.update(bytes),
             None => {
-                anyhow::bail!("short read slice (n={n}) while hashing {}", path.display());
+                return Err(VerifyError::Io(anyhow!(
+                    "short read slice (n={n}) while hashing {}",
+                    path.display()
+                )));
             }
         }
     }
@@ -360,12 +379,10 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
     if got.eq_ignore_ascii_case(expected) {
         Ok(())
     } else {
-        anyhow::bail!(
-            "checksum mismatch on cached file {}: expected {}, got {}",
-            path.display(),
-            expected,
-            got
-        );
+        Err(VerifyError::ChecksumMismatch {
+            expected: expected.to_string(),
+            got,
+        })
     }
 }
 
@@ -391,11 +408,11 @@ fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
 /// `crate::utils::load_lines`. The threshold is heuristic — a 16 MiB ASCII
 /// wordlist is ~1.6 M entries, well above the size where eager loading
 /// starts to dominate startup latency.
-pub const STREAMING_THRESHOLD: u64 = 16 * 1024 * 1024;
+pub(crate) const STREAMING_THRESHOLD: u64 = 16 * 1024 * 1024;
 
 /// Default batch size. Tuned so a single batch fits comfortably in L2 cache
 /// for typical lengths (`8 KiB * 8 KiB = 64 MiB`-ish working set worst-case).
-pub const DEFAULT_BATCH_SIZE: usize = 8 * 1024;
+pub(crate) const DEFAULT_BATCH_SIZE: usize = 8 * 1024;
 
 /// Maximum length of ONE line in a streamed wordlist (1 MiB).
 ///
@@ -405,7 +422,7 @@ pub const DEFAULT_BATCH_SIZE: usize = 8 * 1024;
 /// therefore OOMs the process before the `MAX_BYTES` cap has anything to say.
 /// The cap is enforced per line and the oversized line is skipped with a
 /// warning, exactly as a non-UTF-8 line is.
-pub const MAX_LINE_LEN: usize = 1024 * 1024;
+pub(crate) const MAX_LINE_LEN: usize = 1024 * 1024;
 
 /// Streaming wordlist reader. Yields `Vec<String>` batches of trimmed,
 /// non-empty, non-comment lines.
@@ -425,7 +442,7 @@ pub const MAX_LINE_LEN: usize = 1024 * 1024;
 /// The reader is `!Send` across `await` points by virtue of holding a
 /// `BufReader<File>` — keep it on a single task. For parallel work, send
 /// each `Vec<String>` batch to worker tasks via a channel.
-pub struct BatchedReader {
+pub(crate) struct BatchedReader {
     inner: tokio::io::BufReader<tokio::fs::File>,
     batch_size: usize,
     /// Total bytes seen so far — used to enforce `MAX_BYTES` so a malicious
@@ -443,7 +460,10 @@ pub struct BatchedReader {
 impl BatchedReader {
     /// Open `path` with an explicit batch size. `batch_size` of 0 is
     /// treated as 1 to avoid an infinite loop in pathological callers.
-    pub async fn open_with_batch_size(path: impl AsRef<Path>, batch_size: usize) -> Result<Self> {
+    pub(crate) async fn open_with_batch_size(
+        path: impl AsRef<Path>,
+        batch_size: usize,
+    ) -> Result<Self> {
         let path = path.as_ref();
         let f = tokio::fs::File::open(path)
             .await
@@ -468,34 +488,48 @@ impl BatchedReader {
     ///     guarantees, no propagated error.
     ///   - `Err(_)` — I/O error (file disappeared, disk read failed, …).
     ///     The cap itself is fail-soft and never produces an `Err`.
-    pub async fn next_batch(&mut self) -> Result<Option<Vec<String>>> {
+    pub(crate) async fn next_batch(&mut self) -> Result<Option<Vec<String>>> {
         if self.done {
             return Ok(None);
         }
         let mut batch: Vec<String> = Vec::with_capacity(self.batch_size);
         let mut line: Vec<u8> = Vec::new();
-        loop {
-            line.clear();
-            // 4.33 (per-line cap): read at most MAX_LINE_LEN + 2 bytes at a
-            // time. `read_line` grows its buffer to the length of the longest
-            // line it has seen, so a single 4 GB "line" (corrupt file, renamed
-            // .iso, hostile upload) would OOM the process before the MAX_BYTES
-            // cap could intervene. Reading bytes instead of `read_line` keeps
-            // the allocation bounded at MAX_LINE_LEN + 2.
-            let mut chunk = [0u8; MAX_LINE_LEN + 2];
-            let read = self
+        let mut discarding_overlong = false;
+        let mut overlong_bytes: u64 = 0;
+
+        while batch.len() < self.batch_size && !self.done {
+            let available = self
                 .inner
-                .read(&mut chunk)
+                .fill_buf()
                 .await
                 .context("wordlist read failed")?;
-            if read == 0 {
+            if available.is_empty() {
                 self.done = true;
+                if discarding_overlong {
+                    self.skipped_bytes = self.skipped_bytes.saturating_add(overlong_bytes);
+                    tracing::warn!(
+                        "wordlist line exceeded the {}-byte per-line cap at EOF — \
+                         entry skipped ({} bytes dropped so far)",
+                        MAX_LINE_LEN,
+                        self.skipped_bytes
+                    );
+                } else if !line.is_empty() {
+                    let record = std::mem::take(&mut line);
+                    self.push_record(&mut batch, record)?;
+                }
                 break;
             }
-            self.bytes_seen = self
-                .bytes_seen
-                .saturating_add(u64::try_from(read).unwrap_or(u64::MAX));
-            if self.bytes_seen > MAX_BYTES {
+
+            let nl_pos = available.iter().position(|&b| b == b'\n');
+            let (take_len, found_nl) = match nl_pos {
+                Some(pos) => (pos + 1, true),
+                None => (available.len(), false),
+            };
+
+            let take_u64 = u64::try_from(take_len).unwrap_or(u64::MAX);
+            if self.bytes_seen.saturating_add(take_u64) > MAX_BYTES {
+                self.inner.consume(take_len);
+                self.bytes_seen = self.bytes_seen.saturating_add(take_u64);
                 tracing::warn!(
                     "wordlist exceeded {}-byte streaming cap (read so far: {}); \
                      stopping early — subsequent batches will be empty",
@@ -505,69 +539,59 @@ impl BatchedReader {
                 self.done = true;
                 break;
             }
-            let full = read == chunk.len();
-            match chunk.get(..read) {
-                Some(bytes) => line.extend_from_slice(bytes),
-                None => {
-                    return Err(anyhow::anyhow!("wordlist short read slice (read={read})"));
-                }
-            }
-            // Find the record terminator inside what we just read.
-            let nl = line.iter().position(|b| *b == b'\n');
-            match nl {
-                Some(pos) => {
-                    let record: Vec<u8> = line[..pos].to_vec();
-                    line.drain(..=pos);
-                    self.push_record(&mut batch, record)?;
-                }
-                None if full => {
-                    // No newline and the buffer is full: this line is longer
-                    // than the cap. Drain the rest of the record WITHOUT
-                    // buffering it, then skip the entry — the load must not
-                    // abort and must not allocate gigabytes for it.
-                    let mut drained: u64 = u64::try_from(read).unwrap_or(u64::MAX);
-                    loop {
-                        if self.bytes_seen.saturating_add(drained) > MAX_BYTES {
-                            self.done = true;
-                            break;
-                        }
-                        let mut sink = [0u8; 64 * 1024];
-                        let n = self
-                            .inner
-                            .read(&mut sink)
-                            .await
-                            .context("wordlist read failed")?;
-                        if n == 0 {
-                            break;
-                        }
-                        let consumed: u64 = match sink[..n].iter().position(|b| *b == b'\n') {
-                            Some(p) => u64::try_from(p + 1).unwrap_or(u64::MAX),
-                            None => u64::try_from(n).unwrap_or(u64::MAX),
-                        };
-                        drained = drained.saturating_add(consumed);
-                        if consumed < u64::try_from(n).unwrap_or(u64::MAX) {
-                            break;
-                        }
-                    }
-                    self.bytes_seen = self.bytes_seen.saturating_add(drained);
-                    self.skipped_bytes = self.skipped_bytes.saturating_add(drained);
+
+            if discarding_overlong {
+                overlong_bytes = overlong_bytes.saturating_add(take_u64);
+                self.inner.consume(take_len);
+                self.bytes_seen = self.bytes_seen.saturating_add(take_u64);
+                if found_nl {
+                    self.skipped_bytes = self.skipped_bytes.saturating_add(overlong_bytes);
                     tracing::warn!(
                         "wordlist line exceeded the {}-byte per-line cap at ~byte {} — \
                          entry skipped ({} bytes dropped so far)",
                         MAX_LINE_LEN,
-                        self.bytes_seen.saturating_sub(drained),
+                        self.bytes_seen.saturating_sub(overlong_bytes),
                         self.skipped_bytes
                     );
+                    discarding_overlong = false;
+                    overlong_bytes = 0;
                 }
-                // Partial read, no newline: EOF mid-line. Keep the bytes; the
-                // next iteration sees `read == 0` and finishes the record.
-                None => continue,
+                continue;
             }
-            if batch.len() >= self.batch_size {
-                break;
+
+            let payload_len = if found_nl { take_len - 1 } else { take_len };
+            if line.len().saturating_add(payload_len) > MAX_LINE_LEN {
+                overlong_bytes = u64::try_from(line.len())
+                    .unwrap_or(u64::MAX)
+                    .saturating_add(take_u64);
+                line.clear();
+                self.inner.consume(take_len);
+                self.bytes_seen = self.bytes_seen.saturating_add(take_u64);
+                if found_nl {
+                    self.skipped_bytes = self.skipped_bytes.saturating_add(overlong_bytes);
+                    tracing::warn!(
+                        "wordlist line exceeded the {}-byte per-line cap at ~byte {} — \
+                         entry skipped ({} bytes dropped so far)",
+                        MAX_LINE_LEN,
+                        self.bytes_seen.saturating_sub(overlong_bytes),
+                        self.skipped_bytes
+                    );
+                    overlong_bytes = 0;
+                } else {
+                    discarding_overlong = true;
+                }
+                continue;
             }
-            if self.done {
-                break;
+
+            if let Some(bytes) = available.get(..payload_len) {
+                line.extend_from_slice(bytes);
+            }
+            self.inner.consume(take_len);
+            self.bytes_seen = self.bytes_seen.saturating_add(take_u64);
+
+            if found_nl {
+                let record = std::mem::take(&mut line);
+                self.push_record(&mut batch, record)?;
             }
         }
         if batch.is_empty() {
@@ -612,7 +636,7 @@ impl BatchedReader {
 /// Returns `true` if `path`'s file size is at or above
 /// [`STREAMING_THRESHOLD`]. Callers can use this to decide between
 /// `crate::utils::load_lines` (in-memory) and `BatchedReader` (streaming).
-pub fn should_stream(path: impl AsRef<Path>) -> bool {
+pub(crate) fn should_stream(path: impl AsRef<Path>) -> bool {
     std::fs::metadata(path.as_ref())
         .map(|m| m.len() >= STREAMING_THRESHOLD)
         .unwrap_or(false)
@@ -656,7 +680,7 @@ const WORDLIST_CACHE_MAX_ENTRIES: usize = 16;
 /// wordlist is loaded repeatedly in a session. For one-shot loads
 /// (`load_lines` callers that already cache themselves), the cache adds no
 /// value — keep using `load_lines`.
-pub fn load_lines_cached<P: AsRef<Path>>(path: P) -> Result<Arc<Vec<String>>> {
+pub(crate) fn load_lines_cached<P: AsRef<Path>>(path: P) -> Result<Arc<Vec<String>>> {
     let path = path.as_ref();
     // Canonicalize so `./list.txt` and `/abs/list.txt` share a cache slot.
     let canonical = fs::canonicalize(path)
@@ -697,43 +721,64 @@ pub fn load_lines_cached<P: AsRef<Path>>(path: P) -> Result<Arc<Vec<String>>> {
     Ok(lines)
 }
 
-/// Helper to load lines from a file.
-pub fn load_lines<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
+/// Format a byte count as MiB with one decimal place without narrowing to u32.
+fn format_mib(bytes: u64) -> String {
+    let tenths = bytes.saturating_mul(10) / (1024 * 1024);
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
+/// Helper to load lines from a file (bounded to `MAX_FILE_SIZE` both at stat
+/// time and during reading to prevent TOCTOU/FIFO OOM).
+pub(crate) fn load_lines<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
     let metadata = fs::metadata(path.as_ref())
         .with_context(|| format!("Failed to stat file '{}'", path.as_ref().display()))?;
     if metadata.len() > MAX_FILE_SIZE {
         bail!(
-            "File '{}' is too large ({:.1} MB, max {} MB)",
+            "File '{}' is too large ({} MB, max {} MB)",
             path.as_ref().display(),
-            f64::from(u32::try_from(metadata.len()).unwrap_or(u32::MAX)) / (1024.0 * 1024.0),
+            format_mib(metadata.len()),
             MAX_FILE_SIZE / (1024 * 1024)
         );
     }
     let file = fs::File::open(path.as_ref())
         .with_context(|| format!("Failed to open file '{}'", path.as_ref().display()))?;
-    let reader = BufReader::new(file);
+    let mut reader = BufReader::new(file.take(MAX_FILE_SIZE.saturating_add(1)));
     // Wordlists routinely contain stray non-UTF-8 bytes (binary garbage
-    // in scraped dumps); the policy is "skip the line, keep going" rather
-    // than failing the whole load, but count and report dropped lines.
+    // in scraped dumps); skip invalid UTF-8 lines with a count while still
+    // propagating genuine I/O errors.
     let mut skipped = 0u64;
-    let lines: Vec<String> = reader
-        .lines()
-        .filter_map(|line| match line {
+    let mut bytes_read = 0u64;
+    let mut lines = Vec::new();
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        let n = reader
+            .read_until(b'\n', &mut raw)
+            .with_context(|| format!("Failed to read file '{}'", path.as_ref().display()))?;
+        if n == 0 {
+            break;
+        }
+        bytes_read = bytes_read.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        if bytes_read > MAX_FILE_SIZE {
+            bail!(
+                "File '{}' exceeded {} MB read limit",
+                path.as_ref().display(),
+                MAX_FILE_SIZE / (1024 * 1024)
+            );
+        }
+        match std::str::from_utf8(&raw) {
             Ok(s) => {
-                let trimmed = s.trim().to_string();
-                if trimmed.is_empty() {
-                    None
-                } else {
-                    Some(trimmed)
+                let trimmed = s.trim();
+                if !trimmed.is_empty() {
+                    lines.push(trimmed.to_string());
                 }
             }
             Err(e) => {
                 tracing::trace!("Non-UTF-8 line in wordlist: {}", e);
                 skipped += 1;
-                None
             }
-        })
-        .collect();
+        }
+    }
     if skipped > 0 {
         crate::meprintln!("[*] Skipped {} non-UTF-8 lines from wordlist", skipped);
     }
@@ -744,81 +789,138 @@ pub fn load_lines<P: AsRef<Path>>(path: P) -> Result<Vec<String>> {
 /// Files <= 250 MB are loaded into memory. Larger files are streamed in
 /// batches of `batch_size` lines, calling `on_batch` for each chunk.
 /// Returns the total number of lines processed.
-pub fn load_lines_batched<P, F>(path: P, batch_size: usize, mut on_batch: F) -> Result<usize>
+pub(crate) fn load_lines_batched<P, F>(path: P, batch_size: usize, mut on_batch: F) -> Result<usize>
 where
     P: AsRef<Path>,
     F: FnMut(Vec<String>),
 {
-    let file = fs::File::open(path.as_ref())
-        .with_context(|| format!("Failed to open file '{}'", path.as_ref().display()))?;
-    let reader = BufReader::with_capacity(256 * 1024, file);
-    let mut total = 0usize;
-    let mut batch = Vec::with_capacity(batch_size);
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l.trim().to_string(),
-            Err(e) => {
-                tracing::trace!("skipping non-UTF-8 wordlist line: {e}");
-                continue;
-            }
-        };
-        if line.is_empty() {
-            continue;
-        }
-        batch.push(line);
-        if batch.len() >= batch_size {
-            total += batch.len();
-            on_batch(std::mem::replace(
-                &mut batch,
-                Vec::with_capacity(batch_size),
-            ));
-        }
-    }
-    if !batch.is_empty() {
-        total += batch.len();
+    load_lines_batched_until(path, batch_size, |batch| {
         on_batch(batch);
-    }
-    Ok(total)
+        true
+    })
 }
 
 /// Like [`load_lines_batched`] but the callback returns `true` to continue or
 /// `false` to STOP reading the file. Lets a consumer (e.g. the streaming
 /// bruteforce driver whose channel receiver was dropped) halt the read instead
 /// of scanning a multi-GB wordlist to the end for nothing.
-pub fn load_lines_batched_until<P, F>(path: P, batch_size: usize, mut on_batch: F) -> Result<usize>
+///
+/// Enforces [`MAX_LINE_LEN`] per line via `fill_buf`/`consume` so a corrupted
+/// or binary file with no newlines cannot OOM the process.
+pub(crate) fn load_lines_batched_until<P, F>(
+    path: P,
+    batch_size: usize,
+    mut on_batch: F,
+) -> Result<usize>
 where
     P: AsRef<Path>,
     F: FnMut(Vec<String>) -> bool,
 {
+    let batch_size = batch_size.max(1);
     let file = fs::File::open(path.as_ref())
         .with_context(|| format!("Failed to open file '{}'", path.as_ref().display()))?;
-    let reader = BufReader::with_capacity(256 * 1024, file);
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
     let mut total = 0usize;
     let mut batch = Vec::with_capacity(batch_size);
-    for line in reader.lines() {
-        let line = match line {
-            Ok(l) => l.trim().to_string(),
-            Err(e) => {
-                tracing::trace!("skipping non-UTF-8 wordlist line: {e}");
-                continue;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut discarding_overlong = false;
+    let mut skipped_overlong: u64 = 0;
+
+    let push_line = |raw_line: &mut Vec<u8>, batch: &mut Vec<String>| {
+        match std::str::from_utf8(raw_line) {
+            Ok(l) => {
+                let trimmed = l.trim();
+                if !trimmed.is_empty() {
+                    batch.push(trimmed.to_string());
+                }
             }
+            Err(e) => {
+                tracing::trace!(
+                    "skipping non-UTF-8 wordlist line ({} bytes): {e}",
+                    raw_line.len()
+                );
+            }
+        }
+        raw_line.clear();
+        if raw_line.capacity() > 64 * 1024 {
+            *raw_line = Vec::new();
+        }
+    };
+
+    loop {
+        let available = reader
+            .fill_buf()
+            .with_context(|| format!("Failed to read file '{}'", path.as_ref().display()))?;
+        if available.is_empty() {
+            if discarding_overlong {
+                skipped_overlong = skipped_overlong.saturating_add(1);
+            } else if !raw.is_empty() {
+                push_line(&mut raw, &mut batch);
+            }
+            break;
+        }
+        let nl_pos = available.iter().position(|&b| b == b'\n');
+        let (take_len, found_nl) = match nl_pos {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
         };
-        if line.is_empty() {
+        if discarding_overlong {
+            reader.consume(take_len);
+            if found_nl {
+                discarding_overlong = false;
+                skipped_overlong = skipped_overlong.saturating_add(1);
+            }
             continue;
         }
-        batch.push(line);
-        if batch.len() >= batch_size {
-            total += batch.len();
-            if !on_batch(std::mem::replace(
-                &mut batch,
-                Vec::with_capacity(batch_size),
-            )) {
-                return Ok(total);
+        let payload_len = if found_nl { take_len - 1 } else { take_len };
+        if raw.len().saturating_add(payload_len) > MAX_LINE_LEN {
+            raw.clear();
+            if raw.capacity() > 64 * 1024 {
+                raw = Vec::new();
+            }
+            reader.consume(take_len);
+            if found_nl {
+                skipped_overlong = skipped_overlong.saturating_add(1);
+            } else {
+                discarding_overlong = true;
+            }
+            continue;
+        }
+        if let Some(chunk) = available.get(..payload_len) {
+            raw.extend_from_slice(chunk);
+        }
+        reader.consume(take_len);
+        if found_nl {
+            push_line(&mut raw, &mut batch);
+            if batch.len() >= batch_size {
+                total = total.saturating_add(batch.len());
+                if !on_batch(std::mem::replace(
+                    &mut batch,
+                    Vec::with_capacity(batch_size),
+                )) {
+                    if skipped_overlong > 0 {
+                        tracing::warn!(
+                            "Skipped {} wordlist line(s) exceeding {}-byte cap in '{}'",
+                            skipped_overlong,
+                            MAX_LINE_LEN,
+                            path.as_ref().display()
+                        );
+                    }
+                    return Ok(total);
+                }
             }
         }
     }
+    if skipped_overlong > 0 {
+        tracing::warn!(
+            "Skipped {} wordlist line(s) exceeding {}-byte cap in '{}'",
+            skipped_overlong,
+            MAX_LINE_LEN,
+            path.as_ref().display()
+        );
+    }
     if !batch.is_empty() {
-        total += batch.len();
+        total = total.saturating_add(batch.len());
         on_batch(batch);
     }
     Ok(total)
@@ -877,5 +979,81 @@ mod tests {
                 assert_ne!(a, b, "duplicate wordlist name in catalogue: {a}"); // audit-allow: test
             }
         }
+    }
+
+    #[tokio::test]
+    async fn batched_reader_preserves_every_line_and_skips_overlong() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "rustsploit_batched_reader_test_{}.txt",
+            std::process::id()
+        ));
+        let mut content = Vec::new();
+        content.extend_from_slice(b"# comment line\nalpha\n\nbeta\r\n");
+        content.extend_from_slice(&[0xff, 0xfe, b'\n']); // invalid UTF-8 line
+        content.extend_from_slice(&vec![b'x'; super::MAX_LINE_LEN + 10]);
+        content.push(b'\n');
+        content.extend_from_slice(b"gamma\ndelta"); // no trailing newline
+        tokio::fs::write(&path, &content).await?;
+
+        let mut reader = super::BatchedReader::open_with_batch_size(&path, 2).await?;
+        let mut all = Vec::new();
+        while let Some(batch) = reader.next_batch().await? {
+            all.extend(batch);
+        }
+        if let Err(e) = tokio::fs::remove_file(&path).await {
+            tracing::debug!("test cleanup failed: {e}");
+        }
+        assert_eq!(all, vec!["alpha", "beta", "gamma", "delta"]); // audit-allow: test
+        Ok(())
+    }
+
+    #[test]
+    fn verify_sha256_distinguishes_mismatch_from_io() -> anyhow::Result<()> {
+        let path =
+            std::env::temp_dir().join(format!("rustsploit_sha256_test_{}.txt", std::process::id()));
+        std::fs::write(&path, b"hello")?; // audit-allow: test
+        let wrong = "0".repeat(64);
+        let mismatch = matches!(
+            super::verify_sha256(&path, &wrong),
+            Err(super::VerifyError::ChecksumMismatch { .. })
+        );
+        assert!(mismatch); // audit-allow: test
+        let missing = path.with_extension("does_not_exist");
+        let io_err = matches!(
+            super::verify_sha256(&missing, &wrong),
+            Err(super::VerifyError::Io(_))
+        );
+        assert!(io_err); // audit-allow: test
+        if let Err(e) = std::fs::remove_file(&path) {
+            tracing::debug!("test cleanup failed: {e}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn load_lines_batched_until_skips_overlong_and_keeps_eof() -> anyhow::Result<()> {
+        let path = std::env::temp_dir().join(format!(
+            "rustsploit_batched_sync_test_{}.txt",
+            std::process::id()
+        ));
+        let mut content = Vec::new();
+        content.extend_from_slice(b"#pass1\nalpha\n\n");
+        content.extend_from_slice(&[0xff, 0xfe, b'\n']);
+        content.extend_from_slice(&vec![b'z'; super::MAX_LINE_LEN + 5]);
+        content.push(b'\n');
+        content.extend_from_slice(b"omega"); // no trailing newline
+        std::fs::write(&path, &content)?; // audit-allow: test
+
+        let mut all = Vec::new();
+        let count = super::load_lines_batched_until(&path, 2, |batch| {
+            all.extend(batch);
+            true
+        })?;
+        if let Err(e) = std::fs::remove_file(&path) {
+            tracing::debug!("test cleanup failed: {e}");
+        }
+        assert_eq!(count, 3); // audit-allow: test
+        assert_eq!(all, vec!["#pass1", "alpha", "omega"]); // audit-allow: test
+        Ok(())
     }
 }

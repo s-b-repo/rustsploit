@@ -8,7 +8,7 @@
 //
 // WARNING: Third-party plugins are NOT reviewed or endorsed by the RustSploit project.
 
-pub mod api_health_check;
-pub mod arcticfox_bridge;
-pub mod msf_translator;
-pub mod sample_plugin;
+pub(crate) mod api_health_check;
+pub(crate) mod arcticfox_bridge;
+pub(crate) mod msf_translator;
+pub(crate) mod sample_plugin;

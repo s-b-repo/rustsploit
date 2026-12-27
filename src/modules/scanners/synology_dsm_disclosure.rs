@@ -29,7 +29,7 @@ use crate::utils::{cfg_prompt_default, cfg_prompt_port, normalize_target};
 const DEFAULT_PORT: u16 = 5000;
 const TIMEOUT_SECS: u64 = 12;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Synology DSM — Unauthenticated API Disclosure".to_string(),
         description: "Probes Synology DiskStation Manager web APIs reachable without\n\
@@ -83,7 +83,7 @@ const PROBE_APIS: &[(&str, &str, &str)] = &[
 const PIRATED_PACKAGES: &[&str] = &["dmtc.spk", "yunmeng", "clouddream"];
 const UNOFFICIAL_PACKAGES: &[&str] = &["alist3", "aliyundrive-webdav", "aria2", "homebridge"];
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

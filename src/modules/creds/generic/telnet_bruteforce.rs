@@ -27,7 +27,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("guest", "guest"),
 ];
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Telnet Bruteforce".to_string(),
         description: "Wordlist-driven Telnet credential probe with IAC handling. Single-target — \
@@ -41,7 +41,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

@@ -21,14 +21,17 @@ const CRLF_HEADER_PAYLOADS: &[(&str, &str)] = &[
     ("Referer", "https://google.com%0d%0aInjected:%20crlf-ref"),
 ];
 
-
 /// Response header as text (empty when absent/non-utf8 — logged by caller sites).
 fn header_text(headers: &reqwest::header::HeaderMap, name: &str) -> String {
     match headers.get(name) {
         Some(v) => match v.to_str() {
             Ok(s) => s.to_string(),
             Err(e) => {
-                crate::meprintln!("[!] CRLF scanner: non-utf8 '{}' response header: {}", name, e);
+                crate::meprintln!(
+                    "[!] CRLF scanner: non-utf8 '{}' response header: {}",
+                    name,
+                    e
+                );
                 String::new()
             }
         },
@@ -61,7 +64,7 @@ fn injected_header_evidence(
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -182,7 +185,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .and_then(|tail| tail.split(['%', ':']).next())
             .unwrap_or("");
         let header_split_observed = !injected_name.is_empty()
-            && req.headers().keys().any(|k| k.as_str().eq_ignore_ascii_case(injected_name));
+            && req
+                .headers()
+                .keys()
+                .any(|k| k.as_str().eq_ignore_ascii_case(injected_name));
         if header_split_observed {
             let msg = format!(
                 "CRLF header injection via '{}' header: injected '{}' response header observed",
@@ -193,7 +199,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 target: target.to_string(),
                 kind: FindingKind::Vulnerable,
                 message: msg,
-                data: Some(serde_json::json!({"header": header_name, "injected_header": injected_name})),
+                data: Some(
+                    serde_json::json!({"header": header_name, "injected_header": injected_name}),
+                ),
             });
             vulnerable += 1;
         }
@@ -208,7 +216,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "CRLF / HTTP Header Injection Scanner".to_string(),
         description: "Injects CRLF payloads into URL query parameters and HTTP headers (Host, User-Agent, Referer) to detect HTTP response splitting and header injection vulnerabilities.".to_string(),

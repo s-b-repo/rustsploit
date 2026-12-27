@@ -9,7 +9,7 @@ use crate::utils::cfg_prompt_yes_no;
 
 const DEFAULT_TIMEOUT_SECS: u64 = 5;
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "FTP Anonymous Login Checker".to_string(),
         description: "Checks for anonymous FTP access on targets. Supports plain FTP and FTPS, IPv4/IPv6, and mass scanning (hose mode).".to_string(),
@@ -76,7 +76,7 @@ async fn anon_finding(domain: &str, port: u16, tls: bool) -> Finding {
 }
 
 /// Anonymous FTP/FTPS login test with IPv6 support
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

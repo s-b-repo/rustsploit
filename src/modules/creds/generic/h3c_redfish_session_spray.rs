@@ -102,7 +102,7 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "H3C iBMC Redfish Session Credential Spray".to_string(),
         description: "Lockout-aware credential spray against the H3C iBMC Redfish session \
@@ -126,7 +126,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

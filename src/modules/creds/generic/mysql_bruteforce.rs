@@ -27,7 +27,7 @@ const DEFAULT_MYSQL_CREDS: &[(&str, &str)] = &[
     ("user", "user"),
 ];
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "MySQL Bruteforce".to_string(),
         description: "Tests MySQL/MariaDB authentication via the HandshakeV10 → \
@@ -46,7 +46,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

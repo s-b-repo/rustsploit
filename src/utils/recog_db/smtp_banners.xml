@@ -25,7 +25,7 @@
 
   <fingerprint pattern="^220[- ].*ESMTP Sendmail\s+([\d.]+(?:/[\d.]+)?)">
     <description>Sendmail mail transfer agent</description>
-    <example service.version="8.15.2" service.product="Sendmail">220 mail.example.com ESMTP Sendmail 8.15.2/8.15.2; Mon, 1 Jan 2024 00:00:00 GMT</example>
+    <example service.version="8.15.2/8.15.2" service.product="Sendmail">220 mail.example.com ESMTP Sendmail 8.15.2/8.15.2; Mon, 1 Jan 2024 00:00:00 GMT</example>
     <param pos="0" name="service.vendor" value="Sendmail"/>
     <param pos="0" name="service.family" value="Sendmail"/>
     <param pos="0" name="service.product" value="Sendmail"/>
@@ -45,7 +45,7 @@
     <param pos="0" name="os.product" value="Windows"/>
   </fingerprint>
 
-  <fingerprint pattern="^220[- ].*\bSMTP\b.*\bhMailServer\b">
+  <fingerprint pattern="^220[- ].*\bE?SMTP\b.*\bhMailServer\b">
     <description>hMailServer for Windows</description>
     <example service.product="hMailServer">220 mail ESMTP hMailServer</example>
     <param pos="0" name="service.vendor" value="hMailServer"/>

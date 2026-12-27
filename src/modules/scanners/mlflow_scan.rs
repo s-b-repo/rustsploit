@@ -23,7 +23,7 @@ use crate::utils::{cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_port};
 /// experiments stays a bounded finding instead of a context flood.
 const MAX_LISTED_EXPERIMENTS: usize = 50;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "MLflow Tracking Server Scanner".into(),
         description: "Fingerprints an MLflow tracking server: GET /health for liveness and \
@@ -117,7 +117,7 @@ fn parse_experiments(body: &str) -> Vec<(String, String)> {
     out
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

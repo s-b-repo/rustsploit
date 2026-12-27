@@ -151,7 +151,7 @@ impl Statistics {
 
 /// SSH scan result
 #[derive(Clone, Debug)]
-pub struct SshScanResult {
+pub(crate) struct SshScanResult {
     pub host: String,
     pub port: u16,
     pub banner: String,
@@ -301,7 +301,7 @@ fn clamp_threads(raw: usize) -> usize {
     raw.clamp(1, 256)
 }
 
-pub async fn scan_ssh(
+pub(crate) async fn scan_ssh(
     targets: Vec<(String, u16)>,
     threads: usize,
     timeout_secs: u64,
@@ -437,7 +437,7 @@ fn save_results(results: &[SshScanResult], path: &str) -> Result<()> {
 }
 
 /// Main entry point
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -522,7 +522,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             clamped
         }
         Err(e) => {
-            crate::meprintln!("[!] invalid threads '{}': {e} — using default {}", threads_str, DEFAULT_THREADS);
+            crate::meprintln!(
+                "[!] invalid threads '{}': {e} — using default {}",
+                threads_str,
+                DEFAULT_THREADS
+            );
             DEFAULT_THREADS
         }
     };
@@ -596,7 +600,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "SSH Service Scanner".to_string(),
         description: "Scans networks for SSH services with banner grabbing, CIDR range support, and concurrent scanning.".to_string(),

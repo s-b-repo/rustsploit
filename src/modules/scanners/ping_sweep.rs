@@ -22,7 +22,7 @@ const DEFAULT_TCP_PORTS: &[u16] = &[80, 443, 22, 445, 3389, 8080];
 const DEFAULT_ICMP_TIMEOUT_SECS: u64 = 2;
 const DEFAULT_TCP_TIMEOUT_MS: u64 = 800;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "ICMP Ping Sweep".to_string(),
         description: "Single-host liveness probe — ICMP echo, then a small TCP connect \
@@ -38,7 +38,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -119,13 +119,10 @@ async fn resolve_async(host: &str) -> Result<IpAddr> {
     // Async DNS (tokio::net::lookup_host) — the std ToSocketAddrs call blocked
     // a runtime thread per probe.
     let lookup = crate::utils::network::format_host_port(host, 0);
-    let mut addrs = tokio::time::timeout(
-        Duration::from_secs(5),
-        tokio::net::lookup_host(&lookup),
-    )
-    .await
-    .with_context(|| format!("DNS lookup timed out for '{}'", host))?
-    .with_context(|| format!("DNS lookup failed for '{}'", host))?;
+    let mut addrs = tokio::time::timeout(Duration::from_secs(5), tokio::net::lookup_host(&lookup))
+        .await
+        .with_context(|| format!("DNS lookup timed out for '{}'", host))?
+        .with_context(|| format!("DNS lookup failed for '{}'", host))?;
     addrs
         .next()
         .map(|a| a.ip())

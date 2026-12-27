@@ -1,7 +1,7 @@
 use super::signatures::known_signatures;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BypassVerdict {
+pub(crate) enum BypassVerdict {
     Success,
     Blocked { status: u16, reason: String },
     Challenged { reason: String },
@@ -9,7 +9,30 @@ pub enum BypassVerdict {
     Error { message: String },
 }
 
-pub fn is_blocked(
+fn header_name_matches(actual: &str, expected: &str) -> bool {
+    if expected.ends_with('-') {
+        actual.starts_with(expected)
+    } else {
+        actual == expected
+    }
+}
+
+fn header_matches_sig(lower_headers: &[(String, String)], header_sig: &str) -> bool {
+    if let Some((key_part, val_part)) = header_sig.split_once(':') {
+        let key_lower = key_part.trim().to_ascii_lowercase();
+        let val_lower = val_part.trim().to_ascii_lowercase();
+        lower_headers
+            .iter()
+            .any(|(k, v)| header_name_matches(k, &key_lower) && v.contains(&val_lower))
+    } else {
+        let key_lower = header_sig.trim().to_ascii_lowercase();
+        lower_headers
+            .iter()
+            .any(|(k, _)| header_name_matches(k, &key_lower))
+    }
+}
+
+pub(crate) fn is_blocked(
     status: u16,
     body: &str,
     headers: &std::collections::HashMap<String, String>,
@@ -31,7 +54,7 @@ pub fn is_blocked(
     }
 
     let body_lower = body.to_lowercase();
-    for sig in known_signatures().iter() {
+    for sig in sigs.iter() {
         for pattern in sig.body_patterns {
             if body_lower.contains(pattern) {
                 return Some(BypassVerdict::Blocked {
@@ -42,24 +65,28 @@ pub fn is_blocked(
         }
     }
 
-    for sig in known_signatures().iter() {
-        for header_sig in sig.headers {
-            if let Some((key_part, val_part)) = header_sig.split_once(':') {
-                let key_lower = key_part.trim().to_lowercase();
-                let val_lower = val_part.trim().to_lowercase();
-                if headers.iter().any(|(k, v)| {
-                    k.to_lowercase().contains(&key_lower) && v.to_lowercase().contains(&val_lower)
-                }) {
-                    return Some(BypassVerdict::Challenged {
-                        reason: format!("header '{}' matches ({})", header_sig, sig.name),
-                    });
-                }
-            } else {
-                let key_lower = header_sig.trim().to_lowercase();
-                if headers
-                    .iter()
-                    .any(|(k, _)| k.to_lowercase().contains(&key_lower))
-                {
+    let lower_headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_ascii_lowercase()))
+        .collect();
+
+    // Active mitigation headers signal a challenge even on 2xx/3xx responses,
+    // whereas passive CDN presence headers (`cf-ray`, `server: cloudflare`,
+    // `x-amz-cf-id`, `x-cdn`) appear on every normal 200 OK response and only
+    // indicate a block/challenge when paired with an error status (>= 400).
+    if lower_headers
+        .iter()
+        .any(|(k, v)| k == "cf-mitigated" && v.contains("challenge"))
+    {
+        return Some(BypassVerdict::Challenged {
+            reason: "header 'cf-mitigated: challenge' matches (Cloudflare WAF)".to_string(),
+        });
+    }
+
+    if status >= 400 {
+        for sig in sigs.iter() {
+            for header_sig in sig.headers {
+                if header_matches_sig(&lower_headers, header_sig) {
                     return Some(BypassVerdict::Challenged {
                         reason: format!("header '{}' matches ({})", header_sig, sig.name),
                     });
@@ -71,7 +98,7 @@ pub fn is_blocked(
     None
 }
 
-pub fn classify_response(
+pub(crate) fn classify_response(
     status: u16,
     body: &str,
     headers: &std::collections::HashMap<String, String>,
@@ -90,51 +117,27 @@ pub fn classify_response(
     BypassVerdict::Unknown { status }
 }
 
-pub fn detect_waf(headers: &std::collections::HashMap<String, String>, body: &str) -> Vec<String> {
+pub(crate) fn detect_waf(
+    headers: &std::collections::HashMap<String, String>,
+    body: &str,
+) -> Vec<String> {
     let body_lower = body.to_lowercase();
+    let lower_headers: Vec<(String, String)> = headers
+        .iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v.to_ascii_lowercase()))
+        .collect();
     let mut detected: Vec<String> = Vec::new();
     for sig in known_signatures().iter() {
-        let mut matched = false;
-        for pattern in sig.body_patterns {
-            if body_lower.contains(pattern) {
-                matched = true;
-                break;
-            }
-        }
-        if !matched {
-            for cookie in sig.cookies {
-                if headers.iter().any(|(k, v)| {
-                    k.to_lowercase().contains("set-cookie") && v.to_lowercase().contains(cookie)
-                }) {
-                    matched = true;
-                    break;
-                }
-            }
-        }
-        if !matched {
-            for hdr in sig.headers {
-                if let Some((key_part, val_part)) = hdr.split_once(':') {
-                    let key_lower = key_part.trim().to_lowercase();
-                    let val_lower = val_part.trim().to_lowercase();
-                    if headers.iter().any(|(k, v)| {
-                        k.to_lowercase().contains(&key_lower)
-                            && v.to_lowercase().contains(&val_lower)
-                    }) {
-                        matched = true;
-                        break;
-                    }
-                } else {
-                    let key_lower = hdr.trim().to_lowercase();
-                    if headers
-                        .iter()
-                        .any(|(k, _)| k.to_lowercase().contains(&key_lower))
-                    {
-                        matched = true;
-                        break;
-                    }
-                }
-            }
-        }
+        let matched = sig.body_patterns.iter().any(|p| body_lower.contains(p))
+            || sig.cookies.iter().any(|cookie| {
+                lower_headers
+                    .iter()
+                    .any(|(k, v)| k == "set-cookie" && v.contains(cookie))
+            })
+            || sig
+                .headers
+                .iter()
+                .any(|hdr| header_matches_sig(&lower_headers, hdr));
         if matched {
             detected.push(sig.name.to_string());
         }
@@ -149,48 +152,52 @@ mod tests {
 
     #[test]
     fn status_zero_is_error() {
-        assert_eq!(
-            classify_response(0, "", &HashMap::new()),
-            BypassVerdict::Error { message: "connection failed".into() }
-        ); // audit-allow: test
+        let got = classify_response(0, "", &HashMap::new());
+        let expected = BypassVerdict::Error {
+            message: "connection failed".into(),
+        };
+        assert_eq!(got, expected); // audit-allow: test
     }
 
     #[test]
     fn clean_2xx_3xx_is_success() {
-        assert_eq!(classify_response(200, "welcome", &HashMap::new()), BypassVerdict::Success); // audit-allow: test
-        assert_eq!(classify_response(301, "", &HashMap::new()), BypassVerdict::Success); // audit-allow: test
+        let v200 = classify_response(200, "welcome", &HashMap::new());
+        assert_eq!(v200, BypassVerdict::Success); // audit-allow: test
+        let v301 = classify_response(301, "", &HashMap::new());
+        assert_eq!(v301, BypassVerdict::Success); // audit-allow: test
     }
 
     #[test]
     fn blocking_status_is_blocked() {
-        assert!(matches!(
-            classify_response(403, "", &HashMap::new()),
-            BypassVerdict::Blocked { status: 403, .. }
-        )); // audit-allow: test
+        let v = classify_response(403, "", &HashMap::new());
+        let is_403 = matches!(v, BypassVerdict::Blocked { status: 403, .. });
+        assert!(is_403); // audit-allow: test
     }
 
     #[test]
     fn unhandled_4xx_without_signature_is_unknown() {
         // 404 is not a WAF block code and matches no body/header signature.
-        assert!(matches!(
-            classify_response(404, "", &HashMap::new()),
-            BypassVerdict::Unknown { status: 404 }
-        )); // audit-allow: test
+        let v = classify_response(404, "", &HashMap::new());
+        let is_404 = matches!(v, BypassVerdict::Unknown { status: 404 });
+        assert!(is_404); // audit-allow: test
     }
 
     #[test]
     fn detect_waf_clean_page_is_empty() {
-        assert!(detect_waf(&HashMap::new(), "totally normal homepage").is_empty()); // audit-allow: test
+        let d = detect_waf(&HashMap::new(), "totally normal homepage");
+        assert!(d.is_empty()); // audit-allow: test
     }
 
     #[test]
     fn detect_waf_cloudflare_body_and_header() {
         let d = detect_waf(&HashMap::new(), "Attention Required! | Cloudflare");
-        assert!(d.contains(&"Cloudflare WAF".to_string()), "body detect got {:?}", d); // audit-allow: test
+        let has_cf = d.contains(&"Cloudflare WAF".to_string());
+        assert!(has_cf, "body detect got {:?}", d); // audit-allow: test
 
         let mut hdrs = HashMap::new();
         hdrs.insert("CF-RAY".to_string(), "7dabc-LAX".to_string());
         let d2 = detect_waf(&hdrs, "");
-        assert!(d2.contains(&"Cloudflare WAF".to_string()), "header detect got {:?}", d2); // audit-allow: test
+        let has_cf2 = d2.contains(&"Cloudflare WAF".to_string());
+        assert!(has_cf2, "header detect got {:?}", d2); // audit-allow: test
     }
 }

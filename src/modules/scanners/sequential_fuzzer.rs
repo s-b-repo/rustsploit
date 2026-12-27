@@ -22,7 +22,7 @@ use tokio::sync::{Semaphore, mpsc};
 // --- Enums & Config ---
 
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq)]
-pub enum EncodingType {
+pub(crate) enum EncodingType {
     None,
     Url,
     DoubleUrl,
@@ -36,7 +36,7 @@ pub enum EncodingType {
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct SequentialFuzzerConfig {
+pub(crate) struct SequentialFuzzerConfig {
     pub target_url: String,
     pub charset_mode: u8, // 1=SQL, 2=Traversal, 3=Cmd, 4=All, 5=Custom
     pub custom_charset: Option<String>,
@@ -154,7 +154,7 @@ fn encode_payload(input: &str, encoding: EncodingType) -> String {
 
 // --- Main Entry ---
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -870,7 +870,7 @@ async fn spawn_combinations_iterative(cc: &CombinationCtx<'_>) {
     }
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Sequential Fuzzer".to_string(),
         description: "Sequential character-based HTTP fuzzer with multiple encoding types, injection charsets, and concurrent request support.".to_string(),

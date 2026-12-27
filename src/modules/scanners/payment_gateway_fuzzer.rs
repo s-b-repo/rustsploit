@@ -115,7 +115,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Payment Gateway Callback Fuzzer".to_string(),
         description: "Probes WooCommerce and custom payment gateway callback/IPN/webhook \
@@ -206,7 +206,7 @@ fn classify_response(status: u16, body: &str) -> Option<(&'static str, &'static 
     None
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -253,7 +253,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 {
                     Ok(b) => b,
                     Err(e) => {
-                        crate::meprintln!("  [!] body read failed for {} {}: {}", gateway_name, path, e);
+                        crate::meprintln!(
+                            "  [!] body read failed for {} {}: {}",
+                            gateway_name,
+                            path,
+                            e
+                        );
                         continue;
                     }
                 };
@@ -288,7 +293,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 {
                     Ok(b) => b,
                     Err(e) => {
-                        crate::meprintln!("  [!] POST body read failed for {} {}: {}", gateway_name, path, e);
+                        crate::meprintln!(
+                            "  [!] POST body read failed for {} {}: {}",
+                            gateway_name,
+                            path,
+                            e
+                        );
                         String::new()
                     }
                 };
@@ -410,7 +420,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         {
                             Ok(b) => b,
                             Err(e) => {
-                                crate::meprintln!("  [!] body read failed for payload {}: {}", payload_name, e);
+                                crate::meprintln!(
+                                    "  [!] body read failed for payload {}: {}",
+                                    payload_name,
+                                    e
+                                );
                                 continue;
                             }
                         };

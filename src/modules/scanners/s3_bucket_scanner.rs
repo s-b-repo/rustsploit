@@ -45,7 +45,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "S3 Bucket Exposure Scanner".to_string(),
         description: "Probes an S3 bucket via virtual-hosted and path-style URLs for public \
@@ -82,7 +82,7 @@ fn extract_bucket(target: &str) -> String {
     t.split('/').next().unwrap_or(t).to_string()
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

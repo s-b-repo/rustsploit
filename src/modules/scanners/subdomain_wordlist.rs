@@ -23,7 +23,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-
 /// Wildcard suppression predicate (subset logic): a candidate is a wildcard
 /// hit only when EVERY IP it resolved to is a known wildcard IP.
 fn is_wildcard_subset(candidate_ips: &[String], wildcard_union: &[String]) -> bool {
@@ -46,8 +45,7 @@ fn wildcard_union(hits: &[Vec<String>]) -> Vec<String> {
     union
 }
 
-
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "DNS Subdomain Wordlist Brute-forcer".into(),
         description: "Dictionary-based subdomain enumeration fed from the checksum-pinned \
@@ -208,7 +206,7 @@ async fn scan_batch(
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

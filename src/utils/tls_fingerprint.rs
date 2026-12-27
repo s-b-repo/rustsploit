@@ -517,9 +517,10 @@ fn ext_supported_versions(spec: &ProbeSpec) -> Vec<u8> {
     let mut ext = Vec::with_capacity(body.len() + 5);
     ext.extend_from_slice(&[0x00, 0x2b]);
     // ext length = 1 (list length byte) + body
-    let inner_len = body.len() + 1;
-    ext.extend_from_slice(&u16_be(inner_len as u16));
-    ext.push(body.len() as u8);
+    let body_len_u8 = u8::try_from(body.len()).unwrap_or(u8::MAX);
+    let inner_len = u16::try_from(body.len().saturating_add(1)).unwrap_or(u16::MAX);
+    ext.extend_from_slice(&u16_be(inner_len));
+    ext.push(body_len_u8);
     ext.extend_from_slice(&body);
     ext
 }
@@ -559,20 +560,19 @@ fn ext_alpn(spec: &ProbeSpec) -> Vec<u8> {
     }
     let mut alpn_list = Vec::new();
     for p in &list {
-        alpn_list.push(p.len() as u8);
+        alpn_list.push(u8::try_from(p.len()).unwrap_or(u8::MAX));
         alpn_list.extend_from_slice(p);
     }
     let mut ext = Vec::with_capacity(alpn_list.len() + 6);
     ext.extend_from_slice(&[0x00, 0x10]); // ALPN extension id
-    let inner_len = alpn_list.len() + 2; // + 2 for the ALPN list-length field
-    ext.extend_from_slice(&u16_be(inner_len as u16));
-    ext.extend_from_slice(&u16_be(alpn_list.len() as u16));
+    let alpn_len = u16::try_from(alpn_list.len()).unwrap_or(u16::MAX);
+    let inner_len = alpn_len.saturating_add(2); // + 2 for the ALPN list-length field
+    ext.extend_from_slice(&u16_be(inner_len));
+    ext.extend_from_slice(&u16_be(alpn_len));
     ext.extend_from_slice(&alpn_list);
     ext
 }
 
-/// Build the full extensions block for a probe (the bytes after the
-/// extensions-total-length field, plus the field itself).
 /// Build the extension block, in jarm.py's fixed order (`get_extensions()`).
 ///
 /// jarm.py concatenates the extensions in ONE fixed order and only applies the
@@ -581,7 +581,7 @@ fn ext_alpn(spec: &ProbeSpec) -> Vec<u8> {
 /// are always present in jarm.py: `max_fragment_length` (0x0001) and, when
 /// GREASE is on, the GREASE extension itself (`<grease> 0x0000`, emitted
 /// *before* the server_name extension).
-fn build_extensions(spec: &ProbeSpec) -> Vec<u8> {
+fn build_extensions(spec: &ProbeSpec, sni: &[u8]) -> Vec<u8> {
     let mut all: Vec<u8> = Vec::new();
 
     // GREASE extension: `<grease> 0x0000`, emitted first and only when the
@@ -592,7 +592,7 @@ fn build_extensions(spec: &ProbeSpec) -> Vec<u8> {
     }
 
     // server_name (0x0000) — always the host the probe is run against.
-    all.extend_from_slice(&ext_server_name(&spec.host));
+    all.extend_from_slice(&ext_server_name(sni));
 
     // extended_master_secret (0x0017), empty.
     all.extend_from_slice(&[0x00, 0x17, 0x00, 0x00]);
@@ -634,21 +634,25 @@ fn build_extensions(spec: &ProbeSpec) -> Vec<u8> {
 
     // Extension block: 2-byte total length + the concatenated extensions.
     let mut out = Vec::with_capacity(all.len() + 2);
-    out.extend_from_slice(&u16_be(all.len() as u16));
+    out.extend_from_slice(&u16_be(u16::try_from(all.len()).unwrap_or(u16::MAX)));
     out.extend_from_slice(&all);
     out
 }
 
 /// The server_name (SNI) extension, exactly as jarm.py builds it:
 /// `0000 | len+5 | len+3 | 00 | len | host`.
+/// Caps `host` at 255 bytes (RFC 1035 max hostname length is 253) so length
+/// fields can never overflow `u16`.
 fn ext_server_name(host: &[u8]) -> Vec<u8> {
-    let mut ext = Vec::with_capacity(host.len() + 11);
+    let capped = host.get(..host.len().min(255)).unwrap_or(host);
+    let hlen = u16::try_from(capped.len()).unwrap_or(255);
+    let mut ext = Vec::with_capacity(capped.len() + 11);
     ext.extend_from_slice(&[0x00, 0x00]);
-    ext.extend_from_slice(&u16_be((host.len() + 5) as u16));
-    ext.extend_from_slice(&u16_be((host.len() + 3) as u16));
+    ext.extend_from_slice(&u16_be(hlen.saturating_add(5)));
+    ext.extend_from_slice(&u16_be(hlen.saturating_add(3)));
     ext.push(0x00);
-    ext.extend_from_slice(&u16_be(host.len() as u16));
-    ext.extend_from_slice(host);
+    ext.extend_from_slice(&u16_be(hlen));
+    ext.extend_from_slice(capped);
     ext
 }
 
@@ -671,9 +675,10 @@ fn ext_key_share(spec: &ProbeSpec) -> Vec<u8> {
 
     let mut ext = Vec::with_capacity(body.len() + 4);
     ext.extend_from_slice(&[0x00, 0x33]);
-    let inner_len = body.len() + 2;
-    ext.extend_from_slice(&u16_be(inner_len as u16));
-    ext.extend_from_slice(&u16_be(body.len() as u16));
+    let body_len = u16::try_from(body.len()).unwrap_or(u16::MAX);
+    let inner_len = body_len.saturating_add(2);
+    ext.extend_from_slice(&u16_be(inner_len));
+    ext.extend_from_slice(&u16_be(body_len));
     ext.extend_from_slice(&body);
     ext
 }
@@ -684,15 +689,41 @@ fn u16_be(v: u16) -> [u8; 2] {
     v.to_be_bytes()
 }
 
-/// Build a complete TLS ClientHello record for one JARM probe.
-fn build_client_hello(spec: &ProbeSpec) -> Vec<u8> {
+/// Big-endian 3-byte (24-bit) encoding for TLS handshake message lengths.
+#[inline]
+fn u24_be(len: usize) -> [u8; 3] {
+    let clamped = u32::try_from(len).unwrap_or(0x00ff_ffff).min(0x00ff_ffff);
+    let [_, b1, b2, b3] = clamped.to_be_bytes();
+    [b1, b2, b3]
+}
+
+/// Decode a 2-byte big-endian unsigned integer from a slice at `offset`.
+#[inline]
+fn read_u16_be(bytes: &[u8], offset: usize) -> Option<u16> {
+    let end = offset.checked_add(2)?;
+    let pair: [u8; 2] = bytes.get(offset..end)?.try_into().ok()?;
+    Some(u16::from_be_bytes(pair))
+}
+
+/// Decode a 3-byte big-endian unsigned integer (24-bit TLS length) at `offset`.
+#[inline]
+fn read_u24_be(bytes: &[u8], offset: usize) -> Option<usize> {
+    let end = offset.checked_add(3)?;
+    let tri: [u8; 3] = bytes.get(offset..end)?.try_into().ok()?;
+    let [b0, b1, b2] = tri;
+    Some((usize::from(b0) << 16) | (usize::from(b1) << 8) | usize::from(b2))
+}
+
+/// Build a complete TLS ClientHello record for one JARM probe using the
+/// target hostname as SNI (falling back to `spec.host` when empty).
+fn build_client_hello_with_sni(spec: &ProbeSpec, sni: &[u8]) -> Vec<u8> {
+    let effective_sni = if sni.is_empty() { spec.host } else { sni };
     // Handshake body (ClientHello), then wrapped in a handshake header, then a
     // TLS record header.
 
     // client_version: the legacy_version in the ClientHello body. jarm.py's
     // `packet_building` sets it to the probe's own version (0302 for TLS 1.1,
-    // 0303 for TLS 1.2, 0303 for TLS 1.3). It was hardcoded to 0303, which
-    // made the TLS 1.1 probe identical to the TLS 1.2 probe on the wire.
+    // 0303 for TLS 1.2, 0303 for TLS 1.3).
     let mut body = Vec::new();
     let client_version: [u8; 2] = match spec.version {
         TlsVersion::Tls1_1 => [0x03, 0x02],
@@ -709,7 +740,7 @@ fn build_client_hello(spec: &ProbeSpec) -> Vec<u8> {
 
     // cipher suites
     let ciphers = build_ciphers(spec);
-    body.extend_from_slice(&u16_be(ciphers.len() as u16));
+    body.extend_from_slice(&u16_be(u16::try_from(ciphers.len()).unwrap_or(u16::MAX)));
     body.extend_from_slice(&ciphers);
 
     // compression methods: 01 00 (null)
@@ -717,22 +748,18 @@ fn build_client_hello(spec: &ProbeSpec) -> Vec<u8> {
     body.push(0x00);
 
     // extensions
-    let extensions = build_extensions(spec);
+    let extensions = build_extensions(spec, effective_sni);
     body.extend_from_slice(&extensions);
 
     // Handshake header: type (0x01 ClientHello) + 3-byte length.
     let mut handshake = Vec::with_capacity(body.len() + 4);
     handshake.push(0x01);
-    let blen = body.len();
-    handshake.push(((blen >> 16) & 0xff) as u8);
-    handshake.push(((blen >> 8) & 0xff) as u8);
-    handshake.push((blen & 0xff) as u8);
+    handshake.extend_from_slice(&u24_be(body.len()));
     handshake.extend_from_slice(&body);
 
     // TLS record header: content type 0x16 (handshake). jarm.py's
     // `packet_building` sends the record version 0x0301 for TLS 1.3 and for
-    // TLS 1 / TLS 1.1, 0x0303 for TLS 1.2 and 0x0300 for SSLv3 — note that the
-    // TLS 1.3 record version is the *legacy* 0x0301, not 0x0304.
+    // TLS 1 / TLS 1.1, 0x0303 for TLS 1.2 and 0x0300 for SSLv3.
     let mut record = Vec::with_capacity(handshake.len() + 5);
     record.push(0x16);
     let record_version: [u8; 2] = match spec.version {
@@ -741,9 +768,15 @@ fn build_client_hello(spec: &ProbeSpec) -> Vec<u8> {
         TlsVersion::Tls1_3 => [0x03, 0x01],
     };
     record.extend_from_slice(&record_version);
-    record.extend_from_slice(&u16_be(handshake.len() as u16));
+    record.extend_from_slice(&u16_be(u16::try_from(handshake.len()).unwrap_or(u16::MAX)));
     record.extend_from_slice(&handshake);
     record
+}
+
+/// Build a ClientHello using `spec.host` as SNI (convenience for tests).
+#[cfg(test)]
+fn build_client_hello(spec: &ProbeSpec) -> Vec<u8> {
+    build_client_hello_with_sni(spec, spec.host)
 }
 
 // ============================================================
@@ -761,7 +794,7 @@ const HELLO_RETRY_REQUEST_RANDOM: [u8; 32] = [
 
 /// Parsed ServerHello fields needed for JARM (and JA3S).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct ServerHello {
+pub(crate) struct ServerHello {
     /// Legacy TLS version from the ServerHello body (e.g. 0x0303). For
     /// TLS 1.3 this stays 0x0303; the actually negotiated version is in
     /// `supported_version`.
@@ -788,7 +821,7 @@ impl ServerHello {
     /// version segment must use this — a TLS 1.3 ServerHello always carries
     /// legacy 0x0303, so fingerprinting the legacy field misreports every
     /// TLS 1.3 server as TLS 1.2.
-    pub fn negotiated_version(&self) -> [u8; 2] {
+    pub(crate) fn negotiated_version(&self) -> [u8; 2] {
         match self.supported_version {
             Some(v) => v,
             None => self.version,
@@ -799,7 +832,7 @@ impl ServerHello {
 /// A single JARM probe outcome. An unreachable / alerting / closing target
 /// degrades to `Self::empty()` — never a panic.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ProbeResult {
+pub(crate) struct ProbeResult {
     /// `"<cipher_hex>|<version_hex>"` (e.g. "c030|0303") or empty on failure.
     cipher_and_version: String,
     /// The negotiated ALPN protocol, as jarm.py's `find_extension` returns it
@@ -814,7 +847,7 @@ pub struct ProbeResult {
 impl ProbeResult {
     /// Result for an unreachable / failed probe — the canonical "no response"
     /// marker jarm.py represents as a run of zeros.
-    pub fn empty() -> Self {
+    pub(crate) fn empty() -> Self {
         Self {
             cipher_and_version: String::new(),
             alpn: String::new(),
@@ -824,7 +857,7 @@ impl ProbeResult {
 
     /// True if this probe elicited a parseable ServerHello (i.e. the server
     /// negotiated a cipher/version, rather than the connection failing).
-    pub fn responded(&self) -> bool {
+    pub(crate) fn responded(&self) -> bool {
         !self.cipher_and_version.is_empty()
     }
 }
@@ -840,10 +873,9 @@ fn parse_server_hello(handshake: &[u8]) -> Option<ServerHello> {
     if htype != 0x02 {
         return None; // not a ServerHello (could be an alert or other message)
     }
-    let len_bytes = handshake.get(1..4)?;
-    let body_len =
-        ((len_bytes[0] as usize) << 16) | ((len_bytes[1] as usize) << 8) | (len_bytes[2] as usize);
-    let body = handshake.get(4..4 + body_len)?;
+    let body_len = read_u24_be(handshake, 1)?;
+    let body_end = 4usize.checked_add(body_len)?;
+    let body = handshake.get(4..body_end)?;
 
     // ServerHello body:
     //   version(2) + random(32) + session_id_len(1) + session_id +
@@ -852,61 +884,45 @@ fn parse_server_hello(handshake: &[u8]) -> Option<ServerHello> {
     let hello_retry_request = body
         .get(2..34)
         .is_some_and(|random| random == HELLO_RETRY_REQUEST_RANDOM.as_slice());
-    let sid_len = *body.get(34)? as usize;
-    let mut cursor = 35usize;
-    cursor = cursor.checked_add(sid_len)?;
-    let cipher: [u8; 2] = body.get(cursor..cursor + 2)?.try_into().ok()?;
-    cursor += 2;
-    // compression method (1)
-    cursor += 1;
+    let sid_len = usize::from(*body.get(34)?);
+    let mut cursor = 35usize.checked_add(sid_len)?;
+    let cipher_end = cursor.checked_add(2)?;
+    let cipher: [u8; 2] = body.get(cursor..cipher_end)?.try_into().ok()?;
+    cursor = cipher_end.checked_add(1)?; // compression method (1)
 
     // Extensions are optional.
     let mut extensions = Vec::new();
     let mut alpn: Option<Vec<u8>> = None;
     let mut supported_version: Option<[u8; 2]> = None;
-    if let Some(ext_len_bytes) = body.get(cursor..cursor + 2) {
-        let ext_total = ((ext_len_bytes[0] as usize) << 8) | (ext_len_bytes[1] as usize);
-        cursor += 2;
+    if let Some(ext_total_u16) = read_u16_be(body, cursor) {
+        let ext_total = usize::from(ext_total_u16);
+        cursor = cursor.checked_add(2)?;
         let ext_end = cursor.checked_add(ext_total)?;
         let ext_block = body.get(cursor..ext_end.min(body.len()))?;
         let mut i = 0usize;
-        while i + 4 <= ext_block.len() {
-            let id = ((ext_block[i] as u16) << 8) | (ext_block[i + 1] as u16);
-            let elen = ((ext_block[i + 2] as usize) << 8) | (ext_block[i + 3] as usize);
+        while i.saturating_add(4) <= ext_block.len() {
+            let id = read_u16_be(ext_block, i)?;
+            let elen = usize::from(read_u16_be(ext_block, i.checked_add(2)?)?);
             extensions.push(id);
-            // jarm.py hashes the negotiated ALPN (`components[2]`), so the
-            // extension body has to be captured as well as its type id.
-            //
-            // Clamp the end to the block's real length: a server may declare a
-            // length that runs past the bytes it actually sent (truncated
-            // handshake, or a padded/oversized length field). The unclamped
-            // slice returned `None` in that case, silently dropping the ALPN
-            // from the JARM fingerprint — a real-server false negative, not
-            // just a test failure. Prefer capturing what IS there.
-            if id == 0x0010 {
-                let start = i + 4;
-                if let Some(value) = ext_block.get(start..(start + elen).min(ext_block.len())) {
-                    alpn = Some(value.to_vec());
-                }
+            let start = i.checked_add(4)?;
+            let val_end = start.saturating_add(elen).min(ext_block.len());
+            if id == 0x0010
+                && let Some(value) = ext_block.get(start..val_end)
+            {
+                alpn = Some(value.to_vec());
             }
-            // supported_versions (0x002b): in a ServerHello/HelloRetryRequest
-            // the body is the single 2-byte selected version — the negotiated
-            // version when the legacy field is only a compatibility value.
-            if id == 0x002b {
-                let start = i + 4;
-                if let Some(value) = ext_block.get(start..(start + elen).min(ext_block.len()))
-                    && let Some(selected) = value.get(..2)
-                    && value.len() >= 2
-                {
-                    match selected.try_into() {
-                        Ok(v) => supported_version = Some(v),
-                        Err(e) => {
-                            tracing::trace!("supported_versions value too short: {}", e);
-                        }
+            if id == 0x002b
+                && let Some(value) = ext_block.get(start..val_end)
+                && let Some(selected) = value.get(..2)
+            {
+                match selected.try_into() {
+                    Ok(v) => supported_version = Some(v),
+                    Err(e) => {
+                        tracing::trace!("supported_versions value too short: {}", e);
                     }
                 }
             }
-            i = i.checked_add(4)?.checked_add(elen)?;
+            i = start.checked_add(elen)?;
         }
     }
 
@@ -920,33 +936,56 @@ fn parse_server_hello(handshake: &[u8]) -> Option<ServerHello> {
     })
 }
 
+/// True when `buf` contains a complete TLS Alert record (type 0x15) carrying a
+/// fatal alert (level 0x02). Used by `run_probe_inner` to stop reading
+/// immediately instead of waiting for the full timeout when a server rejects
+/// a probe (e.g. TLS 1.1 or NO1.3) without closing the TCP connection.
+fn has_fatal_alert(buf: &[u8]) -> bool {
+    let mut offset = 0usize;
+    while let Some(header) = buf.get(offset..offset.saturating_add(5)) {
+        if header.len() < 5 {
+            break;
+        }
+        let Some(&ctype) = header.first() else {
+            break;
+        };
+        let Some(rec_len_u16) = read_u16_be(header, 3) else {
+            break;
+        };
+        let rec_len = usize::from(rec_len_u16);
+        let payload_start = offset.saturating_add(5);
+        let payload_end = payload_start.saturating_add(rec_len);
+        if payload_end > buf.len() {
+            break;
+        }
+        if ctype == 0x15
+            && let Some(payload) = buf.get(payload_start..payload_end)
+            && payload.first() == Some(&0x02)
+        {
+            return true;
+        }
+        offset = payload_end;
+    }
+    false
+}
+
 /// Reassemble complete handshake messages from a buffer of TLS records.
-///
-/// A handshake message (ServerHello, HelloRetryRequest, …) may be fragmented
-/// across several TLS records, and one record may carry several handshake
-/// messages. Parsing only the first record truncates a fragmented
-/// ServerHello and misidentifies a fragmented HelloRetryRequest. This walks
-/// every record in `buf` (respecting each record's declared length, and
-/// tolerating a final record only partially arrived over TCP by taking the
-/// bytes present), concatenates the handshake (0x16) payloads, then splits
-/// the stream by each handshake message's own 3-byte length. Only complete
-/// messages (header + declared body fully present) are returned; a trailing
-/// partial message is dropped so the caller keeps reading. Non-handshake
-/// records (e.g. alerts, 0x15) are skipped.
 fn reassemble_handshake_messages(buf: &[u8]) -> Vec<Vec<u8>> {
     let mut stream: Vec<u8> = Vec::new();
     let mut offset = 0usize;
-    while let Some(header) = buf.get(offset..offset + 5) {
-        let (Some(&ctype), Some(&len_hi), Some(&len_lo)) =
-            (header.first(), header.get(3), header.get(4))
-        else {
+    while let Some(header) = buf.get(offset..offset.saturating_add(5)) {
+        if header.len() < 5 {
+            break;
+        }
+        let Some(&ctype) = header.first() else {
             break;
         };
-        let rec_len = ((len_hi as usize) << 8) | (len_lo as usize);
-        let payload_start = offset + 5;
+        let Some(rec_len_u16) = read_u16_be(header, 3) else {
+            break;
+        };
+        let rec_len = usize::from(rec_len_u16);
+        let payload_start = offset.saturating_add(5);
         let available_end = buf.len();
-        // Bytes of this record actually present (may be < rec_len when the
-        // peer's record is still in flight / TCP-segmented).
         let present_end = payload_start.saturating_add(rec_len).min(available_end);
         if ctype == 0x16
             && let Some(payload) = buf.get(payload_start..present_end)
@@ -961,11 +1000,10 @@ fn reassemble_handshake_messages(buf: &[u8]) -> Vec<Vec<u8>> {
 
     let mut messages = Vec::new();
     let mut pos = 0usize;
-    while let Some(hdr) = stream.get(pos..pos + 4) {
-        let (Some(&b1), Some(&b2), Some(&b3)) = (hdr.get(1), hdr.get(2), hdr.get(3)) else {
+    while pos.saturating_add(4) <= stream.len() {
+        let Some(body_len) = read_u24_be(&stream, pos.saturating_add(1)) else {
             break;
         };
-        let body_len = ((b1 as usize) << 16) | ((b2 as usize) << 8) | (b3 as usize);
         let msg_end = match pos.checked_add(4).and_then(|p| p.checked_add(body_len)) {
             Some(end) => end,
             None => break,
@@ -1021,8 +1059,8 @@ fn server_hello_to_probe(sh: &ServerHello) -> ProbeResult {
         .collect::<Vec<_>>()
         .join("-");
     // jarm.py's second hash component: the negotiated protocol name, ASCII.
-    let alpn: String = match &sh.alpn {
-        Some(body) if body.len() > 3 => String::from_utf8_lossy(&body[3..]).into_owned(),
+    let alpn: String = match sh.alpn.as_deref().and_then(|body| body.get(3..)) {
+        Some(proto) if !proto.is_empty() => String::from_utf8_lossy(proto).into_owned(),
         _ => String::new(),
     };
     ProbeResult {
@@ -1034,7 +1072,8 @@ fn server_hello_to_probe(sh: &ServerHello) -> ProbeResult {
 
 /// Two-byte → 4-char lowercase hex.
 fn hex2(b: [u8; 2]) -> String {
-    format!("{:02x}{:02x}", b[0], b[1])
+    let [hi, lo] = b;
+    format!("{hi:02x}{lo:02x}")
 }
 
 /// Assemble the final 62-character JARM hash from the 10 per-probe results.
@@ -1121,10 +1160,14 @@ const JARM_CIPHERS_SORTED: &[[u8; 2]] = &[
     [0x13, 0x05],
 ];
 
-/// Two hex chars for the cipher index into [`JARM_CIPHERS_SORTED`]. An
-/// unknown cipher falls past the end of the table, which is what jarm.py's
-/// exhausted loop produces too (count = len + 1).
+/// Two hex chars for the cipher index into [`JARM_CIPHERS_SORTED`].
+/// Matches `jarm.py`'s `cipher_bytes()`: an empty cipher (failed/unanswered
+/// probe) encodes as `"00"`; an unknown non-empty cipher falls past the end
+/// of the 69-entry table (`"46"` = 70).
 fn cipher_index_code(cipher_hex: &str) -> String {
+    if cipher_hex.is_empty() {
+        return "00".to_string();
+    }
     let mut count: usize = 1;
     for c in JARM_CIPHERS_SORTED.iter() {
         if hex2(*c) == cipher_hex {
@@ -1135,16 +1178,19 @@ fn cipher_index_code(cipher_hex: &str) -> String {
     format!("{count:02x}")
 }
 
-/// jarm.py's `version_byte()` — the version hex "0303" maps through the index
-/// string `"abcdef"` by its last nibble, so 0300..0304 → a..e. An empty version
-/// yields "0".
+/// jarm.py's `version_byte()` — the SSL/TLS version hex "0300".."0305" maps
+/// through `"abcdef"` by its last nibble. Anything outside `0300..=0305` (or
+/// empty) yields `"0"`.
 fn version_byte(version_hex: &str) -> String {
-    if version_hex.len() != 4 || !version_hex.is_ascii() {
+    if version_hex.len() != 4 || !version_hex.is_ascii() || !version_hex.starts_with("030") {
         return "0".to_string();
     }
-    let options = ['a', 'b', 'c', 'd', 'e', 'f'];
-    match version_hex.as_bytes()[3] {
-        b'0'..=b'5' => options[usize::from(version_hex.as_bytes()[3] - b'0')].to_string(),
+    const OPTIONS: [char; 6] = ['a', 'b', 'c', 'd', 'e', 'f'];
+    match version_hex.as_bytes().get(3).copied() {
+        Some(b @ b'0'..=b'5') => OPTIONS
+            .get(usize::from(b - b'0'))
+            .map(char::to_string)
+            .unwrap_or_else(|| "0".to_string()),
         _ => "0".to_string(),
     }
 }
@@ -1186,8 +1232,8 @@ fn build_jarm_hash(probes: &[ProbeResult]) -> String {
 
     format!(
         "{}{}",
-        fuzzy.get(..30).unwrap_or(&fuzzy[..]),
-        ext_digest.get(..32).unwrap_or(&ext_digest[..])
+        fuzzy.get(..30).unwrap_or(&fuzzy),
+        ext_digest.get(..32).unwrap_or(&ext_digest)
     )
 }
 
@@ -1230,20 +1276,28 @@ async fn run_probe(
 
 /// Inner probe: returns `Ok(Some(sh))` on a parsed ServerHello, `Ok(None)` on a
 /// clean "no usable ServerHello" (alert/close), `Err` on a transport error.
+/// Extract the SNI host bytes for `host` (strips surrounding IPv6 brackets and
+/// whitespace, falling back to `localhost` if empty).
+fn sni_for_host(host: &str) -> Vec<u8> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if unbracketed.is_empty() {
+        b"localhost".to_vec()
+    } else {
+        unbracketed.as_bytes().to_vec()
+    }
+}
+
 async fn run_probe_inner(
     host: &str,
     port: u16,
     spec: &ProbeSpec,
     timeout: Duration,
 ) -> Result<Option<ServerHello>> {
-    // Bracketed form for IPv6: a bare `format!("{}:{}", host, port)` on an IPv6
-    // literal yields `2001:db8::1:443`, which `SocketAddr`/`lookup_host` accepts
-    // with the port silently swallowed into the address (port 0) — a silent
-    // mis-connect rather than a clean error. `format_host_port` brackets IPv6
-    // literals, IPv4 addresses and hostnames all correctly.
     // One overall deadline for the whole probe (connect + write + reads).
-    // The previous per-read timeout reset on every byte, so a slow-drip
-    // peer (one byte per timeout interval) pinned each probe indefinitely.
     let deadline = tokio::time::Instant::now() + timeout;
     let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
     if remaining.is_zero() {
@@ -1255,7 +1309,8 @@ async fn run_probe_inner(
         .await
         .with_context(|| format!("JARM connect to {} failed", addr))?;
 
-    let hello = build_client_hello(spec);
+    let sni = sni_for_host(host);
+    let hello = build_client_hello_with_sni(spec, &sni);
     tokio::time::timeout_at(deadline, stream.write_all(&hello))
         .await
         .context("JARM write timed out")?
@@ -1266,32 +1321,41 @@ async fn run_probe_inner(
         .context("JARM flush failed")?;
 
     // Read up to 16 KiB of response — enough for any ServerHello + record.
-    // Keep reading until a *complete* handshake message can be reassembled
-    // across records (a fragmented ServerHello/HelloRetryRequest needs more
-    // than the first record), the peer closes, the buffer fills, or the
-    // overall deadline expires.
+    // Stop as soon as we reassemble a complete ServerHello, receive a fatal
+    // TLS alert (so rejected probes don't wait out the full timeout), hit EOF,
+    // fill the buffer, or hit the deadline.
+    let cancel_token = crate::context::cancellation_token();
     let mut buf = vec![0u8; 16 * 1024];
     let mut filled = 0usize;
-    loop {
-        let received = match buf.get(..filled) {
-            Some(r) => r,
-            None => break,
-        };
-        if select_server_hello(&reassemble_handshake_messages(received)).is_some() {
-            break; // complete ServerHello (or lone HelloRetryRequest) in hand
+    while filled < buf.len() {
+        if crate::context::is_cancelled() {
+            return Ok(None);
         }
-        // Checked slice of the unfilled tail — `filled` never exceeds buf.len()
-        // (we break below when it would), but use `get_mut` so a logic slip
-        // can't panic-index.
+        let Some(received) = buf.get(..filled) else {
+            break;
+        };
+        if select_server_hello(&reassemble_handshake_messages(received)).is_some()
+            || has_fatal_alert(received)
+        {
+            break;
+        }
         let tail = match buf.get_mut(filled..) {
             Some(t) if !t.is_empty() => t,
             _ => break, // buffer full
         };
-        let n = match tokio::time::timeout_at(deadline, stream.read(tail)).await {
+        let read_res = match &cancel_token {
+            Some(tok) => {
+                tokio::select! {
+                    r = tokio::time::timeout_at(deadline, stream.read(tail)) => r,
+                    () = tok.cancelled() => return Ok(None),
+                }
+            }
+            None => tokio::time::timeout_at(deadline, stream.read(tail)).await,
+        };
+        let n = match read_res {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e).context("JARM read failed"),
             Err(elapsed) => {
-                // Overall deadline expired — use whatever we've buffered.
                 tracing::trace!(host, port, "JARM probe deadline expired: {}", elapsed);
                 break;
             }
@@ -1300,9 +1364,6 @@ async fn run_probe_inner(
             break; // connection closed
         }
         filled = filled.saturating_add(n);
-        if filled >= buf.len() {
-            break;
-        }
     }
 
     if filled == 0 {
@@ -1319,7 +1380,7 @@ async fn run_probe_inner(
 
 /// Full JARM fingerprint output for a target.
 #[derive(Clone, Debug)]
-pub struct JarmReport {
+pub(crate) struct JarmReport {
     /// The 62-character JARM hash (62 zeros if nothing responded).
     pub jarm: String,
     /// Per-probe raw results, in probe order.
@@ -1340,17 +1401,26 @@ pub struct JarmReport {
 /// plus the per-probe raw results (and a JA3S derived from the first
 /// responding ServerHello). Probes run sequentially (jarm.py opens a fresh
 /// connection per probe).
-pub async fn jarm_fingerprint(host: &str, port: u16, timeout: Duration) -> Result<JarmReport> {
+pub(crate) async fn jarm_fingerprint(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<JarmReport> {
+    let sni = sni_for_host(host);
     // JA3 of the first crafted ClientHello (the handshake message sits at
     // offset 5, after the 5-byte TLS record header).
     let client_ja3 = JARM_PROBES.first().and_then(|spec| {
-        let record = build_client_hello(spec);
+        let record = build_client_hello_with_sni(spec, &sni);
         record.get(5..).and_then(ja3_from_client_hello)
     });
 
     let mut results = Vec::with_capacity(JARM_PROBES.len());
     let mut ja3s: Option<String> = None;
     for spec in JARM_PROBES.iter() {
+        if crate::context::is_cancelled() {
+            let addr = crate::utils::network::format_host_port(host, port);
+            anyhow::bail!("JARM fingerprint cancelled for {}", addr);
+        }
         let (probe, server_hello) = run_probe(host, port, spec, timeout).await;
         if ja3s.is_none()
             && let Some(sh) = server_hello.as_ref()
@@ -1396,7 +1466,7 @@ fn ja3_string(
 
 /// MD5 of a JA3/JA3S string → lowercase hex (the canonical JA3 hash).
 fn ja3_md5(ja3_str: &str) -> String {
-    format!("{:x}", md5::compute(ja3_str.as_bytes()))
+    format!("{:x}", md5::compute(ja3_str.as_bytes())) // audit-allow: JA3/JA3S specification mandates MD5
 }
 
 /// Convenience: build the JA3 string and hash it in one call.
@@ -1457,8 +1527,7 @@ fn join_u8(items: &[u8]) -> String {
 /// 0x?A. GREASE entries are excluded from JA3 per the JA3 spec.
 #[inline]
 fn is_grease_u16(v: u16) -> bool {
-    let hi = (v >> 8) as u8;
-    let lo = (v & 0xff) as u8;
+    let [hi, lo] = v.to_be_bytes();
     hi == lo && (v & 0x0f0f) == 0x0a0a
 }
 
@@ -1466,86 +1535,85 @@ fn is_grease_u16(v: u16) -> bool {
 /// type byte 0x01) and compute its JA3 (MD5 hex). GREASE ciphers, extensions,
 /// and curves are stripped per the JA3 specification. Bounds-safe: truncated
 /// or non-ClientHello input returns `None` rather than panicking.
-///
-/// Exposed so a caller holding the raw ClientHello bytes (e.g. this module's
-/// own crafted probes) can report the JA3 it presents to the server.
 fn ja3_from_client_hello(handshake: &[u8]) -> Option<String> {
     if *handshake.first()? != 0x01 {
         return None;
     }
-    let len_bytes = handshake.get(1..4)?;
-    let body_len =
-        ((len_bytes[0] as usize) << 16) | ((len_bytes[1] as usize) << 8) | (len_bytes[2] as usize);
-    let body = handshake.get(4..4 + body_len)?;
+    let body_len = read_u24_be(handshake, 1)?;
+    let body_end = 4usize.checked_add(body_len)?;
+    let body = handshake.get(4..body_end)?;
 
-    // client_version(2) + random(32) + session_id_len(1) + session_id +
-    // cipher_suites_len(2) + cipher_suites + compression_len(1) + compression +
-    // ext_len(2) + extensions
-    let version = u16::from_be_bytes(body.get(0..2)?.try_into().ok()?);
-    let sid_len = *body.get(34)? as usize;
+    let version = read_u16_be(body, 0)?;
+    let sid_len = usize::from(*body.get(34)?);
     let mut cur = 35usize.checked_add(sid_len)?;
 
-    let cs_len = ((*body.get(cur)? as usize) << 8) | (*body.get(cur + 1)? as usize);
-    cur += 2;
-    let cs_bytes = body.get(cur..cur + cs_len)?;
+    let cs_len = usize::from(read_u16_be(body, cur)?);
+    cur = cur.checked_add(2)?;
+    let cs_end = cur.checked_add(cs_len)?;
+    let cs_bytes = body.get(cur..cs_end)?;
     let mut ciphers = Vec::new();
-    let mut i = 0;
-    while i + 2 <= cs_bytes.len() {
-        let c = ((cs_bytes[i] as u16) << 8) | (cs_bytes[i + 1] as u16);
+    let mut i = 0usize;
+    while i.saturating_add(2) <= cs_bytes.len() {
+        let c = read_u16_be(cs_bytes, i)?;
         if !is_grease_u16(c) {
             ciphers.push(c);
         }
-        i += 2;
+        i = i.checked_add(2)?;
     }
-    cur += cs_len;
+    cur = cs_end;
 
     // compression methods
-    let comp_len = *body.get(cur)? as usize;
-    cur += 1 + comp_len;
+    let comp_len = usize::from(*body.get(cur)?);
+    cur = cur.checked_add(1)?.checked_add(comp_len)?;
 
     // extensions
     let mut extensions = Vec::new();
     let mut curves: Vec<u16> = Vec::new();
     let mut point_formats: Vec<u8> = Vec::new();
-    if let Some(ext_len_bytes) = body.get(cur..cur + 2) {
-        let ext_total = ((ext_len_bytes[0] as usize) << 8) | (ext_len_bytes[1] as usize);
-        cur += 2;
+    if let Some(ext_total_u16) = read_u16_be(body, cur) {
+        let ext_total = usize::from(ext_total_u16);
+        cur = cur.checked_add(2)?;
         let ext_end = cur.checked_add(ext_total)?;
         let ext_block = body.get(cur..ext_end.min(body.len()))?;
         let mut j = 0usize;
-        while j + 4 <= ext_block.len() {
-            let id = ((ext_block[j] as u16) << 8) | (ext_block[j + 1] as u16);
-            let elen = ((ext_block[j + 2] as usize) << 8) | (ext_block[j + 3] as usize);
-            let val = ext_block.get(j + 4..j + 4 + elen);
+        while j.saturating_add(4) <= ext_block.len() {
+            let id = read_u16_be(ext_block, j)?;
+            let elen = usize::from(read_u16_be(ext_block, j.checked_add(2)?)?);
+            let val_start = j.checked_add(4)?;
+            let val_end = val_start.checked_add(elen)?;
+            let val = ext_block.get(val_start..val_end);
             if !is_grease_u16(id) {
                 extensions.push(id);
             }
             // supported_groups (0x000a): 2-byte list length, then 2-byte curves.
             if id == 0x000a
                 && let Some(v) = val
-                && v.len() >= 2
+                && let Some(list_len_u16) = read_u16_be(v, 0)
             {
-                let list_len = ((v[0] as usize) << 8) | (v[1] as usize);
+                let list_end = 2usize
+                    .saturating_add(usize::from(list_len_u16))
+                    .min(v.len());
                 let mut k = 2usize;
-                while k + 2 <= 2 + list_len && k + 2 <= v.len() {
-                    let g = ((v[k] as u16) << 8) | (v[k + 1] as u16);
-                    if !is_grease_u16(g) {
+                while k.saturating_add(2) <= list_end {
+                    if let Some(g) = read_u16_be(v, k)
+                        && !is_grease_u16(g)
+                    {
                         curves.push(g);
                     }
-                    k += 2;
+                    k = k.saturating_add(2);
                 }
             }
             // ec_point_formats (0x000b): 1-byte list length, then formats.
             if id == 0x000b
                 && let Some(v) = val
-                && !v.is_empty()
+                && let Some(&first_len) = v.first()
             {
-                let list_len = v[0] as usize;
-                for f in v.get(1..1 + list_len).unwrap_or(&[]) {
-                    point_formats.push(*f);
+                let list_end = 1usize.saturating_add(usize::from(first_len)).min(v.len());
+                if let Some(fmts) = v.get(1..list_end) {
+                    point_formats.extend_from_slice(fmts);
                 }
             }
-            j = j.checked_add(4)?.checked_add(elen)?;
+            j = val_end;
         }
     }
 
@@ -1677,9 +1745,7 @@ mod tests {
         body.extend_from_slice(&[0xc0, 0x2f]);
         body.push(0x00);
         let mut hs = vec![0x02];
-        hs.push(((body.len() >> 16) & 0xff) as u8);
-        hs.push(((body.len() >> 8) & 0xff) as u8);
-        hs.push((body.len() & 0xff) as u8);
+        hs.extend_from_slice(&u24_be(body.len()));
         hs.extend_from_slice(&body);
         let sh = parse_server_hello(&hs).expect("should parse"); // audit-allow: test
         assert_eq!(sh.version, [0x03, 0x03]); // audit-allow: test
@@ -1700,14 +1766,11 @@ mod tests {
         let mut exts = Vec::new();
         exts.extend_from_slice(&[0x00, 0x2b, 0x00, 0x02, 0x03, 0x04]); // supported_versions
         exts.extend_from_slice(&[0xff, 0x01, 0x00, 0x01, 0x00]); // reneg info
-        body.extend_from_slice(&(exts.len() as u16).to_be_bytes());
+        body.extend_from_slice(&u16_be(u16::try_from(exts.len()).unwrap_or(0)));
         body.extend_from_slice(&exts);
 
         let mut hs = vec![0x02];
-        let blen = body.len();
-        hs.push(((blen >> 16) & 0xff) as u8);
-        hs.push(((blen >> 8) & 0xff) as u8);
-        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&u24_be(body.len()));
         hs.extend_from_slice(&body);
 
         let sh = parse_server_hello(&hs).expect("should parse"); // audit-allow: test
@@ -1727,13 +1790,10 @@ mod tests {
         // extensions block: 2-byte total length, then the ALPN extension
         // (0x0010, len 6) carrying "h2" (list len 3, protocol len 1).
         let ext = [0x00, 0x10, 0x00, 0x06, 0x00, 0x03, 0x01, 0x68, 0x32];
-        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&u16_be(u16::try_from(ext.len()).unwrap_or(0)));
         body.extend_from_slice(&ext);
         let mut hs = vec![0x02];
-        let blen = body.len();
-        hs.push(((blen >> 16) & 0xff) as u8);
-        hs.push(((blen >> 8) & 0xff) as u8);
-        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&u24_be(body.len()));
         hs.extend_from_slice(&body);
         let sh = parse_server_hello(&hs).expect("should parse"); // audit-allow: test
         assert_eq!(sh.alpn, Some(vec![0x00, 0x03, 0x01, 0x68, 0x32])); // audit-allow: test
@@ -1753,13 +1813,10 @@ mod tests {
         body.push(0x00);
         // Declared ext length (0x0006) exceeds the 5 bytes actually present.
         let ext = [0x00, 0x10, 0x00, 0x06, 0x00, 0x03, 0x01, 0x68, 0x32];
-        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&u16_be(u16::try_from(ext.len()).unwrap_or(0)));
         body.extend_from_slice(&ext);
         let mut hs = vec![0x02];
-        let blen = body.len();
-        hs.push(((blen >> 16) & 0xff) as u8);
-        hs.push(((blen >> 8) & 0xff) as u8);
-        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&u24_be(body.len()));
         hs.extend_from_slice(&body);
 
         let sh = parse_server_hello(&hs).ok_or_else(|| anyhow::anyhow!("should parse"))?;
@@ -1778,43 +1835,25 @@ mod tests {
         for spec in JARM_PROBES.iter() {
             let hello = build_client_hello(spec);
             assert!(hello.len() > 5, "ClientHello too short"); // audit-allow: test
-            assert_eq!(hello[0], 0x16, "record content type must be handshake"); // audit-allow: test
-            // The record version follows jarm.py: TLS 1.1 probes use the
-            // legacy 0x0301 record version, TLS 1.2 uses 0x0303.
+            assert_eq!(hello.first().copied(), Some(0x16)); // audit-allow: test
             let expect: [u8; 2] = match spec.version {
                 TlsVersion::Tls1_1 | TlsVersion::Tls1_3 => [0x03, 0x01],
                 TlsVersion::Tls1_2 => [0x03, 0x03],
             };
-            assert_eq!(&hello[1..3], &expect, "record version must follow jarm.py"); // audit-allow: test
-            let rec_len = ((hello[3] as usize) << 8) | (hello[4] as usize);
-            assert_eq!(rec_len, hello.len() - 5, "record length must match payload"); // audit-allow: test
-            // Handshake type must be ClientHello (0x01).
-            assert_eq!(hello[5], 0x01); // audit-allow: test
+            assert_eq!(hello.get(1..3), Some(expect.as_slice())); // audit-allow: test
+            let rec_len = read_u16_be(&hello, 3).map(usize::from);
+            assert_eq!(rec_len, Some(hello.len() - 5)); // audit-allow: test
+            assert_eq!(hello.get(5).copied(), Some(0x01)); // audit-allow: test
         }
     }
 
-    /// Every JARM probe's *complete* ConfigRequest is a fixed byte string in
-    /// jarm.py — the extensions are constants and only the cipher list, the
-    /// GREASE values and the 32-byte random/session-id vary. This pins the
-    /// ClientHello against the reference implementation's literals:
-    ///   - `max_fragment_length` (0x0001) present on every probe
-    ///   - the GREASE extension present only when GREASE is on
-    ///   - the SNI extension present
-    ///   - supported_versions gated exactly as jarm.py gates it
-    ///   - the signature_algorithms list is jarm.py's literal
     #[test]
     fn jarm_client_hello_matches_jarm_py_literals() {
         for spec in JARM_PROBES.iter() {
             let hello = build_client_hello(spec);
-            // max_fragment_length (0x0001 0x0001 0x01) — jarm.py always sends it.
             let mfl = [0x00, 0x01, 0x00, 0x01, 0x01];
-            assert!(
-                // audit-allow: test
-                find_sub(&hello, &mfl),
-                "probe {:?} is missing max_fragment_length",
-                spec.version
-            ); // audit-allow: test
-            // renegotiation_info, ec_point_formats, session_ticket, psk_modes.
+            let has_mfl = find_sub(&hello, &mfl);
+            assert!(has_mfl, "missing mfl for {:?}", spec.version); // audit-allow: test
             let constants: [&[u8]; 4] = [
                 &[0xff, 0x01, 0x00, 0x01, 0x00],
                 &[0x00, 0x0b, 0x00, 0x02, 0x01, 0x00],
@@ -1822,112 +1861,60 @@ mod tests {
                 &[0x00, 0x2d, 0x00, 0x02, 0x01, 0x01],
             ];
             for lit in constants {
-                assert!(
-                    // audit-allow: test
-                    find_sub(&hello, lit),
-                    "probe {:?} missing a jarm.py constant extension",
-                    spec.version
-                ); // audit-allow: test
+                let ok = find_sub(&hello, lit);
+                assert!(ok, "missing const ext for {:?}", spec.version); // audit-allow: test
             }
-            // supported_groups is jarm.py's 4-group list.
             let groups = [
                 0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19,
             ];
-            assert!(
-                // audit-allow: test
-                find_sub(&hello, &groups),
-                "probe {:?} missing jarm.py supported_groups",
-                spec.version
-            ); // audit-allow: test
-            // signature_algorithms is jarm.py's literal 9-entry list.
+            let has_groups = find_sub(&hello, &groups);
+            assert!(has_groups, "missing groups {:?}", spec.version); // audit-allow: test
             let sigalgs = [
                 0x00, 0x0d, 0x00, 0x14, 0x00, 0x12, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01, 0x05, 0x03,
                 0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01, 0x02, 0x01,
             ];
-            assert!(
-                // audit-allow: test
-                find_sub(&hello, &sigalgs),
-                "probe {:?} missing jarm.py signature_algorithms",
-                spec.version
-            ); // audit-allow: test
-            // SNI is always present.
-            assert!(
-                // audit-allow: test
-                find_sub(&hello, &[0x00, 0x00]),
-                "probe {:?} has no server_name extension",
-                spec.version
-            ); // audit-allow: test
-            // GREASE extension (`<grease> 0x0000`) only when GREASE is on.
-            let has_grease_ext = hello
-                .windows(4)
-                .any(|w| w[2] == 0x00 && w[3] == 0x00 && w[..2] == GREASE_VALUE);
-            assert_eq!(
-                // audit-allow: test
-                has_grease_ext,
-                spec.grease == Grease::On,
-                "probe {:?} GREASE extension presence is wrong",
-                spec.version
-            ); // audit-allow: test
+            let has_sig = find_sub(&hello, &sigalgs);
+            assert!(has_sig, "missing sigalgs {:?}", spec.version); // audit-allow: test
+            let has_sni = find_sub(&hello, &[0x00, 0x00]);
+            assert!(has_sni, "missing sni {:?}", spec.version); // audit-allow: test
+            let has_grease_ext = hello.windows(4).any(|w| {
+                w.get(2..4) == Some([0x00, 0x00].as_slice())
+                    && w.get(..2) == Some(GREASE_VALUE.as_slice())
+            });
+            let want_grease = spec.grease == Grease::On;
+            assert_eq!(has_grease_ext, want_grease); // audit-allow: test
         }
     }
 
-    /// supported_versions is included when jarm.py includes it:
-    /// `if version == "TLS_1.3" or support in ("1.2_SUPPORT", "1.3_SUPPORT")`.
-    /// The version list is chosen by SUPPORT, not by the probe's version.
     #[test]
     fn jarm_supported_versions_gating_and_list() {
         for spec in JARM_PROBES.iter() {
             let hello = build_client_hello(spec);
             let expected = spec.version == TlsVersion::Tls1_3
                 || matches!(spec.support, Support::Tls1_2 | Support::Tls1_3);
-            // Detect the EXTENSION, not the bare type id: `00 2b` also occurs
-            // inside the cipher list (0x002b is a valid suite). Match the id
-            // followed by its 2-byte length, whose value has to equal the
-            // body size.
-            // The extension body is a 1-byte list-length plus the version
-            // entries, plus 2 GREASE bytes when the probe asks for GREASE.
             let body_len =
                 1 + version_count(spec) * 2 + if spec.grease == Grease::On { 2 } else { 0 };
             let present = hello.windows(4).any(|w| {
-                w[0] == 0x00
-                    && w[1] == 0x2b
-                    && usize::from(w[2]) * 256 + usize::from(w[3]) == body_len
+                w.get(..2) == Some([0x00, 0x2b].as_slice())
+                    && read_u16_be(w, 2).map(usize::from) == Some(body_len)
             });
-            assert_eq!(
-                // audit-allow: test
-                present,
-                expected,
-                "probe {:?} supported_versions gating is wrong",
-                spec.version
-            ); // audit-allow: test
+            assert_eq!(present, expected); // audit-allow: test
             if !expected {
                 continue;
             }
-            // The offered list follows SUPPORT.
             let want: &[&[u8]] = match spec.support {
                 Support::Tls1_2 => &[&[0x03u8, 0x01], &[0x03, 0x02], &[0x03, 0x03]],
                 _ => &[&[0x03u8, 0x01], &[0x03, 0x02], &[0x03, 0x03], &[0x03, 0x04]],
             };
             for v in want.iter() {
-                assert!(
-                    // audit-allow: test
-                    find_sub(&hello, v),
-                    "probe {:?} supported_versions is missing {:02x}{:02x}",
-                    spec.version,
-                    v[0],
-                    v[1]
-                ); // audit-allow: test
+                let has_v = find_sub(&hello, v);
+                assert!(has_v, "missing version {:?}", v); // audit-allow: test
             }
         }
     }
 
-    /// The ALPN value lists are jarm.py's literals and are ordered by
-    /// `extension_orders` — NOT the extension block, which jarm.py keeps in one
-    /// fixed order.
     #[test]
     fn jarm_alpn_lists_and_ordering() {
-        // jarm.py APLN: http/0.9, http/1.0, http/1.1, spdy/1, spdy/2, spdy/3,
-        // h2, h2c, hq. RARE_APLN drops http/1.1 and h2.
         let all_bytes = concat_protocols(&protocol_list(Alpn::All));
         let rare_bytes = concat_protocols(&protocol_list(Alpn::Rare));
         for spec in JARM_PROBES.iter() {
@@ -1937,33 +1924,18 @@ mod tests {
                 Alpn::Rare => &rare_bytes,
             };
             let ordered = spec.ext_order == ExtOrder::Reverse;
-            // The forward list only appears when extension_order is FORWARD;
-            // otherwise the protocols are reversed (byte-wise the entries swap).
-            assert_eq!(
-                // audit-allow: test
-                find_sub(&hello, list),
-                !ordered,
-                "probe {:?} ALPN list does not match jarm.py",
-                spec.version
-            ); // audit-allow: test
+            assert_eq!(find_sub(&hello, list), !ordered); // audit-allow: test
             if ordered {
-                // Reverse the protocol ENTRIES, not the bytes.
                 let forward: Vec<&[u8]> = protocol_list(spec.alpn);
                 let reversed = concat_protocols(&forward.iter().rev().copied().collect::<Vec<_>>());
-                assert!(
-                    // audit-allow: test
-                    find_sub(&hello, &reversed),
-                    "probe {:?} ALPN list was not reversed per extension_order",
-                    spec.version
-                ); // audit-allow: test
+                let has_rev = find_sub(&hello, &reversed);
+                assert!(has_rev, "ALPN not reversed"); // audit-allow: test
             }
         }
     }
 
-    /// The cipher list per probe is jarm.py's selection + order, exactly.
     #[test]
     fn jarm_cipher_ordering_matches_cipher_mung() {
-        // REVERSE of the ALL list.
         let reversed: Vec<[u8; 2]> = cipher_mung(CIPHERS_ALL, CipherOrder::Reverse);
         let fwd: Vec<[u8; 2]> = cipher_mung(CIPHERS_ALL, CipherOrder::Forward);
         assert_eq!(fwd.as_slice(), CIPHERS_ALL, "FORWARD must be the identity"); // audit-allow: test
@@ -1971,22 +1943,15 @@ mod tests {
         rev_manual.reverse();
         assert_eq!(reversed, rev_manual, "REVERSE must be the plain reverse"); // audit-allow: test
 
-        // BOTTOM_HALF is the BACK half (jarm.py's ciphers[len/2+1:] for odd).
         let bottom = cipher_mung(CIPHERS_ALL, CipherOrder::BottomHalf);
         let expect_bottom: Vec<[u8; 2]> = CIPHERS_ALL.iter().skip(35).copied().collect();
         assert_eq!(bottom, expect_bottom, "BOTTOM_HALF must be the back half"); // audit-allow: test
 
-        // TOP_HALF is the middle (odd) + the bottom half of the REVERSE.
         let top = cipher_mung(CIPHERS_ALL, CipherOrder::TopHalf);
         assert_eq!(top.len(), 35, "TOP_HALF must keep 35 of 69 ciphers"); // audit-allow: test
-        assert_eq!(
-            // audit-allow: test
-            top[0],
-            *CIPHERS_ALL.get(34).unwrap_or(&[0, 0]),
-            "TOP_HALF starts at the middle element"
-        ); // audit-allow: test
+        let mid_elem = CIPHERS_ALL.get(34).copied();
+        assert_eq!(top.first().copied(), mid_elem); // audit-allow: test
 
-        // MIDDLE_OUT: 69 entries, all unique, no loss.
         let mid = cipher_mung(CIPHERS_ALL, CipherOrder::MiddleOut);
         assert_eq!(mid.len(), 69, "MIDDLE_OUT must keep every cipher"); // audit-allow: test
         let mut sorted = mid.clone();
@@ -1996,12 +1961,8 @@ mod tests {
         assert_eq!(sorted, all_sorted, "MIDDLE_OUT must be a permutation"); // audit-allow: test
     }
 
-    /// The fuzzy hash's leading 30 characters are the cipher index + version
-    /// byte of each of the 10 probes, in jarm.py's order and encoding.
     #[test]
     fn jarm_fuzzy_prefix_is_index_then_version() {
-        // c02f (ECDHE-RSA-AES128-GCM) is entry 41 of jarm.py's sorted table →
-        // "29"; version "0303" maps via "abcdef" to "d".
         let probes = vec![
             ProbeResult {
                 cipher_and_version: "c02f|0303".to_string(),
@@ -2011,8 +1972,7 @@ mod tests {
             10
         ];
         let hash = build_jarm_hash(&probes);
-        assert!(hash.starts_with("29d"), "got {}", &hash[..30]); // audit-allow: test
-        // c030 (ECDHE-RSA-AES256-GCM) is entry 42.
+        assert!(hash.starts_with("29d"), "got {:?}", hash.get(..30)); // audit-allow: test
         let probes = vec![
             ProbeResult {
                 cipher_and_version: "c030|0303".to_string(),
@@ -2022,8 +1982,7 @@ mod tests {
             10
         ];
         let hash = build_jarm_hash(&probes);
-        assert!(hash.starts_with("2ad"), "got {}", &hash[..30]); // audit-allow: test
-        // TLS 1.3 (0304) → version byte "e", and suite 1301 is entry 65.
+        assert!(hash.starts_with("2ad"), "got {:?}", hash.get(..30)); // audit-allow: test
         let probes = vec![
             ProbeResult {
                 cipher_and_version: "1301|0304".to_string(),
@@ -2033,11 +1992,9 @@ mod tests {
             10
         ];
         let hash = build_jarm_hash(&probes);
-        assert!(hash.starts_with("41e"), "got {}", &hash[..30]); // audit-allow: test
+        assert!(hash.starts_with("41e"), "got {:?}", hash.get(..30)); // audit-allow: test
     }
 
-    /// Two servers that differ ONLY in negotiated ALPN must hash differently —
-    /// the previous implementation omitted the ALPN from the digest input.
     #[test]
     fn jarm_ext_digest_includes_the_alpn() {
         let base = |alpn: &str| ProbeResult {
@@ -2047,22 +2004,12 @@ mod tests {
         };
         let with_h2 = build_jarm_hash(&vec![base("h2"); 10]);
         let with_http11 = build_jarm_hash(&vec![base("http/1.1"); 10]);
-        assert_ne!(
-            // audit-allow: test
-            with_h2,
-            with_http11,
-            "ALPN must affect the extension digest"
-        ); // audit-allow: test
-        // Same ALPN, same extensions → same hash.
+        assert_ne!(with_h2, with_http11); // audit-allow: test
         assert_eq!(with_h2, build_jarm_hash(&vec![base("h2"); 10])); // audit-allow: test
     }
 
-    /// The extension digest must have no per-probe delimiter: jarm.py
-    /// concatenates `components[2] + components[3]` for every handshake with
-    /// nothing in between.
     #[test]
     fn jarm_ext_digest_has_no_delimiter() {
-        // Two probes whose concatenation differs from a delimiter-joined form.
         let a = build_jarm_hash(&vec![
             ProbeResult {
                 cipher_and_version: "c02f|0303".to_string(),
@@ -2080,20 +2027,13 @@ mod tests {
             10
         ]);
         assert_ne!(a, b); // audit-allow: test
-        // Interleaved per probe: alpn (components[2]) then the extension list
-        // (components[3]), with no separator.
         let material = "h20000".repeat(10);
         let mut h = sha2::Sha256::new();
         use sha2::Digest;
         h.update(material.as_bytes());
         let digest = h.finalize();
         let hex: String = digest.iter().take(16).map(|b| format!("{b:02x}")).collect();
-        assert_eq!(
-            // audit-allow: test
-            &a[30..],
-            hex,
-            "extension digest must be sha256 of the raw concatenation"
-        ); // audit-allow: test
+        assert_eq!(a.get(30..), Some(hex.as_str())); // audit-allow: test
     }
 
     /// The 10 probe specs are jarm.py's queue, field for field.
@@ -2212,10 +2152,42 @@ mod tests {
 
     #[test]
     fn cipher_index_code_known() {
+        // Empty cipher (failed probe) must encode as "00" per jarm.py.
+        assert_eq!(cipher_index_code(""), "00"); // audit-allow: test
         // A cipher absent from the table falls past the end (count = 70).
         assert_eq!(cipher_index_code("dead"), "46"); // audit-allow: test
         // First entry of the SORTED table is 0x0004 → "01".
         assert_eq!(cipher_index_code("0004"), "01"); // audit-allow: test
+    }
+
+    #[test]
+    fn failed_probe_encodes_as_triple_zero_not_460() {
+        let mut probes = vec![
+            ProbeResult {
+                cipher_and_version: "1301|0304".to_string(),
+                alpn: "h2".to_string(),
+                extension_hash: "002b".to_string(),
+            };
+            10
+        ];
+        if let Some(slot) = probes.get_mut(5) {
+            *slot = ProbeResult::empty();
+        }
+        let hash = build_jarm_hash(&probes);
+        assert_eq!(hash.get(15..18), Some("000")); // audit-allow: test
+    }
+
+    #[test]
+    fn client_hello_uses_target_sni_and_detects_fatal_alert() {
+        if let Some(spec) = JARM_PROBES.first() {
+            let hello = build_client_hello_with_sni(spec, b"example.org");
+            assert!(find_sub(&hello, b"example.org")); // audit-allow: test
+            assert!(!find_sub(&hello, b"localhost")); // audit-allow: test
+        }
+        let fatal_alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28];
+        assert!(has_fatal_alert(&fatal_alert)); // audit-allow: test
+        let warning_alert = [0x15, 0x03, 0x03, 0x00, 0x02, 0x01, 0x00];
+        assert!(!has_fatal_alert(&warning_alert)); // audit-allow: test
     }
 
     /// How many versions the probe's `supported_versions` list carries.
@@ -2236,13 +2208,10 @@ mod tests {
         body.extend_from_slice(&[0x13, 0x01]); // cipher TLS_AES_128_GCM
         body.push(0x00);
         let ext = [0x00, 0x2b, 0x00, 0x02, 0x03, 0x04];
-        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&u16_be(u16::try_from(ext.len()).unwrap_or(0)));
         body.extend_from_slice(&ext);
         let mut hs = vec![0x02];
-        let blen = body.len();
-        hs.push(((blen >> 16) & 0xff) as u8);
-        hs.push(((blen >> 8) & 0xff) as u8);
-        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&u24_be(body.len()));
         hs.extend_from_slice(&body);
         let sh = parse_server_hello(&hs).expect("should parse"); // audit-allow: test
         assert_eq!(sh.version, [0x03, 0x03]); // audit-allow: test
@@ -2255,7 +2224,6 @@ mod tests {
 
     #[test]
     fn fragmented_server_hello_is_reassembled_across_records() {
-        // Build a complete ServerHello handshake message carrying ALPN.
         let mut body = Vec::new();
         body.extend_from_slice(&[0x03, 0x03]);
         body.extend_from_slice(&[0u8; 32]);
@@ -2263,30 +2231,25 @@ mod tests {
         body.extend_from_slice(&[0xc0, 0x2f]);
         body.push(0x00);
         let ext = [0x00, 0x10, 0x00, 0x06, 0x00, 0x03, 0x01, 0x68, 0x32];
-        body.extend_from_slice(&(ext.len() as u16).to_be_bytes());
+        body.extend_from_slice(&u16_be(u16::try_from(ext.len()).unwrap_or(0)));
         body.extend_from_slice(&ext);
         let mut hs = vec![0x02];
-        let blen = body.len();
-        hs.push(((blen >> 16) & 0xff) as u8);
-        hs.push(((blen >> 8) & 0xff) as u8);
-        hs.push((blen & 0xff) as u8);
+        hs.extend_from_slice(&u24_be(body.len()));
         hs.extend_from_slice(&body);
-        // Fragment at 10 bytes (inside the handshake header + body) across
-        // two TLS records; the first record alone must NOT parse.
         let split = 10;
         let mut records = Vec::new();
-        for chunk in [&hs[..split], &hs[split..]] {
+        for chunk in [
+            hs.get(..split).unwrap_or(&[]),
+            hs.get(split..).unwrap_or(&[]),
+        ] {
             records.push(0x16);
             records.extend_from_slice(&[0x03, 0x03]);
-            records.extend_from_slice(&(chunk.len() as u16).to_be_bytes());
+            records.extend_from_slice(&u16_be(u16::try_from(chunk.len()).unwrap_or(0)));
             records.extend_from_slice(chunk);
         }
         let first_record_len = 5 + split;
-        assert!(
-            // audit-allow: test
-            select_server_hello(&reassemble_handshake_messages(&records[..first_record_len]))
-                .is_none()
-        );
+        let first_slice = records.get(..first_record_len).unwrap_or(&[]);
+        assert!(select_server_hello(&reassemble_handshake_messages(first_slice)).is_none()); // audit-allow: test
         let messages = reassemble_handshake_messages(&records);
         assert_eq!(messages.len(), 1); // audit-allow: test
         assert_eq!(messages.first().map(Vec::as_slice), Some(hs.as_slice())); // audit-allow: test
@@ -2307,7 +2270,7 @@ mod tests {
     fn concat_protocols(protocols: &[&[u8]]) -> Vec<u8> {
         let mut out = Vec::new();
         for p in protocols {
-            out.push(p.len() as u8);
+            out.push(u8::try_from(p.len()).unwrap_or(u8::MAX));
             out.extend_from_slice(p);
         }
         out

@@ -18,7 +18,7 @@ use crate::module_info::{ModuleInfo, ModuleRank};
 use anyhow::Result;
 use colored::*;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "API Health Check + Module Discovery".to_string(),
         description: "Utility module that reports framework health statistics \
@@ -113,7 +113,7 @@ fn build_info() -> Vec<(String, String)> {
     info
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut outcome = ModuleOutcome::ok();
 
     // Prompt-only guard - return early, no work needed.

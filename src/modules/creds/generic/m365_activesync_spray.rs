@@ -38,7 +38,7 @@ const DEFAULT_TIMEOUT_SECS: u64 = 15;
 // Module Info
 // ============================================================================
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "M365 ActiveSync/EWS Password Spray (MFA Bypass)".to_string(),
         description: "Password spray against M365 ActiveSync, EWS, and SMTP Auth endpoints. \
@@ -454,7 +454,7 @@ fn display_banner() {
 // Main Run
 // ============================================================================
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

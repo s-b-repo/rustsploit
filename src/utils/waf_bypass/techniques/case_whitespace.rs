@@ -1,4 +1,4 @@
-pub fn obfuscate_keyword(input: &str) -> String {
+pub(crate) fn obfuscate_keyword(input: &str) -> String {
     use rand::RngExt;
     let mut rng = rand::rng();
     input
@@ -17,16 +17,19 @@ pub fn obfuscate_keyword(input: &str) -> String {
         .collect()
 }
 
-pub fn insert_whitespace(input: &str) -> String {
+pub(crate) fn insert_whitespace(input: &str) -> String {
     use rand::RngExt;
     let separators = ["\t", "\n", "/**/", "  ", "\r\n"];
     let mut rng = rand::rng();
-    let mut result = String::new();
-    for (i, c) in input.chars().enumerate() {
+    let mut result = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(c) = chars.next() {
         result.push(c);
-        if i < input.len() - 1 && rng.random::<f64>() < 0.3 {
+        if chars.peek().is_some() && rng.random::<f64>() < 0.3 {
             let idx: usize = rng.random_range(0usize..separators.len());
-            result.push_str(separators[idx]);
+            if let Some(sep) = separators.get(idx) {
+                result.push_str(sep);
+            }
         }
     }
     result
@@ -39,12 +42,14 @@ mod tests {
     #[test]
     fn obfuscate_mixed_case() {
         let result = obfuscate_keyword("SELECT * FROM users");
-        assert!(!result.is_empty());
+        assert!(!result.is_empty()); // audit-allow: test
     }
 
     #[test]
     fn whitespace_injection() {
         let result = insert_whitespace("UNION SELECT");
-        assert!(!result.is_empty());
+        assert!(!result.is_empty()); // audit-allow: test
+        assert_eq!(insert_whitespace(""), ""); // audit-allow: test
+        assert_eq!(insert_whitespace("é"), "é"); // audit-allow: test
     }
 }

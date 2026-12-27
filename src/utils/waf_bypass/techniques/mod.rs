@@ -1,17 +1,17 @@
-pub mod case_whitespace;
-pub mod chunked;
-pub mod content_type;
-pub mod encoding;
-pub mod get_body;
-pub mod header_smuggle;
-pub mod method_override;
-pub mod origin_bypass;
-pub mod param_pollution;
-pub mod protocol;
-pub mod websocket;
+pub(crate) mod case_whitespace;
+pub(crate) mod chunked;
+pub(crate) mod content_type;
+pub(crate) mod encoding;
+pub(crate) mod get_body;
+pub(crate) mod header_smuggle;
+pub(crate) mod method_override;
+pub(crate) mod origin_bypass;
+pub(crate) mod param_pollution;
+pub(crate) mod protocol;
+pub(crate) mod websocket;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum Technique {
+pub(crate) enum Technique {
     GetBodySmuggle,
     UrlEncodeSpecials,
     DoubleUrlEncode,
@@ -28,7 +28,7 @@ pub enum Technique {
 }
 
 impl Technique {
-    pub fn all() -> &'static [Technique] {
+    pub(crate) fn all() -> &'static [Technique] {
         &[
             Technique::GetBodySmuggle,
             Technique::UrlEncodeSpecials,
@@ -46,7 +46,7 @@ impl Technique {
         ]
     }
 
-    pub fn name(&self) -> &'static str {
+    pub(crate) fn name(&self) -> &'static str {
         match self {
             Technique::GetBodySmuggle => "GET body smuggle",
             Technique::UrlEncodeSpecials => "URL-encode specials",

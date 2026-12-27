@@ -45,7 +45,7 @@ fn display_banner() {
 }
 
 /// Scan DNS resolvers for open recursion with improved input validation.
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let initial_target = ctx
         .target
         .as_single()
@@ -246,7 +246,6 @@ async fn query_target(
     Ok(())
 }
 
-
 /// Pure open-recursion proof predicate (unit-tested).
 fn recursion_proven(
     ra: bool,
@@ -424,7 +423,7 @@ fn validate_domain_input(input: &str) -> Result<String> {
     Ok(without_dot.to_lowercase())
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "DNS Recursion Scanner".to_string(),
         description:

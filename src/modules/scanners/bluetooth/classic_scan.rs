@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::module::{ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Classic (BR/EDR) Scanner + SDP".to_string(),
         description: "Bluetooth Classic reconnaissance: runs a BlueZ discovery window (D-Bus) \
@@ -23,7 +23,7 @@ pub fn info() -> ModuleInfo {
 }
 
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     use std::time::Duration;
 
     use crate::bluetooth::{classic, hci, inventory, sdp};

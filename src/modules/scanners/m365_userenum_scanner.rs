@@ -47,7 +47,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "M365 GetCredentialType User Enum".to_string(),
         description: "Confirms Azure AD / M365 tenant existence via OIDC .well-known, then \
@@ -190,7 +190,7 @@ fn label_result(code: i64) -> &'static str {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

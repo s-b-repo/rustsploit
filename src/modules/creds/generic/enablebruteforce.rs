@@ -6,7 +6,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 
 const TARGET_FILE_LIMIT: u64 = 65535;
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "System Ulimit Configuration".to_string(),
         description: "Raises file descriptor limits (ulimit) for the current process to support high-concurrency brute-force operations. Provides guidance for persistent system configuration.".to_string(),
@@ -42,7 +42,7 @@ fn display_banner() {
 }
 
 /// Module entry point for raising ulimit
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // For ulimit operations, target is informational only.
     let target = ctx
         .target

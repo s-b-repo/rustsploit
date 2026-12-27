@@ -19,7 +19,7 @@ use crate::utils::{cfg_prompt_default, cfg_prompt_yes_no};
 // MODULE INFO
 // ============================================================================
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Amplification Scanner".to_string(),
         description: "Scans for UDP amplification vulnerabilities (DNS open resolver, NTP monlist, SSDP M-SEARCH, Memcached stats). Identifies reflectors that could be abused for volumetric DDoS attacks.".to_string(),
@@ -230,7 +230,6 @@ fn check_memcached(buf: &[u8], n: usize, probe_len: usize) -> Option<ProbeResult
 // PROBE ENGINE
 // ============================================================================
 
-
 /// Minimum amplification factor counted as a usable reflector, per protocol.
 /// A single small datagram (e.g. a 60-byte DNS reply to a 33-byte probe)
 /// is a responding server, not an amplifier.
@@ -274,7 +273,10 @@ async fn probe_host(ip: IpAddr, protocols: &ProbeConfig, timeout_ms: u64) -> Vec
         {
             results.push(r);
         } else if samples_ok == 1 {
-            tracing::debug!("DNS probe to {}: only 1/2 TXID samples verified — not counted", ip);
+            tracing::debug!(
+                "DNS probe to {}: only 1/2 TXID samples verified — not counted",
+                ip
+            );
         }
     }
     if protocols.ntp
@@ -375,7 +377,10 @@ async fn probe_single(
                 break;
             }
             Err(elapsed) => {
-                tracing::debug!("probe window elapsed ({elapsed}) with {} datagram(s) collected", first_n);
+                tracing::debug!(
+                    "probe window elapsed ({elapsed}) with {} datagram(s) collected",
+                    first_n
+                );
                 break;
             }
         }
@@ -457,7 +462,7 @@ fn display_banner() {
 // MAIN ENTRY POINT
 // ============================================================================
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

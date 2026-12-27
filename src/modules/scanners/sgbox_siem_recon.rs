@@ -26,7 +26,7 @@ const KNOWN_MODULES: &[(&str, &str)] = &[
     ("RS", "Report System"),
 ];
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "SGBox NG-SIEM Recon".to_string(),
         description: "Non-destructive recon of Securegate SGBox NG-SIEM consoles.\n\
@@ -47,7 +47,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

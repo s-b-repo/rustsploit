@@ -1,4 +1,4 @@
-pub const WS_UPGRADE_HEADERS: &[(&str, &str)] = &[
+pub(crate) const WS_UPGRADE_HEADERS: &[(&str, &str)] = &[
     ("Upgrade", "websocket"),
     ("Connection", "Upgrade"),
     ("Sec-WebSocket-Version", "13"),

@@ -42,7 +42,7 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "MySQL / MariaDB Exposure Detector".to_string(),
         description: "Connects to TCP/3306 (configurable), reads the server greeting handshake, \
@@ -60,7 +60,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

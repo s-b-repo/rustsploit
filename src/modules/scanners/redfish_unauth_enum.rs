@@ -137,7 +137,7 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Redfish Unauthenticated Enumeration".to_string(),
         description: "Walks the standard Redfish tree (Systems, Managers, Chassis, AccountService, \
@@ -157,7 +157,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

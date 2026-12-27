@@ -6,7 +6,7 @@ use anyhow::Context;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Duration;
 
-use colored::*;
+use colored::Colorize;
 use tokio::io::AsyncReadExt;
 use tokio::net::TcpStream;
 
@@ -72,6 +72,12 @@ pub(crate) fn canonical_pin_key(host: &str) -> String {
     // `example.com.` and `example.com` must share one cache slot.
     let unfolded = unbracketed.trim_end_matches('.');
     let folded = unfolded.to_ascii_lowercase();
+    // Canonicalize literal IP addresses (e.g. `0:0::1` and `[::1]` -> `::1`)
+    // so every textual spelling of the same address shares one pin slot.
+    match folded.parse::<IpAddr>() {
+        Ok(ip) => return ip.to_string(),
+        Err(e) => tracing::trace!("pin key '{folded}' is not a bare IP literal: {e}"),
+    }
     // Not a parseable host (e.g. stray `_`, empty label): fall back to the
     // folded form so the key is still stable across pin and lookup.
     url::Host::parse(&folded).map_or_else(
@@ -86,7 +92,7 @@ pub(crate) fn canonical_pin_key(host: &str) -> String {
 /// Record the SSRF-validated IPs for `host` (canonicalised hostname, no port)
 /// so a subsequent HTTP connect to that hostname uses exactly these addresses,
 /// preventing a DNS-rebinding TOCTOU between the SSRF check and the connect.
-pub fn pin_resolved_ips(host: &str, ips: &[IpAddr]) {
+pub(crate) fn pin_resolved_ips(host: &str, ips: &[IpAddr]) {
     let key = canonical_pin_key(host);
     if key.is_empty() || ips.is_empty() {
         return;
@@ -172,7 +178,8 @@ fn is_in_progress(e: &std::io::Error) -> bool {
     }
     #[cfg(unix)]
     {
-        if e.raw_os_error() == Some(libc::EINPROGRESS) {
+        let einprogress = libc::EINPROGRESS; // audit-allow: non-blocking connect EINPROGRESS errno
+        if e.raw_os_error() == Some(einprogress) {
             return true;
         }
     }
@@ -190,7 +197,7 @@ fn is_in_progress(e: &std::io::Error) -> bool {
 /// Modules call this once at the top of `run()` after they've parsed the
 /// target. Mass-scan / random-IP / file-list targets are intentionally not
 /// passed in here — those have their own per-IP gates downstream.
-pub async fn assert_dos_target_authorized(target: &str) -> anyhow::Result<()> {
+pub(crate) async fn assert_dos_target_authorized(target: &str) -> anyhow::Result<()> {
     // Resolve the target and inspect every resolved address, not just the
     // literal string. `is_blocked_target` alone misses a hostname (or an
     // encoded-IP literal like the decimal form of 127.0.0.1) that *resolves*
@@ -238,7 +245,7 @@ pub async fn assert_dos_target_authorized(target: &str) -> anyhow::Result<()> {
 
 /// Get the globally configured source port (from `setg source_port` or `set source_port`).
 /// Returns `None` if not set or invalid.
-pub async fn get_global_source_port() -> Option<u16> {
+pub(crate) async fn get_global_source_port() -> Option<u16> {
     crate::tenant::resolve()
         .global_options()
         .get("source_port")
@@ -249,7 +256,7 @@ pub async fn get_global_source_port() -> Option<u16> {
 
 /// Synchronous version of `get_global_source_port` for use in blocking contexts.
 /// Uses `try_read()` which returns immediately without awaiting.
-pub fn get_global_source_port_sync() -> Option<u16> {
+pub(crate) fn get_global_source_port_sync() -> Option<u16> {
     crate::tenant::resolve()
         .global_options()
         .try_get("source_port")
@@ -260,7 +267,7 @@ pub fn get_global_source_port_sync() -> Option<u16> {
 /// Format a host (IPv4, IPv6, or hostname) and port as `host:port` or `[ipv6]:port`.
 /// Safe for bare IPv6 literals (`2001:db8::1`), bracketed IPv6 (`[2001:db8::1]`),
 /// IPv4 addresses, and hostnames.
-pub fn format_host_port(host: &str, port: u16) -> String {
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
     let trimmed = host.trim();
     let bare = trimmed
         .strip_prefix('[')
@@ -333,7 +340,7 @@ async fn connect_addr_with_bound_source(
     {
         return Err(e);
     }
-    let std_stream: std::net::TcpStream = socket.into();
+    let std_stream: std::net::TcpStream = socket.into(); // audit-allow: socket2 to tokio TcpStream bridge
     let stream = TcpStream::from_std(std_stream)?;
 
     tokio::time::timeout(timeout, stream.writable())
@@ -353,9 +360,24 @@ async fn connect_addr_with_bound_source(
 }
 
 /// Resolve `addr` with a bounded timeout and return up to `MAX_RESOLVED_ADDRS`
-/// candidate `SocketAddr`s.
+/// candidate `SocketAddr`s. Honours SSRF DNS pins recorded by `pin_resolved_ips`
+/// so TCP/UDP connect helpers cannot be re-bound to a blocked address after
+/// validation.
 async fn resolve_addrs_bounded(addr: &str, timeout: Duration) -> std::io::Result<Vec<SocketAddr>> {
     const MAX_RESOLVED_ADDRS: usize = 16;
+    if let Some((host_part, port_str)) = addr.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+        && let Some(ips) = pinned_ips(host_part)
+    {
+        let pinned: Vec<SocketAddr> = ips
+            .into_iter()
+            .take(MAX_RESOLVED_ADDRS)
+            .map(|ip| SocketAddr::new(ip, port))
+            .collect();
+        if !pinned.is_empty() {
+            return Ok(pinned);
+        }
+    }
     let dns_timeout = timeout.max(Duration::from_secs(5));
     let iter = tokio::time::timeout(dns_timeout, tokio::net::lookup_host(addr))
         .await
@@ -387,14 +409,14 @@ async fn resolve_addrs_bounded(addr: &str, timeout: Duration) -> std::io::Result
 ///
 /// Uses the same bounded-timeout resolver as the connect helpers, so a
 /// blackholed DNS server cannot hang a scan.
-pub async fn resolve_host_port(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
+pub(crate) async fn resolve_host_port(host: &str, port: u16) -> std::io::Result<Vec<SocketAddr>> {
     resolve_addrs_bounded(&format_host_port(host, port), Duration::from_secs(5)).await
 }
 
 /// Resolve `host`/`port` to a single `SocketAddr`, taking the first candidate.
 /// Convenience wrapper over [`resolve_host_port`] for callers that need one
 /// address (the UDP scanners probe one remote endpoint per socket).
-pub async fn resolve_host_port_one(host: &str, port: u16) -> std::io::Result<SocketAddr> {
+pub(crate) async fn resolve_host_port_one(host: &str, port: u16) -> std::io::Result<SocketAddr> {
     match resolve_host_port(host, port).await?.into_iter().next() {
         Some(addr) => Ok(addr),
         None => Err(std::io::Error::new(
@@ -418,7 +440,8 @@ fn per_candidate_timeout(
     if remaining_addrs <= 1 {
         Some(remaining)
     } else {
-        let fair_share = remaining / remaining_addrs as u32;
+        let denom = u32::try_from(remaining_addrs).unwrap_or(u32::MAX);
+        let fair_share = remaining / denom;
         Some(fair_share.max(Duration::from_millis(250)).min(remaining))
     }
 }
@@ -426,13 +449,13 @@ fn per_candidate_timeout(
 /// Create a TCP connection to `addr` with an optional source port binding.
 /// Checks the global `source_port` option automatically.
 /// Falls back to OS-assigned source port if none is configured.
-pub async fn tcp_connect(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+pub(crate) async fn tcp_connect(addr: &str, timeout: Duration) -> std::io::Result<TcpStream> {
     tcp_connect_with_source(addr, timeout, get_global_source_port().await).await
 }
 
 /// Create a TCP connection to `addr` with an explicit source port override.
 /// If `source_port` is `None`, uses the global option or OS-assigned port.
-pub async fn tcp_connect_with_source(
+pub(crate) async fn tcp_connect_with_source(
     addr: &str,
     timeout: Duration,
     source_port: Option<u16>,
@@ -482,21 +505,17 @@ async fn tcp_connect_addr_with_resolved_source(
     // io_uring connect path — only when no source port is needed (the ring
     // service uses tokio_uring::net::TcpStream::connect which doesn't support
     // socket2-level source port binding).
-    #[cfg(feature = "io_uring")]
+    #[cfg(all(target_os = "linux", feature = "io_uring"))]
     {
-        if src_port.is_none() {
-            if let Some(result) = crate::utils::uring_connect::connect(addr, timeout).await {
-                return result.and_then(|std_stream| {
-                    std_stream.set_nonblocking(true)?;
-                    TcpStream::from_std(std_stream).map_err(|e| {
-                        std::io::Error::new(
-                            std::io::ErrorKind::Other,
-                            format!("io_uring stream conversion failed: {e}"),
-                        )
-                    })
-                });
-            }
-            // Ring unavailable — fall through to tokio path below.
+        if src_port.is_none()
+            && let Some(result) = crate::utils::uring_connect::connect(addr, timeout).await
+        {
+            return result.and_then(|std_stream| {
+                std_stream.set_nonblocking(true)?;
+                TcpStream::from_std(std_stream).map_err(|e| {
+                    std::io::Error::other(format!("io_uring stream conversion failed: {e}"))
+                })
+            });
         }
     }
 
@@ -519,7 +538,10 @@ async fn tcp_connect_addr_with_resolved_source(
 /// Under the `io_uring` feature (no source port configured), routes the connect
 /// through the dedicated io_uring ring service for lower CPU and higher throughput.
 #[inline]
-pub async fn tcp_connect_addr(addr: SocketAddr, timeout: Duration) -> std::io::Result<TcpStream> {
+pub(crate) async fn tcp_connect_addr(
+    addr: SocketAddr,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
     let src_port = get_global_source_port().await;
     tcp_connect_addr_with_resolved_source(addr, timeout, src_port).await
 }
@@ -529,7 +551,7 @@ pub async fn tcp_connect_addr(addr: SocketAddr, timeout: Duration) -> std::io::R
 /// option, routes through io_uring when available).
 /// When `source_port` is `Some(port)`, binds to that port via socket2 then
 /// performs a non-blocking connect + writable check.
-pub async fn tcp_connect_addr_with_source(
+pub(crate) async fn tcp_connect_addr_with_source(
     addr: SocketAddr,
     timeout: Duration,
     source_port: Option<u16>,
@@ -543,7 +565,7 @@ pub async fn tcp_connect_addr_with_source(
 /// Quick TCP port open check with global source port support.
 /// Uses zero-alloc SocketAddr path — no format!() or DNS resolution.
 #[inline]
-pub async fn tcp_port_open(ip: std::net::IpAddr, port: u16, timeout: Duration) -> bool {
+pub(crate) async fn tcp_port_open(ip: std::net::IpAddr, port: u16, timeout: Duration) -> bool {
     let src_port = get_global_source_port().await;
     // Under the `io_uring` feature, the no-source-port probe (the mass-scan
     // common case) is routed to the dedicated io_uring connect service, which
@@ -551,14 +573,13 @@ pub async fn tcp_port_open(ip: std::net::IpAddr, port: u16, timeout: Duration) -
     // syscall pair per host. A `None` verdict means the ring couldn't answer
     // definitively (service down / ring-level failure) — self-heal on the
     // tokio path below. Source-port binding always uses the socket2/tokio path.
-    #[cfg(feature = "io_uring")]
+    #[cfg(all(target_os = "linux", feature = "io_uring"))]
     {
-        if src_port.is_none() {
-            if let Some(open) =
+        if src_port.is_none()
+            && let Some(open) =
                 crate::utils::uring_connect::probe(SocketAddr::new(ip, port), timeout).await
-            {
-                return open;
-            }
+        {
+            return open;
         }
     }
     tcp_connect_addr_with_resolved_source(SocketAddr::new(ip, port), timeout, src_port)
@@ -574,7 +595,10 @@ pub async fn tcp_port_open(ip: std::net::IpAddr, port: u16, timeout: Duration) -
 ///
 /// DNS resolution results are cached with a 30-second TTL, so repeated connects
 /// to the same hostname during a mass scan avoid re-resolution.
-pub async fn tcp_connect_str(addr_str: &str, timeout: Duration) -> std::io::Result<TcpStream> {
+pub(crate) async fn tcp_connect_str(
+    addr_str: &str,
+    timeout: Duration,
+) -> std::io::Result<TcpStream> {
     use std::collections::HashMap;
     use std::sync::LazyLock;
     use std::time::Instant;
@@ -592,20 +616,52 @@ pub async fn tcp_connect_str(addr_str: &str, timeout: Duration) -> std::io::Resu
         }
     }
 
-    static DNS_CACHE: LazyLock<Mutex<HashMap<String, (Instant, Vec<SocketAddr>)>>> =
-        LazyLock::new(|| Mutex::new(HashMap::new()));
+    // SSRF DNS pins take precedence over the generic DNS cache so a fresh
+    // API/MCP pin is always honoured immediately.
+    if let Some((host_part, port_str)) = addr_str.rsplit_once(':')
+        && let Ok(port) = port_str.parse::<u16>()
+        && let Some(ips) = pinned_ips(host_part)
+    {
+        let src_port = get_global_source_port().await;
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut last_err = std::io::Error::new(
+            std::io::ErrorKind::ConnectionRefused,
+            "all pinned addresses failed",
+        );
+        for (idx, ip) in ips.iter().enumerate() {
+            let sa = SocketAddr::new(*ip, port);
+            let Some(slice_timeout) = per_candidate_timeout(deadline, ips.len() - idx) else {
+                last_err = std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "Connection timed out across pinned addresses",
+                );
+                break;
+            };
+            match tcp_connect_addr_with_resolved_source(sa, slice_timeout, src_port).await {
+                Ok(stream) => return Ok(stream),
+                Err(e) => {
+                    tracing::trace!(addr_str, candidate = %sa, "tcp_connect_str pinned candidate failed: {}", e);
+                    last_err = e;
+                }
+            }
+        }
+        return Err(last_err);
+    }
+
+    type DnsCacheMap = HashMap<String, (Instant, Vec<SocketAddr>)>;
+    static DNS_CACHE: LazyLock<Mutex<DnsCacheMap>> = LazyLock::new(|| Mutex::new(HashMap::new()));
     const DNS_TTL: Duration = Duration::from_secs(30);
     const MAX_DNS_CACHE_ENTRIES: usize = 4096;
 
+    let cache_key = addr_str.trim().to_ascii_lowercase();
     let addrs = {
-        let now = Instant::now();
         let cached = {
             let mut cache = DNS_CACHE.lock().await;
-            if let Some((t, addrs)) = cache.get(addr_str) {
-                if now.duration_since(*t) < DNS_TTL {
+            if let Some((t, addrs)) = cache.get(&cache_key) {
+                if t.elapsed() < DNS_TTL {
                     Some(addrs.clone())
                 } else {
-                    cache.remove(addr_str);
+                    cache.remove(&cache_key);
                     None
                 }
             } else {
@@ -619,7 +675,7 @@ pub async fn tcp_connect_str(addr_str: &str, timeout: Duration) -> std::io::Resu
             let resolved = resolve_addrs_bounded(addr_str, timeout).await?;
             let mut cache = DNS_CACHE.lock().await;
             if cache.len() >= MAX_DNS_CACHE_ENTRIES {
-                cache.retain(|_, (t, _)| now.duration_since(*t) < DNS_TTL);
+                cache.retain(|_, (t, _)| t.elapsed() < DNS_TTL);
                 if cache.len() >= MAX_DNS_CACHE_ENTRIES {
                     // Cache still full with fresh entries: drop the oldest entry.
                     if let Some(oldest_key) = cache
@@ -631,7 +687,7 @@ pub async fn tcp_connect_str(addr_str: &str, timeout: Duration) -> std::io::Resu
                     }
                 }
             }
-            cache.insert(addr_str.to_string(), (Instant::now(), resolved.clone()));
+            cache.insert(cache_key, (Instant::now(), resolved.clone()));
             resolved
         }
     };
@@ -660,34 +716,37 @@ pub async fn tcp_connect_str(addr_str: &str, timeout: Duration) -> std::io::Resu
     Err(last_err)
 }
 
+type BlockingTcpStream = std::net::TcpStream; // audit-allow: canonical blocking TCP wrapper
+type BlockingUdpSocket = std::net::UdpSocket; // audit-allow: canonical blocking UDP wrapper
+
 /// Blocking TCP connection with automatic global source port binding.
 /// Drop-in replacement for `std::net::TcpStream::connect_timeout()`.
 /// Used by SSH modules, blocking protocol modules (SMTP, POP3, Heartbleed, etc.).
 /// Under the `io_uring` feature (no source port configured), routes through the
 /// dedicated io_uring ring service via a blocking bridge for lower CPU.
-pub fn blocking_tcp_connect(
+pub(crate) fn blocking_tcp_connect(
     addr: &SocketAddr,
     timeout: Duration,
-) -> std::io::Result<std::net::TcpStream> {
+) -> std::io::Result<BlockingTcpStream> {
     blocking_tcp_connect_with_source(addr, timeout, get_global_source_port_sync())
 }
 
 /// Blocking TCP connection with explicit source port override.
-pub fn blocking_tcp_connect_with_source(
+pub(crate) fn blocking_tcp_connect_with_source(
     addr: &SocketAddr,
     timeout: Duration,
     source_port: Option<u16>,
-) -> std::io::Result<std::net::TcpStream> {
+) -> std::io::Result<BlockingTcpStream> {
     let src_port = source_port.or_else(get_global_source_port_sync);
 
     // io_uring blocking path — bridge synchronous connect to the ring service
     // when no source port is configured. Falls back to std TcpStream on None.
-    #[cfg(feature = "io_uring")]
+    #[cfg(all(target_os = "linux", feature = "io_uring"))]
     {
-        if src_port.is_none() {
-            if let Some(result) = crate::utils::uring_connect::blocking_connect(*addr, timeout) {
-                return result;
-            }
+        if src_port.is_none()
+            && let Some(result) = crate::utils::uring_connect::blocking_connect(*addr, timeout)
+        {
+            return result;
         }
     }
 
@@ -701,6 +760,10 @@ pub fn blocking_tcp_connect_with_source(
         let socket =
             socket2::Socket::new(domain, socket2::Type::STREAM, Some(socket2::Protocol::TCP))?;
         socket.set_reuse_address(true)?;
+        #[cfg(target_os = "linux")]
+        if let Err(e) = socket.set_reuse_port(true) {
+            tracing::debug!("set_reuse_port on blocking TCP source-port socket failed: {e}");
+        }
 
         let bind_addr = if addr.is_ipv4() {
             SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port)
@@ -712,13 +775,13 @@ pub fn blocking_tcp_connect_with_source(
 
         Ok(socket.into())
     } else {
-        std::net::TcpStream::connect_timeout(addr, timeout)
+        std::net::TcpStream::connect_timeout(addr, timeout) // audit-allow: canonical blocking TCP wrapper for spawn_blocking callers
     }
 }
 
 /// Async UDP socket with automatic global source port binding.
 /// Pass `Some(ip)` to select IPv4 vs IPv6 address family; `None` defaults to IPv4.
-pub async fn udp_bind(target_ip: Option<IpAddr>) -> std::io::Result<tokio::net::UdpSocket> {
+pub(crate) async fn udp_bind(target_ip: Option<IpAddr>) -> std::io::Result<tokio::net::UdpSocket> {
     let is_v6 = matches!(target_ip, Some(IpAddr::V6(_)));
     let any_addr: IpAddr = if is_v6 {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
@@ -752,7 +815,7 @@ pub async fn udp_bind(target_ip: Option<IpAddr>) -> std::io::Result<tokio::net::
                 socket.set_reuse_port(true)?;
                 socket.set_nonblocking(true)?;
                 socket.bind(&bind_addr.into())?;
-                let std_sock: std::net::UdpSocket = socket.into();
+                let std_sock: std::net::UdpSocket = socket.into(); // audit-allow: socket2 to tokio UdpSocket bridge
                 return tokio::net::UdpSocket::from_std(std_sock);
             }
         }
@@ -762,7 +825,7 @@ pub async fn udp_bind(target_ip: Option<IpAddr>) -> std::io::Result<tokio::net::
 
 /// Blocking UDP socket with automatic global source port binding.
 /// Pass `Some(ip)` to select IPv4 vs IPv6 address family; `None` defaults to IPv4.
-pub fn blocking_udp_bind(target_ip: Option<IpAddr>) -> std::io::Result<std::net::UdpSocket> {
+pub(crate) fn blocking_udp_bind(target_ip: Option<IpAddr>) -> std::io::Result<BlockingUdpSocket> {
     let is_v6 = matches!(target_ip, Some(IpAddr::V6(_)));
     let any_addr: IpAddr = if is_v6 {
         IpAddr::V6(Ipv6Addr::UNSPECIFIED)
@@ -785,13 +848,13 @@ pub fn blocking_udp_bind(target_ip: Option<IpAddr>) -> std::io::Result<std::net:
         socket.bind(&bind_addr.into())?;
         return Ok(socket.into());
     }
-    std::net::UdpSocket::bind(SocketAddr::new(any_addr, 0))
+    std::net::UdpSocket::bind(SocketAddr::new(any_addr, 0)) // audit-allow: canonical blocking UDP wrapper for spawn_blocking callers
 }
 
 /// Optional knobs for [`build_http_client_with`]. Use `HttpClientOpts::permissive()`
 /// for the standard pentest client that respects `--strict-tls`.
 #[derive(Clone)]
-pub struct HttpClientOpts {
+pub(crate) struct HttpClientOpts {
     /// Enable persistent cookie jar across requests on the same client.
     pub cookie_store: bool,
     /// Follow HTTP 3xx redirects (reqwest default is 10-hop; we default to OFF
@@ -852,7 +915,7 @@ impl HttpClientOpts {
     /// permissive TLS (e.g. testing a self-signed Fortinet appliance on a
     /// closed lab network) should construct `HttpClientOpts` directly with
     /// the explicit field set, or call `permissive_unconditional()` below.
-    pub fn permissive() -> Self {
+    pub(crate) fn permissive() -> Self {
         Self {
             accept_invalid_certs: !get_global_strict_tls(),
             ..Default::default()
@@ -862,7 +925,7 @@ impl HttpClientOpts {
     /// Convenience: full pentest-permissive — invalid certs + invalid
     /// hostnames + cookie jar. Same `--strict-tls` honoring as
     /// `permissive()`.
-    pub fn pentest_session() -> Self {
+    pub(crate) fn pentest_session() -> Self {
         let lab_mode = !get_global_strict_tls();
         Self {
             accept_invalid_certs: lab_mode,
@@ -876,7 +939,7 @@ impl HttpClientOpts {
     /// literally cannot work without permissive TLS (e.g. talking to a
     /// device that hardcodes a vendor-issued self-signed cert with the
     /// wrong hostname). Document the reason at the call site.
-    pub fn permissive_unconditional() -> Self {
+    pub(crate) fn permissive_unconditional() -> Self {
         Self {
             accept_invalid_certs: true,
             accept_invalid_hostnames: true,
@@ -891,11 +954,11 @@ impl HttpClientOpts {
 /// keeps the read path branchless after init.
 static GLOBAL_STRICT_TLS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-pub fn set_global_strict_tls(on: bool) {
+pub(crate) fn set_global_strict_tls(on: bool) {
     GLOBAL_STRICT_TLS.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub fn get_global_strict_tls() -> bool {
+pub(crate) fn get_global_strict_tls() -> bool {
     GLOBAL_STRICT_TLS.load(std::sync::atomic::Ordering::SeqCst)
 }
 
@@ -905,18 +968,18 @@ pub fn get_global_strict_tls() -> bool {
 static GLOBAL_TRUST_PROXY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-pub fn set_global_trust_proxy(on: bool) {
+pub(crate) fn set_global_trust_proxy(on: bool) {
     GLOBAL_TRUST_PROXY.store(on, std::sync::atomic::Ordering::SeqCst);
 }
 
-pub fn get_global_trust_proxy() -> bool {
+pub(crate) fn get_global_trust_proxy() -> bool {
     GLOBAL_TRUST_PROXY.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Build a standard reqwest HTTP client with common defaults (permissive TLS,
 /// no cookies, no redirects). Prints a one-time info notice if source_port is
 /// set (reqwest doesn't support it).
-pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
+pub(crate) fn build_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::Error> {
     // Hot-path cache. The permissive client is rebuilt on essentially every HTTP
     // module run, and each `reqwest::Client::builder().build()` re-initialises the
     // TLS config and a brand-new connection pool. reqwest clients are `Arc`
@@ -930,7 +993,7 @@ pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::
     // headers, redirects, …) go through `build_http_client_with` and are NOT
     // cached, since those options can't be shared safely or keyed cheaply.
     static CACHE: once_cell::sync::Lazy<
-        std::sync::Mutex<std::collections::HashMap<(u64, bool), reqwest::Client>>,
+        std::sync::Mutex<std::collections::HashMap<(Duration, bool), reqwest::Client>>,
     > = once_cell::sync::Lazy::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
 
     let mut opts = HttpClientOpts::permissive();
@@ -938,7 +1001,7 @@ pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::
     // how long idle keep-alives linger. Short enough to reap stale hosts during
     // a sweep, long enough to reuse connections within a single run.
     opts.pool_idle_timeout = Some(Duration::from_secs(30));
-    let key = (timeout.as_millis() as u64, opts.accept_invalid_certs);
+    let key = (timeout, opts.accept_invalid_certs);
 
     // A poisoned lock here is recoverable: the map holds only cloneable clients,
     // so a prior panic cannot have left it logically inconsistent. Recover rather
@@ -981,7 +1044,7 @@ pub fn build_http_client(timeout: Duration) -> Result<reqwest::Client, reqwest::
 /// Idempotent; safe to call anywhere a raw
 /// `reqwest::Client` is created — including tests, which bypass the shared
 /// client builders and would otherwise panic with "No provider set".
-pub fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     static PROVIDER: std::sync::Once = std::sync::Once::new();
     PROVIDER.call_once(|| {
         if let Err(e) = rustls::crypto::aws_lc_rs::default_provider().install_default() {
@@ -990,7 +1053,7 @@ pub fn ensure_crypto_provider() {
     });
 }
 
-pub fn build_http_client_with(
+pub(crate) fn build_http_client_with(
     timeout: Duration,
     opts: HttpClientOpts,
 ) -> Result<reqwest::Client, reqwest::Error> {
@@ -1009,7 +1072,7 @@ pub fn build_http_client_with(
     // "No provider set". Install the ring provider once, lazily.
     ensure_crypto_provider();
 
-    let mut builder = reqwest::Client::builder()
+    let mut builder = reqwest::Client::builder() // audit-allow: canonical framework HTTP client builder
         .timeout(timeout)
         .danger_accept_invalid_certs(opts.accept_invalid_certs);
 
@@ -1063,7 +1126,7 @@ pub fn build_http_client_with(
 /// replaces could only count open ports, so a single-service cowrie VM (one
 /// or two ports) looked perfectly clean while a busy public web host with
 /// 11+ listeners was condemned as a honeypot.
-pub const HONEYPOT_BANNER_SIGNATURES: &[&str] = &[
+pub(crate) const HONEYPOT_BANNER_SIGNATURES: &[&str] = &[
     "cowrie",
     "kippo",
     "dionaea",
@@ -1085,7 +1148,7 @@ pub const HONEYPOT_BANNER_SIGNATURES: &[&str] = &[
 /// cowrie's alternate SSH ports and ConPot's industrial-protocol set. A host
 /// listening here carries evidence independent of how many "common" service
 /// ports happen to be open.
-pub const HONEYPOT_SPECIFIC_PORTS: &[u16] = &[2222, 2223, 502, 102, 44_818, 47_808, 20_000];
+pub(crate) const HONEYPOT_SPECIFIC_PORTS: &[u16] = &[2222, 2223, 502, 102, 44_818, 47_808, 20_000];
 
 /// Common service ports probed by the mass-scan precheck.
 const HONEYPOT_QUICK_PORTS: &[u16] = &[
@@ -1102,7 +1165,7 @@ const MAX_BANNER_PROBES: usize = 8;
 /// so callers (shell, scheduler, WS RPC, scanner module) can explain the
 /// decision instead of the old opaque "11+ ports open".
 #[derive(Debug, Clone, Default)]
-pub struct HoneypotVerdict {
+pub(crate) struct HoneypotVerdict {
     /// Final verdict: skip this host as a probable honeypot.
     pub is_honeypot: bool,
     /// Common service ports that accepted a connection.
@@ -1117,7 +1180,7 @@ pub struct HoneypotVerdict {
 
 /// Match a service banner against the known honeypot signatures.
 /// Returns the matched signature so callers can report WHAT was seen.
-pub fn match_honeypot_banner(banner: &str) -> Option<&'static str> {
+pub(crate) fn match_honeypot_banner(banner: &str) -> Option<&'static str> {
     let lowered = banner.to_ascii_lowercase();
     HONEYPOT_BANNER_SIGNATURES
         .iter()
@@ -1129,7 +1192,11 @@ pub fn match_honeypot_banner(banner: &str) -> Option<&'static str> {
 /// the read bounded so a silent service (HTTP, TLS-only ports) costs one
 /// short timeout instead of hanging the precheck. Public so the honeypot
 /// scanner module can fingerprint hosts with the same primitive.
-pub async fn read_service_banner(ip: IpAddr, port: u16, timeout: Duration) -> Option<String> {
+pub(crate) async fn read_service_banner(
+    ip: IpAddr,
+    port: u16,
+    timeout: Duration,
+) -> Option<String> {
     let mut stream = match tcp_connect_addr(SocketAddr::new(ip, port), timeout).await {
         Ok(s) => s,
         Err(e) => {
@@ -1140,7 +1207,8 @@ pub async fn read_service_banner(ip: IpAddr, port: u16, timeout: Duration) -> Op
     let mut buf = [0u8; 512];
     match tokio::time::timeout(timeout, stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => {
-            let text = String::from_utf8_lossy(&buf[..n]);
+            let slice = buf.get(..n)?;
+            let text = String::from_utf8_lossy(slice);
             let first_line = text.lines().next().unwrap_or("").trim();
             (!first_line.is_empty()).then(|| first_line.to_string())
         }
@@ -1168,7 +1236,7 @@ pub async fn read_service_banner(ip: IpAddr, port: u16, timeout: Duration) -> Op
 /// 2. three or more honeypot-only ports open — definitive;
 /// 3. two or more honeypot-only ports on a host with other open ports;
 /// 4. 11+ common service ports open — the old heuristic, now the last resort.
-pub async fn honeypot_verdict(target: &str) -> HoneypotVerdict {
+pub(crate) async fn honeypot_verdict(target: &str) -> HoneypotVerdict {
     let mut verdict = HoneypotVerdict::default();
 
     let parsed_ip = match extract_ip_from_target(target) {
@@ -1181,51 +1249,39 @@ pub async fn honeypot_verdict(target: &str) -> HoneypotVerdict {
     let Ok(ip_addr) = parsed_ip.parse::<IpAddr>() else {
         return verdict;
     };
+    if crate::context::is_cancelled() {
+        return verdict;
+    }
 
     // Phase 1 — connect probes across common + honeypot-specific ports.
     let scan_timeout = Duration::from_millis(200);
-    let open_ports = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut tasks = Vec::with_capacity(HONEYPOT_QUICK_PORTS.len() + HONEYPOT_SPECIFIC_PORTS.len());
     for &port in HONEYPOT_QUICK_PORTS
         .iter()
         .chain(HONEYPOT_SPECIFIC_PORTS.iter())
     {
-        let ports = open_ports.clone();
         tasks.push(crate::utils::spawn::spawn_scoped(async move {
-            if tcp_port_open(ip_addr, port, scan_timeout).await {
-                // A poisoned mutex still holds the shared data — recover it
-                // and surface the poisoning instead of dropping the hit.
-                let mut list = match ports.lock() {
-                    Ok(l) => l,
-                    Err(poisoned) => {
-                        crate::meprintln!(
-                            "[!] Honeypot port-list mutex was poisoned (a worker panicked); recovering data"
-                        );
-                        poisoned.into_inner()
-                    }
-                };
-                list.push(port);
-            }
+            tcp_port_open(ip_addr, port, scan_timeout)
+                .await
+                .then_some(port)
         }));
     }
+    let mut open_ports = Vec::new();
     for task in tasks {
-        if let Err(e) = task.await {
-            crate::meprintln!("[!] Honeypot probe task failed: {e}");
+        match task.await {
+            Ok(Some(port)) => open_ports.push(port),
+            Ok(None) => {}
+            Err(e) => crate::meprintln!("[!] Honeypot probe task failed: {e}"),
         }
     }
-    {
-        let mut list = match open_ports.lock() {
-            Ok(l) => l,
-            Err(poisoned) => poisoned.into_inner(),
-        };
-        list.sort_unstable();
-        verdict.specific_ports = list
-            .iter()
-            .copied()
-            .filter(|p| HONEYPOT_SPECIFIC_PORTS.contains(p))
-            .collect();
-        verdict.open_ports = list.clone();
-    }
+    open_ports.sort_unstable();
+    open_ports.dedup();
+    verdict.specific_ports = open_ports
+        .iter()
+        .copied()
+        .filter(|p| HONEYPOT_SPECIFIC_PORTS.contains(p))
+        .collect();
+    verdict.open_ports = open_ports;
 
     // Phase 2 — banner fingerprinting on the open ports (honeypot-specific
     // ports first: they carry the strongest evidence), bounded so a host with
@@ -1236,10 +1292,11 @@ pub async fn honeypot_verdict(target: &str) -> HoneypotVerdict {
     // single-service honeypots (a cowrie on one port looks clean).
     let banner_mode = crate::tenant::resolve()
         .global_options()
-        .try_get("honeypot_mode")
+        .get("honeypot_mode")
+        .await
         .map(|v| v.trim().to_ascii_lowercase())
         .unwrap_or_else(|| "full".to_string());
-    if banner_mode != "ports" && !verdict.open_ports.is_empty() {
+    if banner_mode != "ports" && !verdict.open_ports.is_empty() && !crate::context::is_cancelled() {
         let mut order: Vec<u16> = verdict.specific_ports.clone();
         order.extend(
             verdict
@@ -1259,9 +1316,10 @@ pub async fn honeypot_verdict(target: &str) -> HoneypotVerdict {
         for task in banner_tasks {
             match task.await {
                 Ok(Some((port, sig, banner))) => {
+                    let safe_banner = crate::utils::sanitize::scrub_stored_text(&banner);
                     verdict
                         .signatures
-                        .push(format!("{ip_addr}:{port} '{sig}' — {banner}"));
+                        .push(format!("{ip_addr}:{port} '{sig}' — {safe_banner}"));
                 }
                 Ok(None) => {}
                 Err(e) => crate::meprintln!("[!] Honeypot banner probe task failed: {e}"),
@@ -1297,7 +1355,7 @@ pub async fn honeypot_verdict(target: &str) -> HoneypotVerdict {
 /// point. Connects across the common + honeypot-specific port sets and
 /// fingerprints banners; the port-only `open_count >= 11` rule survives as
 /// the last fallback, not the only signal.
-pub async fn quick_honeypot_check(ip: &str) -> bool {
+pub(crate) async fn quick_honeypot_check(ip: &str) -> bool {
     honeypot_verdict(ip).await.is_honeypot
 }
 
@@ -1312,7 +1370,7 @@ pub async fn quick_honeypot_check(ip: &str) -> bool {
 ///
 /// Called from the scheduler fan-outs (`fanout_random`, `fanout_cidr`,
 /// `fanout_file`, `fanout_sequential`).
-pub async fn mass_scan_precheck(
+pub(crate) async fn mass_scan_precheck(
     ip: std::net::IpAddr,
     service_port: Option<u16>,
     honeypot_check: bool,
@@ -1340,7 +1398,7 @@ pub async fn mass_scan_precheck(
 /// in `run()`, or branch via `match` in `check()`. The intent is to give
 /// modules a single call that surfaces both kinds of failure explicitly
 /// rather than silently swallowing them.
-pub async fn http_get_status_body(
+pub(crate) async fn http_get_status_body(
     client: &reqwest::Client,
     url: &str,
 ) -> anyhow::Result<(u16, String)> {
@@ -1361,7 +1419,7 @@ pub async fn http_get_status_body(
 
 /// Same as [`http_get_status_body`] but returns the body and the response
 /// headers (so callers can inspect e.g. `Server`/`X-Powered-By`).
-pub async fn http_get_status_headers_body(
+pub(crate) async fn http_get_status_headers_body(
     client: &reqwest::Client,
     url: &str,
 ) -> anyhow::Result<(u16, reqwest::header::HeaderMap, String)> {
@@ -1392,7 +1450,7 @@ pub async fn http_get_status_headers_body(
 /// single default cap value next to the HTTP client builder so call sites in
 /// this module (and modules that prefer the `network::` path) don't hardcode a
 /// magic number.
-pub use crate::utils::safe_io::DEFAULT_BODY_CAP;
+pub(crate) use crate::utils::safe_io::DEFAULT_BODY_CAP;
 
 /// Lossy-UTF-8 convenience wrapper over
 /// [`crate::utils::safe_io::read_http_body_capped`] — the OOM-safe analogue of
@@ -1402,7 +1460,7 @@ pub use crate::utils::safe_io::DEFAULT_BODY_CAP;
 /// so non-UTF-8 bodies don't error (matching the permissiveness most detection
 /// heuristics expect). Exploit/scanner modules that need the response as text
 /// SHOULD adopt this instead of raw `resp.text().await`.
-pub async fn read_http_body_text_capped(
+pub(crate) async fn read_http_body_text_capped(
     resp: reqwest::Response,
     max_bytes: usize,
 ) -> anyhow::Result<String> {
@@ -1418,7 +1476,7 @@ pub async fn read_http_body_text_capped(
 /// turned into "" the way `.to_str().ok().unwrap_or("")` does. Callers that
 /// need to distinguish non-utf8 from absent should use `headers.get(name)`
 /// directly and match on `to_str()` themselves.
-pub fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> String {
+pub(crate) fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> String {
     match headers.get(name) {
         None => String::new(),
         Some(v) => match v.to_str() {
@@ -1436,7 +1494,7 @@ pub fn header_string(headers: &reqwest::header::HeaderMap, name: &str) -> String
 /// not a valid DNS name (rustls rejects those in SNI position). The fallback is
 /// used for the SNI extension only; certificate validation on exploit paths is
 /// typically disabled, so the name does not need to resolve.
-pub fn server_name_with_fallback(
+pub(crate) fn server_name_with_fallback(
     host: &str,
     fallback: &'static str,
 ) -> anyhow::Result<rustls::pki_types::ServerName<'static>> {
@@ -1454,36 +1512,102 @@ pub fn server_name_with_fallback(
 
 /// Maximum IPv4 entries accepted from a list/file — guards an accidentally huge
 /// file from allocating an unbounded `Vec`.
-pub const MAX_IPV4_LIST_ENTRIES: usize = 65_536;
+pub(crate) const MAX_IPV4_LIST_ENTRIES: usize = 65_536;
 
-/// Parse an IP list from a file ONE LINE AT A TIME.
+/// Parse an IP list from a file ONE LINE AT A TIME with bounded total and
+/// per-line byte caps.
 ///
 /// The old implementation did `read_to_string` first and only then counted
-/// entries, so a 10 GB reflector list was fully resident in memory before the
-/// cap rejected it — the cap protected the `Vec`, not the process. Streaming
-/// through a `BufReader` keeps at most one line in memory and enforces the cap
-/// *during* the read, so an over-long list fails fast.
+/// entries, and even `BufRead::lines()` could OOM on a newline-less binary
+/// blob or spin indefinitely on a multi-GB file of `#` comments. Bounding both
+/// the total file bytes (`MAX_IP_LIST_FILE_BYTES`) and each line (`4096` bytes)
+/// keeps memory O(1) and fails fast on malformed or runaway inputs.
 fn parse_ip_list_from_file<T, F>(path: &str, label: &str, parse: F) -> anyhow::Result<Vec<T>>
 where
     F: Fn(&str) -> anyhow::Result<T>,
 {
     use anyhow::{Context, anyhow};
-    let file = std::fs::File::open(path)
-        .with_context(|| format!("Failed to read {label} list file '{path}'"))?;
-    let reader = std::io::BufReader::with_capacity(64 * 1024, file);
+    use std::io::{BufRead, Read};
+
+    const MAX_IP_LIST_FILE_BYTES: u64 = 16 * 1024 * 1024;
+    const MAX_IP_LIST_LINE_BYTES: usize = 4096;
+
+    let safe_path = crate::utils::sanitize::validate_safe_file_path(path)
+        .with_context(|| format!("Invalid {label} list file path '{path}'"))?;
+    let mut open_opts = std::fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let file = open_opts
+        .open(&safe_path)
+        .with_context(|| format!("Failed to read {label} list file '{safe_path}'"))?;
+    let mut reader = std::io::BufReader::with_capacity(
+        64 * 1024,
+        file.take(MAX_IP_LIST_FILE_BYTES.saturating_add(1)),
+    );
     let mut out: Vec<T> = Vec::new();
-    for line in std::io::BufRead::lines(reader) {
-        let line = line.with_context(|| format!("Failed to read {label} list file '{path}'"))?;
-        let line = line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    loop {
+        let available = reader
+            .fill_buf()
+            .with_context(|| format!("Failed to read {label} list file '{path}'"))?;
+        if available.is_empty() {
+            if !raw.is_empty() {
+                let s = std::str::from_utf8(&raw)
+                    .with_context(|| format!("Invalid UTF-8 in {label} list file '{path}'"))?;
+                let line = s.trim();
+                if !line.is_empty() && !line.starts_with('#') {
+                    if out.len() >= MAX_IPV4_LIST_ENTRIES {
+                        return Err(anyhow!(
+                            "Too many {label} entries (max {MAX_IPV4_LIST_ENTRIES})"
+                        ));
+                    }
+                    out.push(parse(line)?);
+                }
+            }
+            break;
         }
-        if out.len() >= MAX_IPV4_LIST_ENTRIES {
+        let nl_pos = available.iter().position(|&b| b == b'\n');
+        let (take_len, found_nl) = match nl_pos {
+            Some(pos) => (pos + 1, true),
+            None => (available.len(), false),
+        };
+        total_bytes = total_bytes.saturating_add(u64::try_from(take_len).unwrap_or(u64::MAX));
+        if total_bytes > MAX_IP_LIST_FILE_BYTES {
             return Err(anyhow!(
-                "Too many {label} entries (max {MAX_IPV4_LIST_ENTRIES})"
+                "{label} list file '{path}' exceeds {} MiB size cap",
+                MAX_IP_LIST_FILE_BYTES / (1024 * 1024)
             ));
         }
-        out.push(parse(line)?);
+        let payload_len = if found_nl { take_len - 1 } else { take_len };
+        if raw.len().saturating_add(payload_len) > MAX_IP_LIST_LINE_BYTES {
+            return Err(anyhow!(
+                "{label} list file '{path}' contains a line exceeding {MAX_IP_LIST_LINE_BYTES} bytes"
+            ));
+        }
+        if let Some(chunk) = available.get(..payload_len) {
+            raw.extend_from_slice(chunk);
+        }
+        reader.consume(take_len);
+        if found_nl {
+            let s = std::str::from_utf8(&raw)
+                .with_context(|| format!("Invalid UTF-8 in {label} list file '{path}'"))?;
+            let line = s.trim();
+            if !line.is_empty() && !line.starts_with('#') {
+                if out.len() >= MAX_IPV4_LIST_ENTRIES {
+                    return Err(anyhow!(
+                        "Too many {label} entries (max {MAX_IPV4_LIST_ENTRIES})"
+                    ));
+                }
+                out.push(parse(line)?);
+            }
+            raw.clear();
+        }
     }
     Ok(out)
 }
@@ -1495,7 +1619,7 @@ where
 /// The `MAX_IPV4_LIST_ENTRIES` cap is enforced on BOTH the file and comma paths
 /// — the per-module parsers this replaces capped only the file path, letting a
 /// huge comma list through.
-pub fn parse_ipv4_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv4Addr>> {
+pub(crate) fn parse_ipv4_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv4Addr>> {
     use anyhow::anyhow;
     let trimmed = input.trim();
 
@@ -1525,18 +1649,26 @@ pub fn parse_ipv4_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv4Addr>
     Ok(addrs)
 }
 
+/// Strip one matching pair of surrounding brackets (`[::1]` -> `::1`),
+/// leaving unbalanced inputs like `[[::1` intact so they fail parsing cleanly.
+fn strip_single_brackets(s: &str) -> &str {
+    s.strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(s)
+}
+
 /// IPv6 sibling of [`parse_ipv4_list`]. Same file-or-comma source and same
 /// per-entry cap. Used by the v6 paths of the amplification modules (dns/ntp/
 /// memcached/ssdp) — those modules ask the operator separately for an IPv6
 /// reflector list when the victim is IPv6, because reflectors on the public
 /// internet rarely respond on both families.
-pub fn parse_ipv6_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv6Addr>> {
+pub(crate) fn parse_ipv6_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv6Addr>> {
     use anyhow::anyhow;
     let trimmed = input.trim();
 
     if std::path::Path::new(trimmed).is_file() {
         return parse_ip_list_from_file(trimmed, label, |line| {
-            let stripped = line.trim_start_matches('[').trim_end_matches(']');
+            let stripped = strip_single_brackets(line);
             stripped
                 .parse::<Ipv6Addr>()
                 .map_err(|e| anyhow!("Invalid {label} IPv6 in file: '{line}': {e}"))
@@ -1554,7 +1686,7 @@ pub fn parse_ipv6_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv6Addr>
                 "Too many {label} entries (max {MAX_IPV4_LIST_ENTRIES})"
             ));
         }
-        let stripped = part.trim_start_matches('[').trim_end_matches(']');
+        let stripped = strip_single_brackets(part);
         let ip = stripped
             .parse::<Ipv6Addr>()
             .map_err(|e| anyhow!("Invalid {label} IPv6: '{part}': {e}"))?;
@@ -1568,9 +1700,10 @@ pub fn parse_ipv6_list(input: &str, label: &str) -> anyhow::Result<Vec<Ipv6Addr>
 /// is what `crate::utils::network::normalize_target` emits). Returns `None`
 /// for IPv4 / hostnames / anything else, so the caller's existing IPv4 path
 /// keeps handling those.
-pub fn parse_ipv6_victim(normalized: &str) -> Option<Ipv6Addr> {
-    let stripped = normalized.trim_start_matches('[').trim_end_matches(']');
-    stripped.parse::<Ipv6Addr>().ok()
+pub(crate) fn parse_ipv6_victim(normalized: &str) -> Option<Ipv6Addr> {
+    strip_single_brackets(normalized.trim())
+        .parse::<Ipv6Addr>()
+        .ok()
 }
 
 // ============================================================
@@ -1617,7 +1750,7 @@ pub fn parse_ipv6_victim(normalized: &str) -> Option<Ipv6Addr> {
 ///   setg waf_bypass_retries 5
 ///   setg waf_bypass_timeout 10
 ///   setg waf_bypass_techniques get_body,encoding
-pub async fn http_request_with_bypass(
+pub(crate) async fn http_request_with_bypass(
     client: &reqwest::Client,
     method: http::Method,
     url: &str,
@@ -1628,30 +1761,37 @@ pub async fn http_request_with_bypass(
 
     let config = waf_bypass::WafBypassConfig::from_global_options().await;
     if !config.enabled {
-        let mut req = client.request(method, url);
+        let mut req = client.request(method.clone(), url);
         for (k, v) in headers {
             req = req.header(*k, *v);
         }
         if let Some(b) = body {
             req = req.body(b);
         }
-        return req.send().await.map_err(anyhow::Error::from);
+        return req
+            .send()
+            .await
+            .with_context(|| format!("{} {} failed", method, url));
     }
 
     let outcome = waf_bypass::send_with_bypass(client, method, url, headers, body, &config).await?;
 
-    crate::mprintln!(
-        "{}",
-        format!(
-            "[*] WAF bypass: {} attempt(s), technique used: {}, WAF detected: {:?}",
-            outcome.attempts,
-            outcome
-                .technique_used
-                .map_or("none".to_string(), |t| t.name().to_string()),
-            outcome.waf_detected
-        )
-        .cyan()
-    );
+    if !crate::utils::is_batch_mode()
+        && (outcome.technique_used.is_some() || !outcome.waf_detected.is_empty())
+    {
+        crate::mprintln!(
+            "{}",
+            format!(
+                "[*] WAF bypass: {} attempt(s), technique used: {}, WAF detected: {:?}",
+                outcome.attempts,
+                outcome
+                    .technique_used
+                    .map_or("none".to_string(), |t| t.name().to_string()),
+                outcome.waf_detected
+            )
+            .cyan()
+        );
+    }
 
     Ok(outcome.response)
 }
@@ -1660,7 +1800,7 @@ pub async fn http_request_with_bypass(
 mod dns_pin_tests {
     use super::*;
     use anyhow::Result;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::Ipv4Addr;
 
     fn v4(a: u8, b: u8, c: u8, d: u8) -> IpAddr {
         IpAddr::V4(Ipv4Addr::new(a, b, c, d))
@@ -1678,6 +1818,8 @@ mod dns_pin_tests {
         check_eq_str(&canonical_pin_key("Example.COM."), &base, "trailing dot")?;
         check_eq_str(&canonical_pin_key("  example.com.  "), &base, "whitespace")?;
         check_eq_str(&canonical_pin_key("example.com..."), &base, "root anchor")?;
+        check_eq_str(&canonical_pin_key("0:0:0:0:0:0:0:1"), "::1", "ipv6 fold")?;
+        check_eq_str(&canonical_pin_key("[::1]"), "::1", "bracketed ipv6")?;
         Ok(())
     }
 

@@ -54,7 +54,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "CSP Auditor".to_string(),
         description: "Extracts Content-Security-Policy from headers or <meta> tags and flags \
@@ -140,7 +140,7 @@ fn extract_meta_csp(html: &str) -> Option<String> {
     None
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

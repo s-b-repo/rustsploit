@@ -17,7 +17,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "SSH User Enumeration (Timing Attack)".to_string(),
         description: "Enumerates valid SSH usernames via timing-based side-channel attack. Measures authentication response time differences to identify valid accounts, inspired by CVE-2018-15473.".to_string(),
@@ -343,7 +343,7 @@ fn load_usernames(path: &str) -> Result<Vec<String>> {
 /// Enumerate valid users via timing attack.
 /// Uses spawn_blocking to avoid blocking the tokio runtime, since
 /// SSH timing attacks require synchronous I/O for measurement accuracy.
-pub async fn enumerate_users(
+pub(crate) async fn enumerate_users(
     ctx: &ModuleCtx,
     host: &str,
     port: u16,
@@ -484,7 +484,7 @@ const DEFAULT_USERNAMES: &[&str] = &[
 ];
 
 /// Main entry point
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

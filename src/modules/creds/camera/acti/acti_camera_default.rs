@@ -35,7 +35,7 @@ fn display_banner() {
 
 /// Supported Acti services
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ServiceType {
+pub(crate) enum ServiceType {
     Ftp,
     Ssh,
     Telnet,
@@ -55,7 +55,7 @@ impl ServiceType {
 
 /// Common config
 #[derive(Clone)]
-pub struct Config {
+pub(crate) struct Config {
     pub target: String,
     pub port: u16,
     pub credentials: Vec<(&'static str, &'static str)>,
@@ -74,7 +74,7 @@ fn normalize_target(target: &str, port: u16) -> String {
 }
 
 /// FTP check (async)
-pub async fn check_ftp(config: &Config) -> Result<Option<(ServiceType, String, String)>> {
+pub(crate) async fn check_ftp(config: &Config) -> Result<Option<(ServiceType, String, String)>> {
     crate::mprintln!(
         "{}",
         format!(
@@ -167,7 +167,7 @@ pub async fn check_ftp(config: &Config) -> Result<Option<(ServiceType, String, S
 }
 
 /// SSH check (blocking, so we use spawn_blocking)
-pub fn check_ssh_blocking(config: &Config) -> Result<Option<(ServiceType, String, String)>> {
+pub(crate) fn check_ssh_blocking(config: &Config) -> Result<Option<(ServiceType, String, String)>> {
     crate::mprintln!(
         "{}",
         format!(
@@ -244,7 +244,9 @@ pub fn check_ssh_blocking(config: &Config) -> Result<Option<(ServiceType, String
 }
 
 /// Telnet check (blocking)
-pub fn check_telnet_blocking(config: &Config) -> Result<Option<(ServiceType, String, String)>> {
+pub(crate) fn check_telnet_blocking(
+    config: &Config,
+) -> Result<Option<(ServiceType, String, String)>> {
     crate::mprintln!(
         "{}",
         format!(
@@ -257,7 +259,9 @@ pub fn check_telnet_blocking(config: &Config) -> Result<Option<(ServiceType, Str
     for (username, password) in &config.credentials {
         // CRLF injection guard: credentials are written as bare telnet lines.
         if username.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
-            crate::meprintln!("[!] Skipping credential containing CR/LF (protocol injection guard)");
+            crate::meprintln!(
+                "[!] Skipping credential containing CR/LF (protocol injection guard)"
+            );
             continue;
         }
         if config.verbosity {
@@ -291,13 +295,14 @@ pub fn check_telnet_blocking(config: &Config) -> Result<Option<(ServiceType, Str
             }
         };
 
-        let socket_addr: std::net::SocketAddr = match crate::utils::network::format_host_port(host, port).parse() {
-            Ok(sa) => sa,
-            Err(e) => {
-                tracing::debug!(addr = %address, "Telnet target parse failed: {}", e);
-                continue;
-            }
-        };
+        let socket_addr: std::net::SocketAddr =
+            match crate::utils::network::format_host_port(host, port).parse() {
+                Ok(sa) => sa,
+                Err(e) => {
+                    tracing::debug!(addr = %address, "Telnet target parse failed: {}", e);
+                    continue;
+                }
+            };
         let tcp_stream = match crate::utils::network::blocking_tcp_connect(
             &socket_addr,
             Duration::from_secs(DEFAULT_TIMEOUT_SECS),
@@ -345,9 +350,11 @@ pub fn check_telnet_blocking(config: &Config) -> Result<Option<(ServiceType, Str
                             let denied = help_resp.contains("incorrect")
                                 || help_resp.contains("failed")
                                 || help_resp.contains("denied");
-                            let session_like = ["help", "show", "system", "exit", "menu", "command", "config"]
-                                .iter()
-                                .any(|kw| help_resp.contains(kw))
+                            let session_like = [
+                                "help", "show", "system", "exit", "menu", "command", "config",
+                            ]
+                            .iter()
+                            .any(|kw| help_resp.contains(kw))
                                 || help_resp.contains('$')
                                 || help_resp.contains('#')
                                 || help_resp.contains('>');
@@ -416,7 +423,9 @@ pub fn check_telnet_blocking(config: &Config) -> Result<Option<(ServiceType, Str
 }
 
 /// HTTP Web Login check (async)
-pub async fn check_http_form(config: &Config) -> Result<Option<(ServiceType, String, String)>> {
+pub(crate) async fn check_http_form(
+    config: &Config,
+) -> Result<Option<(ServiceType, String, String)>> {
     crate::mprintln!(
         "{}",
         format!(
@@ -530,7 +539,7 @@ pub async fn check_http_form(config: &Config) -> Result<Option<(ServiceType, Str
 }
 
 /// Entrypoint for module - parallel checks
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -656,7 +665,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "ACTi Camera Default Credentials".to_string(),
         description:

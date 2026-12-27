@@ -8,6 +8,6 @@
 // Drop a `.rs` file here with `pub async fn run(target: &str) -> anyhow::Result<()>`
 // and it will be auto-discovered at build time.
 
-pub mod cert_transparency;
-pub mod cname_chain;
-pub mod jwks_inspector;
+pub(crate) mod cert_transparency;
+pub(crate) mod cname_chain;
+pub(crate) mod jwks_inspector;

@@ -18,7 +18,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("user", "password"),
 ];
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Memcached SASL Bruteforce".to_string(),
         description: "Probes Memcached SASL PLAIN auth via the binary protocol (cmd 0x21). \
@@ -34,7 +34,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

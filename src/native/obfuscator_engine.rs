@@ -47,23 +47,23 @@ fn safe_capacity(input_len: usize, factor: usize) -> usize {
 // allocator becomes the next failure mode (OOM kill, panic in alloc), so we
 // refuse instead.
 
-pub const DEFAULT_ROUNDS: usize = 4;
+pub(crate) const DEFAULT_ROUNDS: usize = 4;
 
-pub const DEFAULT_MAX_ROUNDS: i64 = 32;
-pub const HARD_MAX_ROUNDS: i64 = 256;
+pub(crate) const DEFAULT_MAX_ROUNDS: i64 = 32;
+pub(crate) const HARD_MAX_ROUNDS: i64 = 256;
 
-pub const DEFAULT_MAX_INPUT_BYTES: i64 = 4 * 1024 * 1024;
-pub const HARD_MAX_INPUT_BYTES: i64 = 64 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_INPUT_BYTES: i64 = 4 * 1024 * 1024;
+pub(crate) const HARD_MAX_INPUT_BYTES: i64 = 64 * 1024 * 1024;
 
-pub const DEFAULT_MAX_OUTPUT_BYTES: i64 = 16 * 1024 * 1024;
-pub const HARD_MAX_OUTPUT_BYTES: i64 = 256 * 1024 * 1024;
+pub(crate) const DEFAULT_MAX_OUTPUT_BYTES: i64 = 16 * 1024 * 1024;
+pub(crate) const HARD_MAX_OUTPUT_BYTES: i64 = 256 * 1024 * 1024;
 
 // ---------------------------------------------------------------------------
 // Method definitions
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-pub enum Method {
+pub(crate) enum Method {
     XorMulti(Vec<u8>),
     Xor1(u8),
     B16,
@@ -91,7 +91,7 @@ pub enum Method {
 }
 
 impl Method {
-    pub fn id(&self) -> &'static str {
+    pub(crate) fn id(&self) -> &'static str {
         match self {
             Method::XorMulti(_) => "xor",
             Method::Xor1(_) => "xor1",
@@ -122,7 +122,7 @@ impl Method {
 }
 
 /// Set of method IDs the user can request explicitly.
-pub const ALL_METHOD_IDS: &[&str] = &[
+pub(crate) const ALL_METHOD_IDS: &[&str] = &[
     "xor", "xor1", "b16", "b32", "b32hex", "b64", "b64url", "b85", "b91", "rot13", "rot47", "rev",
     "rc4", "gzip", "url", "caesar", "bitrot", "vigenere", "zw", "hexsplit", "utf16le", "csub",
     "ansi", "chunk",
@@ -131,7 +131,7 @@ pub const ALL_METHOD_IDS: &[&str] = &[
 /// Conservative upper bound on output size for a given input length. Used
 /// to refuse a round BEFORE its allocation (load-bearing OOM gate). Adds
 /// a 64-byte fudge for fixed headers (gzip preamble, encoder padding).
-pub fn predict_output_size(method: &Method, input_len: usize) -> usize {
+pub(crate) fn predict_output_size(method: &Method, input_len: usize) -> usize {
     let factor = growth_factor(method);
     // Float→int `as` saturates in Rust, but go through u128 + try_from so
     // the saturation to usize::MAX is explicit and checked.
@@ -155,7 +155,7 @@ pub fn predict_output_size(method: &Method, input_len: usize) -> usize {
 /// growth varies with the *content* of the input (gzip, ansi, url, hexsplit
 /// when input has only `\x` already), this is a worst-case estimate. The
 /// risk preview uses this to predict the final blob size.
-pub fn growth_factor(method: &Method) -> f64 {
+pub(crate) fn growth_factor(method: &Method) -> f64 {
     match method {
         // 1.0× (in-place transforms)
         Method::XorMulti(_) | Method::Xor1(_) | Method::Rc4(_) => 1.0,
@@ -185,7 +185,7 @@ pub fn growth_factor(method: &Method) -> f64 {
 
 /// Free-form caveat describing risks the user should know about for a method.
 /// Empty string means "nothing unusual".
-pub fn caveat(method: &Method) -> &'static str {
+pub(crate) fn caveat(method: &Method) -> &'static str {
     match method {
         Method::ZeroWidth => "24× growth — invisible UTF-8 only; payload is huge",
         Method::Url => "3× growth; only safe if URL semantics are preserved downstream",
@@ -207,7 +207,7 @@ pub fn caveat(method: &Method) -> &'static str {
 /// Build a `Method` instance from its short id, generating random state where
 /// the method requires it. Sized inputs (`Chunk`) defer permutation generation
 /// to the encode step where the actual length is known.
-pub fn instantiate(id: &str) -> Result<Method> {
+pub(crate) fn instantiate(id: &str) -> Result<Method> {
     let id = id.trim().to_lowercase();
     let mut rng = rand::rng();
     Ok(match id.as_str() {
@@ -329,7 +329,7 @@ pub fn instantiate(id: &str) -> Result<Method> {
 ///
 /// Panics if `ALL_METHOD_IDS` is empty — that would be a build/refactor bug,
 /// not a runtime input issue, so a panic is the right shape.
-pub fn random_method_id() -> &'static str {
+pub(crate) fn random_method_id() -> &'static str {
     let mut rng = rand::rng();
     match ALL_METHOD_IDS.choose(&mut rng).copied() {
         Some(id) => id,
@@ -659,7 +659,7 @@ fn ensure_chunk_permutation(method: &mut Method, len: usize) {
 /// Validates parameters first (empty keys, identity Caesar/BitRot shifts,
 /// permutation length/bijection) so a `Method` constructed by hand cannot
 /// panic the engine or silently corrupt output.
-pub fn apply_method(method: &mut Method, input: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn apply_method(method: &mut Method, input: &[u8]) -> Result<Vec<u8>> {
     // Reject identity-value variants that would silently produce input
     // unchanged. These can only arise from direct enum construction —
     // `instantiate` already filters them at creation time.
@@ -723,7 +723,7 @@ pub fn apply_method(method: &mut Method, input: &[u8]) -> Result<Vec<u8>> {
 /// Apply one round of the chain with a hard pre-flight cap. Bails *before*
 /// allocation if [`predict_output_size`] for this method+input exceeds
 /// `max_output_bytes`. Use this from any caller that wants OOM-safe encoding.
-pub fn apply_method_capped(
+pub(crate) fn apply_method_capped(
     method: &mut Method,
     input: &[u8],
     max_output_bytes: usize,
@@ -742,7 +742,7 @@ pub fn apply_method_capped(
 }
 
 /// Encoded blob plus the per-round trail (for recipe / debugging / tests).
-pub struct ObfuscateResult {
+pub(crate) struct ObfuscateResult {
     pub blob: Vec<u8>,
     /// Final state of every method in the chain, in encode order. Captures
     /// any random material generated lazily during encoding (e.g. `Chunk`
@@ -762,7 +762,7 @@ pub struct ObfuscateResult {
 ///
 /// Returns an error if the chain is empty, any round exceeds the output cap,
 /// or any encoder rejects its inputs (e.g. empty key on `XorMulti`).
-pub fn obfuscate_bytes(
+pub(crate) fn obfuscate_bytes(
     input: &[u8],
     chain: Vec<Method>,
     max_output_bytes: usize,
@@ -795,7 +795,7 @@ pub fn obfuscate_bytes(
 
 /// Build a 4-round random chain. Convenience for callers that want a quick
 /// obfuscation without picking methods themselves.
-pub fn random_chain(rounds: usize) -> Result<Vec<Method>> {
+pub(crate) fn random_chain(rounds: usize) -> Result<Vec<Method>> {
     (0..rounds)
         .map(|_| instantiate(random_method_id()))
         .collect()
@@ -804,7 +804,7 @@ pub fn random_chain(rounds: usize) -> Result<Vec<Method>> {
 /// SHA-256 of the original input bytes (hex-encoded, lowercase). Embedded
 /// in the recipe header so a manual decoder can verify they recovered the
 /// original after running the inverse chain.
-pub fn sha256_hex(input: &[u8]) -> String {
+pub(crate) fn sha256_hex(input: &[u8]) -> String {
     let digest = Sha256::digest(input);
     HEXUPPER.encode(&digest).to_lowercase()
 }
@@ -814,7 +814,7 @@ pub fn sha256_hex(input: &[u8]) -> String {
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug)]
-pub enum OutputFormat {
+pub(crate) enum OutputFormat {
     Raw,
     Recipe,
     Python,
@@ -834,7 +834,7 @@ pub enum OutputFormat {
     Go,
 }
 
-pub fn parse_format(s: &str) -> Result<OutputFormat> {
+pub(crate) fn parse_format(s: &str) -> Result<OutputFormat> {
     Ok(match s.trim().to_lowercase().as_str() {
         "raw" => OutputFormat::Raw,
         "recipe" => OutputFormat::Recipe,
@@ -853,7 +853,7 @@ pub fn parse_format(s: &str) -> Result<OutputFormat> {
 // Decoder-stub support matrix
 // ---------------------------------------------------------------------------
 
-pub fn supports(method: &Method, fmt: OutputFormat) -> bool {
+pub(crate) fn supports(method: &Method, fmt: OutputFormat) -> bool {
     use Method::*;
     match (method, fmt) {
         // Raw / Recipe / CArray / VbNet / Go ship no self-decoder stub, so
@@ -937,7 +937,7 @@ fn hex_pretty(bytes: &[u8]) -> String {
 // Output emitters
 // ---------------------------------------------------------------------------
 
-pub fn emit(
+pub(crate) fn emit(
     fmt: OutputFormat,
     blob: &[u8],
     chain: &[Method],

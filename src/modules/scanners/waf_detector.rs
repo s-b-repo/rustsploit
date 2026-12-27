@@ -14,7 +14,7 @@ use colored::*;
 use std::collections::HashMap;
 use std::time::Duration;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "WAF/CDN Detector".into(),
         description: "Detects Web Application Firewalls and CDN providers by analyzing HTTP \
@@ -264,7 +264,7 @@ async fn extract_response_parts(resp: reqwest::Response) -> Result<ResponseParts
     })
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

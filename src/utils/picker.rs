@@ -22,11 +22,11 @@ use std::io::{self, Write};
 use crate::native::termios;
 
 /// How many items are drawn at once.
-pub const PAGE_SIZE: usize = 12;
+pub(crate) const PAGE_SIZE: usize = 12;
 
 /// One keypress, decoded from the terminal byte stream.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Key {
+pub(crate) enum Key {
     Up,
     Down,
     PageUp,
@@ -42,7 +42,7 @@ pub enum Key {
 
 /// What a keypress did to the picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Action {
+pub(crate) enum Action {
     /// Redraw and keep going.
     Continue,
     /// Operator confirmed; carries the ORIGINAL item index.
@@ -60,7 +60,7 @@ pub enum Action {
 /// `1~` / `4~` / `7~` / `8~`, and printable ASCII as filter characters.
 /// Anything else is `Ignore` (the picker redraws and waits for the next
 /// key) rather than a guessed action.
-pub fn decode_key(bytes: &[u8]) -> Key {
+pub(crate) fn decode_key(bytes: &[u8]) -> Key {
     let Some(&b0) = bytes.first() else {
         return Key::Ignore;
     };
@@ -70,10 +70,7 @@ pub fn decode_key(bytes: &[u8]) -> Key {
         0x7f | 0x08 => Key::Backspace,
         0x1b => decode_escape(bytes),
         0x09 => Key::Ignore, // Tab has no meaning while filtering
-        b if b.is_ascii_graphic() || b == b' ' => match bytes.first().copied().map(char::from) {
-            Some(c) => Key::Char(c),
-            None => Key::Ignore,
-        },
+        b if b.is_ascii_graphic() || b == b' ' => Key::Char(char::from(b)),
         _ => Key::Ignore,
     }
 }
@@ -109,8 +106,10 @@ fn decode_escape(bytes: &[u8]) -> Key {
         b'H' => Key::Home,
         b'F' => Key::End,
         b'1' | b'5' | b'6' | b'4' | b'7' | b'8' => {
-            // CSI …~ forms: PgUp=5, PgDn=6, Home=1/7, End=4/8.
-            if bytes.len() > 3 && !matches!(bytes.last().copied(), Some(b'~')) {
+            // CSI <digit>~ forms: PgUp=5, PgDn=6, Home=1/7, End=4/8.
+            // Require exact 4-byte `ESC [ <digit> ~` so multi-digit function
+            // keys (`ESC [ 1 5 ~` = F5) and truncated sequences are ignored.
+            if bytes.len() != 4 || bytes.get(3) != Some(&b'~') {
                 return Key::Ignore;
             }
             match b2 {
@@ -127,7 +126,7 @@ fn decode_escape(bytes: &[u8]) -> Key {
 /// Selection state: the full item list, the filter, and the cursor
 /// position within the filtered view.
 #[derive(Debug, Clone)]
-pub struct Picker {
+pub(crate) struct Picker {
     items: Vec<String>,
     filtered: Vec<usize>,
     /// Cursor position within `filtered` (not within `items`).
@@ -136,7 +135,7 @@ pub struct Picker {
 }
 
 impl Picker {
-    pub fn new(items: Vec<String>) -> Self {
+    pub(crate) fn new(items: Vec<String>) -> Self {
         let filtered: Vec<usize> = (0..items.len()).collect();
         Self {
             items,
@@ -161,28 +160,28 @@ impl Picker {
     /// Preselect a filtered position (clamped). Used by yes/no prompts so
     /// the default answer is the one Enter confirms, matching the `[y]` /
     /// `[n]` suffix of the text prompt it replaces.
-    pub fn select_initial(&mut self, pos: usize) {
+    pub(crate) fn select_initial(&mut self, pos: usize) {
         if !self.filtered.is_empty() {
             self.sel = pos.min(self.filtered.len() - 1);
         }
     }
 
     /// Original index of the currently highlighted item, if any match.
-    pub fn selected(&self) -> Option<usize> {
+    pub(crate) fn selected(&self) -> Option<usize> {
         self.filtered.get(self.sel).copied()
     }
 
-    pub fn filtered_len(&self) -> usize {
+    pub(crate) fn filtered_len(&self) -> usize {
         self.filtered.len()
     }
 
-    pub fn filter(&self) -> &str {
+    pub(crate) fn filter(&self) -> &str {
         &self.filter
     }
 
     /// `(start, end)` window of `filtered` to draw for a page of
     /// `page_size`, scrolled so the cursor is visible.
-    pub fn window(&self, page_size: usize) -> (usize, usize) {
+    pub(crate) fn window(&self, page_size: usize) -> (usize, usize) {
         let len = self.filtered.len();
         if len == 0 || page_size == 0 {
             return (0, 0);
@@ -200,7 +199,7 @@ impl Picker {
     /// PgUp/PgDn clamp. Typing always filters (and resets the cursor to
     /// the first match) — with 41 bluetooth modules or ~700 total, that
     /// is what makes the picker usable without scrolling the world.
-    pub fn handle(&mut self, key: Key) -> Action {
+    pub(crate) fn handle(&mut self, key: Key) -> Action {
         let len = self.filtered.len();
         match key {
             Key::Cancel => Action::Cancel,
@@ -259,33 +258,43 @@ impl Picker {
 /// True when an interactive picker can run: stdin and stdout are both
 /// ttys. Checked by every caller so piped/resource/API runs keep their
 /// existing text behaviour.
-pub fn picker_available() -> bool {
+pub(crate) fn picker_available() -> bool {
     termios::is_stdio_tty()
 }
 
-/// Strip control characters (including ESC, CR, LF, C0/C1) from displayed
-/// labels so untrusted names (e.g. Bluetooth device names) cannot inject
-/// terminal escape sequences or corrupt line-count redraw math.
+/// Strip ANSI escape sequences, control characters, and Unicode bidi/format
+/// overrides from displayed labels so untrusted names (e.g. Bluetooth device
+/// names) cannot inject terminal escape sequences or corrupt line-count redraw
+/// math.
 fn sanitize_display(text: &str) -> String {
-    text.chars().filter(|c| !c.is_control()).collect()
+    super::sanitize::scrub_stored_text(text)
 }
 
-/// Collect the bytes of one keypress burst: the blocking first byte,
-/// then whatever else is already readable (escape sequences arrive as a
-/// single burst; a short poll after ESC distinguishes a lone Esc).
+/// Collect the bytes of one keypress burst: the blocking first byte, then
+/// (ONLY for escape sequences starting with ESC) whatever else arrives in the
+/// sequence burst. Plain ASCII bytes return immediately so fast typing or
+/// pasted text never swallows subsequent characters or Enter.
 fn read_key_burst() -> Option<Vec<u8>> {
     let first = termios::read_byte()?;
     let mut bytes = vec![first];
-    if first == 0x1b {
-        // Give the rest of an escape sequence a brief chance to arrive;
-        // arrow keys send all bytes at once, a lone Esc sends nothing more.
-        if !termios::byte_ready(30) {
-            return Some(bytes);
-        }
+    if first != 0x1b {
+        return Some(bytes);
+    }
+    // Give the rest of an escape sequence a brief chance to arrive;
+    // arrow keys send all bytes at once, a lone Esc sends nothing more.
+    if !termios::byte_ready(30) {
+        return Some(bytes);
     }
     while bytes.len() < 16 && termios::byte_ready(10) {
         match termios::read_byte() {
-            Some(b) => bytes.push(b),
+            Some(b) => {
+                bytes.push(b);
+                // Stop once a CSI/SS3 sequence reaches its final byte so
+                // rapid keystrokes after an arrow key stay in the stream.
+                if bytes.len() >= 3 && (0x40..=0x7e).contains(&b) {
+                    break;
+                }
+            }
             None => break,
         }
     }
@@ -318,7 +327,7 @@ fn render_lines(title: &str, picker: &Picker, page_size: usize) -> Vec<String> {
                 continue;
             };
             let clean_item = sanitize_display(item);
-            if orig_idx == picker.selected().unwrap_or(usize::MAX) {
+            if picker.selected() == Some(orig_idx) {
                 lines.push(format!("> \x1b[7m{}\x1b[0m", clean_item));
             } else {
                 lines.push(format!("  {}", clean_item));
@@ -337,19 +346,19 @@ fn render_lines(title: &str, picker: &Picker, page_size: usize) -> Vec<String> {
 
 /// Synchronous picker — blocks on stdin. Async callers must use
 /// [`pick_async`] so the runtime is not parked on a keypress.
-pub fn pick(title: &str, items: &[String]) -> Option<usize> {
+pub(crate) fn pick(title: &str, items: &[String]) -> Option<usize> {
     pick_initial(title, items, 0)
 }
 
 /// Like [`pick`], with the cursor starting on `initial` (a filtered
 /// position, clamped) instead of the first item.
-pub fn pick_initial(title: &str, items: &[String], initial: usize) -> Option<usize> {
+pub(crate) fn pick_initial(title: &str, items: &[String], initial: usize) -> Option<usize> {
     if items.is_empty() || !picker_available() {
         return None;
     }
     let mut picker = Picker::new(items.to_vec());
     picker.select_initial(initial);
-    let _guard = termios::RawModeGuard::enter()?;
+    let raw_guard = termios::RawModeGuard::enter()?;
     let mut stdout = io::stdout().lock();
 
     let mut prev_lines = render_lines(title, &picker, PAGE_SIZE);
@@ -432,7 +441,7 @@ pub fn pick_initial(title: &str, items: &[String], initial: usize) -> Option<usi
     }
     let verdict = match result {
         Some(idx) => match items.get(idx) {
-            Some(item) => format!("> {}\n", item),
+            Some(item) => format!("> {}\n", sanitize_display(item)),
             None => ">\n".to_string(),
         },
         None => "> (cancelled)\n".to_string(),
@@ -444,14 +453,14 @@ pub fn pick_initial(title: &str, items: &[String], initial: usize) -> Option<usi
         tracing::debug!("picker: flush failed: {e}");
     }
     drop(stdout);
-    drop(_guard);
+    drop(raw_guard);
     result
 }
 
 /// Async wrapper: the blocking keypress wait runs on a blocking thread,
 /// exactly like the shell's rustyline read, so other runtime tasks keep
 /// making progress while the operator deliberates.
-pub async fn pick_async(title: &str, items: &[String]) -> Option<usize> {
+pub(crate) async fn pick_async(title: &str, items: &[String]) -> Option<usize> {
     if items.is_empty() || !picker_available() {
         return None;
     }
@@ -471,7 +480,11 @@ pub async fn pick_async(title: &str, items: &[String]) -> Option<usize> {
 /// Async picker with an initial cursor position; see [`pick_initial`].
 /// Used by the yes/no prompt, where the default answer must be the one a
 /// bare Enter confirms.
-pub async fn pick_async_initial(title: &str, items: &[String], initial: usize) -> Option<usize> {
+pub(crate) async fn pick_async_initial(
+    title: &str,
+    items: &[String],
+    initial: usize,
+) -> Option<usize> {
     if items.is_empty() || !picker_available() {
         return None;
     }
@@ -563,10 +576,8 @@ mod tests {
         let mut p = Picker::new(items);
         assert_eq!(p.handle(Key::End), Action::Continue); // audit-allow: test
         let (start, end) = p.window(PAGE_SIZE);
-        assert!(
-            start <= 40 && 40 < end,
-            "window {start}..{end} must contain cursor 40"
-        ); // audit-allow: test
+        let visible = start <= 40 && 40 < end;
+        assert!(visible, "window {start}..{end} must hold cursor"); // audit-allow: test
         assert!(end - start <= PAGE_SIZE); // audit-allow: test
     }
 
@@ -588,5 +599,10 @@ mod tests {
         assert_eq!(decode_key(b"/"), Key::Char('/')); // audit-allow: test
         assert_eq!(decode_key(b""), Key::Ignore); // audit-allow: test
         assert_eq!(decode_key(b"\t"), Key::Ignore); // audit-allow: test
+        // Multi-digit function keys and truncated CSI sequences must not alias Home.
+        assert_eq!(decode_key(b"\x1b[15~"), Key::Ignore); // audit-allow: test
+        assert_eq!(decode_key(b"\x1b[1"), Key::Ignore); // audit-allow: test
+        assert_eq!(decode_key(b"\x1b[1~"), Key::Home); // audit-allow: test
+        assert_eq!(sanitize_display("\x1b[2Jdev\u{202E}name"), "devname"); // audit-allow: test
     }
 }

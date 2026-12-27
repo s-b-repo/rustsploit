@@ -50,7 +50,7 @@ fn is_soft404(signatures: &[(u16, u64)], status: u16, len: u64) -> bool {
 // --- Configuration Structs ---
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
-pub struct DirBruteConfig {
+pub(crate) struct DirBruteConfig {
     pub target_host: String,
     pub protocol: String, // http or https
     pub port: u16,
@@ -90,7 +90,7 @@ impl Default for DirBruteConfig {
 
 // --- Main Entry Point ---
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -608,7 +608,11 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
                             {
                                 Ok(bytes) => bytes.len() as u64,
                                 Err(e) => {
-                                    crate::meprintln!("[!] dir_brute body read failed for {}: {}", url, e);
+                                    crate::meprintln!(
+                                        "[!] dir_brute body read failed for {}: {}",
+                                        url,
+                                        e
+                                    );
                                     continue;
                                 }
                             };
@@ -806,7 +810,7 @@ fn get_status_text(code: u16) -> &'static str {
     }
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Directory Brute Force".to_string(),
         description: "HTTP directory and file enumeration via wordlist with multiple scan modes, evasion techniques, and concurrent requests.".to_string(),

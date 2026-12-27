@@ -569,9 +569,7 @@ pub(crate) fn validate_prompt_key_and_value(key: &str, value: &str) -> Result<()
 /// map or a global option? Case-insensitive because `options::canonical_key`
 /// folds option spellings to lowercase.
 pub(crate) fn is_target_like_key(key: &str) -> bool {
-    TARGET_LIKE_KEYS
-        .iter()
-        .any(|k| key.eq_ignore_ascii_case(k))
+    TARGET_LIKE_KEYS.iter().any(|k| key.eq_ignore_ascii_case(k))
 }
 
 /// Typed classification for SSRF resolution failures so callers never have to
@@ -603,20 +601,10 @@ pub(crate) async fn ssrf_gate(target: &str) -> Result<(), (&'static str, String)
     }
 }
 
-/// Resolve a hostname and verify none of the returned IPs are blocked.
-/// Returns the resolved addresses on success, or an error if blocked / unresolvable.
-/// Callers should connect to the returned addresses directly (not re-resolve)
-/// to prevent DNS rebinding attacks.
-pub(crate) async fn resolve_and_check(target: &str) -> Result<Vec<std::net::SocketAddr>> {
-    match resolve_and_check_typed(target).await {
-        Ok(addrs) => Ok(addrs),
-        Err(SsrfCheckError::Blocked(msg)) => Err(anyhow::anyhow!("{msg}")),
-        Err(SsrfCheckError::Resolution(msg)) => Err(anyhow::anyhow!("{msg}")),
-    }
-}
-
-/// Typed twin of [`resolve_and_check`] distinguishing policy blocks from DNS
-/// resolution errors without fragile string matching.
+/// Resolve a hostname and verify none of the returned IPs are blocked,
+/// distinguishing policy blocks from DNS resolution errors without fragile
+/// string matching. Callers should connect to the returned addresses directly
+/// (not re-resolve) to prevent DNS rebinding attacks.
 pub(crate) async fn resolve_and_check_typed(
     target: &str,
 ) -> std::result::Result<Vec<std::net::SocketAddr>, SsrfCheckError> {
@@ -726,13 +714,13 @@ pub(crate) async fn resolve_and_check_typed(
 /// dispatcher.
 ///
 /// The reqwest path is already covered by address pinning (see
-/// [`resolve_and_check`]), but a module that opens its own socket re-resolves
+/// [`resolve_and_check_typed`]), but a module that opens its own socket re-resolves
 /// the name at connect time — the DNS-rebinding window. Callers use the IPs
 /// returned here, or at minimum verify the resolved set themselves, so a
 /// rebinding attacker cannot flip the answer between the gate and the connect.
 ///
 /// Each resolved address is re-checked against the block list even though
-/// [`resolve_and_check`] already did: this is the last check before dispatch,
+/// [`resolve_and_check_typed`] already did: this is the last check before dispatch,
 /// and it must not trust the resolver's answer.
 pub(crate) async fn ssrf_pre_dispatch(
     target: &str,
@@ -1334,7 +1322,7 @@ async fn api_dispatcher(
 
 // ─── Server Entry Point ─────────────────────────────────────────────
 
-pub async fn start_api_server(
+pub(crate) async fn start_api_server(
     bind_address: &str,
     verbose: bool,
     host_key_path: &std::path::Path,

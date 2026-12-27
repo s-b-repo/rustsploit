@@ -34,7 +34,7 @@ REGISTER_RE = re.compile(
 
 RANK_RE = re.compile(r"rank:\s*(?:[\w:]*::)?ModuleRank::(\w+)")
 
-INFO_FN_RE = re.compile(r"pub\s+fn\s+info\s*\(")
+INFO_FN_RE = re.compile(r"pub(?:\([^)]*\))?\s+fn\s+info\s*\(")
 
 
 def strip_comments(text: str) -> str:

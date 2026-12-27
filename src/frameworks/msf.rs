@@ -19,10 +19,10 @@ use anyhow::Result;
 use super::{FrameworkAdapter, Protocol, Severity, Template, TemplateOption};
 
 /// The Metasploit adapter.
-pub static MSF: MsfAdapter = MsfAdapter;
+pub(crate) static MSF: MsfAdapter = MsfAdapter;
 
 /// Adapter for Metasploit Framework `.rb` modules.
-pub struct MsfAdapter;
+pub(crate) struct MsfAdapter;
 
 impl FrameworkAdapter for MsfAdapter {
     fn id(&self) -> &'static str {
@@ -39,7 +39,10 @@ impl FrameworkAdapter for MsfAdapter {
 
     fn sniff(&self, source: &str, _: &Path) -> bool {
         let has_class = source.contains("MetasploitModule") || source.contains("Msf::Exploit");
-        let has_info = source.contains("'Name'") || source.contains("'Description'") || source.contains("\"Name\"") || source.contains("\"Description\"");
+        let has_info = source.contains("'Name'")
+            || source.contains("'Description'")
+            || source.contains("\"Name\"")
+            || source.contains("\"Description\"");
         has_class && has_info
     }
 
@@ -71,7 +74,7 @@ impl FrameworkAdapter for MsfAdapter {
 
 /// Extracted metadata from a Metasploit module's `initialize` / `Info` block.
 #[derive(Debug, Default)]
-pub struct MsfMeta {
+pub(crate) struct MsfMeta {
     /// `Name`
     pub name: String,
     /// `Description`
@@ -95,7 +98,7 @@ pub struct MsfMeta {
 /// A line scanner rather than a Ruby parser: it covers the standard module
 /// layout, and anything exotic produces an incomplete template (never a
 /// wrong one) — the generator still emits a compilable module.
-pub fn extract_msf_meta(source: &str, module_path: &Path) -> MsfMeta {
+pub(crate) fn extract_msf_meta(source: &str, module_path: &Path) -> MsfMeta {
     let mut meta = MsfMeta::default();
     let mut lines = source.lines().peekable();
 
@@ -166,7 +169,8 @@ pub fn extract_msf_meta(source: &str, module_path: &Path) -> MsfMeta {
 fn extract_single_quoted(line: &str, key: &str) -> Option<String> {
     // Accept both 'Key' => 'v' and "Key" => "v" (and mixed key/value quotes).
     let trimmed = line.trim();
-    let key_ok = trimmed.starts_with(&format!("'{key}'")) || trimmed.starts_with(&format!("\"{key}\""));
+    let key_ok =
+        trimmed.starts_with(&format!("'{key}'")) || trimmed.starts_with(&format!("\"{key}\""));
     if !key_ok {
         return None;
     }
@@ -213,7 +217,9 @@ pub(crate) fn parse_quoted_strings(s: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = s;
     while let Some(open) = rest.find(['\'', '"']) {
-        let Some(from_open) = rest.get(open..) else { break };
+        let Some(from_open) = rest.get(open..) else {
+            break;
+        };
         let Some((value, consumed)) = parse_quoted_span(from_open) else {
             break;
         };
@@ -324,7 +330,11 @@ fn extract_array_strings(line: &str, key: &str) -> Option<Vec<String>> {
     let inner = content.get(..end)?;
     // Quote-aware extraction: commas inside a quoted author name survive.
     let authors = parse_quoted_strings(inner);
-    if authors.is_empty() { None } else { Some(authors) }
+    if authors.is_empty() {
+        None
+    } else {
+        Some(authors)
+    }
 }
 
 fn extract_references<'a>(
@@ -653,7 +663,11 @@ end
         let tmpl = MSF.parse(src, Path::new("x.rb")).expect("parse"); // audit-allow: test
         assert_eq!(tmpl.name, "Double Quoted"); // audit-allow: test
         assert!(tmpl.authors.iter().any(|a| a == "a, b")); // audit-allow: test
-        assert!(tmpl.references.iter().any(|r| r == "https://e.example/x?a=1,b=2")); // audit-allow: test
+        let has_ref = tmpl
+            .references
+            .iter()
+            .any(|r| r == "https://e.example/x?a=1,b=2");
+        assert!(has_ref); // audit-allow: test
     }
 
     #[test]

@@ -29,7 +29,7 @@ const DEFAULT_TIMEOUT_SECS: i64 = 5;
 // Module metadata
 // ---------------------------------------------------------------------------
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Multi-Protocol Service Version Scanner".to_string(),
         description: "Connects to common service ports and grabs banners/version \
@@ -74,7 +74,7 @@ impl ServiceResult {
 // Entry point
 // ---------------------------------------------------------------------------
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

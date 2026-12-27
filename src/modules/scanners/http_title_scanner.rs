@@ -23,7 +23,7 @@ fn title_regex() -> Result<&'static Regex> {
         .map_err(|e| anyhow!("title regex failed to compile: {}", e))
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let initial_target = ctx
         .target
         .as_single()
@@ -438,7 +438,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "HTTP Title Scanner".to_string(),
         description:

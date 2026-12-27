@@ -21,7 +21,7 @@ const DEFAULT_PORT: u16 = 1701;
 
 const DEFAULTS: &[(&str, &str)] = &[("", "detect")];
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "L2TPv2 Detector".to_string(),
         description:
@@ -38,7 +38,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

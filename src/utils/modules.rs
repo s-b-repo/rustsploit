@@ -8,7 +8,7 @@ use std::fs;
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
-use colored::*;
+use colored::Colorize;
 
 use super::sanitize::MAX_MODULE_PATH_LENGTH;
 
@@ -17,7 +17,7 @@ use super::sanitize::MAX_MODULE_PATH_LENGTH;
 const MAX_FILE_SIZE: u64 = 100 * 1024 * 1024;
 
 /// Checks if a module path exists in the build-time registry.
-pub fn module_exists(module_path: &str) -> bool {
+pub(crate) fn module_exists(module_path: &str) -> bool {
     if module_path.is_empty() || module_path.len() > MAX_MODULE_PATH_LENGTH {
         return false;
     }
@@ -37,7 +37,7 @@ pub fn module_exists(module_path: &str) -> bool {
 /// Unlike the old implementation this does NOT colour each path at random:
 /// the random colour made two consecutive listings impossible to diff, which
 /// defeats the point of a listing.
-pub fn list_all_modules(filter: &str) {
+pub(crate) fn list_all_modules(filter: &str) {
     let filter = filter.trim();
     let modules = crate::commands::discover_modules();
     let mut selected: Vec<String> = if filter.is_empty() {
@@ -87,8 +87,10 @@ pub fn list_all_modules(filter: &str) {
         let mut last_subcategory = String::new();
         for path in paths {
             let parts: Vec<&str> = path.split('/').collect();
-            let subcategory = if parts.len() >= 3 {
-                parts[..2].join("/")
+            let subcategory = if let Some(prefix) = parts.get(..2)
+                && parts.len() >= 3
+            {
+                prefix.join("/")
             } else {
                 category.clone()
             };
@@ -121,7 +123,7 @@ pub fn list_all_modules(filter: &str) {
 /// order, so the shell can offer the arrow-key picker over exactly what
 /// was just shown (`find blue` → ↑↓ + Enter selects instead of retyping
 /// `exploits/bluetooth/wpair`).
-pub fn find_modules(keyword: &str) -> Vec<String> {
+pub(crate) fn find_modules(keyword: &str) -> Vec<String> {
     if keyword.is_empty() {
         crate::mprintln!("{}", "Keyword cannot be empty.".red());
         return Vec::new();
@@ -134,7 +136,8 @@ pub fn find_modules(keyword: &str) -> Vec<String> {
     let modules = crate::commands::discover_modules();
 
     let mut filtered: Vec<String> = Vec::new();
-    let mut with_metadata: Vec<(String, String)> = Vec::new();
+    let mut with_metadata: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     let mut kinds: std::collections::HashMap<String, crate::module::TargetKind> =
         std::collections::HashMap::new();
     for m in modules {
@@ -163,7 +166,7 @@ pub fn find_modules(keyword: &str) -> Vec<String> {
             continue;
         }
         if haystack.contains(&keyword_lower) {
-            with_metadata.push((m.clone(), info.name));
+            with_metadata.insert(m.clone(), info.name);
             filtered.push(m);
         }
     }
@@ -204,8 +207,10 @@ pub fn find_modules(keyword: &str) -> Vec<String> {
         for path in paths {
             results.push(path.clone());
             let parts: Vec<&str> = path.split('/').collect();
-            let subcategory = if parts.len() >= 3 {
-                parts[..2].join("/")
+            let subcategory = if let Some(prefix) = parts.get(..2)
+                && parts.len() >= 3
+            {
+                prefix.join("/")
             } else {
                 category.clone()
             };
@@ -216,10 +221,7 @@ pub fn find_modules(keyword: &str) -> Vec<String> {
             // Show the human-readable name when the match came from the
             // metadata rather than the path, and tag the modules that do
             // not attack a network host.
-            let title = with_metadata
-                .iter()
-                .find(|(p, _)| *p == path)
-                .map(|(_, t)| t.as_str());
+            let title = with_metadata.get(&path).map(String::as_str);
             let kind_tag = match kinds.get(&path) {
                 Some(crate::module::TargetKind::Radio) => "  [radio]".dimmed(),
                 Some(crate::module::TargetKind::Local) => "  [local]".dimmed(),
@@ -242,33 +244,49 @@ pub fn find_modules(keyword: &str) -> Vec<String> {
 /// module's pre-check) agrees on the same cutoff. Crucially this sits *below*
 /// `MAX_FILE_SIZE` (the 100 MB `load_lines` hard cap) so large password lists
 /// route into the streaming engine instead of hard-failing.
-pub const STREAMING_THRESHOLD: u64 = crate::utils::wordlist::STREAMING_THRESHOLD;
+pub(crate) const STREAMING_THRESHOLD: u64 = crate::utils::wordlist::STREAMING_THRESHOLD;
 
 /// Check file size for streaming decisions.
-pub fn file_size<P: AsRef<Path>>(path: P) -> u64 {
+pub(crate) fn file_size<P: AsRef<Path>>(path: P) -> u64 {
     fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Format a byte count as MiB with one decimal place without narrowing to u32.
+fn format_mib(bytes: u64) -> String {
+    let tenths = bytes.saturating_mul(10) / (1024 * 1024);
+    format!("{}.{}", tenths / 10, tenths % 10)
 }
 
 /// Read a text file to string with a size limit to prevent OOM.
 /// Defaults to MAX_FILE_SIZE (100 MB). Pass a custom limit for stricter checks.
-pub fn safe_read_to_string<P: AsRef<Path>>(path: P, max_bytes: Option<u64>) -> Result<String> {
+/// Enforces the cap both up front via `metadata().len()` and during the actual
+/// read (preventing TOCTOU growth or FIFO/special-file OOM).
+pub(crate) fn safe_read_to_string<P: AsRef<Path>>(
+    path: P,
+    max_bytes: Option<u64>,
+) -> Result<String> {
     let limit = max_bytes.unwrap_or(MAX_FILE_SIZE);
     let metadata = fs::metadata(path.as_ref())
         .with_context(|| format!("Failed to stat file '{}'", path.as_ref().display()))?;
     if metadata.len() > limit {
         bail!(
-            "File '{}' is too large ({:.1} MB, max {} MB)",
+            "File '{}' is too large ({} MB, max {} MB)",
             path.as_ref().display(),
-            f64::from(u32::try_from(metadata.len()).unwrap_or(u32::MAX)) / (1024.0 * 1024.0),
+            format_mib(metadata.len()),
             limit / (1024 * 1024)
         );
     }
-    fs::read_to_string(path.as_ref())
-        .with_context(|| format!("Failed to read file '{}'", path.as_ref().display()))
+    let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut file = fs::File::open(path.as_ref())
+        .with_context(|| format!("Failed to open file '{}'", path.as_ref().display()))?;
+    let bytes = crate::utils::safe_io::read_sync_capped(&mut file, cap)
+        .with_context(|| format!("Failed to read file '{}'", path.as_ref().display()))?;
+    String::from_utf8(bytes)
+        .with_context(|| format!("File '{}' is not valid UTF-8", path.as_ref().display()))
 }
 
 /// Async version of safe_read_to_string.
-pub async fn safe_read_to_string_async<P: AsRef<Path>>(
+pub(crate) async fn safe_read_to_string_async<P: AsRef<Path>>(
     path: P,
     max_bytes: Option<u64>,
 ) -> Result<String> {
@@ -278,13 +296,19 @@ pub async fn safe_read_to_string_async<P: AsRef<Path>>(
         .with_context(|| format!("Failed to stat file '{}'", path.as_ref().display()))?;
     if metadata.len() > limit {
         bail!(
-            "File '{}' is too large ({:.1} MB, max {} MB)",
+            "File '{}' is too large ({} MB, max {} MB)",
             path.as_ref().display(),
-            f64::from(u32::try_from(metadata.len()).unwrap_or(u32::MAX)) / (1024.0 * 1024.0),
+            format_mib(metadata.len()),
             limit / (1024 * 1024)
         );
     }
-    tokio::fs::read_to_string(path.as_ref())
+    let cap = usize::try_from(limit).unwrap_or(usize::MAX);
+    let mut file = tokio::fs::File::open(path.as_ref())
         .await
-        .with_context(|| format!("Failed to read file '{}'", path.as_ref().display()))
+        .with_context(|| format!("Failed to open file '{}'", path.as_ref().display()))?;
+    let bytes = crate::utils::safe_io::read_async_capped(&mut file, cap)
+        .await
+        .with_context(|| format!("Failed to read file '{}'", path.as_ref().display()))?;
+    String::from_utf8(bytes)
+        .with_context(|| format!("File '{}' is not valid UTF-8", path.as_ref().display()))
 }

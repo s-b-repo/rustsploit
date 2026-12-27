@@ -83,7 +83,7 @@ fn banner() {
 // Module metadata
 // ---------------------------------------------------------------------------
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "M365 / Azure Tenant Enumeration".to_string(),
         description: "Tests whether a Microsoft 365 / Azure AD tenant exists for a given domain \
@@ -232,7 +232,7 @@ fn extract_tenant_metadata(tenant: &str, json: &serde_json::Value) -> Vec<(Strin
 // Main entry point
 // ---------------------------------------------------------------------------
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

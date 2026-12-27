@@ -8,14 +8,14 @@ use super::config::WafBypassConfig;
 use super::detection::{BypassVerdict, classify_response};
 use super::techniques::{self, Technique};
 
-pub struct BypassOutcome {
+pub(crate) struct BypassOutcome {
     pub response: reqwest::Response,
     pub technique_used: Option<Technique>,
     pub attempts: u32,
     pub waf_detected: Vec<String>,
 }
 
-pub async fn send_with_bypass(
+pub(crate) async fn send_with_bypass(
     client: &reqwest::Client,
     method: Method,
     url: &str,
@@ -28,9 +28,13 @@ pub async fn send_with_bypass(
     let orig_body = body.clone();
 
     if !config.enabled || config.mode == super::config::BypassMode::Off {
-        let response = send_raw(client, &orig_method, url, headers, orig_body.as_deref())
-            .await
-            .context("send original request (bypass disabled)")?;
+        let response = tokio::time::timeout(
+            config.timeout,
+            send_raw(client, &orig_method, url, headers, orig_body.as_deref()),
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("original request timed out (bypass disabled): {}", e))?
+        .context("send original request (bypass disabled)")?;
         return Ok(BypassOutcome {
             response,
             technique_used: None,
@@ -39,8 +43,10 @@ pub async fn send_with_bypass(
         });
     }
 
-    // Attempt 0: send the original request first
-    let (status, resp_body, resp_headers) = send_single(
+    // Attempt 0: send the original request once, inspect status/headers/body
+    // (capped against OOM), and reconstruct a `reqwest::Response` from the
+    // buffered bytes so we never double-send non-idempotent requests.
+    let orig_cap = send_and_buffer(
         client,
         &orig_method,
         url,
@@ -50,22 +56,18 @@ pub async fn send_with_bypass(
     )
     .await?;
 
-    let verdict = classify_response(status, &resp_body, &resp_headers);
+    let verdict = classify_response(orig_cap.status, &orig_cap.body_text, &orig_cap.headers_map);
     match verdict {
         BypassVerdict::Success | BypassVerdict::Unknown { .. } => {
-            // Re-send the original request so the caller gets the Response object
-            let response = send_raw(client, &orig_method, url, headers, orig_body.as_deref())
-                .await
-                .context("re-send original request")?;
             return Ok(BypassOutcome {
-                response,
+                response: orig_cap.into_response()?,
                 technique_used: None,
                 attempts: 1,
                 waf_detected,
             });
         }
         BypassVerdict::Blocked { ref reason, .. } => {
-            waf_detected = super::detection::detect_waf(&resp_headers, &resp_body);
+            waf_detected = super::detection::detect_waf(&orig_cap.headers_map, &orig_cap.body_text);
             tracing::debug!(
                 "WAF bypass: original request blocked ({}), detected: {:?}",
                 reason,
@@ -73,19 +75,33 @@ pub async fn send_with_bypass(
             );
         }
         BypassVerdict::Challenged { ref reason } => {
-            tracing::debug!("WAF bypass: original request challenged ({})", reason);
+            waf_detected = super::detection::detect_waf(&orig_cap.headers_map, &orig_cap.body_text);
+            tracing::debug!(
+                "WAF bypass: original request challenged ({}), detected: {:?}",
+                reason,
+                waf_detected
+            );
         }
         BypassVerdict::Error { ref message } => {
             tracing::debug!("WAF bypass: original request failed ({})", message);
         }
     }
 
-    let max_attempts = config.max_retries.min(config.techniques.len() as u32);
-    for attempt in 0..max_attempts {
-        let tech = match config.techniques.get(attempt as usize) {
-            Some(t) => *t,
-            None => break,
-        };
+    let limit = match config.mode {
+        super::config::BypassMode::Exhaustive => config.techniques.len(),
+        _ => usize::try_from(config.max_retries)
+            .unwrap_or(usize::MAX)
+            .min(config.techniques.len()),
+    };
+
+    let mut tried: u32 = 0;
+    let mut best_success: Option<(BufferedResponse, Technique)> = None;
+    for &tech in config.techniques.iter().take(limit) {
+        if crate::context::is_cancelled() {
+            tracing::debug!("WAF bypass cancelled after {} attempt(s)", tried + 1);
+            break;
+        }
+        tried = tried.saturating_add(1);
 
         let (tech_method, tech_body, extra_headers, modified_url) =
             apply_technique(&orig_method, orig_body.as_deref(), url, tech);
@@ -93,7 +109,7 @@ pub async fn send_with_bypass(
         let effective_url = modified_url.as_deref().unwrap_or(url);
         let merged_headers = merge_headers(headers, &extra_headers);
 
-        let (status, resp_body, resp_headers) = send_single(
+        let cap = match send_and_buffer(
             client,
             &tech_method,
             effective_url,
@@ -101,65 +117,76 @@ pub async fn send_with_bypass(
             tech_body.as_deref(),
             config.timeout,
         )
-        .await?;
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::debug!(
+                    "WAF bypass: technique '{}' transport failed ({e:#}); continuing",
+                    tech.name()
+                );
+                continue;
+            }
+        };
 
-        let verdict = classify_response(status, &resp_body, &resp_headers);
+        let verdict = classify_response(cap.status, &cap.body_text, &cap.headers_map);
         match verdict {
             BypassVerdict::Success => {
-                let response = send_raw(
-                    client,
-                    &tech_method,
-                    effective_url,
-                    &merged_headers,
-                    tech_body.as_deref(),
-                )
-                .await
-                .context("re-send bypassed request")?;
-                return Ok(BypassOutcome {
-                    response,
-                    technique_used: Some(tech),
-                    attempts: attempt + 2,
-                    waf_detected,
-                });
+                if config.stop_on_success {
+                    return Ok(BypassOutcome {
+                        response: cap.into_response()?,
+                        technique_used: Some(tech),
+                        attempts: tried.saturating_add(1),
+                        waf_detected,
+                    });
+                }
+                if best_success.is_none() {
+                    best_success = Some((cap, tech));
+                }
             }
             _ => {
                 tracing::debug!(
                     "WAF bypass: technique '{}' resulted in {:?} (status {})",
                     tech.name(),
                     verdict,
-                    status
+                    cap.status
                 );
             }
         }
-
-        if config.stop_on_success {
-            // Only stop on Success, continue on all other verdicts
-        }
     }
 
-    // All techniques exhausted — return the original response as best effort
-    let response = send_raw(client, &orig_method, url, headers, orig_body.as_deref())
-        .await
-        .context("re-send original after bypass exhaustion")?;
+    if let Some((cap, tech)) = best_success {
+        return Ok(BypassOutcome {
+            response: cap.into_response()?,
+            technique_used: Some(tech),
+            attempts: tried.saturating_add(1),
+            waf_detected,
+        });
+    }
+
+    // All techniques exhausted — return the buffered original response without
+    // re-issuing the request.
     Ok(BypassOutcome {
-        response,
+        response: orig_cap.into_response()?,
         technique_used: None,
-        attempts: max_attempts + 1,
+        attempts: tried.saturating_add(1),
         waf_detected,
     })
 }
+
+type AppliedTechnique = (
+    Method,
+    Option<Vec<u8>>,
+    Vec<(&'static str, &'static str)>,
+    Option<String>,
+);
 
 fn apply_technique(
     method: &Method,
     body: Option<&[u8]>,
     url: &str,
     tech: Technique,
-) -> (
-    Method,
-    Option<Vec<u8>>,
-    Vec<(&'static str, &'static str)>,
-    Option<String>,
-) {
+) -> AppliedTechnique {
     let mut m = method.clone();
     let mut b = body.map(|b| b.to_vec());
     let mut extra_headers: Vec<(&'static str, &'static str)> = Vec::new();
@@ -237,10 +264,16 @@ fn apply_technique(
             extra_headers.extend_from_slice(techniques::websocket::WS_UPGRADE_HEADERS);
         }
         Technique::ParamPollution => {
-            for dup in techniques::param_pollution::HPP_DUPLICATE {
-                let sep = if url.contains('?') { "&" } else { "?" };
-                modified_url = Some(format!("{}{}{}", url, sep, dup));
-                break;
+            if let Some(dup) = techniques::param_pollution::HPP_DUPLICATE.first() {
+                let (base, frag) = match url.split_once('#') {
+                    Some((b, f)) => (b, Some(f)),
+                    None => (url, None),
+                };
+                let sep = if base.contains('?') { "&" } else { "?" };
+                modified_url = Some(match frag {
+                    Some(f) => format!("{base}{sep}{dup}#{f}"),
+                    None => format!("{base}{sep}{dup}"),
+                });
             }
             for key in techniques::param_pollution::HPP_JSON_KEYS {
                 tracing::trace!("WAF bypass: HPP JSON key: {}", key);
@@ -248,10 +281,15 @@ fn apply_technique(
         }
         Technique::CaseWhitespace => {
             if let Some(ref payload) = b {
-                if let Ok(s) = std::str::from_utf8(payload) {
-                    let obf = techniques::case_whitespace::obfuscate_keyword(s);
-                    let ws = techniques::case_whitespace::insert_whitespace(&obf);
-                    b = Some(ws.into_bytes());
+                match std::str::from_utf8(payload) {
+                    Ok(s) => {
+                        let obf = techniques::case_whitespace::obfuscate_keyword(s);
+                        let ws = techniques::case_whitespace::insert_whitespace(&obf);
+                        b = Some(ws.into_bytes());
+                    }
+                    Err(e) => {
+                        tracing::debug!("WAF bypass case/whitespace skipped non-UTF-8 body: {e}");
+                    }
                 }
             }
         }
@@ -260,36 +298,87 @@ fn apply_technique(
     (m, b, extra_headers, modified_url)
 }
 
-async fn send_single(
+/// Captured HTTP response kept in memory (capped to `DEFAULT_BODY_CAP`) so the
+/// engine can classify the response and hand back an unread `reqwest::Response`
+/// without re-sending the request over the wire.
+struct BufferedResponse {
+    status: u16,
+    http_status: http::StatusCode,
+    version: http::Version,
+    raw_headers: reqwest::header::HeaderMap,
+    headers_map: HashMap<String, String>,
+    body_bytes: Vec<u8>,
+    body_text: String,
+}
+
+impl BufferedResponse {
+    fn into_response(self) -> Result<reqwest::Response> {
+        let mut builder = http::Response::builder()
+            .status(self.http_status)
+            .version(self.version);
+        if let Some(headers) = builder.headers_mut() {
+            *headers = self.raw_headers;
+        }
+        let http_resp = builder
+            .body(self.body_bytes)
+            .context("rebuilding buffered HTTP response")?;
+        Ok(reqwest::Response::from(http_resp))
+    }
+}
+
+async fn send_and_buffer(
     client: &reqwest::Client,
     method: &Method,
     url: &str,
     headers: &[(&str, &str)],
     body: Option<&[u8]>,
     timeout: Duration,
-) -> Result<(u16, String, HashMap<String, String>)> {
+) -> Result<BufferedResponse> {
     let resp = tokio::time::timeout(timeout, send_raw(client, method, url, headers, body))
         .await
         .map_err(|e| anyhow::anyhow!("WAF bypass request timed out: {}", e))??;
 
-    let status = resp.status().as_u16();
-    let resp_headers: HashMap<String, String> = resp
-        .headers()
-        .iter()
-        .map(|(k, v)| {
-            (
-                k.as_str().to_lowercase(),
-                v.to_str().unwrap_or("<non-utf8>").to_string(),
-            )
-        })
-        .collect();
+    let http_status = resp.status();
+    let status = http_status.as_u16();
+    let version = resp.version();
+    let raw_headers = resp.headers().clone();
 
-    let body_text = resp
-        .text()
-        .await
-        .unwrap_or_else(|e| format!("[body_read_error: {}]", e));
+    // Preserve duplicate response headers (especially multiple Set-Cookie
+    // headers) instead of overwriting earlier values in a HashMap.
+    let mut headers_map: HashMap<String, String> = HashMap::new();
+    for (k, v) in &raw_headers {
+        let key = k.as_str().to_ascii_lowercase();
+        let val = match v.to_str() {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::trace!("non-UTF-8 response header '{key}': {e}");
+                "<non-utf8>"
+            }
+        };
+        headers_map
+            .entry(key.clone())
+            .and_modify(|existing| {
+                existing.push_str(if key == "set-cookie" { "; " } else { ", " });
+                existing.push_str(val);
+            })
+            .or_insert_with(|| val.to_string());
+    }
 
-    Ok((status, body_text, resp_headers))
+    let body_bytes =
+        crate::utils::safe_io::read_http_body_capped(resp, crate::utils::network::DEFAULT_BODY_CAP)
+            .await
+            .context("WAF bypass buffered body read failed")?;
+    let body_text = String::from_utf8_lossy(&body_bytes).into_owned();
+
+    Ok(BufferedResponse {
+        status,
+        http_status,
+        version,
+        raw_headers,
+        headers_map,
+        body_bytes,
+        body_text,
+    })
 }
 
 async fn send_raw(

@@ -180,12 +180,20 @@ fn classify(
         return ("Honeypot signature matched", "red_bold", true);
     }
     if specific_ports.len() >= 3 {
-        return ("Multiple honeypot-only ports (strong indicator)", "red", true);
+        return (
+            "Multiple honeypot-only ports (strong indicator)",
+            "red",
+            true,
+        );
     }
     match open_count {
         0..=5 => ("Clean", "green", false),
         6..=10 => ("Suspicious (many open ports)", "yellow", false),
-        11..=20 => ("Unusually many open ports (weak indicator)", "yellow", false),
+        11..=20 => (
+            "Unusually many open ports (weak indicator)",
+            "yellow",
+            false,
+        ),
         _ => ("Very many open ports (weak indicator)", "yellow", false),
     }
 }
@@ -455,7 +463,7 @@ async fn store_to_workspace(results: &[HostResult]) {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -616,7 +624,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Honeypot Detection Scanner".to_string(),
         description: "Scans targets for honeypot indicators. Probes common service ports plus \

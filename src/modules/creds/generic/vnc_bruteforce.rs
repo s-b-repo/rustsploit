@@ -25,7 +25,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("", "secret"),
 ];
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "VNC Password Bruteforce".to_string(),
         description: "Tests VNC RFB 3.x security-type 2 (DES challenge-response). Password-only — \
@@ -39,7 +39,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

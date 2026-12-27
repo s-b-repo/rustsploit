@@ -33,7 +33,7 @@ const DEFAULT_CREDENTIALS: &[(&str, &str)] = &[
     ("postmaster", "postmaster"),
 ];
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "IMAP Brute Force".to_string(),
         description: "Brute-force IMAP authentication using raw TCP protocol with TLS/IMAPS support. Sends IMAP LOGIN commands, handles greeting banners, and supports default credential testing, combo mode, concurrent connections, and subnet/mass scanning."
@@ -63,7 +63,7 @@ fn fail(message: impl Into<String>, retryable: bool) -> ProbeFailure {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let use_tls = cfg_prompt_yes_no("use_tls", "Use TLS/IMAPS?", false).await?;
     let default_port = if use_tls {
         DEFAULT_IMAPS_PORT
