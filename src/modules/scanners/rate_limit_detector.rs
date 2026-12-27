@@ -72,7 +72,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Rate Limit & WAF Bypass Detector".to_string(),
         description: "Sends burst requests at increasing rates to detect rate-limiting \
@@ -173,7 +173,7 @@ fn detect_waf_from_headers(headers: &reqwest::header::HeaderMap) -> Vec<&'static
     wafs
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

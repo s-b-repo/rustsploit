@@ -13,7 +13,7 @@ const MAX_HOSTNAME_LENGTH: usize = 253;
 
 /// Global configuration for the framework
 #[derive(Clone, Debug)]
-pub struct GlobalConfig {
+pub(crate) struct GlobalConfig {
     /// Global target - can be a single IP or CIDR subnet
     target: Arc<RwLock<Option<TargetConfig>>>,
     /// `--plan` dry-run mode: harvest options, print the resolved scan plan,
@@ -24,7 +24,7 @@ pub struct GlobalConfig {
 
 #[derive(Clone, Debug)]
 #[non_exhaustive]
-pub enum TargetConfig {
+pub(crate) enum TargetConfig {
     /// Single IP address or hostname
     Single(String),
     /// CIDR subnet (e.g., "192.168.1.0/24")
@@ -35,7 +35,7 @@ pub enum TargetConfig {
 
 impl GlobalConfig {
     /// Create a new global configuration
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             target: Arc::new(RwLock::new(None)),
             plan_mode: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -43,18 +43,18 @@ impl GlobalConfig {
     }
 
     /// Enter (or leave) plan mode. Set once from the CLI `--plan` flag.
-    pub fn set_plan_mode(&self, on: bool) {
+    pub(crate) fn set_plan_mode(&self, on: bool) {
         self.plan_mode
             .store(on, std::sync::atomic::Ordering::Release);
     }
 
     /// True when this run should print its scan plan and dispatch nothing.
-    pub fn plan_mode(&self) -> bool {
+    pub(crate) fn plan_mode(&self) -> bool {
         self.plan_mode.load(std::sync::atomic::Ordering::Acquire)
     }
 
     /// Set the global target (IP, hostname, or CIDR subnet)
-    pub fn set_target(&self, target: &str) -> Result<()> {
+    pub(crate) fn set_target(&self, target: &str) -> Result<()> {
         let trimmed = target.trim();
 
         // Basic validation
@@ -324,7 +324,7 @@ impl GlobalConfig {
     }
 
     /// Get the global target as a single string (for display)
-    pub fn get_target(&self) -> Option<String> {
+    pub(crate) fn get_target(&self) -> Option<String> {
         let guard = self.target.read().unwrap_or_else(|e| e.into_inner());
         guard.as_ref().map(|t| match t {
             TargetConfig::Single(ip) => ip.clone(),
@@ -334,7 +334,7 @@ impl GlobalConfig {
     }
 
     /// Check if global target is set
-    pub fn has_target(&self) -> bool {
+    pub(crate) fn has_target(&self) -> bool {
         // Recover from poisoning (same policy as get_target) instead of
         // reporting "no target" — a poisoned lock must not silently make the
         // framework forget the operator's target.
@@ -351,7 +351,7 @@ impl GlobalConfig {
     /// framework forget that the operator set a subnet, because that flips the
     /// mass-scan code paths (sweep advisory, fan-out, honeypot-skip) off and
     /// runs a mass scan as if it were a single host.
-    pub fn is_subnet(&self) -> bool {
+    pub(crate) fn is_subnet(&self) -> bool {
         self.target
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -378,7 +378,7 @@ impl GlobalConfig {
     ///   the unreadable member is surfaced and the rest of the list is still
     ///   reported. Counting a failure as `1` made an unreadable host file look
     ///   like a one-host scan, so the scheduler silently under-paced it.
-    pub fn get_target_size(&self) -> Option<u64> {
+    pub(crate) fn get_target_size(&self) -> Option<u64> {
         let target_guard = self.target.read().unwrap_or_else(|e| e.into_inner());
         match target_guard.as_ref() {
             // Mass-scan markers are stored as `Single` by `set_target`; they are
@@ -550,7 +550,7 @@ impl GlobalConfig {
     }
 
     /// Clear the global target
-    pub fn clear_target(&self) {
+    pub(crate) fn clear_target(&self) {
         *self.target.write().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
@@ -558,7 +558,7 @@ impl GlobalConfig {
 /// Global configuration instance
 use once_cell::sync::Lazy;
 
-pub static GLOBAL_CONFIG: Lazy<GlobalConfig> = Lazy::new(GlobalConfig::new);
+pub(crate) static GLOBAL_CONFIG: Lazy<GlobalConfig> = Lazy::new(GlobalConfig::new);
 
 /// Module-level configuration for API-driven execution
 /// This is set by the API before running a module and read by modules
@@ -649,13 +649,13 @@ impl ModuleConfig {
 }
 
 /// Global module config instance (API-provided configuration)
-pub static MODULE_CONFIG: Lazy<Arc<RwLock<ModuleConfig>>> =
+pub(crate) static MODULE_CONFIG: Lazy<Arc<RwLock<ModuleConfig>>> =
     Lazy::new(|| Arc::new(RwLock::new(ModuleConfig::new())));
 
 /// Get a clone of the current module config.
 /// Checks the task-local RunContext first (for concurrent API runs),
 /// then falls back to the global MODULE_CONFIG.
-pub fn get_module_config() -> ModuleConfig {
+pub(crate) fn get_module_config() -> ModuleConfig {
     // Try task-local context first (set by API handler per-request)
     match crate::context::RUN_CONTEXT.try_with(|ctx| ctx.config.clone()) {
         Ok(config) => return config,
@@ -677,7 +677,7 @@ pub fn get_module_config() -> ModuleConfig {
 
 /// Get the per-request target from the task-local RunContext, if set.
 /// Returns `None` in shell/CLI mode or when no context is active.
-pub fn get_run_target() -> Option<String> {
+pub(crate) fn get_run_target() -> Option<String> {
     crate::context::RUN_CONTEXT
         .try_with(|ctx| ctx.target.clone())
         .ok()
@@ -686,7 +686,7 @@ pub fn get_run_target() -> Option<String> {
 
 /// Resolve `~/.rustsploit`, failing closed when `$HOME` is unset rather than
 /// falling back to the current working directory or shared `/tmp`.
-pub fn rustsploit_home_dir() -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn rustsploit_home_dir() -> anyhow::Result<std::path::PathBuf> {
     let home = home::home_dir().ok_or_else(|| {
         anyhow!("$HOME is not set — refusing to fall back to the current directory or /tmp")
     })?;
@@ -695,7 +695,7 @@ pub fn rustsploit_home_dir() -> anyhow::Result<std::path::PathBuf> {
 
 /// The per-run results directory, created (0700) on first use.
 /// Fails closed when `$HOME` is unset rather than falling back to `.`.
-pub fn try_results_dir() -> anyhow::Result<std::path::PathBuf> {
+pub(crate) fn try_results_dir() -> anyhow::Result<std::path::PathBuf> {
     let dir = rustsploit_home_dir()?.join("results");
     std::fs::DirBuilder::new()
         .recursive(true)
@@ -714,6 +714,11 @@ pub fn try_results_dir() -> anyhow::Result<std::path::PathBuf> {
                 Ok(())
             }
         })
-        .with_context(|| format!("Failed to create/secure results directory {}", dir.display()))?;
+        .with_context(|| {
+            format!(
+                "Failed to create/secure results directory {}",
+                dir.display()
+            )
+        })?;
     Ok(dir)
 }

@@ -40,7 +40,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "WordPress User Enumeration".to_string(),
         description: "Three-vector WordPress user enumeration: /wp-json/wp/v2/users, ?author=N \
@@ -65,7 +65,7 @@ fn url_with_scheme(t: &str) -> String {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

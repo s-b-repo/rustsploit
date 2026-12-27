@@ -46,7 +46,7 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Asterisk PBX Fingerprint".to_string(),
         description: "Connects to the Asterisk built-in HTTPS interface (default 8089/tcp), reads \
@@ -65,7 +65,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

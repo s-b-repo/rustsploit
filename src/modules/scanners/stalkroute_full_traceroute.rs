@@ -609,7 +609,7 @@ async fn execute_traceroute(target_name: &str) -> Result<Vec<TracerouteHop>> {
     Ok(hops)
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -665,7 +665,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "StalkRoute Full Traceroute".to_string(),
         description: "Advanced traceroute with ICMP, TCP, and UDP probes, OS fingerprint spoofing, and decoy packet generation.".to_string(),

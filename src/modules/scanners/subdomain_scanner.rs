@@ -18,7 +18,6 @@ use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio::time::timeout;
 
-
 /// Wildcard suppression predicate (subset logic): a candidate is a wildcard
 /// hit only when EVERY IP it resolved to is a known wildcard IP. Exact-set
 /// equality leaked round-robin wildcard answers; suppressing on any overlap
@@ -44,7 +43,7 @@ fn wildcard_union(hits: &[Vec<String>]) -> Vec<String> {
     union
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "DNS Subdomain Enumerator".into(),
         description: "Brute-forces subdomains of a target domain using DNS resolution. \
@@ -183,7 +182,7 @@ async fn resolve_subdomain(fqdn: &str, timeout_dur: Duration) -> Option<Vec<Stri
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -562,7 +561,8 @@ mod tests {
         assert_eq!(union.len(), 3); // audit-allow: test
         // Round-robin slice (subset) suppressed; genuine extra IP kept.
         assert!(is_wildcard_subset(&["1.1.1.1".to_string()], &union)); // audit-allow: test
-        assert!(!is_wildcard_subset(&["1.1.1.1".to_string(), "9.9.9.9".to_string()], &union)); // audit-allow: test
+        let extra = ["1.1.1.1".to_string(), "9.9.9.9".to_string()];
+        assert!(!is_wildcard_subset(&extra, &union)); // audit-allow: test
         assert!(!is_wildcard_subset(&[], &union)); // audit-allow: test
     }
 }

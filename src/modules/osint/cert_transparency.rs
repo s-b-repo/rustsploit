@@ -26,7 +26,7 @@ const MAX_RESULTS_DISPLAYED: usize = 500;
 // 64 MiB is generous for legitimate use and forbids gigabyte allocations.
 const MAX_CRTSH_BODY: usize = 64 * 1024 * 1024;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Certificate Transparency subdomain enumeration".to_string(),
         description: "Queries crt.sh for every TLS certificate issued to the target \
@@ -44,7 +44,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

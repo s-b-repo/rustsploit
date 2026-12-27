@@ -43,7 +43,7 @@ const DEFAULT_ACL_CREDENTIALS: &[(&str, &str)] = &[
     ("root", "root"),
 ];
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Redis Brute Force".to_string(),
         description: "Brute-force Redis authentication using raw TCP protocol. Supports both legacy password-only AUTH and Redis 6+ ACL mode (AUTH username password). Tests default credentials, gathers server info on success, and supports subnet/mass scanning."
@@ -91,7 +91,7 @@ fn resolve_timeout_secs() -> u64 {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let use_acl = cfg_prompt_yes_no(
         "use_acl",
         "Use ACL mode? (Redis 6+ username+password)",

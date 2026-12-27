@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::module::{ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "LE Legacy Pairing TK Cracker".to_string(),
         description: "Offline dictionary attack on the LE legacy-pairing Temporal Key: parses \
@@ -25,7 +25,7 @@ pub fn info() -> ModuleInfo {
 }
 
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     use crate::bluetooth::btsnoop::{self, SMP_PAIRING_CONFIRM, SMP_PAIRING_RANDOM, SmpPdu};
     use crate::bluetooth::crypto_extra;
     use crate::module::{Finding, FindingKind};

@@ -22,7 +22,7 @@ use crate::utils::LoginResult;
 use crate::utils::cfg_prompt_default;
 use crate::utils::creds_helper::{self, CredsRun};
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Proxy Bruteforce".to_string(),
         description: "Bruteforces proxy authentication for HTTP CONNECT (Basic auth), SOCKS5 (username/password), and HTTP forward proxies. Supports combo, spray, and credential file modes.".to_string(),
@@ -105,7 +105,7 @@ fn probe_targets() -> ProbeTargets {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let proxy_type_input = cfg_prompt_default(
         "proxy_type",
         "Proxy type (http_connect/socks5/http_forward)",

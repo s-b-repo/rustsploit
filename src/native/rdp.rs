@@ -19,9 +19,9 @@ const RDP_NEG_REQ: u8 = 0x01;
 const RDP_NEG_RSP: u8 = 0x02;
 const RDP_NEG_FAILURE: u8 = 0x03;
 
-pub const PROTO_RDP: u32 = 0x00000000;
-pub const PROTO_SSL: u32 = 0x00000001;
-pub const PROTO_HYBRID: u32 = 0x00000002; // NLA (CredSSP)
+pub(crate) const PROTO_RDP: u32 = 0x00000000;
+pub(crate) const PROTO_SSL: u32 = 0x00000001;
+pub(crate) const PROTO_HYBRID: u32 = 0x00000002; // NLA (CredSSP)
 
 // NTLM negotiate flags
 const NTLM_FLAGS: u32 = 0x00000001 | // UNICODE
@@ -40,7 +40,7 @@ const NTLMSSP_SIG: &[u8; 8] = b"NTLMSSP\0";
 
 /// Result of an RDP login attempt.
 #[derive(Debug)]
-pub enum RdpLoginResult {
+pub(crate) enum RdpLoginResult {
     /// Credentials accepted
     Success,
     /// Credentials rejected (wrong user/pass)
@@ -52,7 +52,7 @@ pub enum RdpLoginResult {
 }
 
 /// Attempt native RDP login. Returns Ok(RdpLoginResult).
-pub async fn try_login(
+pub(crate) async fn try_login(
     addr: &str,
     user: &str,
     pass: &str,

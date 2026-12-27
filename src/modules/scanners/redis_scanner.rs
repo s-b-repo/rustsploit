@@ -16,7 +16,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Redis Unauthenticated Access Scanner".into(),
         description: "Scans for Redis instances with no authentication. Extracts server \
@@ -145,7 +145,7 @@ fn extract_dbsize(response: &str) -> Option<u64> {
     None
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -392,16 +392,12 @@ mod tests {
     #[test]
     fn extract_config_value_distinguishes_empty_from_unparseable() {
         // Key present with a value.
-        assert_eq!( // audit-allow: test
-            extract_config_value("*2\r\n$11\r\nrequirepass\r\n$6\r\ns3cret\r\n").as_deref(),
-            Some("s3cret")
-        );
+        let v1 = extract_config_value("*2\r\n$11\r\nrequirepass\r\n$6\r\ns3cret\r\n");
+        assert_eq!(v1.as_deref(), Some("s3cret")); // audit-allow: test
         // Key present with an EMPTY value: the value line is empty on the
         // wire, so only the key line survives filtering — Some(""), not None.
-        assert_eq!( // audit-allow: test
-            extract_config_value("*2\r\n$11\r\nrequirepass\r\n$0\r\n\r\n").as_deref(),
-            Some("")
-        );
+        let v2 = extract_config_value("*2\r\n$11\r\nrequirepass\r\n$0\r\n\r\n");
+        assert_eq!(v2.as_deref(), Some("")); // audit-allow: test
         // Error reply: no data lines at all -> None (unknown, not empty).
         assert_eq!(extract_config_value("-ERR unknown command\r\n"), None); // audit-allow: test
         assert_eq!(extract_config_value(""), None); // audit-allow: test

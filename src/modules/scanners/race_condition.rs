@@ -31,7 +31,7 @@ const DEFAULT_PORT: u16 = 80;
 
 /// Verdict for a batch of identical concurrent requests.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RaceVerdict {
+pub(crate) enum RaceVerdict {
     /// More than one success on a state-changing method — the intended
     /// one-at-a-time semantics did not hold.
     LimitOverrun { successes: usize },
@@ -42,7 +42,7 @@ pub enum RaceVerdict {
 }
 
 /// Classify the outcome distribution of the burst.
-pub fn classify(statuses: &[u16], changes_state: bool) -> RaceVerdict {
+pub(crate) fn classify(statuses: &[u16], changes_state: bool) -> RaceVerdict {
     let successes = statuses.iter().filter(|s| (200..300).contains(*s)).count();
     if !changes_state {
         return RaceVerdict::Inconclusive;
@@ -58,7 +58,7 @@ pub fn classify(statuses: &[u16], changes_state: bool) -> RaceVerdict {
 /// concurrent successes land within a few milliseconds; a spread of seconds
 /// means the requests were serialised and the limit held by accident of
 /// timing rather than by design.
-pub fn concurrency_spread_ms(started: &[Instant], first: Instant) -> u128 {
+pub(crate) fn concurrency_spread_ms(started: &[Instant], first: Instant) -> u128 {
     started
         .iter()
         .map(|t| t.saturating_duration_since(first).as_millis())
@@ -66,7 +66,7 @@ pub fn concurrency_spread_ms(started: &[Instant], first: Instant) -> u128 {
         .unwrap_or(0)
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Race Condition / TOCTOU Tester".to_string(),
         description:
@@ -88,7 +88,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -200,8 +200,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Genuinely concurrent successes land together; successes straggling in
     // over >1s were serialised by the server and prove nothing about atomicity.
     const RACE_SPREAD_THRESHOLD_MS: u128 = 1000;
-    let race_proven = matches!(verdict, RaceVerdict::LimitOverrun { .. })
-        && spread <= RACE_SPREAD_THRESHOLD_MS;
+    let race_proven =
+        matches!(verdict, RaceVerdict::LimitOverrun { .. }) && spread <= RACE_SPREAD_THRESHOLD_MS;
 
     let successes = statuses.iter().filter(|s| (200..300).contains(*s)).count();
     let distinct = {
@@ -257,7 +257,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         outcome.findings.push(Finding {
             target: host.clone(),
             kind: FindingKind::Note,
-            message: format!("Race/TOCTOU inconclusive ({}:{}{}): {}", host, port, path, msg),
+            message: format!(
+                "Race/TOCTOU inconclusive ({}:{}{}): {}",
+                host, port, path, msg
+            ),
             data: Some(serde_json::json!({
                 "host": host, "port": port, "path": path, "method": method,
                 "requests": count, "successes": successes,

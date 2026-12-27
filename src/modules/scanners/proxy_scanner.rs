@@ -18,7 +18,7 @@ const DEFAULT_PORTS: &str = "8080,3128,1080,8888,9050,80,3129,8118";
 const CONNECT_HOST: &str = "httpbin.org";
 const CONNECT_IP: [u8; 4] = [54, 147, 74, 89]; // httpbin.org fallback IP
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Open Proxy Scanner".to_string(),
         description: "Scans for open proxy servers: HTTP CONNECT, SOCKS4, SOCKS5, and HTTP transparent. Identifies proxies that can be used for traffic relay without authentication.".to_string(),
@@ -216,7 +216,7 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

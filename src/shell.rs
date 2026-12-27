@@ -362,14 +362,7 @@ impl ShellContext {
     }
 }
 
-pub async fn interactive_shell_with_resource(
-    verbose: bool,
-    resource_file: Option<&str>,
-) -> Result<()> {
-    interactive_shell_inner(verbose, resource_file, None).await
-}
-
-pub async fn interactive_shell_with_config(
+pub(crate) async fn interactive_shell_with_config(
     verbose: bool,
     resource_file: Option<&str>,
     config_file: Option<&str>,
@@ -377,7 +370,7 @@ pub async fn interactive_shell_with_config(
     interactive_shell_inner(verbose, resource_file, config_file).await
 }
 
-pub async fn interactive_shell(verbose: bool) -> Result<()> {
+pub(crate) async fn interactive_shell(verbose: bool) -> Result<()> {
     interactive_shell_inner(verbose, None, None).await
 }
 
@@ -555,8 +548,7 @@ async fn interactive_shell_inner(
         // not dump hundreds of paths into the terminal.
         .completion_prompt_limit(MAX_COMPLETION_CANDIDATES)
         .build();
-    let mut rl: Option<Editor<RsfCompleter, FileHistory>> =
-        Some(Editor::with_config(rl_config)?);
+    let mut rl: Option<Editor<RsfCompleter, FileHistory>> = Some(Editor::with_config(rl_config)?);
     if let Some(editor) = rl.as_mut() {
         editor.set_helper(Some(RsfCompleter::new()));
     }
@@ -582,8 +574,8 @@ async fn interactive_shell_inner(
         }
     }
     if let Some(editor) = rl.as_mut()
-            && let Err(e) = editor.load_history(&hist)
-        {
+        && let Err(e) = editor.load_history(&hist)
+    {
         // A missing history file is normal on first run (or after a clean
         // ~/.rustsploit) — don't alarm the operator. Only surface real failures
         // (permissions, corruption) loudly.
@@ -617,7 +609,11 @@ async fn interactive_shell_inner(
                 // A script that could not run at all is a failed run, not a
                 // warning: report it through the exit code so a scripted
                 // invocation knows the startup script never applied.
-                crate::meprintln!("[!] Startup script '{}' failed: {:#}", startup_rc.display(), e);
+                crate::meprintln!(
+                    "[!] Startup script '{}' failed: {:#}",
+                    startup_rc.display(),
+                    e
+                );
                 persist_history(&mut rl, &hist);
                 shutdown_shell_state();
                 return Err(e.context("startup resource script failed"));
@@ -1175,13 +1171,21 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             let candidates = crate::commands::module_candidates(&safe_path);
                             match candidates.len() {
                                 0 => {
-                                    crate::mprintln!("{}", format!("Module '{}' not found.", rest).red());
-                                    if let Some(suggestion) = crate::commands::suggest_module(&safe_path) {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("Module '{}' not found.", rest).red()
+                                    );
+                                    if let Some(suggestion) =
+                                        crate::commands::suggest_module(&safe_path)
+                                    {
                                         crate::mprintln!(
                                             "{}",
                                             format!("  Did you mean: {}?", suggestion).yellow()
                                         );
-                                        crate::mprintln!("{}", "  (use it with: use <path>)".dimmed());
+                                        crate::mprintln!(
+                                            "{}",
+                                            "  (use it with: use <path>)".dimmed()
+                                        );
                                     }
                                 }
                                 1 => {
@@ -1199,7 +1203,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         )
                                         .yellow()
                                     );
-                                    match pick_from(ctx, &format!("Modules matching '{}'", rest), &candidates).await {
+                                    match pick_from(
+                                        ctx,
+                                        &format!("Modules matching '{}'", rest),
+                                        &candidates,
+                                    )
+                                    .await
+                                    {
                                         Some(idx) => {
                                             if let Some(path) = candidates.get(idx) {
                                                 let path = path.clone();
@@ -1207,8 +1217,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                             }
                                         }
                                         None => {
-                                            if ctx.allow_picker
-                                                && utils::picker::picker_available()
+                                            if ctx.allow_picker && utils::picker::picker_available()
                                             {
                                                 crate::mprintln!("{}", "  Selection cancelled — type a full path, e.g. use exploits/bluetooth/wpair".dimmed());
                                             } else {
@@ -1692,9 +1701,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let port_str = match utils::prompt_default("Port", "0").await {
@@ -1702,9 +1714,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let port: u16 = match port_str.parse() {
@@ -1726,9 +1741,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let username = match utils::prompt_required("Username").await {
@@ -1736,9 +1754,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let secret = match utils::prompt_required("Password/Hash/Key").await {
@@ -1746,9 +1767,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let ctype = match utils::prompt_default(
@@ -1761,9 +1785,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let cred_type = match ctype.as_str() {
@@ -2218,7 +2245,8 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         // the one-shot form exists to avoid. Only the bare
                         // `services add` (no positionals) may prompt; once any
                         // argument is supplied, list what is missing and stop.
-                        if one_shot && (host_pre.is_none() || port_pre.is_none() || svc_pre.is_none())
+                        if one_shot
+                            && (host_pre.is_none() || port_pre.is_none() || svc_pre.is_none())
                         {
                             let mut missing: Vec<&str> = Vec::new();
                             if host_pre.is_none() {
@@ -2236,8 +2264,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             );
                             crate::mprintln!(
                                 "{}",
-                                "Usage: services add <host> <port> <service> [protocol]"
-                                    .yellow()
+                                "Usage: services add <host> <port> <service> [protocol]".yellow()
                             );
                             return false;
                         }
@@ -2595,7 +2622,8 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 crate::meprintln!(
                                     "[!] Cannot stat '{}': {} — loot add aborted (no prompts asked).",
-                                    path, e
+                                    path,
+                                    e
                                 );
                                 return false;
                             }
@@ -2682,9 +2710,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let ltype = match utils::prompt_default(
@@ -2697,9 +2728,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let desc = match utils::prompt_required("Description").await {
@@ -2707,9 +2741,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         let data = match utils::prompt_required("Data/content").await {
@@ -2717,9 +2754,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             Err(e) => {
                                 // A failed prompt must not vanish: the old arm logged at debug only,
                                 // so the operator saw the prompts stop with no explanation.
-                            crate::meprintln!("[!] Add aborted — could not read an answer: {:#}", e);
-                            tracing::debug!("prompt cancelled: {e}");
-                            return false;
+                                crate::meprintln!(
+                                    "[!] Add aborted — could not read an answer: {:#}",
+                                    e
+                                );
+                                tracing::debug!("prompt cancelled: {e}");
+                                return false;
                             }
                         };
                         if let Some(id) = crate::tenant::resolve()
@@ -2973,26 +3013,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                     .unwrap_or_else(|| "-".to_string());
                                 crate::mprintln!(
                                     "  {} {:<7} {:<32} hosts={:<8} findings={:<4} {}",
-                                    entry
-                                        .get("ts")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("?"),
-                                    entry
-                                        .get("event")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("?"),
-                                    entry
-                                        .get("module")
-                                        .and_then(|v| v.as_str())
-                                        .unwrap_or("?"),
+                                    entry.get("ts").and_then(|v| v.as_str()).unwrap_or("?"),
+                                    entry.get("event").and_then(|v| v.as_str()).unwrap_or("?"),
+                                    entry.get("module").and_then(|v| v.as_str()).unwrap_or("?"),
                                     entry
                                         .get("hosts_examined")
                                         .and_then(|v| v.as_u64())
                                         .unwrap_or(0),
-                                    entry
-                                        .get("findings")
-                                        .and_then(|v| v.as_u64())
-                                        .unwrap_or(0),
+                                    entry.get("findings").and_then(|v| v.as_u64()).unwrap_or(0),
                                     elapsed.dimmed()
                                 );
                             }
@@ -3062,8 +3090,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         "{}",
                                         format!("[!] Unknown module '{}'.", safe).red()
                                     );
-                                    if let Some(suggestion) =
-                                        crate::commands::suggest_module(&safe)
+                                    if let Some(suggestion) = crate::commands::suggest_module(&safe)
                                     {
                                         crate::meprintln!(
                                             "{}",
@@ -3329,19 +3356,20 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         let module_for_run = module_path.clone();
                                         let target_for_run = t.clone();
                                         let verbose_for_run = ctx.verbose;
-                                        let run = crate::context::run_with_context_target_and_cancel(
-                                            run_mod_cfg.clone(),
-                                            target_for_run.clone(),
-                                            cancel,
-                                            || async move {
-                                                commands::run_module(
-                                                    &module_for_run,
-                                                    &target_for_run,
-                                                    verbose_for_run,
-                                                )
-                                                .await
-                                            },
-                                        );
+                                        let run =
+                                            crate::context::run_with_context_target_and_cancel(
+                                                run_mod_cfg.clone(),
+                                                target_for_run.clone(),
+                                                cancel,
+                                                || async move {
+                                                    commands::run_module(
+                                                        &module_for_run,
+                                                        &target_for_run,
+                                                        verbose_for_run,
+                                                    )
+                                                    .await
+                                                },
+                                            );
                                         // Pinned to a local so the Ctrl-C arm can re-poll it while the
                                         // module unwinds instead of dropping it at the first signal.
                                         let mut run = std::pin::pin!(run);
@@ -3412,10 +3440,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     );
                     let word = cmd_input.split_whitespace().next().unwrap_or("");
                     if let Some(suggestion) = suggest_shell_command(word) {
-                        crate::mprintln!(
-                            "{}",
-                            format!("  Did you mean: {}?", suggestion).yellow()
-                        );
+                        crate::mprintln!("{}", format!("  Did you mean: {}?", suggestion).yellow());
                     }
                 }
             }
@@ -3516,7 +3541,7 @@ fn split_command(input: &str) -> Option<(String, String)> {
     Some((cmd, rest))
 }
 
-pub fn resolve_command(cmd: &str) -> String {
+pub(crate) fn resolve_command(cmd: &str) -> String {
     match cmd {
         "?" | "help" | "h" => "help",
         "tommy" | "guide" | "walkthrough" => "tommy",
@@ -3903,7 +3928,10 @@ async fn apply_global_option(ctx: &mut ShellContext, raw_key: &str, raw_value: &
             if skey == "port" || skey == "source_port" {
                 match sval.parse::<u16>() {
                     Ok(p) if p > 0 => {
-                        if crate::global_options::GLOBAL_OPTIONS.set(&skey, &sval).await {
+                        if crate::global_options::GLOBAL_OPTIONS
+                            .set(&skey, &sval)
+                            .await
+                        {
                             crate::mprintln!("{} => {}", skey.green(), sval);
                             if skey == "verbose" {
                                 sync_verbose(ctx, &sval);
@@ -3916,7 +3944,9 @@ async fn apply_global_option(ctx: &mut ShellContext, raw_key: &str, raw_value: &
                     }
                     // `source_port 0` (or empty) clears the outbound bind.
                     _ if skey == "source_port" && (sval == "0" || sval.is_empty()) => {
-                        crate::global_options::GLOBAL_OPTIONS.unset("source_port").await;
+                        crate::global_options::GLOBAL_OPTIONS
+                            .unset("source_port")
+                            .await;
                         crate::mprintln!(
                             "{}",
                             "Source port cleared (will use OS-assigned).".green()
@@ -4070,7 +4100,11 @@ fn note_kept_target_path(target: &str, path: Option<&str>) {
         ),
         _ => crate::mprintln!(
             "{}",
-            format!("[*] Keeping target {} — port preserved from the answer.", target).cyan()
+            format!(
+                "[*] Keeping target {} — port preserved from the answer.",
+                target
+            )
+            .cyan()
         ),
     }
 }
@@ -4240,7 +4274,7 @@ async fn handle_set_target(raw_value: &str) {
     }
 }
 
-pub fn sanitize_module_path(input: &str) -> Option<String> {
+pub(crate) fn sanitize_module_path(input: &str) -> Option<String> {
     let trimmed = input.trim();
     if trimmed.is_empty() {
         return None;
@@ -4287,10 +4321,7 @@ fn sanitize_target(input: &str) -> std::result::Result<String, &'static str> {
 ///   state (a capture file, the local controller).
 ///
 /// Returns `None` when the module should run without a target.
-async fn resolve_run_target(
-    kind: crate::module::TargetKind,
-    allow_picker: bool,
-) -> Option<String> {
+async fn resolve_run_target(kind: crate::module::TargetKind, allow_picker: bool) -> Option<String> {
     match kind {
         crate::module::TargetKind::Network => {
             // Get target from global config
@@ -4333,10 +4364,7 @@ async fn resolve_run_target(
                             let answer = match answer.strip_prefix("file:") {
                                 Some(rest) if !rest.trim().is_empty() => rest.trim().to_string(),
                                 Some(_) => {
-                                    crate::mprintln!(
-                                        "{}",
-                                        "Usage: file:<path>".yellow()
-                                    );
+                                    crate::mprintln!("{}", "Usage: file:<path>".yellow());
                                     return None;
                                 }
                                 None => answer.to_string(),
@@ -4451,7 +4479,9 @@ async fn resolve_run_target(
                         }
                         Ok(_) => {}
                         Err(e) => {
-                            tracing::debug!("bluetooth inventory load for device picker failed: {e}");
+                            tracing::debug!(
+                                "bluetooth inventory load for device picker failed: {e}"
+                            );
                         }
                     }
                 }
@@ -4466,8 +4496,7 @@ async fn resolve_run_target(
                     // with no indication that the device was never set.
                     let mut answer: Option<String> = None;
                     for _attempt in 0..3 {
-                        match prompt_string_default("Device address (AA:BB:CC:DD:EE:FF)", "")
-                            .await
+                        match prompt_string_default("Device address (AA:BB:CC:DD:EE:FF)", "").await
                         {
                             Ok(input) => {
                                 let mac = input.trim();
@@ -4498,7 +4527,10 @@ async fn resolve_run_target(
                                 break;
                             }
                             Err(e) => {
-                                crate::mprintln!("{}", format!("[!] Error reading input: {}", e).red());
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Error reading input: {}", e).red()
+                                );
                                 break;
                             }
                         }
@@ -5278,10 +5310,16 @@ fn render_help_topic(topic: &str) {
             "A one-shot `add` never prompts — the remaining fields take their defaults — so it is safe in a resource script. `add` refuses a host that \\
              `hosts` has not tracked, rather than leaving an orphan row that `hosts delete` could never clean up.",
             &[
-                ("hosts add 10.0.0.5 & services add 10.0.0.5 22 ssh", "Track the host, then its service"),
+                (
+                    "hosts add 10.0.0.5 & services add 10.0.0.5 22 ssh",
+                    "Track the host, then its service",
+                ),
                 ("services add 10.0.0.5 80 tcp http", "Explicit protocol"),
                 ("services delete 10.0.0.5 22", "Remove one service"),
-                ("services clear", "Re-enumerate without losing the host list"),
+                (
+                    "services clear",
+                    "Re-enumerate without losing the host list",
+                ),
             ],
             &["hosts", "notes", "loot"],
         ),
@@ -5768,8 +5806,14 @@ mod run_args_tests {
 
     #[test]
     fn rejects_invalid_run_args() -> anyhow::Result<()> {
-        check(parse_run_args("-j 1.2.3.4").is_err(), "run -j <ip> must fail")?;
-        check(parse_run_args("--config").is_err(), "missing config path must fail")?;
+        check(
+            parse_run_args("-j 1.2.3.4").is_err(),
+            "run -j <ip> must fail",
+        )?;
+        check(
+            parse_run_args("--config").is_err(),
+            "missing config path must fail",
+        )?;
         check(parse_run_args("--bogus").is_err(), "unknown flag must fail")?;
         check(
             parse_run_args("a b").is_err(),

@@ -52,7 +52,7 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -425,7 +425,7 @@ fn parse_ssdp_response(response: &str, target_ip: &str, port: u16, st: &str) -> 
     }
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "SSDP M-SEARCH Scanner".to_string(),
         description:

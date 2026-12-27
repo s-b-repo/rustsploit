@@ -9,7 +9,7 @@ use crate::utils::{cfg_prompt_int_range, cfg_prompt_output_file, cfg_prompt_yes_
 
 use colored::*;
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Telnet Hose (Mass Default Credential Check)".to_string(),
         description: "Rapidly tests default credentials against Telnet services across large IP ranges. Supports mass scanning with concurrent connections and multiple default port checks.".to_string(),
@@ -105,7 +105,7 @@ enum TelnetState {
     WaitingForHelpResponse,
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -376,7 +376,7 @@ fn explicit_port(t: &str) -> Option<u16> {
 /// Public wrapper for sibling modules (e.g. `telnet_bruteforce`) that want
 /// to run a single login attempt without re-implementing the IAC state
 /// machine. The two-attempt retry is preserved.
-pub async fn try_login(
+pub(crate) async fn try_login(
     socket: &SocketAddr,
     username: &str,
     password: &str,

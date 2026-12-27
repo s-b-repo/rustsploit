@@ -44,7 +44,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Source-Map Disclosure Scanner".to_string(),
         description: "Crawls the target HTML for <script src> URLs, then probes each .map \
@@ -177,7 +177,7 @@ fn map_url_for(asset: &url::Url) -> String {
     format!("{}.map", copy)
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

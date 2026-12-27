@@ -19,7 +19,7 @@ const DEFAULT_SMTP_PORT: u16 = 25;
 /// the socket read timeout on every chunk and grows the buffer forever.
 const MAX_SMTP_LINE: usize = 8192;
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "SMTP Brute Force".to_string(),
         description: "Brute-force SMTP authentication supporting PLAIN and LOGIN mechanisms. Tests credentials against mail servers with combo mode and subnet scanning.".to_string(),
@@ -31,7 +31,7 @@ pub fn info() -> crate::module_info::ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

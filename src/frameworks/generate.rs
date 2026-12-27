@@ -28,7 +28,7 @@ use super::{Protocol, Template, TemplateOption};
 
 /// What the generator produced.
 #[derive(Debug, Clone)]
-pub struct GeneratedModule {
+pub(crate) struct GeneratedModule {
     /// Where the module was written.
     pub path: PathBuf,
     /// The generated source.
@@ -44,7 +44,7 @@ pub struct GeneratedModule {
 /// The template description regularly contains quotes, backslashes and
 /// newlines — interpolating those raw into `"{}"` produces a module that does
 /// not compile.
-pub fn rust_string_literal(raw: &str) -> String {
+pub(crate) fn rust_string_literal(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len() + 2);
     out.push('"');
     for c in raw.chars() {
@@ -66,7 +66,7 @@ pub fn rust_string_literal(raw: &str) -> String {
 
 /// A raw string literal (`r#"…"#`) that survives any content except the
 /// delimiter itself.
-pub fn rust_raw_string_literal(raw: &str) -> String {
+pub(crate) fn rust_raw_string_literal(raw: &str) -> String {
     let mut hashes = String::new();
     while raw.contains(&format!("\"{hashes}")) {
         hashes.push('#');
@@ -75,7 +75,7 @@ pub fn rust_raw_string_literal(raw: &str) -> String {
 }
 
 /// Derive a safe Rust module name from a file stem.
-pub fn module_name_from(path: &Path) -> String {
+pub(crate) fn module_name_from(path: &Path) -> String {
     path.file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("translated_module")
@@ -108,7 +108,7 @@ fn sanitize_doc_comment(raw: &str) -> String {
 /// Rejects empty, absolute, and traversal segments so a hostile manifest
 /// (`"category": "../../x"`) cannot write the generated module outside the
 /// modules tree. Only `[a-z0-9_-]` (starting with a letter) is accepted.
-pub fn validate_category(category: &str) -> Result<String> {
+pub(crate) fn validate_category(category: &str) -> Result<String> {
     let c = category.trim();
     if c.is_empty()
         || c.starts_with('/')
@@ -146,7 +146,7 @@ fn disclosure_date_field(template: &Template) -> String {
 ///
 /// `source` is the original template file, embedded verbatim so the module
 /// can re-parse and execute it.
-pub fn generate(template: &Template, category: &str, source: &str) -> String {
+pub(crate) fn generate(template: &Template, category: &str, source: &str) -> String {
     match &template.protocol {
         Protocol::Http(_) | Protocol::Dns(_) | Protocol::Tcp(_) | Protocol::Combined { .. } => {
             generate_executable(template, category, source)
@@ -161,7 +161,8 @@ fn generate_executable(template: &Template, category: &str, source: &str) -> Str
 
     out.push_str(&format!(
         "//! {} — translated from a {} template\n",
-        sanitize_doc_comment(&template.name), sanitize_doc_comment(&template.framework)
+        sanitize_doc_comment(&template.name),
+        sanitize_doc_comment(&template.framework)
     ));
     out.push_str("//!\n");
     if !template.description.is_empty() {
@@ -177,7 +178,10 @@ fn generate_executable(template: &Template, category: &str, source: &str) -> Str
         ));
     }
     if !template.tags.is_empty() {
-        out.push_str(&format!("//! Tags: {}\n", sanitize_doc_comment(&template.tags.join(", "))));
+        out.push_str(&format!(
+            "//! Tags: {}\n",
+            sanitize_doc_comment(&template.tags.join(", "))
+        ));
     }
     out.push_str("//!\n");
     out.push_str(&format!(
@@ -346,7 +350,8 @@ fn generate_scaffold(template: &Template, category: &str) -> String {
 
     out.push_str(&format!(
         "//! {} — translated from a {} template\n",
-        sanitize_doc_comment(&template.name), sanitize_doc_comment(&template.framework)
+        sanitize_doc_comment(&template.name),
+        sanitize_doc_comment(&template.framework)
     ));
     out.push_str("//!\n");
     if !template.description.is_empty() {
@@ -362,7 +367,10 @@ fn generate_scaffold(template: &Template, category: &str) -> String {
         ));
     }
     if !template.tags.is_empty() {
-        out.push_str(&format!("//! Tags: {}\n", sanitize_doc_comment(&template.tags.join(", "))));
+        out.push_str(&format!(
+            "//! Tags: {}\n",
+            sanitize_doc_comment(&template.tags.join(", "))
+        ));
     }
     out.push_str("//!\n");
     out.push_str(&format!(
@@ -599,7 +607,7 @@ fn rust_ident(name: &str) -> String {
 /// The parent declaration is the third part of the repo's module contract
 /// (file + `register_native_module!` + `pub mod` in the parent): without it
 /// the module compiles away and the operator can never run it.
-pub fn write_module(
+pub(crate) fn write_module(
     template: &Template,
     source: &str,
     output_dir: &Path,
@@ -638,12 +646,13 @@ pub fn write_module(
 /// exist. Creates `translated/mod.rs` when missing and, for the `translated`
 /// subdir, also declares `pub mod translated;` in the category root.
 pub(crate) fn declare_in_parent(output_dir: &Path, module_name: &str) -> bool {
-    let decl_ok = ensure_decl_in_mod_rs(&output_dir.join("mod.rs"), &format!("pub mod {module_name};"));
+    let decl_ok = ensure_decl_in_mod_rs(
+        &output_dir.join("mod.rs"),
+        &format!("pub mod {module_name};"),
+    );
     let parent_ok = match output_dir.file_name().and_then(|s| s.to_str()) {
         Some("translated") => match output_dir.parent() {
-            Some(parent) => {
-                ensure_decl_in_mod_rs(&parent.join("mod.rs"), "pub mod translated;")
-            }
+            Some(parent) => ensure_decl_in_mod_rs(&parent.join("mod.rs"), "pub mod translated;"),
             None => false,
         },
         _ => true,
@@ -688,7 +697,7 @@ fn ensure_decl_in_mod_rs(mod_rs: &Path, decl: &str) -> bool {
 }
 
 /// The default output directory for a category.
-pub fn default_output_dir(category: &str) -> PathBuf {
+pub(crate) fn default_output_dir(category: &str) -> PathBuf {
     let safe = match validate_category(category) {
         Ok(c) => c,
         Err(e) => {
@@ -700,7 +709,7 @@ pub fn default_output_dir(category: &str) -> PathBuf {
 }
 
 /// Options of a template rendered as prompt lines (for reporting).
-pub fn describe_options(options: &[TemplateOption]) -> String {
+pub(crate) fn describe_options(options: &[TemplateOption]) -> String {
     options
         .iter()
         .map(|o| format!("{}={}", o.name, o.default))

@@ -122,7 +122,7 @@ const PAGES: &[Page] = &[
 /// Blocks the calling thread on `stdin` for paging input. Returns `Ok(())`
 /// on a clean exit; an error from stdin propagates back to the caller so
 /// the shell can decide what to do.
-pub fn run_guide() -> io::Result<()> {
+pub(crate) fn run_guide() -> io::Result<()> {
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut buf = String::new();

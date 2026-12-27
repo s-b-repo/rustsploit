@@ -68,7 +68,6 @@ const EXPOSURE_PATHS: &[(&str, &str)] = &[
     ("wp-admin/", "WordPress admin accessible"),
 ];
 
-
 /// Body-evidence predicate: a 200 alone proves nothing on a catch-all host.
 /// Each sensitive path class needs its characteristic content marker.
 fn body_evidence_for(path: &str, body: &str) -> bool {
@@ -79,7 +78,10 @@ fn body_evidence_for(path: &str, body: &str) -> bool {
         return b.contains("BEGIN") && (b.contains("PRIVATE KEY") || p.contains("authorized_keys"));
     }
     if p.ends_with(".sql") || p.contains("dump") || p.contains("backup") && p.contains("sql") {
-        return bl.contains("insert into") || bl.contains("create table") || bl.contains("mysql dump") || bl.contains("sql dump");
+        return bl.contains("insert into")
+            || bl.contains("create table")
+            || bl.contains("mysql dump")
+            || bl.contains("sql dump");
     }
     if p.contains(".git/head") {
         return b.contains("ref:");
@@ -93,17 +95,28 @@ fn body_evidence_for(path: &str, body: &str) -> bool {
     if p.starts_with(".env") || p.contains(".env") {
         return body.lines().any(|l| {
             let l = l.trim();
-            l.contains('=') && !l.starts_with('#')
-                && ["KEY", "SECRET", "PASSWORD", "PASS", "TOKEN", "DB_", "DATABASE", "APP_"]
-                    .iter()
-                    .any(|k| l.to_ascii_uppercase().contains(k))
+            l.contains('=')
+                && !l.starts_with('#')
+                && [
+                    "KEY", "SECRET", "PASSWORD", "PASS", "TOKEN", "DB_", "DATABASE", "APP_",
+                ]
+                .iter()
+                .any(|k| l.to_ascii_uppercase().contains(k))
         });
     }
     // Generic fallback: distinctive sensitive-file content tokens.
     const MARKERS: &[&str] = &[
-        "begin rsa private key", "begin openssh private key", "ref: refs/",
-        "insert into", "create table", "[remote", "php version",
-        "password=", "secret=", "api_key", "aws_secret",
+        "begin rsa private key",
+        "begin openssh private key",
+        "ref: refs/",
+        "insert into",
+        "create table",
+        "[remote",
+        "php version",
+        "password=",
+        "secret=",
+        "api_key",
+        "aws_secret",
     ];
     MARKERS.iter().any(|m| bl.contains(m))
 }
@@ -150,7 +163,13 @@ async fn probe_exposure_url(
                 exposed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::mprintln!(
                     "{}",
-                    format!("[+] {}: {} (HTTP 200, body evidence, {} bytes)", url, description, body.len()).green()
+                    format!(
+                        "[+] {}: {} (HTTP 200, body evidence, {} bytes)",
+                        url,
+                        description,
+                        body.len()
+                    )
+                    .green()
                 );
                 findings.lock().await.push(Finding {
                     target: target.to_string(),
@@ -180,13 +199,17 @@ async fn probe_exposure_url(
         }
         301 | 302 | 307 | 308 => {
             // A redirect alone is never exposure evidence.
-            tracing::debug!("exposure probe {} redirected (HTTP {}) — not counted", url, status);
+            tracing::debug!(
+                "exposure probe {} redirected (HTTP {}) — not counted",
+                url,
+                status
+            );
         }
         _ => {}
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -203,7 +226,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let client = crate::utils::build_http_client(timeout_dur)?;
     let base_url = crate::utils::sanitize::build_base_url("https", target, port);
-    let http_url = crate::utils::sanitize::build_base_url("http", target, if port == 443 { 80 } else { port });
+    let http_url =
+        crate::utils::sanitize::build_base_url("http", target, if port == 443 { 80 } else { port });
 
     let mut outcome = ModuleOutcome::ok();
 
@@ -248,9 +272,31 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 }
             };
             let url = format!("{}/{}", base, path);
-            probe_exposure_url(&client, &url, path, description, &t, &findings, &exposed_c, &tested_c, timeout_dur).await;
+            probe_exposure_url(
+                &client,
+                &url,
+                path,
+                description,
+                &t,
+                &findings,
+                &exposed_c,
+                &tested_c,
+                timeout_dur,
+            )
+            .await;
             let url = format!("{}/{}", http, path);
-            probe_exposure_url(&client, &url, path, description, &t, &findings, &exposed_c, &tested_c, timeout_dur).await;
+            probe_exposure_url(
+                &client,
+                &url,
+                path,
+                description,
+                &t,
+                &findings,
+                &exposed_c,
+                &tested_c,
+                timeout_dur,
+            )
+            .await;
         });
         tasks.push(h);
     }
@@ -282,7 +328,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Sensitive File Exposure Scanner".to_string(),
         description: "Probes for exposed sensitive files with 20-way concurrency. Covers .git, .env, backup archives, config files, database dumps, SSH keys, version control metadata, CI/CD, debug logs.".to_string(),
@@ -312,7 +358,9 @@ mod tests {
         assert!(!body_evidence_for(".env", "<html>not found</html>")); // audit-allow: test
         assert!(body_evidence_for(".git/HEAD", "ref: refs/heads/main")); // audit-allow: test
         assert!(!body_evidence_for(".git/HEAD", "welcome to our site")); // audit-allow: test
-        assert!(body_evidence_for("backup.sql", "INSERT INTO users VALUES (1);")); // audit-allow: test
-        assert!(body_evidence_for("id_rsa", "-----BEGIN RSA PRIVATE KEY-----")); // audit-allow: test
+        let sql_ok = body_evidence_for("backup.sql", "INSERT INTO users VALUES (1);");
+        assert!(sql_ok); // audit-allow: test
+        let key_ok = body_evidence_for("id_rsa", "-----BEGIN RSA PRIVATE KEY-----");
+        assert!(key_ok); // audit-allow: test
     }
 }

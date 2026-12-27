@@ -6,7 +6,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "Sample Default Credential Checker".to_string(),
         description: "Sample module that tests HTTP Basic Auth with default admin:admin credentials. Serves as a template for building custom credential checking modules — uses the native ModuleCtx/ModuleOutcome shape so credential findings flow into LootStore.".to_string(),
@@ -42,7 +42,7 @@ fn display_banner() {
 }
 
 /// Sample credential check — tries an HTTP Basic Auth login with `admin:admin`.
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

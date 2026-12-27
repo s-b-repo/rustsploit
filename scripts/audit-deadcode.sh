@@ -58,7 +58,7 @@ WIRING_OUT=$(python3 - <<'PY'
 import pathlib, re, sys
 
 root = pathlib.Path("src")
-MOD_DECL = re.compile(r'^\s*(?:pub\s+)?mod\s+(\w+)\s*;', re.M)
+MOD_DECL = re.compile(r'^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+(\w+)\s*;', re.M)
 
 uncompiled = []   # file exists, never compiled
 missing = []      # mod declared, file absent
@@ -85,8 +85,8 @@ for rs in sorted(root.glob("modules/**/*.rs")):
     text = rs.read_text(errors="replace")
     if "register_native_module!" in text:
         continue
-    has_run = re.search(r'^\s*pub\s+async\s+fn\s+run\s*\(', text, re.M) is not None
-    has_info = re.search(r'^\s*pub\s+fn\s+info\s*\(', text, re.M) is not None
+    has_run = re.search(r'^\s*pub(?:\([^)]*\))?\s+async\s+fn\s+run\s*\(', text, re.M) is not None
+    has_info = re.search(r'^\s*pub(?:\([^)]*\))?\s+fn\s+info\s*\(', text, re.M) is not None
     if has_run and has_info:
         unregistered.append(str(rs))
 

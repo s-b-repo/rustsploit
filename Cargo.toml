@@ -216,13 +216,12 @@ db = ["dep:rusqlite"]
 # be absent.
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
-unreachable_pub = "warn"       # TEMP(cargo fix): warn so pub->pub(crate) is auto-applied; restore to "deny" after
+unreachable_pub = "deny"
 non_ascii_idents = "deny"
 # A deprecated/renamed lint is a silent hole: naming one that no longer exists
 # is a warning, not an error, so it would stop being enforced without anyone
 # noticing. Make it an error.
 renamed_and_removed_lints = "deny"
-unused = "allow"               # TEMP(cargo fix): suppress unrelated unused-import/var autofixes; remove after
 
 [lints.clippy]
 # --- panicking escape hatches ---------------------------------------------

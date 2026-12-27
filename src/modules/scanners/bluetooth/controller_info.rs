@@ -15,7 +15,7 @@ use anyhow::Result;
 use crate::module::{ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Controller Capability Enumerator".to_string(),
         description: "Queries the LOCAL Bluetooth controller for its supported HCI commands, \
@@ -46,7 +46,7 @@ const LE_FEATURE_LE_EXTENDED_ADVERTISING: u8 = 12;
 const LE_FEATURE_LE_PERIODIC_ADVERTISING: u8 = 13;
 
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
-pub async fn run(_: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(_: &ModuleCtx) -> Result<ModuleOutcome> {
     // The module target is intentionally unused here: this probes the LOCAL
     // Bluetooth controller over its HCI socket, not a remote host.
     use crate::bluetooth::hci::HciSocket;

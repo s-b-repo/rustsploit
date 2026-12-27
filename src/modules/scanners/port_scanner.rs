@@ -21,14 +21,14 @@ use tokio::{
 };
 
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub enum ScanMethod {
+pub(crate) enum ScanMethod {
     TcpConnect,
     Udp,
     Both,
 }
 
 #[derive(Debug, Clone)]
-pub struct ScanSettings {
+pub(crate) struct ScanSettings {
     pub concurrency: usize,
     pub timeout_secs: u64,
     pub show_only_open: bool,
@@ -42,7 +42,7 @@ pub struct ScanSettings {
 }
 
 #[derive(Debug, Clone)]
-pub enum PortRange {
+pub(crate) enum PortRange {
     All,
     Custom { start: u16, end: u16 },
     Common,
@@ -118,7 +118,7 @@ fn get_service_name(port: u16) -> &'static str {
 }
 
 /// Interactive config prompt
-pub async fn prompt_settings_for(target: &str) -> Result<ScanSettings> {
+pub(crate) async fn prompt_settings_for(target: &str) -> Result<ScanSettings> {
     if !crate::utils::is_batch_mode() {
         crate::mprintln!("{}", "\n=== Port Scanner Configuration ===".cyan().bold());
     }
@@ -226,12 +226,12 @@ pub async fn prompt_settings_for(target: &str) -> Result<ScanSettings> {
 }
 
 /// Main entrypoint for interactive CLI mode
-pub async fn run_interactive(ctx: &ModuleCtx, target: &str) -> Result<ModuleOutcome> {
+pub(crate) async fn run_interactive(ctx: &ModuleCtx, target: &str) -> Result<ModuleOutcome> {
     let settings = prompt_settings_for(target).await?;
     run_with_settings(ctx, target, &settings).await
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -240,7 +240,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 /// === Core Scanner Logic ===
-pub async fn run_with_settings(
+pub(crate) async fn run_with_settings(
     ctx: &ModuleCtx,
     target: &str,
     settings: &ScanSettings,
@@ -781,7 +781,9 @@ async fn scan_tcp(
     match connect_res {
         Ok(_) => {}
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-        Err(e) if e.raw_os_error().is_some_and(crate::native::network::errno_is_in_progress) => {}
+        Err(e)
+            if e.raw_os_error()
+                .is_some_and(crate::native::network::errno_is_in_progress) => {}
         Err(e) => {
             tracing::debug!("connect failed: {e}");
             return Some(("CLOSED".into(), "".into(), "".into()));
@@ -924,9 +926,7 @@ async fn probe_http_banner(stream: &mut TcpStream) -> Option<(String, String)> {
 async fn grab_banner(stream: &mut TcpStream, port: u16) -> (String, String) {
     // TLS-typical ports: handshake-probe BEFORE claiming HTTPS. A failed
     // probe means "unknown", never an assumed HTTPS label.
-    if TLS_TYPICAL_PORTS.contains(&port)
-        && probe_tls_handshake(stream).await
-    {
+    if TLS_TYPICAL_PORTS.contains(&port) && probe_tls_handshake(stream).await {
         return ("".into(), "HTTPS".into());
     }
 
@@ -1258,7 +1258,7 @@ impl ProgressTracker {
     }
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "TCP Port Scanner".to_string(),
         description: "Concurrent TCP and UDP port scanner with service detection, banner grabbing, and configurable scan ranges.".to_string(),

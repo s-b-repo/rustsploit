@@ -42,7 +42,7 @@ const STAGING_URIS: &[&str] = &[
 /// Hex SHA1 fingerprint of the long-shipped default Cobalt Strike cert.
 const DEFAULT_CS_CERT_SHA1_PREFIX: &str = "6ece5ece";
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Cobalt Strike — Team Server / Beacon Fingerprint".to_string(),
         description: "Probes a target for Cobalt Strike team server / beacon\n\
@@ -65,7 +65,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

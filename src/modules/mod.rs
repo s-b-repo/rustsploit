@@ -1,6 +1,6 @@
-pub mod creds;
-pub mod exploits;
-pub mod osint;
-pub mod plugins;
-pub mod post;
-pub mod scanners;
+pub(crate) mod creds;
+pub(crate) mod exploits;
+pub(crate) mod osint;
+pub(crate) mod plugins;
+pub(crate) mod post;
+pub(crate) mod scanners;

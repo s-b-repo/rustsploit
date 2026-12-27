@@ -16,16 +16,16 @@ const MAX_PROMPT_CACHE_ENTRIES: usize = 256;
 /// The first concurrent task to need a prompt key acquires the lock,
 /// prompts the user interactively, and caches the result. All subsequent tasks
 /// find the cached answer and skip the prompt entirely.
-pub type PromptCache = Arc<tokio::sync::Mutex<HashMap<String, String>>>;
+pub(crate) type PromptCache = Arc<tokio::sync::Mutex<HashMap<String, String>>>;
 
 /// Create a new empty prompt cache.
-pub fn new_prompt_cache() -> PromptCache {
+pub(crate) fn new_prompt_cache() -> PromptCache {
     Arc::new(tokio::sync::Mutex::new(HashMap::new()))
 }
 
 /// Try to insert into a prompt cache, respecting the size cap.
 /// Returns false if the cache is full (entry not inserted).
-pub fn cache_insert(map: &mut HashMap<String, String>, key: String, value: String) -> bool {
+pub(crate) fn cache_insert(map: &mut HashMap<String, String>, key: String, value: String) -> bool {
     if map.len() >= MAX_PROMPT_CACHE_ENTRIES && !map.contains_key(&key) {
         return false;
     }
@@ -47,7 +47,7 @@ static CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::n
 
 /// RAII guard that decrements the batch refcount on drop, even on early
 /// `?` returns or panics. Use `enter_batch_mode()` to obtain one.
-pub struct BatchGuard(());
+pub(crate) struct BatchGuard(());
 
 impl Drop for BatchGuard {
     fn drop(&mut self) {
@@ -66,13 +66,13 @@ impl Drop for BatchGuard {
 /// so the second batch reused (was poisoned by) the first batch's cached
 /// answers — colliding prompt keys across tenants and modules. Each batch
 /// entry now starts a fresh generation whose first cache access clears it.
-pub fn enter_batch_mode() -> BatchGuard {
+pub(crate) fn enter_batch_mode() -> BatchGuard {
     BATCH_REFCOUNT.fetch_add(1, Ordering::AcqRel);
     BATCH_GEN.fetch_add(1, Ordering::Release);
     BatchGuard(())
 }
 
-pub fn batch_cache() -> &'static PromptCache {
+pub(crate) fn batch_cache() -> &'static PromptCache {
     let current_gen = BATCH_GEN.load(std::sync::atomic::Ordering::Acquire);
     let last_gen = LAST_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
     if current_gen != last_gen {
@@ -95,7 +95,7 @@ pub fn batch_cache() -> &'static PromptCache {
     &BATCH_CACHE
 }
 
-pub fn batch_generation() -> u64 {
+pub(crate) fn batch_generation() -> u64 {
     BATCH_GEN.load(Ordering::Acquire)
 }
 
@@ -123,14 +123,14 @@ tokio::task_local! {
 /// Live per-target progress for a running scan, shared from the scheduler back
 /// to the job manager. All counters are monotonic for the lifetime of one run.
 #[derive(Default)]
-pub struct ScanCounters {
+pub(crate) struct ScanCounters {
     pub total: AtomicU64,
     pub succeeded: AtomicU64,
     pub failed: AtomicU64,
 }
 
 /// The active scan counters, if a job scoped them. `None` for foreground runs.
-pub fn scan_counters() -> Option<Arc<ScanCounters>> {
+pub(crate) fn scan_counters() -> Option<Arc<ScanCounters>> {
     SCAN_COUNTERS.try_with(|c| c.clone()).ok()
 }
 
@@ -245,13 +245,13 @@ impl RunContext {
 ///
 /// Returns `false` if called outside of a `RUN_CONTEXT` scope (e.g. in tests
 /// or top-level CLI code), so it's always safe to call.
-pub fn is_cancelled() -> bool {
+pub(crate) fn is_cancelled() -> bool {
     RUN_CONTEXT
         .try_with(|ctx| ctx.cancel.is_cancelled())
         .unwrap_or(false)
 }
 
-pub fn is_batch_active() -> bool {
+pub(crate) fn is_batch_active() -> bool {
     // Task-scoped flag is AUTHORITATIVE when a RunContext is active: this is
     // what the scheduler sets on every mass-scan per-host context, and a
     // concurrent batch in a DIFFERENT task (background job vs. foreground
@@ -275,7 +275,7 @@ pub fn is_batch_active() -> bool {
 /// scheduler's `pre_batch_prompt` phase). Only then are interactive prompt
 /// answers persisted into tenant global options so the whole batch can reuse
 /// them; ordinary runs must not turn one-off answers into sticky globals.
-pub fn is_prompt_harvest() -> bool {
+pub(crate) fn is_prompt_harvest() -> bool {
     RUN_CONTEXT.try_with(|ctx| ctx.prompt_only).unwrap_or(false)
 }
 
@@ -283,7 +283,7 @@ pub fn is_prompt_harvest() -> bool {
 /// passing to `tokio::select!` or `child.cancelled().await`.
 ///
 /// Returns `None` if called outside of a `RUN_CONTEXT` scope.
-pub fn cancellation_token() -> Option<tokio_util::sync::CancellationToken> {
+pub(crate) fn cancellation_token() -> Option<tokio_util::sync::CancellationToken> {
     RUN_CONTEXT.try_with(|ctx| ctx.cancel.clone()).ok()
 }
 
@@ -295,7 +295,7 @@ pub fn cancellation_token() -> Option<tokio_util::sync::CancellationToken> {
 /// Without that fallback, attribution helpers (`events::emit`, checkpoint
 /// ownership) saw `None` while `tenant::resolve()` saw the real tenant —
 /// splitting one request's findings and checkpoint markers across two stores.
-pub fn current_tenant_id() -> Option<String> {
+pub(crate) fn current_tenant_id() -> Option<String> {
     match RUN_CONTEXT.try_with(|ctx| ctx.tenant_id.clone()) {
         Ok(Some(tid)) => return Some(tid),
         Ok(None) => {}
@@ -310,7 +310,7 @@ pub fn current_tenant_id() -> Option<String> {
 /// by callers that key directories/stores by tenant ("" = the default
 /// namespace, as before). Centralizes the CURRENT_TENANT → RunContext
 /// precedence the ws spool/results handlers used to hand-roll five times.
-pub fn current_tenant_id_or_empty() -> String {
+pub(crate) fn current_tenant_id_or_empty() -> String {
     match crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()) {
         Ok(t) => t,
         Err(e) => match current_tenant_id() {
@@ -325,7 +325,7 @@ pub fn current_tenant_id_or_empty() -> String {
 
 /// Returns the `category/name` path of the module currently running in
 /// this task. Empty when called outside a `RUN_CONTEXT` scope.
-pub fn current_module_path() -> String {
+pub(crate) fn current_module_path() -> String {
     match RUN_CONTEXT.try_with(|ctx| ctx.module_path.clone()) {
         Ok(p) => p,
         Err(e) => {
@@ -352,7 +352,7 @@ pub fn current_module_path() -> String {
 /// output bypassed the API/job capture buffer, store lookups fell back to the
 /// process-global singletons (cross-tenant leakage), and cancellation was
 /// invisible to the detached code.
-pub fn spawn<F>(future: F)
+pub(crate) fn spawn<F>(future: F)
 where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
@@ -399,7 +399,7 @@ where
 
 /// Abort every tracked spawn registered during the current run. Called by
 /// the scheduler in `Module::cleanup` and on cancellation paths.
-pub async fn abort_all_spawned() {
+pub(crate) async fn abort_all_spawned() {
     let run_ctx = match RUN_CONTEXT.try_with(|ctx| ctx.clone()) {
         Ok(ctx) => ctx,
         Err(e) => {
@@ -460,7 +460,7 @@ fn inherit_tenant_id(rc: &mut RunContext) {
 /// Returns the closure's result plus the `RunContext`.
 /// Automatically inherits the tenant identity from `CURRENT_TENANT` (or an
 /// outer `RUN_CONTEXT`) if set.
-pub async fn run_with_context_target<F, Fut, T>(
+pub(crate) async fn run_with_context_target<F, Fut, T>(
     config: crate::config::ModuleConfig,
     target: String,
     f: F,
@@ -481,7 +481,7 @@ where
 /// `CancellationToken` into the `RunContext`. Used by the job manager so that
 /// `Job::kill` can signal cooperative cancellation to module code via
 /// `crate::context::is_cancelled()`.
-pub async fn run_with_context_target_and_cancel<F, Fut, T>(
+pub(crate) async fn run_with_context_target_and_cancel<F, Fut, T>(
     config: crate::config::ModuleConfig,
     target: String,
     cancel: tokio_util::sync::CancellationToken,

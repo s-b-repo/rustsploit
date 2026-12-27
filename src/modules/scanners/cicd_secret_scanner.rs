@@ -165,7 +165,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "CI/CD Pipeline Secret Scanner".to_string(),
         description: "Probes for exposed CI/CD pipeline configurations (GitHub Actions, \
@@ -213,7 +213,11 @@ fn scan_secrets(body: &str) -> Vec<(String, String)> {
                 }
             }
             Err(e) => {
-                crate::meprintln!("[!] cicd secret pattern '{}' failed to compile: {}", label, e);
+                crate::meprintln!(
+                    "[!] cicd secret pattern '{}' failed to compile: {}",
+                    label,
+                    e
+                );
             }
         }
     }
@@ -264,7 +268,7 @@ fn is_pipeline_content(body: &str) -> bool {
 /// Result from probing a single path.
 type ProbeResult = (String, String, Option<(u16, String, String)>);
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

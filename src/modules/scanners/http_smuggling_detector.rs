@@ -7,7 +7,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::cfg_prompt_int_range;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "HTTP Request Smuggling Detector".into(),
         description: "Sends raw ambiguous CL.TE / TE.CL / TE.TE wire-format probes over a \
@@ -39,11 +39,12 @@ enum RawProbe {
 
 async fn raw_probe(host: &str, port: u16, raw: &str, timeout: Duration) -> RawProbe {
     let addr = crate::utils::network::format_host_port(host, port);
-    let mut stream = match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&addr)).await {
-        Ok(Ok(s)) => s,
-        Ok(Err(e)) => return RawProbe::Failed(format!("connect {addr}: {e}")),
-        Err(e) => return RawProbe::Failed(format!("connect {addr} timed out: {e}")),
-    };
+    let mut stream =
+        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&addr)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return RawProbe::Failed(format!("connect {addr}: {e}")),
+            Err(e) => return RawProbe::Failed(format!("connect {addr} timed out: {e}")),
+        };
     if let Err(e) = tokio::time::timeout(timeout, stream.write_all(raw.as_bytes())).await {
         return RawProbe::Failed(format!("write to {addr}: {e}"));
     }
@@ -66,7 +67,7 @@ async fn raw_probe(host: &str, port: u16, raw: &str, timeout: Duration) -> RawPr
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -78,7 +79,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Parse scheme/host/port bracket-aware (target may be a bare host, a
     // host:port, or a full http(s) URL).
     let (scheme, hostport) = match target.split_once("://") {
-        Some((s, rest)) => (s.to_ascii_lowercase(), rest.split('/').next().unwrap_or(rest)),
+        Some((s, rest)) => (
+            s.to_ascii_lowercase(),
+            rest.split('/').next().unwrap_or(rest),
+        ),
         None => ("http".to_string(), target),
     };
     let (host, port) = crate::utils::creds_helper::parse_host_port(hostport, 80)
@@ -88,9 +92,12 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut outcome = ModuleOutcome::ok();
     crate::mprintln!(
         "{}",
-        format!("[*] HTTP Smuggling Detection (raw probes): {}://{}", scheme, authority)
-            .cyan()
-            .bold()
+        format!(
+            "[*] HTTP Smuggling Detection (raw probes): {}://{}",
+            scheme, authority
+        )
+        .cyan()
+        .bold()
     );
 
     if scheme != "http" {
@@ -149,11 +156,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 )
             }
             RawProbe::Responded(None, snippet) => (
-                format!("{name} probe to {authority}: non-HTTP response — inconclusive ({snippet:?})"),
+                format!(
+                    "{name} probe to {authority}: non-HTTP response — inconclusive ({snippet:?})"
+                ),
                 serde_json::json!({"host": host, "port": port, "type": name, "snippet": snippet, "verdict": "inconclusive"}),
             ),
             RawProbe::HeldOpen => (
-                format!("{name} probe to {authority}: connection held open past timeout — possible front-end Content-Length behaviour, desync unconfirmed without timing oracle"),
+                format!(
+                    "{name} probe to {authority}: connection held open past timeout — possible front-end Content-Length behaviour, desync unconfirmed without timing oracle"
+                ),
                 serde_json::json!({"host": host, "port": port, "type": name, "verdict": "inconclusive-held-open"}),
             ),
             RawProbe::Failed(e) => (

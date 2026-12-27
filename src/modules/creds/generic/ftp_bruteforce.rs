@@ -13,7 +13,7 @@ use crate::utils::creds_helper::{self, CredsRun};
 
 const DEFAULT_FTP_PORT: u16 = 21;
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "FTP Brute Force".to_string(),
         description: "Brute-force FTP authentication with support for FTPS (TLS), combo mode, concurrent connections, and subnet/mass scanning.".to_string(),
@@ -74,7 +74,7 @@ impl FtpErrorType {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

@@ -30,7 +30,7 @@ const DEFAULT_TIMEOUT_SECS: i64 = 10;
 // Module metadata
 // ============================================================
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "SSL/TLS Certificate Scanner".into(),
         description:
@@ -867,7 +867,7 @@ fn format_result_for_file(result: &SslScanResult) -> String {
 // Entry point
 // ============================================================
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

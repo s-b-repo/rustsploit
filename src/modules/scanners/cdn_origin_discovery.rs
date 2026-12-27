@@ -6,7 +6,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::{build_http_client, cfg_prompt_port};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "CDN Origin IP Discovery".into(),
         description: "Discovers origin IP addresses behind CDN/WAF by checking crt.sh \
@@ -26,7 +26,7 @@ const ORIGIN_SUBDOMAINS: &[&str] = &[
     "www",
 ];
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

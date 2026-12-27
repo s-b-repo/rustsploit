@@ -13,7 +13,7 @@ use std::time::SystemTime;
 
 /// High-performance non-cryptographic PRNG for packet field randomization.
 /// Each worker thread should create its own instance via `with_thread_seed()`.
-pub struct FastRng {
+pub(crate) struct FastRng {
     s0: u64,
     s1: u64,
 }
@@ -21,7 +21,7 @@ pub struct FastRng {
 impl FastRng {
     /// Create a new RNG seeded from system time + thread ID.
     /// The 16-round warmup eliminates seed correlation across threads.
-    pub fn with_thread_seed(thread_id: usize) -> Self {
+    pub(crate) fn with_thread_seed(thread_id: usize) -> Self {
         let time_seed = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
@@ -35,7 +35,7 @@ impl FastRng {
     }
 
     #[inline(always)]
-    pub fn next_u64(&mut self) -> u64 {
+    pub(crate) fn next_u64(&mut self) -> u64 {
         let mut x = self.s0;
         let y = self.s1;
         self.s0 = y;
@@ -45,7 +45,7 @@ impl FastRng {
     }
 
     #[inline(always)]
-    pub fn next_u32(&mut self) -> u32 {
+    pub(crate) fn next_u32(&mut self) -> u32 {
         // Low 32 bits of a fresh 64-bit draw (truncation is the design here:
         // this is a packet-field randomizer, not a cryptographic RNG).
         // Mask BEFORE converting: a bare `try_from(u64)` would Err (→ MAX)
@@ -54,13 +54,13 @@ impl FastRng {
     }
 
     #[inline(always)]
-    pub fn next_u16(&mut self) -> u16 {
+    pub(crate) fn next_u16(&mut self) -> u16 {
         u16::try_from(self.next_u64() & 0xFFFF).unwrap_or(0)
     }
 
     /// Fill a buffer with pseudo-random bytes (8 at a time, remainder copied).
     #[inline]
-    pub fn fill_bytes(&mut self, buf: &mut [u8]) {
+    pub(crate) fn fill_bytes(&mut self, buf: &mut [u8]) {
         let mut i = 0;
         while i + 8 <= buf.len() {
             let val = self.next_u64().to_le_bytes();
@@ -84,7 +84,7 @@ impl FastRng {
 
     /// Generate a random public IPv4 address, avoiding private/reserved/multicast ranges.
     #[inline(always)]
-    pub fn gen_ipv4_public(&mut self) -> Ipv4Addr {
+    pub(crate) fn gen_ipv4_public(&mut self) -> Ipv4Addr {
         loop {
             let [a, b, c, d] = self.next_u32().to_be_bytes();
             match a {
@@ -101,7 +101,7 @@ impl FastRng {
 
     /// Generate a random ephemeral port (49152–65535).
     #[inline(always)]
-    pub fn gen_ephemeral_port(&mut self) -> u16 {
+    pub(crate) fn gen_ephemeral_port(&mut self) -> u16 {
         (self.next_u16() % 16384) + 49152
     }
 }
@@ -113,7 +113,7 @@ impl FastRng {
 /// Compute the Internet checksum (one's-complement sum) over a byte slice.
 /// Used for IP, TCP, UDP, and ICMP header checksums.
 #[inline(always)]
-pub fn checksum_16(data: &[u8]) -> u16 {
+pub(crate) fn checksum_16(data: &[u8]) -> u16 {
     let mut sum = sum_16(data, 0);
     while (sum >> 16) != 0 {
         sum = (sum & 0xFFFF) + (sum >> 16);
@@ -124,7 +124,7 @@ pub fn checksum_16(data: &[u8]) -> u16 {
 /// Accumulate a 16-bit one's-complement sum with an initial value.
 /// Processes 4 bytes at a time for throughput.
 #[inline(always)]
-pub fn sum_16(data: &[u8], init: u32) -> u32 {
+pub(crate) fn sum_16(data: &[u8], init: u32) -> u32 {
     let mut sum = init;
     let mut i = 0;
     let len = data.len();

@@ -19,7 +19,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("admin", "password"),
 ];
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "RDP Bruteforce".to_string(),
         description:
@@ -36,7 +36,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     creds_helper::run(
         ctx,
         CredsRun {

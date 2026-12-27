@@ -45,7 +45,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Security Headers Audit".to_string(),
         description: "Fetches a target URL, audits the security-relevant response headers, and \
@@ -72,7 +72,7 @@ fn url_with_scheme(t: &str) -> String {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

@@ -16,12 +16,12 @@
 // The framework is detected from the file itself (content first, extension
 // second), so the operator never has to know which dialect a template is in.
 
-pub mod cobaltstrike;
-pub mod empire;
-pub mod generate;
-pub mod manifest;
-pub mod msf;
-pub mod nuclei;
+pub(crate) mod cobaltstrike;
+pub(crate) mod empire;
+pub(crate) mod generate;
+pub(crate) mod manifest;
+pub(crate) mod msf;
+pub(crate) mod nuclei;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -37,7 +37,7 @@ use crate::module_info::ModuleRank;
 /// use free-text — they all collapse onto this scale so the findings the
 /// framework produces carry one comparable severity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Default)]
-pub enum Severity {
+pub(crate) enum Severity {
     #[default]
     Info,
     Low,
@@ -48,7 +48,7 @@ pub enum Severity {
 
 impl Severity {
     /// Parse a framework severity string. Unknown values become `Info`.
-    pub fn parse(raw: &str) -> Self {
+    pub(crate) fn parse(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
             "critical" | "extreme" => Severity::Critical,
             "high" => Severity::High,
@@ -59,7 +59,7 @@ impl Severity {
     }
 
     /// Canonical lowercase name.
-    pub fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Severity::Info => "info",
             Severity::Low => "low",
@@ -71,7 +71,7 @@ impl Severity {
 
     /// Map onto the RustSploit module rank so a translated module is ranked
     /// by the source template's own severity.
-    pub fn module_rank(self) -> ModuleRank {
+    pub(crate) fn module_rank(self) -> ModuleRank {
         match self {
             Severity::Critical => ModuleRank::Excellent,
             Severity::High => ModuleRank::Great,
@@ -84,7 +84,7 @@ impl Severity {
 
 /// One operator-supplied parameter of a template.
 #[derive(Debug, Clone)]
-pub struct TemplateOption {
+pub(crate) struct TemplateOption {
     /// Option key (Metasploit `RPORT`, nuclei variable name, …).
     pub name: String,
     /// Default value, as written in the source template.
@@ -97,7 +97,7 @@ pub struct TemplateOption {
 
 impl TemplateOption {
     /// Build an option with sane defaults.
-    pub fn new(name: &str, default: &str, description: &str) -> Self {
+    pub(crate) fn new(name: &str, default: &str, description: &str) -> Self {
         Self {
             name: name.to_string(),
             default: default.to_string(),
@@ -113,7 +113,7 @@ impl TemplateOption {
 /// exploit body, an Empire launcher): it is metadata plus options, and the
 /// generator turns it into a module scaffold instead.
 #[derive(Debug, Clone, Default)]
-pub enum Protocol {
+pub(crate) enum Protocol {
     /// No reproducible protocol.
     #[default]
     None,
@@ -136,7 +136,7 @@ pub enum Protocol {
 
 /// A framework-independent template: metadata + options + protocol.
 #[derive(Debug, Clone, Default)]
-pub struct Template {
+pub(crate) struct Template {
     /// Which adapter produced this template (`nuclei`, `msf`, …).
     pub framework: String,
     /// Display name of the template.
@@ -171,7 +171,7 @@ impl Template {
     /// This is what a generated module calls at run time: it re-parses the
     /// template it embeds, so the module inherits every improvement to the
     /// bridge engine instead of carrying a frozen copy of its logic.
-    pub fn from_source(source: &str) -> Result<Self> {
+    pub(crate) fn from_source(source: &str) -> Result<Self> {
         let path = Path::new("template");
         let adapter = detect(source, path).ok_or_else(|| {
             anyhow::anyhow!(
@@ -183,7 +183,7 @@ impl Template {
     }
 
     /// Execute the template natively against a target.
-    pub async fn execute(&self, ctx: &ExecutionCtx<'_>) -> Result<Vec<TemplateResult>> {
+    pub(crate) async fn execute(&self, ctx: &ExecutionCtx<'_>) -> Result<Vec<TemplateResult>> {
         let adapter = adapter_by_id(&self.framework)
             .ok_or_else(|| anyhow::anyhow!("no adapter for framework '{}'", self.framework))?;
         adapter.execute(self, ctx).await
@@ -192,7 +192,7 @@ impl Template {
 
 /// The outcome of running one request block of a template.
 #[derive(Debug, Clone)]
-pub struct TemplateResult {
+pub(crate) struct TemplateResult {
     /// Did the matchers fire?
     pub matched: bool,
     /// Human-readable summary.
@@ -206,7 +206,7 @@ pub struct TemplateResult {
 }
 
 /// Everything an adapter needs to run a template against a target.
-pub struct ExecutionCtx<'a> {
+pub(crate) struct ExecutionCtx<'a> {
     /// Target host (IP or hostname).
     pub host: &'a str,
     /// Target port.
@@ -223,7 +223,7 @@ pub struct ExecutionCtx<'a> {
 
 impl<'a> ExecutionCtx<'a> {
     /// The base URL an HTTP template is executed against.
-    pub fn base_url(&self) -> String {
+    pub(crate) fn base_url(&self) -> String {
         let port = self.port;
         let scheme = self.scheme;
         // Bracket bare IPv6 literals; a `::1` host would otherwise produce
@@ -243,7 +243,7 @@ impl<'a> ExecutionCtx<'a> {
 
 /// One bridge to a third-party framework.
 #[async_trait::async_trait]
-pub trait FrameworkAdapter: Send + Sync {
+pub(crate) trait FrameworkAdapter: Send + Sync {
     /// Stable id (`nuclei`, `msf`, …) — also the CLI value for `--framework`.
     fn id(&self) -> &'static str;
 
@@ -278,7 +278,7 @@ pub trait FrameworkAdapter: Send + Sync {
 }
 
 /// Every adapter the framework knows about.
-pub fn adapters() -> &'static [&'static dyn FrameworkAdapter] {
+pub(crate) fn adapters() -> &'static [&'static dyn FrameworkAdapter] {
     // A `static` so the slice has 'static storage; returning `&[...]` directly
     // borrows a temporary array that does not live long enough.
     static ADAPTERS: &[&dyn FrameworkAdapter] = &[
@@ -292,7 +292,7 @@ pub fn adapters() -> &'static [&'static dyn FrameworkAdapter] {
 }
 
 /// Look an adapter up by id (`nuclei`, `msf`, `empire`, `cobaltstrike`, `json`).
-pub fn adapter_by_id(id: &str) -> Option<&'static dyn FrameworkAdapter> {
+pub(crate) fn adapter_by_id(id: &str) -> Option<&'static dyn FrameworkAdapter> {
     let want = id.trim().to_ascii_lowercase();
     adapters()
         .iter()
@@ -305,7 +305,7 @@ pub fn adapter_by_id(id: &str) -> Option<&'static dyn FrameworkAdapter> {
 /// Content wins over the extension: a `.yaml` file may be a nuclei template
 /// or a hand-written manifest, and a `.txt` may hold either. The extension is
 /// only consulted when the content is ambiguous.
-pub fn detect(source: &str, path: &Path) -> Option<&'static dyn FrameworkAdapter> {
+pub(crate) fn detect(source: &str, path: &Path) -> Option<&'static dyn FrameworkAdapter> {
     // 1. Strong content markers first — these are unambiguous.
     for adapter in adapters() {
         if adapter.sniff(source, path) {
@@ -328,7 +328,7 @@ pub fn detect(source: &str, path: &Path) -> Option<&'static dyn FrameworkAdapter
 }
 
 /// Adapter ids joined for the operator-facing help text.
-pub fn adapter_ids() -> String {
+pub(crate) fn adapter_ids() -> String {
     adapters()
         .iter()
         .map(|a| a.id())

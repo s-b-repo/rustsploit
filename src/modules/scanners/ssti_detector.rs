@@ -88,7 +88,7 @@ async fn fetch_capped(client: &reqwest::Client, url: &str) -> Option<String> {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -244,7 +244,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "SSTI Detector".to_string(),
         description: "Probes for Server-Side Template Injection (SSTI) using a polyglot payload and engine-specific probes (Jinja2, Twig, ERB, FreeMarker, Handlebars, Velocity, Smarty) across GET parameters and HTTP headers.".to_string(),

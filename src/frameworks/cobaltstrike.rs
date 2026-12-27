@@ -15,10 +15,10 @@ use anyhow::Result;
 use super::{FrameworkAdapter, Protocol, Severity, Template, TemplateOption};
 
 /// The Cobalt Strike adapter.
-pub static COBALTSTRIKE: CobaltStrikeAdapter = CobaltStrikeAdapter;
+pub(crate) static COBALTSTRIKE: CobaltStrikeAdapter = CobaltStrikeAdapter;
 
 /// Adapter for Cobalt Strike `.cna` aggressor scripts.
-pub struct CobaltStrikeAdapter;
+pub(crate) struct CobaltStrikeAdapter;
 
 impl FrameworkAdapter for CobaltStrikeAdapter {
     fn id(&self) -> &'static str {

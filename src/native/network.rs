@@ -29,14 +29,14 @@ use std::time::Duration;
 /// indefinitely, draining the worker pool and silently degrading throughput.
 /// 5s is long enough that healthy networks never trip it but short enough
 /// that a stuck send returns control to the worker quickly.
-pub const DEFAULT_RAW_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const DEFAULT_RAW_SEND_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Apply `SO_SNDTIMEO` to a `socket2::Socket`. Errors are ignored — the
 /// timeout is a defensive hint, not a correctness requirement, and some
 /// kernels reject it on raw sockets without root. Callers should invoke this
 /// once after creating a raw socket and before handing it to worker threads.
 #[inline]
-pub fn apply_raw_send_timeout(socket: &socket2::Socket) {
+pub(crate) fn apply_raw_send_timeout(socket: &socket2::Socket) {
     if let Err(e) = socket.set_write_timeout(Some(DEFAULT_RAW_SEND_TIMEOUT)) {
         crate::meprintln!("[!] Failed to set write timeout: {}", e);
     }
@@ -79,20 +79,20 @@ pub fn apply_raw_send_timeout(socket: &socket2::Socket) {
 /// Headroom reserved for tokio internals, log file handles, /dev/urandom,
 /// and the framework's own bookkeeping. Subtracted from the rlimit soft cap
 /// before we report a "usable" budget back to the caller.
-pub const RESERVED_FDS: u64 = 256;
+pub(crate) const RESERVED_FDS: u64 = 256;
 
 /// Bounded stand-in used when the `RLIMIT_NPROC` query itself fails. The
 /// previous fallback was `u64::MAX` ("unlimited"), which let a failed query
 /// silently disable thread-count clamping. An unknown limit is now treated
 /// as this finite default so worker clamping still applies.
-pub const FALLBACK_NPROC_LIMIT: u64 = 1024;
+pub(crate) const FALLBACK_NPROC_LIMIT: u64 = 1024;
 
 /// Snapshot of the per-process resource limits relevant to DoS modules.
 /// `usable_fds` is the FD budget the module is allowed to consume after we
 /// account for `RESERVED_FDS`; modules should clamp `worker_count` /
 /// `max_concurrent_fds` to this value.
 #[derive(Clone, Copy, Debug)]
-pub struct DosLimits {
+pub(crate) struct DosLimits {
     pub nofile_soft: u64,
     pub nofile_hard: u64,
     pub nproc_soft: u64,
@@ -151,7 +151,7 @@ fn setrlimit_native(resource: RlimitResource, soft: u64, hard: u64) -> std::io::
 /// `RLIMIT_NPROC` without modifying them. Returns `None` on platforms /
 /// configurations where the syscall fails.
 #[cfg(unix)]
-pub fn read_dos_limits() -> Option<DosLimits> {
+pub(crate) fn read_dos_limits() -> Option<DosLimits> {
     let (no_soft, no_hard) = match getrlimit_native(libc::RLIMIT_NOFILE) {
         Ok(v) => v,
         Err(e) => {
@@ -266,7 +266,10 @@ fn raise_one_limit(
 /// * A failed `RLIMIT_NPROC` query is treated as unknown/bounded
 ///   ([`FALLBACK_NPROC_LIMIT`]), never as unlimited.
 #[cfg(unix)]
-pub fn prepare_dos_limits(needed_fds: u64, needed_threads: u64) -> std::io::Result<DosLimits> {
+pub(crate) fn prepare_dos_limits(
+    needed_fds: u64,
+    needed_threads: u64,
+) -> std::io::Result<DosLimits> {
     let (mut no_soft, mut no_hard) = getrlimit_native(libc::RLIMIT_NOFILE)?;
     // Unknown (query failed) is NOT unlimited: fall back to a bounded
     // default so clamping still applies, and surface the failure.
@@ -338,7 +341,7 @@ pub fn prepare_dos_limits(needed_fds: u64, needed_threads: u64) -> std::io::Resu
 /// `fds_per_worker` lets reflection floods (1 socket per worker) and
 /// connection floods (1 FD per in-flight connection per worker) ask for
 /// the right amount of headroom.
-pub fn ensure_dos_capacity(
+pub(crate) fn ensure_dos_capacity(
     module: &str,
     requested_workers: usize,
     fds_per_worker: usize,
@@ -421,7 +424,7 @@ pub fn ensure_dos_capacity(
 /// `sin_zero` are left zero — appropriate for raw `sendto`/`sendmmsg` calls
 /// where the L4 port lives inside the user-built packet, not the sockaddr.
 #[inline]
-pub fn make_dst_sockaddr(ip: Ipv4Addr) -> libc::sockaddr_in {
+pub(crate) fn make_dst_sockaddr(ip: Ipv4Addr) -> libc::sockaddr_in {
     // SAFETY: `sockaddr_in` is a POSIX POD struct with no Rust-side
     // invariants. The all-zero value is the canonical "uninitialized" state;
     // we then populate `sin_family` and `sin_addr` before any libc call
@@ -441,7 +444,7 @@ pub fn make_dst_sockaddr(ip: Ipv4Addr) -> libc::sockaddr_in {
 /// variant, `sin6_port` is left zero — for raw sockets the L4 port lives
 /// in the user-built packet, not the sockaddr.
 #[inline]
-pub fn make_dst_sockaddr_v6(ip: Ipv6Addr, scope_id: u32) -> libc::sockaddr_in6 {
+pub(crate) fn make_dst_sockaddr_v6(ip: Ipv6Addr, scope_id: u32) -> libc::sockaddr_in6 {
     // SAFETY: `sockaddr_in6` is a POSIX POD struct; same reasoning as the
     // IPv4 variant — we zero-initialise then populate the fields the kernel
     // actually reads.
@@ -458,16 +461,16 @@ pub fn make_dst_sockaddr_v6(ip: Ipv6Addr, scope_id: u32) -> libc::sockaddr_in6 {
 /// IPv4 raw-send destination. Alias so flood modules can name the type
 /// through the native layer instead of reaching for `libc::sockaddr_in`
 /// directly (the batch API still passes these to `sendmmsg` under the hood).
-pub type RawDstV4 = libc::sockaddr_in;
+pub(crate) type RawDstV4 = libc::sockaddr_in;
 /// IPv6 counterpart of [`RawDstV4`].
-pub type RawDstV6 = libc::sockaddr_in6;
+pub(crate) type RawDstV6 = libc::sockaddr_in6;
 
 /// `EPERM`/`EACCES`: the process lacks privilege for the operation (raw
 /// sockets, tuning sysctl-adjacent ioctls) — fatal for a flood worker, not
 /// retryable. Centralised here so modules compare errnos through the native
 /// layer instead of spelling `libc::EPERM` at every call site.
 #[inline]
-pub const fn errno_is_permission_denied(errno: i32) -> bool {
+pub(crate) const fn errno_is_permission_denied(errno: i32) -> bool {
     errno == libc::EPERM || errno == libc::EACCES
 }
 
@@ -476,7 +479,7 @@ pub const fn errno_is_permission_denied(errno: i32) -> bool {
 /// previously special-cased `ENOBUFS` alone now also treat `ENOMEM` the
 /// same way; both mean "try again in a moment".)
 #[inline]
-pub const fn errno_is_resource_exhausted(errno: i32) -> bool {
+pub(crate) const fn errno_is_resource_exhausted(errno: i32) -> bool {
     errno == libc::ENOBUFS || errno == libc::ENOMEM
 }
 
@@ -484,27 +487,27 @@ pub const fn errno_is_resource_exhausted(errno: i32) -> bool {
 /// still in flight, not a failure. Centralised here so call sites compare
 /// errnos through the native layer instead of spelling `libc::EINPROGRESS`.
 #[inline]
-pub const fn errno_is_in_progress(errno: i32) -> bool {
+pub(crate) const fn errno_is_in_progress(errno: i32) -> bool {
     errno == libc::EINPROGRESS
 }
 
 /// `IPPROTO_RAW` as a `socket2::Protocol`, for `Socket::new` call sites in
 /// modules (keeps the `libc::` spelling in the native layer).
 #[inline]
-pub fn raw_protocol() -> socket2::Protocol {
+pub(crate) fn raw_protocol() -> socket2::Protocol {
     socket2::Protocol::from(libc::IPPROTO_RAW)
 }
 
 /// `IPPROTO_ICMP` counterpart of [`raw_protocol`].
 #[inline]
-pub fn icmp_protocol() -> socket2::Protocol {
+pub(crate) fn icmp_protocol() -> socket2::Protocol {
     socket2::Protocol::from(libc::IPPROTO_ICMP)
 }
 
 /// sockaddr variant + the `socklen_t` value the kernel expects for a given
 /// `sendto` call. Use with [`make_dst_sockaddr_any`] / [`send_one_raw_any`]
 /// when the module needs to support both IPv4 and IPv6 targets.
-pub enum DstAddr {
+pub(crate) enum DstAddr {
     V4(libc::sockaddr_in),
     V6(libc::sockaddr_in6),
 }
@@ -514,7 +517,7 @@ impl DstAddr {
     /// the pointer to `&self`, so it's only valid for the duration of the
     /// borrow — which is exactly what `sendto` needs.
     #[inline]
-    pub fn as_ptr_len(&self) -> (*const libc::sockaddr, libc::socklen_t) {
+    pub(crate) fn as_ptr_len(&self) -> (*const libc::sockaddr, libc::socklen_t) {
         match self {
             DstAddr::V4(a) => (
                 a as *const _ as *const libc::sockaddr,
@@ -532,7 +535,7 @@ impl DstAddr {
 /// matters, build the `sockaddr_in6` directly with [`make_dst_sockaddr_v6`]
 /// and wrap with [`DstAddr::V6`] — this convenience uses `scope_id = 0`.
 #[inline]
-pub fn make_dst_sockaddr_any(ip: IpAddr) -> DstAddr {
+pub(crate) fn make_dst_sockaddr_any(ip: IpAddr) -> DstAddr {
     match ip {
         IpAddr::V4(v4) => DstAddr::V4(make_dst_sockaddr(v4)),
         IpAddr::V6(v6) => DstAddr::V6(make_dst_sockaddr_v6(v6, 0)),
@@ -546,7 +549,7 @@ pub fn make_dst_sockaddr_any(ip: IpAddr) -> DstAddr {
 /// `fd` and for matching `dst.sin_family` to whatever socket family `fd`
 /// was opened with (this helper assumes AF_INET).
 #[inline]
-pub fn send_one_raw(fd: i32, buf: &[u8], dst: &libc::sockaddr_in) -> std::io::Result<usize> {
+pub(crate) fn send_one_raw(fd: i32, buf: &[u8], dst: &libc::sockaddr_in) -> std::io::Result<usize> {
     // SAFETY: caller owns `fd` (a valid open socket); `buf` is a Rust slice
     // so the `(ptr, len)` pair points to `buf.len()` initialised bytes;
     // `dst` is a valid `&sockaddr_in` whose layout is ABI-compatible with
@@ -572,7 +575,11 @@ pub fn send_one_raw(fd: i32, buf: &[u8], dst: &libc::sockaddr_in) -> std::io::Re
 /// IPv6 counterpart of [`send_one_raw`]. Caller is responsible for the
 /// `fd` being an AF_INET6 raw socket.
 #[inline]
-pub fn send_one_raw_v6(fd: i32, buf: &[u8], dst: &libc::sockaddr_in6) -> std::io::Result<usize> {
+pub(crate) fn send_one_raw_v6(
+    fd: i32,
+    buf: &[u8],
+    dst: &libc::sockaddr_in6,
+) -> std::io::Result<usize> {
     // SAFETY: identical contract to `send_one_raw` but for the IPv6 sockaddr.
     let ret = unsafe {
         libc::sendto(
@@ -594,7 +601,7 @@ pub fn send_one_raw_v6(fd: i32, buf: &[u8], dst: &libc::sockaddr_in6) -> std::io
 /// Family-agnostic `sendto`. The right `socklen_t` is computed from the
 /// `DstAddr` variant — caller doesn't have to remember IPv4 vs IPv6 sizes.
 #[inline]
-pub fn send_one_raw_any(fd: i32, buf: &[u8], dst: &DstAddr) -> std::io::Result<usize> {
+pub(crate) fn send_one_raw_any(fd: i32, buf: &[u8], dst: &DstAddr) -> std::io::Result<usize> {
     // Runtime guard (previously a `debug_assert_eq!`): the `socklen_t` from
     // `as_ptr_len` must match the size of the dispatched variant, in every
     // build profile — a mismatch here would hand the kernel a bogus length.
@@ -626,7 +633,7 @@ pub fn send_one_raw_any(fd: i32, buf: &[u8], dst: &DstAddr) -> std::io::Result<u
 /// SAFETY: the socket owns a valid fd for the `setsockopt` call; `one` is a
 /// real `c_int` and we pass its real size; `setsockopt` copies the value.
 #[cfg(target_os = "linux")]
-pub fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Socket> {
+pub(crate) fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Socket> {
     use std::os::fd::AsRawFd;
     let socket = socket2::Socket::new(
         socket2::Domain::IPV6,
@@ -684,7 +691,7 @@ pub fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Soc
 /// packet (DNS, NTP, memcached, SSDP, SYN-ACK); for a single fixed destination
 /// pass a slice of the same `sockaddr_in` repeated.
 #[cfg(target_os = "linux")]
-pub fn send_batch_raw(
+pub(crate) fn send_batch_raw(
     fd: i32,
     bufs: &mut [Vec<u8>],
     pkt_len: usize,
@@ -723,7 +730,7 @@ pub fn send_batch_raw(
 /// allocations per batch. Both are only borrowed for the duration of the
 /// `sendmmsg(2)` call; callers must not alias them across concurrent batches.
 #[cfg(target_os = "linux")]
-pub fn send_batch_raw_with(
+pub(crate) fn send_batch_raw_with(
     fd: i32,
     bufs: &mut [Vec<u8>],
     pkt_len: usize,

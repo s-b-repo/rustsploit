@@ -18,7 +18,7 @@ use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::network::{build_http_client, format_host_port, http_get_status_body};
 use crate::utils::{cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_port};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "vLLM Server Scanner".into(),
         description: "Fingerprints a vLLM server: GET /health for liveness and GET /v1/models \
@@ -98,7 +98,7 @@ fn parse_model_ids(body: &str) -> Vec<String> {
     out
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

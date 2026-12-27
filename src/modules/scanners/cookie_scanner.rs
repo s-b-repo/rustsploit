@@ -5,7 +5,7 @@ use std::time::Duration;
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -150,7 +150,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Cookie Security Attribute Scanner".to_string(),
         description: "Probes common paths for Set-Cookie headers and audits cookie security attributes: Secure, HttpOnly, SameSite, Domain scope, and Path scope. Flags missing protections across all discovered cookies.".to_string(),

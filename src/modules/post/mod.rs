@@ -1,2 +1,2 @@
-pub mod linux_sudo_enum;
-pub mod windows_pe_enum;
+pub(crate) mod linux_sudo_enum;
+pub(crate) mod windows_pe_enum;

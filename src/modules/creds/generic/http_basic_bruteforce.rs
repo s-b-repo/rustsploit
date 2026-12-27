@@ -38,7 +38,7 @@ const DEFAULT_CREDENTIALS: &[(&str, &str)] = &[
     ("manager", "manager"),
 ];
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "HTTP Basic Auth Brute Force".to_string(),
         description: "Brute-force HTTP Basic Authentication using username/password wordlists. Supports HTTPS with invalid certificate acceptance, default credential testing, combo mode, concurrent connections, and subnet/mass scanning."
@@ -51,7 +51,7 @@ pub fn info() -> crate::module_info::ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Module-specific prompts first (harvested by the scheduler's dry run
     // along with the helper's own wordlist prompts).
     let use_https = cfg_prompt_yes_no("use_https", "Use HTTPS?", false).await?;
@@ -262,19 +262,12 @@ mod tests {
 
     #[test]
     fn verdict_redirects() {
-        // audit-allow: test
-        assert_eq!( // audit-allow: test
-            http_verdict(302, false, Some("/dashboard")).ok(),
-            Some(false)
-        );
-        assert_eq!( // audit-allow: test
-            http_verdict(302, true, Some("/dashboard")).ok(),
-            Some(true)
-        );
-        assert_eq!( // audit-allow: test
-            http_verdict(302, true, Some("/login?next=/")).ok(),
-            Some(false)
-        );
+        let r1 = http_verdict(302, false, Some("/dashboard")).ok();
+        assert_eq!(r1, Some(false)); // audit-allow: test
+        let r2 = http_verdict(302, true, Some("/dashboard")).ok();
+        assert_eq!(r2, Some(true)); // audit-allow: test
+        let r3 = http_verdict(302, true, Some("/login?next=/")).ok();
+        assert_eq!(r3, Some(false)); // audit-allow: test
         assert!(http_verdict(302, true, None).is_err()); // audit-allow: test
         // Transient statuses stay retryable errors, not verdicts.
         assert!(http_verdict(503, true, None).is_err()); // audit-allow: test

@@ -149,7 +149,7 @@ struct SmtpUserEnumConfig {
 }
 
 /// Main entry point
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -1037,7 +1037,7 @@ fn normalize_target(host: &str, port: u16) -> Result<String> {
     }
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "SMTP User Enumeration".to_string(),
         description: "Enumerates valid usernames on SMTP servers using VRFY commands with wordlist-based concurrent scanning.".to_string(),

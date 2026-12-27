@@ -29,7 +29,7 @@ struct TargetResult {
     results: Vec<MethodResult>,
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let initial_target = ctx
         .target
         .as_single()
@@ -424,7 +424,7 @@ fn write_report(path: &str, results: &[TargetResult]) -> Result<()> {
     fs::write(path, lines.join("\n")).with_context(|| format!("Failed to write report to {}", path))
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "HTTP Method Scanner".to_string(),
         description: "Enumerates allowed HTTP methods on a target to identify dangerous or misconfigured endpoints.".to_string(),

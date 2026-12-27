@@ -26,7 +26,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::creds_helper;
 use crate::utils::{cfg_prompt_default, cfg_prompt_required, cfg_prompt_yes_no};
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "SSH Password Spray".to_string(),
         description: "Sprays a single password across multiple SSH targets and usernames. Avoids account lockouts by distributing attempts across hosts with configurable concurrency and delays.".to_string(),
@@ -172,7 +172,7 @@ impl Statistics {
 
 /// Credential result
 #[derive(Clone, Debug)]
-pub struct SprayResult {
+pub(crate) struct SprayResult {
     pub host: String,
     pub port: u16,
     pub username: String,
@@ -305,7 +305,7 @@ fn load_list_from_file(path: &str) -> Result<Vec<String>> {
 /// the hierarchical rate limiter (the module's `run()` passes its `ctx`
 /// values); runs above `password_spray`'s callers that have no limiter can
 /// pass `crate::rate_limit::shared()` and an empty path.
-pub async fn password_spray(
+pub(crate) async fn password_spray(
     targets: Vec<(String, u16)>,
     usernames: &[String],
     password: &str,
@@ -554,7 +554,7 @@ const DEFAULT_USERNAMES: &[&str] = &[
 ];
 
 /// Main entry point
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

@@ -20,7 +20,7 @@ use crate::scheduler;
 // ============================================================
 
 /// CLI subcommand dispatcher (`exploit`, `scanner`, `creds`, ...).
-pub async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> {
+pub(crate) async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> {
     crate::utils::verbose_log(cli_args.verbose, "Handling CLI command...");
 
     let module = match cli_args.module.clone() {
@@ -82,7 +82,7 @@ pub async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> {
 /// Resolve the user-supplied module path/short-name and run it through the
 /// unified scheduler. Replaces the legacy `dispatch_with_cidr` /
 /// `dispatch_single_target` machinery.
-pub async fn run_module(module_path: &str, raw_target: &str, verbose: bool) -> Result<()> {
+pub(crate) async fn run_module(module_path: &str, raw_target: &str, verbose: bool) -> Result<()> {
     run_module_collecting(module_path, raw_target, verbose)
         .await
         .map(|_| ())
@@ -100,7 +100,7 @@ pub async fn run_module(module_path: &str, raw_target: &str, verbose: bool) -> R
 /// previous step actually observed. Findings are already routed into
 /// LootStore/Workspace/events by the scheduler; returning them here does not
 /// route anything twice.
-pub async fn run_module_collecting(
+pub(crate) async fn run_module_collecting(
     module_path: &str,
     raw_target: &str,
     verbose: bool,
@@ -244,7 +244,7 @@ fn module_index() -> &'static ModuleIndex {
 
 /// Process-wide cached list of `category/name` paths for every registered
 /// module. Sorted, deterministic.
-pub fn discover_modules_cached() -> &'static Vec<String> {
+pub(crate) fn discover_modules_cached() -> &'static Vec<String> {
     &module_index().paths
 }
 
@@ -252,28 +252,28 @@ pub fn discover_modules_cached() -> &'static Vec<String> {
 /// index. Callers doing path validation should use this instead of
 /// `discover_modules().contains(...)`, which cloned ~500 strings per call
 /// to then scan the copy linearly.
-pub fn is_known_module_path(module_path: &str) -> bool {
+pub(crate) fn is_known_module_path(module_path: &str) -> bool {
     module_index().set.contains(module_path)
 }
 
-pub fn discover_modules() -> Vec<String> {
+pub(crate) fn discover_modules() -> Vec<String> {
     discover_modules_cached().clone()
 }
 
 /// Number of registered plugin-category modules (zero unless someone wires
 /// in dynamic plugins through the inventory registry).
-pub fn plugin_count() -> usize {
+pub(crate) fn plugin_count() -> usize {
     module::registered()
         .filter(|e| e.category == module::Category::Plugins)
         .count()
 }
 
 /// Static category list, derived from the `Category` enum.
-pub fn categories() -> &'static [&'static str] {
+pub(crate) fn categories() -> &'static [&'static str] {
     &["scanners", "exploits", "creds", "osint", "plugins", "post"]
 }
 
-pub fn module_info(module_path: &str) -> Option<crate::module_info::ModuleInfo> {
+pub(crate) fn module_info(module_path: &str) -> Option<crate::module_info::ModuleInfo> {
     module::find(module_path).map(|m| m.info())
 }
 
@@ -299,7 +299,7 @@ pub fn module_info(module_path: &str) -> Option<crate::module_info::ModuleInfo> 
 /// ssh_bruteforce` did not.
 ///
 /// Returns `None` for an unknown module.
-pub fn resolve_full_path(module_path: &str) -> Option<String> {
+pub(crate) fn resolve_full_path(module_path: &str) -> Option<String> {
     let path = module_path.trim().to_ascii_lowercase();
     if path.is_empty() {
         return None;
@@ -363,7 +363,7 @@ pub fn resolve_full_path(module_path: &str) -> Option<String> {
 /// `use bluetoth` all land here. It intentionally does NOT resolve to one
 /// module by itself (see step 6 of [`resolve_full_path`]); the caller
 /// picks, or reports the list.
-pub fn module_candidates(input: &str) -> Vec<String> {
+pub(crate) fn module_candidates(input: &str) -> Vec<String> {
     let needle = input.trim().trim_matches('/').to_ascii_lowercase();
     if needle.is_empty() {
         return Vec::new();
@@ -376,24 +376,21 @@ pub fn module_candidates(input: &str) -> Vec<String> {
     // operator fat-fingers. Only single-segment needles get this, and
     // only when they are at least 4 chars (shorter needles produce
     // spurious segment neighbours everywhere).
-    let typo_segments: std::collections::HashSet<String> = if needle.len() >= 4
-        && !needle.contains('/')
-    {
-        let threshold = if needle.len() >= 7 { 2 } else { 1 };
-        let mut segments = std::collections::BTreeSet::new();
-        for path in all {
-            for segment in path.split('/') {
-                if segment != needle
-                    && strsim::levenshtein(&needle, segment) <= threshold
-                {
-                    segments.insert(segment.to_string());
+    let typo_segments: std::collections::HashSet<String> =
+        if needle.len() >= 4 && !needle.contains('/') {
+            let threshold = if needle.len() >= 7 { 2 } else { 1 };
+            let mut segments = std::collections::BTreeSet::new();
+            for path in all {
+                for segment in path.split('/') {
+                    if segment != needle && strsim::levenshtein(&needle, segment) <= threshold {
+                        segments.insert(segment.to_string());
+                    }
                 }
             }
-        }
-        segments.into_iter().collect()
-    } else {
-        std::collections::HashSet::new()
-    };
+            segments.into_iter().collect()
+        } else {
+            std::collections::HashSet::new()
+        };
 
     all.iter()
         .filter(|path| {
@@ -412,7 +409,7 @@ pub fn module_candidates(input: &str) -> Vec<String> {
 /// (like `module::find`) returns the first match, and the shell warns
 /// with this list instead of silently selecting one. Empty for inputs
 /// containing `/` (a path fragment is not a leaf lookup).
-pub fn ambiguous_leaf_matches(input: &str) -> Vec<String> {
+pub(crate) fn ambiguous_leaf_matches(input: &str) -> Vec<String> {
     let leaf = input.trim().to_ascii_lowercase();
     if leaf.is_empty() || leaf.contains('/') {
         return Vec::new();
@@ -431,7 +428,7 @@ pub fn ambiguous_leaf_matches(input: &str) -> Vec<String> {
 /// back to a Levenshtein distance over the full path set.
 ///
 /// Returns `None` when nothing is close enough to be worth suggesting.
-pub fn suggest_module(input: &str) -> Option<String> {
+pub(crate) fn suggest_module(input: &str) -> Option<String> {
     let needle = input.trim();
     if needle.is_empty() {
         return None;
@@ -516,10 +513,8 @@ mod tests {
         let canonical = format!("{}/{}", entry.category.as_str(), entry.name);
 
         // Plural category + multi-segment body: exact `category/name`.
-        assert_eq!( // audit-allow: test
-            resolve_full_path(&canonical).as_deref(),
-            Some(canonical.as_str())
-        );
+        let got = resolve_full_path(&canonical);
+        assert_eq!(got.as_deref(), Some(canonical.as_str())); // audit-allow: test
 
         // Singular category prefix + the exact multi-segment entry name —
         // the spelling `module::find` accepts (`exploit/foo/bar`).
@@ -532,16 +527,12 @@ mod tests {
             module::Category::Post => "post",
         };
         let singular_spelling = format!("{singular_cat}/{}", entry.name);
-        assert_eq!( // audit-allow: test
-            resolve_full_path(&singular_spelling).as_deref(),
-            Some(canonical.as_str())
-        );
+        let got_singular = resolve_full_path(&singular_spelling);
+        assert_eq!(got_singular.as_deref(), Some(canonical.as_str())); // audit-allow: test
 
         // Category-less multi-segment entry name still resolves (any category).
-        assert_eq!( // audit-allow: test
-            resolve_full_path(&entry.name).as_deref(),
-            Some(canonical.as_str())
-        );
+        let got_bare = resolve_full_path(&entry.name);
+        assert_eq!(got_bare.as_deref(), Some(canonical.as_str())); // audit-allow: test
     }
 
     #[test]
@@ -551,10 +542,9 @@ mod tests {
             None => return,
         };
         let canonical = format!("{}/{}", entry.category.as_str(), entry.name);
-        assert_eq!( // audit-allow: test
-            resolve_full_path(&format!("  {}  ", canonical.to_ascii_uppercase())).as_deref(),
-            Some(canonical.as_str())
-        );
+        let padded = format!("  {}  ", canonical.to_ascii_uppercase());
+        let got = resolve_full_path(&padded);
+        assert_eq!(got.as_deref(), Some(canonical.as_str())); // audit-allow: test
     }
 
     #[test]

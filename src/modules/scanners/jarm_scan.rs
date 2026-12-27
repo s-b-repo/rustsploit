@@ -17,7 +17,7 @@ use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::cfg_prompt_port;
 use crate::utils::tls_fingerprint::jarm_fingerprint;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "JARM TLS Server Fingerprint".into(),
         description: "Actively fingerprints a TLS server using the JARM technique: sends 10 \
@@ -61,7 +61,7 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

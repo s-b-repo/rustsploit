@@ -15,10 +15,10 @@ use anyhow::Result;
 use super::{FrameworkAdapter, Protocol, Severity, Template, TemplateOption};
 
 /// The Empire adapter.
-pub static EMPIRE: EmpireAdapter = EmpireAdapter;
+pub(crate) static EMPIRE: EmpireAdapter = EmpireAdapter;
 
 /// Adapter for PowerShell Empire launcher modules.
-pub struct EmpireAdapter;
+pub(crate) struct EmpireAdapter;
 
 impl FrameworkAdapter for EmpireAdapter {
     fn id(&self) -> &'static str {
@@ -248,14 +248,10 @@ class Invoke-Shellcode:
 
     #[test]
     fn apostrophe_inside_value_does_not_truncate() {
-        assert_eq!( // audit-allow: test
-            quoted_value("'Description': \"don't stop\"", "Description").as_deref(),
-            Some("don't stop")
-        ); // audit-allow: test
-        assert_eq!( // audit-allow: test
-            quoted_value(r"'Description': 'don\'t stop'", "Description").as_deref(),
-            Some("don't stop")
-        ); // audit-allow: test
+        let q1 = quoted_value("'Description': \"don't stop\"", "Description");
+        assert_eq!(q1.as_deref(), Some("don't stop")); // audit-allow: test
+        let q2 = quoted_value(r"'Description': 'don\'t stop'", "Description");
+        assert_eq!(q2.as_deref(), Some("don't stop")); // audit-allow: test
         // Substring inside a longer word must not match.
         assert_eq!(quoted_value("'CoAuthorName': 'mallory'", "Author"), None); // audit-allow: test
     }

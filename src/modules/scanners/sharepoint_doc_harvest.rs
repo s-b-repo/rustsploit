@@ -119,7 +119,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "SharePoint Anonymous Document Harvester".to_string(),
         description:
@@ -385,7 +385,6 @@ fn extract_staff_names(text: &str) -> Vec<String> {
     names
 }
 
-
 /// Sanitize a server-supplied filename for local download: basename only,
 /// query/fragment stripped, path separators and control/unsafe characters
 /// neutralized, `.`/`..`/empty rejected. A hostile server URL such as
@@ -449,7 +448,7 @@ fn unique_download_path(output_dir: &str, filename: &str) -> std::path::PathBuf 
     dir.join(filename)
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -1018,7 +1017,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                                 );
                             }
                             Err(e) => {
-                                crate::meprintln!("    [!] Download GET for {} failed: {}", doc_url, e);
+                                crate::meprintln!(
+                                    "    [!] Download GET for {} failed: {}",
+                                    doc_url,
+                                    e
+                                );
                             }
                         }
                     }
@@ -1104,7 +1107,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                                         } else {
                                             crate::mprintln!(
                                                 "{}",
-                                                format!("    [+] Saved: {}", filepath.display()).green()
+                                                format!("    [+] Saved: {}", filepath.display())
+                                                    .green()
                                             );
                                         }
                                     }
@@ -1125,13 +1129,20 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                                 );
                             }
                             Err(e) => {
-                                crate::meprintln!("    [!] Download GET for {} failed: {}", file_url, e);
+                                crate::meprintln!(
+                                    "    [!] Download GET for {} failed: {}",
+                                    file_url,
+                                    e
+                                );
                             }
                         }
                     }
                 }
                 Ok(resp) => {
-                    crate::mprintln!("{}", format!("[*] {}: {}", file_url, resp.status()).dimmed());
+                    crate::mprintln!(
+                        "{}",
+                        format!("[*] {}: {}", file_url, resp.status()).dimmed()
+                    );
                 }
                 Err(e) => {
                     crate::mprintln!("{}", format!("[-] {}: {}", file_url, e).dimmed());
@@ -1500,9 +1511,12 @@ mod tests {
 
     #[test]
     fn traversal_filenames_are_neutralized() {
-        assert_eq!(sanitize_download_filename("../../etc/cron.d/x").as_deref(), Some("x")); // audit-allow: test
-        assert_eq!(sanitize_download_filename("https://h/a/b/report.pdf?x=1").as_deref(), Some("report.pdf")); // audit-allow: test
-        assert_eq!(sanitize_download_filename("..\\..\\evil.exe").as_deref(), Some("evil.exe")); // audit-allow: test
+        let s1 = sanitize_download_filename("../../etc/cron.d/x");
+        assert_eq!(s1.as_deref(), Some("x")); // audit-allow: test
+        let s2 = sanitize_download_filename("https://h/a/b/report.pdf?x=1");
+        assert_eq!(s2.as_deref(), Some("report.pdf")); // audit-allow: test
+        let s3 = sanitize_download_filename("..\\..\\evil.exe");
+        assert_eq!(s3.as_deref(), Some("evil.exe")); // audit-allow: test
         assert_eq!(sanitize_download_filename(".."), None); // audit-allow: test
         assert_eq!(sanitize_download_filename(""), None); // audit-allow: test
         assert_eq!(sanitize_download_filename("/"), None); // audit-allow: test

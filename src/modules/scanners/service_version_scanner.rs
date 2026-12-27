@@ -6,7 +6,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::cfg_prompt_int_range;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Service Version Scanner".into(),
         description: "Enhanced service detection with version fingerprinting using \
@@ -38,7 +38,7 @@ const COMMON_SERVICE_PORTS: &[(u16, &str)] = &[
     (8080, "http"),
 ];
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

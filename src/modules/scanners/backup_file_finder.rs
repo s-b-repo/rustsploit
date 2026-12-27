@@ -8,7 +8,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::{build_http_client, cfg_prompt_int_range};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Backup File Finder v2".into(),
         description: "Probes 200+ backup/config file patterns with 50 concurrency. \
@@ -68,7 +68,7 @@ const BACKUP_PATTERNS: &[&str] = &[
     "pnpm-lock.yaml",
 ];
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -113,7 +113,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     if !soft404_signatures.is_empty() {
         crate::mprintln!(
             "{}",
-            format!("[*] Soft-404 calibration signatures: {:?}", soft404_signatures).cyan()
+            format!(
+                "[*] Soft-404 calibration signatures: {:?}",
+                soft404_signatures
+            )
+            .cyan()
         );
     }
     let soft404_signatures = Arc::new(soft404_signatures);

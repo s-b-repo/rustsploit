@@ -4,7 +4,7 @@ use anyhow::{Context, Result};
 use colored::*;
 use std::time::Duration;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "DNS Zone Transfer (AXFR)".into(),
         description: "Attempts AXFR zone transfer against discovered nameservers to \
@@ -29,7 +29,7 @@ const FALLBACK_NAMESERVERS: &[&str] = &["1.1.1.1", "8.8.8.8", "9.9.9.9"];
 /// AXFR timeout — the zone can be large, so this is generous.
 const AXFR_TIMEOUT_SECS: u64 = 30;
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

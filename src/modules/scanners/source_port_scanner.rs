@@ -17,7 +17,7 @@ use tokio::sync::Semaphore;
 use tokio::time::{Duration, timeout};
 
 /// Module metadata for `info` command.
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Source Port Scanner".into(),
         description: "Firewall bypass scanner that discovers which source ports are allowed \
@@ -49,7 +49,7 @@ struct ScanSettings {
 }
 
 /// Main module entrypoint.
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

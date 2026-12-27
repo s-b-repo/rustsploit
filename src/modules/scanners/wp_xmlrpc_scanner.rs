@@ -38,7 +38,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "WordPress XML-RPC Scanner".to_string(),
         description: "Detects /xmlrpc.php exposure on WordPress sites, enumerates allowed methods \
@@ -64,7 +64,7 @@ fn url_with_scheme(t: &str) -> String {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()

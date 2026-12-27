@@ -26,10 +26,10 @@ use serde::Deserialize;
 use super::{FrameworkAdapter, Protocol, Severity, Template, TemplateOption};
 
 /// The generic-manifest adapter.
-pub static MANIFEST: ManifestAdapter = ManifestAdapter;
+pub(crate) static MANIFEST: ManifestAdapter = ManifestAdapter;
 
 /// Adapter for hand-written JSON manifests.
-pub struct ManifestAdapter;
+pub(crate) struct ManifestAdapter;
 
 #[derive(Debug, Deserialize)]
 struct JsonManifest {

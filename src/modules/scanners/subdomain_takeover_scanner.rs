@@ -134,7 +134,7 @@ fn banner() {
     crate::mprintln!();
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Subdomain Takeover Detector".to_string(),
         description: "Resolves the CNAME chain for a host, identifies the cloud provider, and \
@@ -261,7 +261,7 @@ async fn resolves_to_address(host: &str, resolver: &str) -> Result<bool> {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -281,7 +281,8 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     if let Some(err) = &chain_error {
         crate::meprintln!(
             "[!] CNAME chain lookup for {} was inconclusive (transport error: {}) — chain may be incomplete",
-            host, err
+            host,
+            err
         );
     }
     if chain.is_empty() {
@@ -326,7 +327,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Dangling verdict requires AUTHORITATIVE emptiness: transport errors in
     // either the chain walk or the address lookup are inconclusive (Note),
     // never Vulnerable. IPv6-only hosts (AAAA but no A) are not dangling.
-    match (chain_error.as_ref(), resolves_to_address(&host, &resolver).await) {
+    match (
+        chain_error.as_ref(),
+        resolves_to_address(&host, &resolver).await,
+    ) {
         (_, Ok(true)) => {}
         (Some(err), _) => {
             outcome.findings.push(Finding {
@@ -340,7 +344,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             outcome.findings.push(Finding {
                 target: host.clone(),
                 kind: FindingKind::Note,
-                message: format!("Address lookup for {host} inconclusive ({e}) — dangling CNAME status unknown"),
+                message: format!(
+                    "Address lookup for {host} inconclusive ({e}) — dangling CNAME status unknown"
+                ),
                 data: Some(serde_json::json!({"terminal": terminal, "error": format!("{e}")})),
             });
         }
@@ -381,7 +387,11 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 {
                     Ok(t) => t,
                     Err(e) => {
-                        crate::meprintln!("[!] Failed to read response body from {}: {} — skipping fingerprint check for this scheme", url, e);
+                        crate::meprintln!(
+                            "[!] Failed to read response body from {}: {} — skipping fingerprint check for this scheme",
+                            url,
+                            e
+                        );
                         continue;
                     }
                 };

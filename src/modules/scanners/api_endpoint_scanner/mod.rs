@@ -33,7 +33,7 @@ use config::{
 use enumerate::{configure_injection_payloads, enumerate_endpoints, parse_endpoint_file};
 use scan::scan_endpoint;
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -401,7 +401,7 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
-pub fn info() -> crate::module_info::ModuleInfo {
+pub(crate) fn info() -> crate::module_info::ModuleInfo {
     crate::module_info::ModuleInfo {
         name: "API Endpoint Scanner".to_string(),
         description: "Comprehensive REST API endpoint discovery and vulnerability scanner with \

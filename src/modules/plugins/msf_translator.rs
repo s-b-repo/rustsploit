@@ -43,7 +43,7 @@ use crate::module::{ModuleCtx, ModuleOutcome};
 use crate::module_info::ModuleInfo;
 use crate::utils::cfg_prompt_default;
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "MSF → RustSploit Module Translator".to_string(),
         description: "Reads Metasploit .rb module metadata (Name, Description, Author, \
@@ -124,7 +124,13 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     let lit = crate::frameworks::generate::rust_string_literal;
     let doc = |s: &str| -> String {
         s.chars()
-            .map(|c| if c == '\n' || c == '\r' || u32::from(c) < 0x20 { ' ' } else { c })
+            .map(|c| {
+                if c == '\n' || c == '\r' || u32::from(c) < 0x20 {
+                    ' '
+                } else {
+                    c
+                }
+            })
             .collect::<String>()
             .replace("*/", "* /")
     };
@@ -225,7 +231,9 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     out.push_str("    if crate::utils::is_batch_mode() {\n");
     out.push_str(&format!(
         "        anyhow::bail!({});\n",
-        lit(&format!("{module_name} interactive mode is not suitable for mass scan."))
+        lit(&format!(
+            "{module_name} interactive mode is not suitable for mass scan."
+        ))
     ));
     out.push_str("    }\n\n");
 
@@ -264,7 +272,11 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
                 }
             })
             .collect();
-        let ident = if ident.is_empty() { "option".to_string() } else { ident };
+        let ident = if ident.is_empty() {
+            "option".to_string()
+        } else {
+            ident
+        };
         // Required options must be supplied (no silent default): prompt with
         // cfg_prompt_required so a missing required value fails the run
         // instead of probing with an empty string.
@@ -308,7 +320,10 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     out.push_str("        kind: FindingKind::Note,\n");
     out.push_str(&format!(
         "        message: {}.into(),\n",
-        lit(&format!("{} — stub probe (manual exploit logic required)", doc(&meta.name)))
+        lit(&format!(
+            "{} — stub probe (manual exploit logic required)",
+            doc(&meta.name)
+        ))
     ));
     out.push_str("        data: Some(serde_json::json!({\"marker_present\": marker, \"body_len\": body.len(), \"stub\": true})),\n");
     out.push_str("    });\n");
@@ -374,11 +389,16 @@ fn load_generic_manifest(path: &str) -> Result<MsfMeta> {
 fn validate_output_dir(raw: &str, category: &str) -> Result<std::path::PathBuf> {
     let path = Path::new(raw.trim());
     if path.is_absolute() {
-        anyhow::bail!("output_dir '{}' must be a relative path under src/modules/{category}", raw);
+        anyhow::bail!(
+            "output_dir '{}' must be a relative path under src/modules/{category}",
+            raw
+        );
     }
     for component in path.components() {
         match component {
-            std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+            std::path::Component::ParentDir
+            | std::path::Component::RootDir
+            | std::path::Component::Prefix(_) => {
                 anyhow::bail!("output_dir '{}' contains a traversal component", raw);
             }
             _ => {}
@@ -395,8 +415,7 @@ fn validate_output_dir(raw: &str, category: &str) -> Result<std::path::PathBuf> 
     Ok(path.to_path_buf())
 }
 
-
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -489,7 +508,10 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // module compiles away and can never be run.
     let registered = crate::frameworks::generate::declare_in_parent(&output_dir_buf, &module_name);
     if registered {
-        crate::mprintln!("[i] declared in {}", output_dir_buf.join("mod.rs").display());
+        crate::mprintln!(
+            "[i] declared in {}",
+            output_dir_buf.join("mod.rs").display()
+        );
     } else {
         crate::meprintln!(
             "[!] generated module was NOT wired into a mod.rs — add `pub mod {module_name};` to {} manually",

@@ -5,7 +5,7 @@ use anyhow::Result;
 use crate::module::{ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "GATT Enumerator".to_string(),
         description: "Connects to a BLE target and dumps its full GATT surface: services, \
@@ -23,7 +23,7 @@ pub fn info() -> ModuleInfo {
 }
 
 #[cfg(feature = "bluetooth")]
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     use btleplug::api::{CharPropFlags, Peripheral as _};
 
     use crate::bluetooth::{adapter, gatt_client, resolve_target_mac};

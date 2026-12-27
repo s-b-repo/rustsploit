@@ -4,7 +4,7 @@ use colored::*;
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "Linux Privilege Escalation Checklist".into(),
         description: "Reference checklist of privilege escalation vectors (CHECKLIST ONLY — \
@@ -19,7 +19,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Local checklist: registered `local`, so the scheduler drops any
     // network target and runs this once on local state (no per-host fan-out).
     let target = ctx.target.as_single().unwrap_or("");
@@ -63,4 +63,9 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     Ok(outcome)
 }
-crate::register_native_module!(crate::module::Category::Post, "linux/sudo_enum", native, local);
+crate::register_native_module!(
+    crate::module::Category::Post,
+    "linux/sudo_enum",
+    native,
+    local
+);

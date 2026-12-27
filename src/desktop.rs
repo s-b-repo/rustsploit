@@ -29,7 +29,7 @@ const NOTIFY_INTERFACE: &str = "org.freedesktop.Notifications";
 
 /// The desktop environment the shell is running under.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DesktopEnvironment {
+pub(crate) enum DesktopEnvironment {
     /// KDE Plasma (Wayland or X11).
     Plasma,
     /// GNOME (and GNOME Shell / Mutter based sessions).
@@ -42,7 +42,7 @@ pub enum DesktopEnvironment {
 
 impl DesktopEnvironment {
     /// A short human-readable label.
-    pub fn label(&self) -> &'static str {
+    pub(crate) fn label(&self) -> &'static str {
         match self {
             DesktopEnvironment::Plasma => "KDE Plasma",
             DesktopEnvironment::Gnome => "GNOME",
@@ -52,7 +52,7 @@ impl DesktopEnvironment {
     }
 
     /// Is this a session the framework knows how to talk to?
-    pub fn is_known(&self) -> bool {
+    pub(crate) fn is_known(&self) -> bool {
         matches!(self, DesktopEnvironment::Plasma | DesktopEnvironment::Gnome)
     }
 }
@@ -69,7 +69,7 @@ impl fmt::Display for DesktopEnvironment {
 /// colon-separated list (`"KDE"` on Plasma, `"GNOME"` on GNOME, and
 /// `"ubuntu:GNOME"` on Ubuntu). `DESKTOP_SESSION` is the older fallback, and
 /// `XDG_SESSION_TYPE` distinguishes a graphical session from a TTY.
-pub fn detect() -> DesktopEnvironment {
+pub(crate) fn detect() -> DesktopEnvironment {
     let current = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_else(|_| String::new());
     let session = std::env::var("DESKTOP_SESSION").unwrap_or_else(|_| String::new());
     let session_type = std::env::var("XDG_SESSION_TYPE").unwrap_or_else(|_| String::new());
@@ -104,7 +104,7 @@ pub fn detect() -> DesktopEnvironment {
 
 /// Notification urgency, mapping to the freedesktop urgency levels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Urgency {
+pub(crate) enum Urgency {
     Low,
     Normal,
     Critical,
@@ -127,7 +127,7 @@ impl Urgency {
 /// Cheap check: look up the well-known name's owner. On a headless box there
 /// is no session bus at all, and the lookup fails immediately.
 #[cfg(feature = "desktop")]
-pub async fn notifications_available() -> bool {
+pub(crate) async fn notifications_available() -> bool {
     if std::env::var("DBUS_SESSION_BUS_ADDRESS").is_err() {
         return false;
     }
@@ -153,7 +153,7 @@ pub async fn notifications_available() -> bool {
 /// `org.freedesktop.Notifications`. Errors are returned, never swallowed —
 /// the caller decides whether a missing notification daemon matters.
 #[cfg(feature = "desktop")]
-pub async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow::Result<()> {
+pub(crate) async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow::Result<()> {
     let conn = zbus::Connection::session()
         .await
         .map_err(|e| anyhow::anyhow!("session bus unavailable: {e}"))?;
@@ -213,7 +213,7 @@ pub async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow::Result
 /// stdout, so it must not be captured into the spool or the results file.
 ///
 /// The caller is responsible for writing to the real stdout.
-pub fn terminal_title(title: &str) -> String {
+pub(crate) fn terminal_title(title: &str) -> String {
     // Strip any control characters: the title is echoed by the terminal and
     // must not be able to inject escape sequences of its own.
     let clean: String = title
@@ -227,7 +227,7 @@ pub fn terminal_title(title: &str) -> String {
 /// Report the desktop environment and the notification capability.
 ///
 /// Used by the `desktop` shell command.
-pub async fn describe() -> String {
+pub(crate) async fn describe() -> String {
     let de = detect();
     let mut out = String::new();
     out.push_str(&format!("Desktop environment : {de}\n"));

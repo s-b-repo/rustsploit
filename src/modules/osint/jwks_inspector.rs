@@ -50,7 +50,6 @@ fn banner() {
     crate::mprintln!();
 }
 
-
 /// True when the URL's FINAL PATH SEGMENT names a JWKS endpoint
 /// (`jwks`, `jwks.json`, `keys`, `certs`). Substring matching classified
 /// `https://keys.example.com/` (host contains "keys") and `/api/keys-list`
@@ -70,7 +69,7 @@ fn is_jwks_url(url: &str) -> bool {
     matches!(last, "jwks" | "jwks.json" | "keys" | "certs")
 }
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "JWKS Inspector".to_string(),
         description: "Discovers JWKS endpoints under common paths, parses the key set, prints a \
@@ -184,7 +183,7 @@ fn pem_from_rsa_n_e(n_b64: &str, e_b64: &str) -> Option<String> {
     Some(pem)
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
@@ -201,16 +200,15 @@ pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let client = build_http_client(Duration::from_secs(10))?;
 
-    let candidates: Vec<String> =
-        if is_jwks_url(&base) {
-            vec![base.clone()]
-        } else {
-            let stripped = base.trim_end_matches('/').to_string();
-            JWKS_PATHS
-                .iter()
-                .map(|p| format!("{}{}", stripped, p))
-                .collect()
-        };
+    let candidates: Vec<String> = if is_jwks_url(&base) {
+        vec![base.clone()]
+    } else {
+        let stripped = base.trim_end_matches('/').to_string();
+        JWKS_PATHS
+            .iter()
+            .map(|p| format!("{}{}", stripped, p))
+            .collect()
+    };
 
     let mut found_url: Option<String> = None;
     let mut keyset: serde_json::Value = serde_json::Value::Null;
@@ -427,7 +425,8 @@ mod tests {
 
     #[test]
     fn jwks_url_classification_is_path_segment_based() {
-        assert!(is_jwks_url("https://auth.example.com/.well-known/jwks.json")); // audit-allow: test
+        let wk = is_jwks_url("https://auth.example.com/.well-known/jwks.json");
+        assert!(wk); // audit-allow: test
         assert!(is_jwks_url("https://auth.example.com/oauth2/jwks")); // audit-allow: test
         assert!(is_jwks_url("https://h/keys")); // audit-allow: test
         assert!(!is_jwks_url("https://keys.example.com/")); // audit-allow: test

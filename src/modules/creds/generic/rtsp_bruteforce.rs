@@ -23,7 +23,7 @@ const DEFAULTS: &[(&str, &str)] = &[
     ("guest", "guest"),
 ];
 
-pub fn info() -> ModuleInfo {
+pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {
         name: "RTSP Bruteforce".to_string(),
         description: "Tests RTSP DESCRIBE auth (HTTP-Basic) on a given path. Single-target — \
@@ -37,7 +37,7 @@ pub fn info() -> ModuleInfo {
     }
 }
 
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = ctx
         .target
         .as_single()
