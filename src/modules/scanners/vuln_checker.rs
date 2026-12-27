@@ -3,7 +3,7 @@ use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::{cfg_prompt_default, cfg_prompt_required, normalize_target};
 use anyhow::Context;
 use anyhow::Result;
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 
 pub(crate) fn info() -> ModuleInfo {

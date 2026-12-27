@@ -1,4 +1,4 @@
-use colored::*;
+use colored::Colorize;
 use serde::{Deserialize, Serialize};
 
 /// Module metadata — returned by optional `pub fn info() -> ModuleInfo` in modules.

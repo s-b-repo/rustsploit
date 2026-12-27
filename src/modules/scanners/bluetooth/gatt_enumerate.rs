@@ -134,7 +134,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 #[cfg(not(feature = "bluetooth"))]
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     tracing::trace!(
         "gatt_enumerate unavailable without bluetooth feature (target {:?})",
         ctx.target

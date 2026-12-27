@@ -6,7 +6,7 @@
 //! is a common finding because it lets attackers spoof email From headers.
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::net::{IpAddr, SocketAddr};
 use tokio::time::{Duration, timeout};
 

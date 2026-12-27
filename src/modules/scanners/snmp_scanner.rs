@@ -12,7 +12,7 @@ use crate::utils::{
     cfg_prompt_yes_no,
 };
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::timeout;

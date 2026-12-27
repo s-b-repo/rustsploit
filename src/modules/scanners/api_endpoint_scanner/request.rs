@@ -10,7 +10,7 @@ use std::io::Write;
 use std::path::Path;
 
 use anyhow::Result;
-use colored::*;
+use colored::Colorize;
 use futures::StreamExt;
 use rand::seq::IndexedRandom;
 use reqwest::{Client, Method, Response};

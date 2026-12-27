@@ -272,6 +272,8 @@ mod tests {
         let (hosts, services) = import_nmap_xml(&path).await.expect("import"); // audit-allow: test
         assert_eq!(hosts, 2, "two <host> elements with IPs"); // audit-allow: test
         assert_eq!(services, 3, "open ports only (22, 80, 443)"); // audit-allow: test
-        let _ = std::fs::remove_dir_all(&dir); // audit-allow: test
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            tracing::trace!("cleanup {dir:?}: {e}");
+        }
     }
 }

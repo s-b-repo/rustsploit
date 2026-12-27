@@ -10,7 +10,7 @@ use axum::{
     response::{IntoResponse, Json, Response},
     routing::{any, get, post},
 };
-use colored::*;
+use colored::Colorize;
 use serde_json::{Value, json};
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;

@@ -8,7 +8,7 @@
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::collections::BTreeSet;
 use std::time::Duration;
 

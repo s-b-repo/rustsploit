@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use base64::Engine;
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 
 use crate::module::{FindingKind, ModuleCtx, ModuleOutcome};

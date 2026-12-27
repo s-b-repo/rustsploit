@@ -11,7 +11,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
-use colored::*;
+use colored::Colorize;
 use reqwest::{Client, Method};
 use serde_json::json;
 

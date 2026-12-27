@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use std::fs::File;
 use std::io::Write;
 

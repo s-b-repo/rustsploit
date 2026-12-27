@@ -21,7 +21,7 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};

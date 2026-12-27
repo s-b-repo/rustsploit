@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use futures::{StreamExt, stream};
 use reqwest::Method;
 

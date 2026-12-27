@@ -1,7 +1,7 @@
 use std::io::Write;
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use serde::Serialize;
 
 /// Write data to a file, rejecting symlinks atomically with O_NOFOLLOW.

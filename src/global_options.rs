@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 
-use colored::*;
+use colored::Colorize;
 use once_cell::sync::Lazy;
 use tokio::sync::RwLock;
 

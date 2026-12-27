@@ -1,7 +1,7 @@
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 
 pub(crate) fn info() -> ModuleInfo {

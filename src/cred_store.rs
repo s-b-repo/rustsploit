@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use colored::*;
+use colored::Colorize;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;

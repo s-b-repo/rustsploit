@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use anyhow::{Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use futures::{StreamExt, stream};
 use reqwest::Client;
 

@@ -12,7 +12,7 @@ use std::net::IpAddr;
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use tokio::process::Command;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};

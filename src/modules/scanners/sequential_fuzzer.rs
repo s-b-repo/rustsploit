@@ -5,7 +5,7 @@ use crate::utils::{
 };
 use anyhow::{Context, Result};
 use base64::{Engine as _, engine::general_purpose};
-use colored::*;
+use colored::Colorize;
 use rand::seq::IndexedRandom;
 use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};

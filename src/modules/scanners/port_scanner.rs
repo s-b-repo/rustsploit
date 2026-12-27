@@ -3,7 +3,7 @@ use crate::utils::{
     cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_output_file, cfg_prompt_yes_no,
 };
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use rand::{RngExt, rng};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{

@@ -11,7 +11,7 @@ use crate::utils::{
     cfg_prompt_int_range, cfg_prompt_output_file, cfg_prompt_port, cfg_prompt_yes_no,
 };
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::time::timeout;

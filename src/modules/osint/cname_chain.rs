@@ -6,7 +6,7 @@
 //! providers — feeder for `subdomain_takeover_scanner`.
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use futures::stream::StreamExt;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;

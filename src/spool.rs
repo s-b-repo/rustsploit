@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use once_cell::sync::Lazy;
 
 /// Global spool state for console logging.

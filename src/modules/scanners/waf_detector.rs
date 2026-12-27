@@ -10,7 +10,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::{cfg_prompt_int_range, cfg_prompt_output_file, cfg_prompt_yes_no};
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::collections::HashMap;
 use std::time::Duration;
 

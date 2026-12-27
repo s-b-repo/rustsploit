@@ -16,7 +16,7 @@ use tokio::time::{Duration, Instant};
 
 use socket2::{Domain, Protocol, Socket, Type};
 
-use colored::*;
+use colored::Colorize;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use anyhow::{Context, Result, anyhow, bail};

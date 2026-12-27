@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use colored::*;
+use colored::Colorize;
 use tracing_subscriber::EnvFilter;
 
 mod api;

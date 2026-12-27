@@ -7,7 +7,7 @@
 //! from the test origin — which is itself a finding.
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;

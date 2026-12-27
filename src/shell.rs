@@ -1,7 +1,7 @@
 use std::io::{self, Write};
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use ipnetwork::IpNetwork;
 use rustyline::completion::{Completer, Pair};
 use rustyline::error::ReadlineError;

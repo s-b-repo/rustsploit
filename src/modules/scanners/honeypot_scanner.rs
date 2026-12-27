@@ -6,7 +6,7 @@ use crate::utils::{
 };
 use crate::utils::{is_subnet_target, parse_subnet, subnet_host_count};
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::sync::{
     Arc,
     atomic::{AtomicUsize, Ordering},

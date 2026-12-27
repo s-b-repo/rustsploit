@@ -8,7 +8,7 @@
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::{cfg_prompt_default, cfg_prompt_required, cfg_prompt_yes_no};
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use ssh2::Session;
 use std::{
     fs::File,

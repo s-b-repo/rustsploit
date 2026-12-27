@@ -1,0 +1,5 @@
+# Allow panicking test helpers (`unwrap`, `expect`, `panic!`) inside `#[cfg(test)]`
+# and integration test crates while keeping them `deny` in all production code.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+allow-panic-in-tests = true

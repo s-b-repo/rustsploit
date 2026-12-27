@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::{cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_port};

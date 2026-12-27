@@ -7,7 +7,7 @@
 //! is a recurring high-impact finding (OWASP A05:2021).
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};

@@ -11,7 +11,7 @@ use crate::utils::{
     cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_output_file, cfg_prompt_yes_no,
 };
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;

@@ -5,7 +5,7 @@ use crate::utils::{
     cfg_prompt_yes_no,
 };
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use std::{
     fs::File,
     io::{BufWriter, Write},

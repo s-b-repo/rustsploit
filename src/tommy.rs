@@ -13,7 +13,7 @@
 
 use std::io::{self, BufRead, Write};
 
-use colored::*;
+use colored::Colorize;
 
 /// One page in the walk-through.
 struct Page {

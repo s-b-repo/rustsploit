@@ -4,7 +4,7 @@ use std::sync::LazyLock as Lazy;
 use std::sync::RwLock;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
-use colored::*;
+use colored::Colorize;
 use rand::RngExt;
 use serde::Serialize;
 use tokio::sync::{broadcast, watch};

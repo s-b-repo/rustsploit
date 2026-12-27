@@ -9,7 +9,7 @@
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use anyhow::Context;
 use anyhow::Result;
-use colored::*;
+use colored::Colorize;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::time::timeout;

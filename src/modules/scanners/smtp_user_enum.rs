@@ -6,7 +6,7 @@
 //! For authorized penetration testing only.
 
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use regex::Regex;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};

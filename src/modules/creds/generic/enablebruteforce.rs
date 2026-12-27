@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use rlimit::Resource;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};

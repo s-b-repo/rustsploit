@@ -11,7 +11,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::LoginResult;
 use crate::utils::cfg_prompt_yes_no;
 use crate::utils::creds_helper::{self, CredsRun};
-use colored::*;
+use colored::Colorize;
 
 const DEFAULT_REDIS_PORT: u16 = 6379;
 

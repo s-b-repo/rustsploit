@@ -183,7 +183,7 @@ pub(crate) fn read_dos_limits() -> Option<DosLimits> {
 }
 
 #[cfg(not(unix))]
-pub fn read_dos_limits() -> Option<DosLimits> {
+pub(crate) fn read_dos_limits() -> Option<DosLimits> {
     None
 }
 
@@ -320,7 +320,10 @@ pub(crate) fn prepare_dos_limits(
 }
 
 #[cfg(not(unix))]
-pub fn prepare_dos_limits(needed_fds: u64, needed_threads: u64) -> std::io::Result<DosLimits> {
+pub(crate) fn prepare_dos_limits(
+    needed_fds: u64,
+    needed_threads: u64,
+) -> std::io::Result<DosLimits> {
     tracing::trace!(
         "prepare_dos_limits unavailable on this platform (needed fds: {needed_fds}, threads: {needed_threads})"
     );
@@ -673,7 +676,7 @@ pub(crate) fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socke
 /// are Linux-specific; dos modules already handle the Err arm by skipping
 /// the v6 reflector, so an honest error is the correct non-linux behavior.
 #[cfg(not(target_os = "linux"))]
-pub fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Socket> {
+pub(crate) fn create_raw_socket_v6(send_buf_size: usize) -> anyhow::Result<socket2::Socket> {
     anyhow::bail!(
         "raw IPv6 sockets with IPV6_HDRINCL require Linux (requested send buffer {send_buf_size} bytes)"
     )
@@ -709,7 +712,7 @@ pub(crate) fn send_batch_raw(
 /// Non-Linux stub: `sendmmsg(2)` is a Linux syscall; callers (dos flood
 /// modules) already treat (0, Some(errno)) as "batch failed, fall back".
 #[cfg(not(target_os = "linux"))]
-pub fn send_batch_raw(
+pub(crate) fn send_batch_raw(
     fd: i32,
     bufs: &mut [Vec<u8>],
     pkt_len: usize,

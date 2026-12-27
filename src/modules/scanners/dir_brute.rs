@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use futures::{StreamExt, stream};
 use reqwest::{Method, header};
 use serde::{Deserialize, Serialize};

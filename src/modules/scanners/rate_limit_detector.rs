@@ -10,7 +10,7 @@
 //! WAF blocking patterns observed across all WordPress targets.
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::time::{Duration, Instant};
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};

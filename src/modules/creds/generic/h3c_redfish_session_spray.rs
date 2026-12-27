@@ -34,7 +34,7 @@ use anyhow::{Context, Result, anyhow};
 /// attempt (the h3c_oem_kvm module streams instead; this spray needs the whole
 /// ordered list up front, so it refuses rather than OOMs).
 const MAX_PAIRS: usize = 500_000;
-use colored::*;
+use colored::Colorize;
 use std::collections::HashMap;
 use std::time::Duration;
 

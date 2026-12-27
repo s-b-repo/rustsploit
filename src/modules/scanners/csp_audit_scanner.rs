@@ -12,7 +12,7 @@
 //!   - Bypassable CDNs (jsdelivr, unpkg, googletagmanager, googleapis)
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::collections::HashMap;
 use std::time::Duration;
 

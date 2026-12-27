@@ -330,7 +330,7 @@ fn seven(data: &[u8]) -> [u8; 7] {
 }
 
 #[cfg(not(all(feature = "bluetooth", target_os = "linux")))]
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     tracing::trace!(
         "le_legacy_crack unavailable without bluetooth feature (target {:?})",
         ctx.target

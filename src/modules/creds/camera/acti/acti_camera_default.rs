@@ -1,7 +1,7 @@
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::url_encode;
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use ssh2::Session;
 use std::time::Duration;
 use suppaftp::tokio::AsyncFtpStream;

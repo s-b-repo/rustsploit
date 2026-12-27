@@ -13,7 +13,7 @@
 
 use anyhow::Result;
 use base64::Engine as _;
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

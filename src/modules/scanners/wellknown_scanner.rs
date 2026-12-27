@@ -8,7 +8,7 @@
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use anyhow::Context;
 use anyhow::Result;
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};

@@ -17,7 +17,7 @@
 //     need it).
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::cfg_prompt_default;

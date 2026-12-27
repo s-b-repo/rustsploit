@@ -7,7 +7,7 @@
 
 use anyhow::Context;
 use anyhow::{Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use ipnetwork::IpNetwork;
 use ssh2::Session;
 use std::{

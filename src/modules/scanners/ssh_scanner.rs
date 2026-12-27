@@ -7,7 +7,7 @@
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use anyhow::{Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use std::{
     collections::HashSet,
     fs::File,

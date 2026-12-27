@@ -36,7 +36,7 @@
 //!   - `generic`: Read a JSON manifest with {name, desc, authors, refs, options}
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::path::Path;
 
 use crate::module::{ModuleCtx, ModuleOutcome};
@@ -153,7 +153,7 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
 
     // Imports
     out.push_str("use anyhow::{Context, Result};\n");
-    out.push_str("use colored::*;\n");
+    out.push_str("use colored::Colorize;\n");
     out.push_str("use std::time::Duration;\n\n");
     out.push_str("use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};\n");
     out.push_str("use crate::module_info::{ModuleInfo, ModuleRank};\n");

@@ -16,7 +16,7 @@
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use anyhow::Result;
-use colored::*;
+use colored::Colorize;
 
 pub(crate) fn info() -> ModuleInfo {
     ModuleInfo {

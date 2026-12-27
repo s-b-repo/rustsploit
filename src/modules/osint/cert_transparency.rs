@@ -9,7 +9,7 @@
 //! external dependency is the public crt.sh service.
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::collections::BTreeSet;
 use std::time::Duration;
 

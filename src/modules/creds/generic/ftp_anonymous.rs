@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use suppaftp::async_native_tls::TlsConnector;
 use suppaftp::tokio::{AsyncFtpStream, AsyncNativeTlsConnector, AsyncNativeTlsFtpStream};
 use tokio::time::{Duration, timeout};

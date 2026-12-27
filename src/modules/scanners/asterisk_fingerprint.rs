@@ -8,7 +8,7 @@
 //! Only fingerprinting — no exploit traffic is sent.
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::net::IpAddr;
 use std::time::Duration;
 

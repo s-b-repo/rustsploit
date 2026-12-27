@@ -23,8 +23,11 @@
 use std::fmt;
 
 /// The freedesktop notification service. Both Plasma and GNOME implement it.
+#[cfg(feature = "desktop")]
 const NOTIFY_BUS_NAME: &str = "org.freedesktop.Notifications";
+#[cfg(feature = "desktop")]
 const NOTIFY_OBJECT_PATH: &str = "/org/freedesktop/Notifications";
+#[cfg(feature = "desktop")]
 const NOTIFY_INTERFACE: &str = "org.freedesktop.Notifications";
 
 /// The desktop environment the shell is running under.
@@ -110,6 +113,7 @@ pub(crate) enum Urgency {
     Critical,
 }
 
+#[cfg(feature = "desktop")]
 impl Urgency {
     /// The freedesktop `urgency` hint is a BYTE (`y`), carried inside the
     /// `Notify` `hints` dict — it is not a positional argument.
@@ -134,16 +138,15 @@ pub(crate) async fn notifications_available() -> bool {
     let Ok(conn) = zbus::Connection::session().await else {
         return false;
     };
-    matches!(
-        zbus::Proxy::new(&conn, NOTIFY_BUS_NAME, NOTIFY_OBJECT_PATH, NOTIFY_INTERFACE).await,
-        Ok(_)
-    )
+    zbus::Proxy::new(&conn, NOTIFY_BUS_NAME, NOTIFY_OBJECT_PATH, NOTIFY_INTERFACE)
+        .await
+        .is_ok()
 }
 
 /// Without the `desktop` feature there is no session-bus client, so no
 /// notification daemon can be reached.
 #[cfg(not(feature = "desktop"))]
-pub async fn notifications_available() -> bool {
+pub(crate) async fn notifications_available() -> bool {
     false
 }
 
@@ -198,7 +201,7 @@ pub(crate) async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow:
 /// says why, so the caller can tell the operator rather than silently
 /// dropping the message.
 #[cfg(not(feature = "desktop"))]
-pub async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow::Result<()> {
+pub(crate) async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow::Result<()> {
     tracing::trace!(
         "desktop notify unavailable (no `desktop` feature): title={title:?} body_len={} urgency={urgency:?}",
         body.len()

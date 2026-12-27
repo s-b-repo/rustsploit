@@ -7,7 +7,7 @@
 //!   3. `/wp-json/oembed/1.0/embed?url=<post>` — author URL/slug disclosure
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};

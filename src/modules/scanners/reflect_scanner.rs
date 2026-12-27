@@ -8,7 +8,7 @@
 //! FOR AUTHORIZED SECURITY TESTING ONLY.
 
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use std::net::{IpAddr, SocketAddr};
 use tokio::time::{Duration, timeout};
 

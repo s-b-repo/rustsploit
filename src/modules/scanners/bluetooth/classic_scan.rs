@@ -170,7 +170,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 #[cfg(not(all(feature = "bluetooth", target_os = "linux")))]
-pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     tracing::trace!(
         "classic_scan unavailable without bluetooth feature on Linux (target {:?})",
         ctx.target

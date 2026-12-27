@@ -10,7 +10,7 @@
 //! and CI/CD pipeline configs leaking sensitive credentials.
 
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};

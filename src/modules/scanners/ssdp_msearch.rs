@@ -1,6 +1,6 @@
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use anyhow::{Context, Result};
-use colored::*;
+use colored::Colorize;
 use regex::Regex;
 use std::collections::HashMap;
 use std::fs::File;

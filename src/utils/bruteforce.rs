@@ -1756,7 +1756,9 @@ mod bruteforce_gap_tests {
 
     fn write_tmp(name: &str, body: &str) -> String {
         let dir = std::env::temp_dir().join(format!("rustsploit_bf_{name}"));
-        let _ = std::fs::remove_dir_all(&dir); // audit-allow: test
+        if let Err(e) = std::fs::remove_dir_all(&dir) {
+            tracing::trace!("cleanup {dir:?}: {e}");
+        }
         std::fs::create_dir_all(&dir).expect("mkdir"); // audit-allow: test
         let path = dir.join("passwords.txt");
         std::fs::write(&path, body).expect("write"); // audit-allow: test

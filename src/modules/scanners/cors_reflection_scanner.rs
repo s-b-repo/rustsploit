@@ -12,7 +12,7 @@
 //! Playtika, Luno engagements.
 
 use anyhow::{Context, Result, anyhow};
-use colored::*;
+use colored::Colorize;
 use std::time::Duration;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
