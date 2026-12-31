@@ -20,19 +20,16 @@
   via `aws-lc-sys` (cmake/cc required — already in the documented build
   deps); measured ~11 minutes cold on this host, incremental after.
 
-## Local aws-lc-sys override (development)
+## Local aws-lc-sys override (development, reverted before v0.8.5)
 
-- `Cargo.toml` carries a `[patch.crates-io]` entry pinning `aws-lc-sys`
-  to the pristine crates.io 0.48.0 release extracted at
-  `../aws-lc-sys-0.48.0` (sibling of this repo; archive sha256 was
-  verified against the previous lockfile checksum). `Cargo.lock`
-  resolves `aws-lc-sys` from that path, and builds compile it from there
-  — edit that tree to iterate on aws-lc-sys changes.
-- Revert: remove the `[patch.crates-io]` section and run
-  `cargo update -p aws-lc-sys` to return to the registry release.
-- Caveats: builds now require the sibling directory to exist at that
-  relative path. The offline lockfile re-resolution also downgraded two
-  wasm-only transitive deps (`wasip2`, `wit-bindgen`) whose newer
-  metadata was not in the local index cache; they do not participate in
-  the linux build, and `cargo update -p wasip2 -p wit-bindgen` with
-  network access restores them if wasm targets are needed.
+- During development `Cargo.toml` briefly carried a `[patch.crates-io]`
+  entry pinning `aws-lc-sys` to a pristine crates.io 0.48.0 tree extracted
+  at `../aws-lc-sys-0.48.0` (sibling of this repo). The patch section was
+  removed again before v0.8.5: `Cargo.lock` resolves `aws-lc-sys` 0.48.0
+  from the crates.io registry like every other dependency, and no sibling
+  directory is required to build.
+- The offline lockfile re-resolution that accompanied the override had
+  downgraded two wasm-only transitive deps (`wasip2`, `wit-bindgen`);
+  they do not participate in the linux build, and
+  `cargo update -p wasip2 -p wit-bindgen` with network access restores
+  them if wasm targets are ever needed.

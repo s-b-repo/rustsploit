@@ -2,6 +2,28 @@
 
 A high-level summary of significant changes. For the full detailed log, see [`changelogs/changelog-latest.md`](../changelogs/changelog-latest.md). For surviving pre-v0.5.0 systems and why they were kept, see [`Legacy.md`](Legacy.md).
 
+## Unreleased (2027) — next release in preparation
+
+_No changes yet. Entries land here as 2027 work is merged and are collected into the next release. The 2027 series is opened in [`changelogs/archives/2027/changelog.md`](../changelogs/archives/2027/changelog.md); the 2026 series closed with v0.8.5 below._
+
+---
+
+## v0.8.5 (2026-12-31) — AI/MCP compatibility layer, creds hardening, ten Bluetooth radio modules, bulk core hardening
+
+The final 2026 release. Since v0.8.0: the MCP surface was rebuilt for agent clients (structured `structuredContent` + per-tool `outputSchema`, tool behaviour annotations on all 29 tools, `run_module` returning `findings[]`, `module_info` capabilities + the generated prompt-key table in `src/mcp/module_options.rs`, paginated `list_modules`/`search_modules` — a breaking shape change for those two tools — resource templates, four workflow prompts, and a `--mcp-http` streamable-HTTP transport), with `AGENTS.md`, `llms.txt` and `.mcp.json` for client onboarding. Seven new AI/ML modules landed (`ollama_scan`, `ollama_unauth_api`, `vllm_scan`, `vllm_unauth_api`, `mlflow_scan`, `ray_dashboard_scan`, `ray_unauth_rce` — the ShadowRay-class proof gated behind `confirm`), plus ten new Bluetooth radio attack modules and `bluetooth/attack_all` + `bluetooth/fastpair_attack`.
+
+The credential stack moved onto the shared harness: eight legacy creds modules (ssh, ftp, http_basic, imap, pop3, smtp, proxy, redis) now run on `creds_helper` (net −2,559 lines), brute-force runs honour cooperative cancellation everywhere instead of only the scheduler's hard abort, streamed runs try built-in defaults first, and SMTP gained a STARTTLS fallback. TLS moved from `ring` to aws-lc-rs so framework transports negotiate hybrid ML-KEM where peers offer it (the brief local `aws-lc-sys` path override was reverted before this release). A one-line installer (`scripts/install.sh`) now handles build deps, rustup, a `--locked` release build and install to `~/.local/bin`.
+
+In parallel the tree took a hardening pass end to end: `src/utils` and `src/native` audits (FastRng seeding, bounded readers, `url_encoding` fast path, shared TLS client config, RDP/CredSSP parser bounds, API dispatcher rejecting non-object JSON bodies), the `unreachable_pub` refactor across private modules with the deny-lint set satisfied on non-default and non-Linux builds, and a closing bulk correctness pass over 525 files spanning the module tree and core (`1e73f91`). Full details: [`changelogs/releases/CHANGELOG-0.8.5.md`](../changelogs/releases/CHANGELOG-0.8.5.md), [`changelogs/changelog-latest.md`](../changelogs/changelog-latest.md), and the fragments it appends verbatim.
+
+---
+
+## v0.8.0 (2026-12-14) — bugs.md audit round 1: core dispatch, PQ/API security, verdict honesty, memory safety
+
+The audit-round release: context/batch isolation and tenant-registry fixes in core dispatch, global-options collision/persistence correctness, scheduler fan-out and prompt-harvest fixes, PQ handshake / API / WebSocket security hardening (owner-only revocation, proof-of-possession handshake, per-epoch sub-session rekey, SSRF validation on prompt destinations, secret redaction), shell/jobs/state fixes, IPv6/MAC-safe host parsing in `utils/network`, Bluetooth transport corrections (HCI/RFCOMM/OBEX/BNEP/SDP/SMP against spec), and evidence-gated verdicts across ~90 modules so silence or fingerprint-only evidence no longer claims Vulnerable/RCE. At release: 654 unit + 50 integration tests green (tag annotation). Full details: [`changelogs/fragments/audit-round-1-core-fixes.md`](../changelogs/fragments/audit-round-1-core-fixes.md) and the [v0.8.0 GitHub release](https://github.com/s-b-repo/rustsploit/releases/tag/v0.8.0).
+
+---
+
 ## v0.7.0 (2026-12-10) — Bluetooth attack hardening, plus the core networking / transport pass
 
 **493 self-registering native modules** (unchanged — this release fixes and extends the existing attack surface rather than adding modules). Bluetooth unit suite 148 passed / 0 failed; networking unit suite 237 passed / 0 failed (12 new); audit gate clean with 10 per-file baseline entries lowered to zero and the new library file registered clean; `check-docs.sh` clean; catalog regenerated and stable.
