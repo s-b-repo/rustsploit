@@ -42,6 +42,9 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     creds_helper::run(
         ctx,
         CredsRun {
@@ -62,13 +65,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
 async fn probe(host: &str, port: u16, community: &str, timeout: Duration) -> LoginResult {
     use std::net::IpAddr;
-    let ip: IpAddr = match host.parse() {
+    let bare_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host.trim());
+    let ip: IpAddr = match bare_host.parse() {
         Ok(ip) => ip,
         Err(e) => {
             tracing::debug!("parse IP failed: {e}");
-            match tokio::net::lookup_host(crate::utils::network::format_host_port(host, port)).await
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                tokio::net::lookup_host(crate::utils::network::format_host_port(host, port)),
+            )
+            .await
             {
-                Ok(mut iter) => match iter.next() {
+                Ok(Ok(mut iter)) => match iter.next() {
                     Some(sa) => sa.ip(),
                     None => {
                         return LoginResult::Error {
@@ -77,10 +89,16 @@ async fn probe(host: &str, port: u16, community: &str, timeout: Duration) -> Log
                         };
                     }
                 },
-                Err(e) => {
+                Ok(Err(e)) => {
                     return LoginResult::Error {
                         message: format!("dns: {e}"),
                         retryable: false,
+                    };
+                }
+                Err(e) => {
+                    return LoginResult::Error {
+                        message: format!("dns timeout: {e}"),
+                        retryable: true,
                     };
                 }
             }
@@ -96,8 +114,8 @@ async fn probe(host: &str, port: u16, community: &str, timeout: Duration) -> Log
         }
     };
     let pkt = build_snmpv2c_get(community, &[1, 3, 6, 1, 2, 1, 1, 1, 0]); // sysDescr.0
-    let dest = format!("{}:{}", ip, port);
-    if let Err(e) = sock.send_to(&pkt, &dest).await {
+    let dest = std::net::SocketAddr::new(ip, port);
+    if let Err(e) = sock.send_to(&pkt, dest).await {
         return LoginResult::Error {
             message: format!("send: {e}"),
             retryable: true,
@@ -160,10 +178,7 @@ fn snmp_is_get_response(buf: &[u8]) -> bool {
             if num == 0 || num > 4 {
                 return None;
             }
-            let len_bytes = match rest.get(..num) {
-                Some(s) => s,
-                None => return None,
-            };
+            let len_bytes = rest.get(..num)?;
             let mut l = 0usize;
             for byte in len_bytes {
                 l = (l << 8) | usize::from(*byte);
@@ -178,14 +193,14 @@ fn snmp_is_get_response(buf: &[u8]) -> bool {
         Some((0x30, val, _)) => val,
         _ => return false,
     };
-    // version INTEGER, then community OCTET STRING — skip their values.
+    // version INTEGER, then community OCTET STRING — verify tags and skip their values.
     let after_version = match tlv(seq) {
-        Some((_, _, rest)) => rest,
-        None => return false,
+        Some((0x02, _, rest)) => rest,
+        _ => return false,
     };
     let after_community = match tlv(after_version) {
-        Some((_, _, rest)) => rest,
-        None => return false,
+        Some((0x04, _, rest)) => rest,
+        _ => return false,
     };
     // PDU: GetResponse is context-specific constructed tag 0xa2. Reject a
     // GetRequest echo (0xa0), Report (0xa8), Trap, etc.
@@ -199,9 +214,9 @@ fn build_snmpv2c_get(community: &str, oid: &[u32]) -> Vec<u8> {
     varbind = der_seq(varbind);
 
     let pdu_inner: Vec<u8> = [
-        der_int(rand::rng().random_range(i64::MIN..=i64::MAX)), // request-id
-        der_int(0),                                             // error-status
-        der_int(0),                                             // error-index
+        der_int(i64::from(rand::rng().random_range(i32::MIN..=i32::MAX))), // request-id
+        der_int(0),                                                        // error-status
+        der_int(0),                                                        // error-index
         varbind,
     ]
     .concat();
@@ -222,8 +237,11 @@ fn der_int(v: i64) -> Vec<u8> {
     let raw = v.to_be_bytes();
     let mut start = 0;
     if v >= 0 {
-        while start < 7 && raw[start] == 0 && raw[start + 1] & 0x80 == 0 {
-            start += 1;
+        while start < 7 {
+            match (raw.get(start), raw.get(start + 1)) {
+                (Some(0), Some(next)) if next & 0x80 == 0 => start += 1,
+                _ => break,
+            }
         }
     }
     match raw.get(start..) {

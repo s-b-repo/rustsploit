@@ -7,7 +7,6 @@
 
 use anyhow::{Context, Result};
 use colored::Colorize;
-use std::net::{IpAddr, SocketAddr};
 use tokio::time::{Duration, timeout};
 
 use hickory_client::client::{Client, ClientHandle};
@@ -189,11 +188,11 @@ fn dmarc_candidates(host: &str) -> Vec<String> {
     let mut candidates = vec![host.to_string()];
 
     let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() >= 2 {
+    if let [.., second, last] = parts.as_slice() {
         let last2 = format!(
             "{}.{}",
-            parts[parts.len() - 2].to_ascii_lowercase(),
-            parts[parts.len() - 1].to_ascii_lowercase()
+            second.to_ascii_lowercase(),
+            last.to_ascii_lowercase()
         );
         let last2_is_public_suffix = MULTI_LABEL_SUFFIXES
             .iter()
@@ -202,13 +201,8 @@ fn dmarc_candidates(host: &str) -> Vec<String> {
             // e.g. example.co.uk → the naive last-two-labels registrable
             // domain would be `co.uk` (a public suffix), so the organizational
             // domain is the last THREE labels.
-            if parts.len() >= 3 {
-                candidates.push(format!(
-                    "{}.{}.{}",
-                    parts[parts.len() - 3],
-                    parts[parts.len() - 2],
-                    parts[parts.len() - 1]
-                ));
+            if let [.., third, sec, lst] = parts.as_slice() {
+                candidates.push(format!("{}.{}.{}", third, sec, lst));
             }
         } else {
             // e.g. sub.example.com → example.com (the framework helper's
@@ -278,6 +272,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         cfg_prompt_default("resolver", "Public resolver to query", "1.1.1.1").await?;
     let resolver = resolver_input.trim();
 
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+
     crate::mprintln!("{}", format!("[*] Target host: {}", host).cyan());
     if domain != host {
         crate::mprintln!(
@@ -288,7 +286,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("[*] Resolver: {}", resolver).cyan());
 
     let mut outcome = ModuleOutcome::ok();
-    ctx.rate_limit(&domain).await;
 
     // Per RFC 7489, query the exact host first, then the organizational
     // (registrable) domain. The FIRST hit wins; every failed lookup along the
@@ -297,8 +294,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut lookup_err: Option<anyhow::Error> = None;
     let mut found: Option<String> = None;
     for candidate in &candidates {
+        if ctx.is_cancelled() {
+            return Ok(outcome);
+        }
+        ctx.rate_limit(&domain).await;
         let qname = format!("_dmarc.{}", candidate);
-        match lookup_dmarc(&qname, resolver).await {
+        match lookup_dmarc(ctx, &qname, resolver).await {
             Ok(Some(rec)) => {
                 crate::mprintln!("{}", format!("[*] DMARC record found at {} ", qname).cyan());
                 found = Some(rec);
@@ -318,33 +319,36 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     if let Some(rec) = found {
-        let lower = rec.to_ascii_lowercase();
-        if lower.contains("p=none") {
-            crate::mprintln!(
-                "{}",
-                format!("[!] DMARC present but p=none (monitoring only): {}", rec)
-                    .yellow()
-                    .bold()
-            );
-            outcome.findings.push(Finding {
-                target: domain.clone(),
-                kind: FindingKind::Vulnerable,
-                message: format!("DMARC p=none for {domain} (monitoring only): {rec}"),
-                data: None,
-            });
-        } else if lower.contains("p=quarantine") || lower.contains("p=reject") {
-            crate::mprintln!("{}", format!("[+] DMARC enforced: {}", rec).green().bold());
-        } else {
-            crate::mprintln!(
-                "{}",
-                format!("[?] DMARC record found but policy unclear: {}", rec).yellow()
-            );
-            outcome.findings.push(Finding {
-                target: domain.clone(),
-                kind: FindingKind::Note,
-                message: format!("DMARC record present but policy unclear for {domain}: {rec}"),
-                data: None,
-            });
+        match extract_dmarc_policy(&rec).as_deref() {
+            Some("none") => {
+                crate::mprintln!(
+                    "{}",
+                    format!("[!] DMARC present but p=none (monitoring only): {}", rec)
+                        .yellow()
+                        .bold()
+                );
+                outcome.findings.push(Finding {
+                    target: domain.clone(),
+                    kind: FindingKind::Vulnerable,
+                    message: format!("DMARC p=none for {domain} (monitoring only): {rec}"),
+                    data: None,
+                });
+            }
+            Some("quarantine") | Some("reject") => {
+                crate::mprintln!("{}", format!("[+] DMARC enforced: {}", rec).green().bold());
+            }
+            _ => {
+                crate::mprintln!(
+                    "{}",
+                    format!("[?] DMARC record found but policy unclear: {}", rec).yellow()
+                );
+                outcome.findings.push(Finding {
+                    target: domain.clone(),
+                    kind: FindingKind::Note,
+                    message: format!("DMARC record present but policy unclear for {domain}: {rec}"),
+                    data: None,
+                });
+            }
         }
     } else if lookup_err.is_some() {
         // At least one candidate failed to resolve: do NOT report a clean
@@ -380,21 +384,40 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
+/// Extract the `p=` policy tag from a DMARC TXT record without matching
+/// substring tags such as `sp=`.
+fn extract_dmarc_policy(rec: &str) -> Option<String> {
+    for part in rec.split(';') {
+        if let Some((key, value)) = part.split_once('=') {
+            if key.trim().eq_ignore_ascii_case("p") {
+                return Some(value.trim().to_ascii_lowercase());
+            }
+        }
+    }
+    None
+}
+
 /// Query `_dmarc.<name>` TXT records on the given resolver. Returns the first
 /// record that carries the `v=dmarc1` tag, or None when the name resolved but
 /// carries no DMARC record.
-async fn lookup_dmarc(qname: &str, resolver: &str) -> Result<Option<String>> {
-    let resolver_ip: IpAddr = resolver.parse()?;
-    let socket = SocketAddr::new(resolver_ip, 53);
+async fn lookup_dmarc(ctx: &ModuleCtx, qname: &str, resolver: &str) -> Result<Option<String>> {
+    let socket = crate::utils::network::resolve_host_port_one(resolver, 53)
+        .await
+        .with_context(|| format!("Failed to resolve DNS resolver '{}'", resolver))?;
     let stream = UdpClientStream::builder(socket, TokioRuntimeProvider::new()).build();
-    let (mut client, bg) = Client::connect(stream).await?;
-    tokio::spawn(async {
+    let (mut client, bg) = timeout(
+        Duration::from_secs(DNS_TIMEOUT_SECS),
+        Client::connect(stream),
+    )
+    .await
+    .context("DNS client connect timed out")??;
+    ctx.spawn(async move {
         if let Err(e) = bg.await {
             tracing::error!("DNS background task failed: {}", e);
         }
     });
 
-    let name = Name::from_str_relaxed(qname.to_string())?;
+    let name = Name::from_str_relaxed(qname)?;
     let resp = timeout(
         Duration::from_secs(DNS_TIMEOUT_SECS),
         client.query(name, DNSClass::IN, RecordType::TXT),
@@ -402,7 +425,7 @@ async fn lookup_dmarc(qname: &str, resolver: &str) -> Result<Option<String>> {
     .await??;
     let (msg, _) = resp.into_parts();
     for rec in msg.answers() {
-        let s = format!("{}", rec.data());
+        let s = crate::utils::sanitize::scrub_stored_text(&format!("{}", rec.data()));
         if s.to_ascii_lowercase().contains("v=dmarc1") {
             return Ok(Some(s));
         }

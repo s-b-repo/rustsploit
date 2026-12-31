@@ -94,11 +94,25 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
+    let trimmed = t.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
     } else {
-        format!("https://{}", t.trim_end_matches('/'))
+        crate::utils::sanitize::build_base_url("https", trimmed, 443)
     }
+}
+
+/// Heuristic for WAF block / interstitial / soft-404 bodies that may still
+/// return HTTP 200 on some reverse proxies.
+fn looks_like_waf_or_error_page(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    lower.contains("attention required! | cloudflare")
+        || lower.contains("just a moment...")
+        || lower.contains("access denied")
+        || lower.contains("request blocked")
+        || lower.contains("web application firewall")
+        || lower.contains("page not found")
+        || lower.contains("404 not found")
 }
 
 /// Extract rate-limit headers from a response.
@@ -119,8 +133,9 @@ fn extract_rate_limit_info(headers: &reqwest::header::HeaderMap) -> Option<(Stri
         "x-ratelimit-limit-day",
     ] {
         if let Some(val) = headers.get(*header_name) {
-            if let Ok(v) = val.to_str() {
-                return Some((header_name.to_string(), v.to_string()));
+            match val.to_str() {
+                Ok(v) => return Some((header_name.to_string(), v.to_string())),
+                Err(e) => tracing::trace!("non-UTF-8 rate-limit header '{}': {e}", header_name),
             }
         }
     }
@@ -189,6 +204,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         true,
     )
     .await?;
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     let max_burst: usize = ctx.options.get_or("max_burst", 50usize);
     let timeout_secs: u64 = ctx.options.get_or("timeout", 10u64);
 
@@ -203,12 +225,28 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let baseline_start = Instant::now();
     let baseline = client.get(&base).send().await;
     let baseline_elapsed = baseline_start.elapsed();
+    let mut detected_wafs: Vec<&'static str> = Vec::new();
+    let mut baseline_ok = false;
+    let mut baseline_body: Option<String> = None;
 
-    match &baseline {
+    match baseline {
         Ok(resp) => {
+            baseline_ok = true;
             let status = resp.status().as_u16();
-            let wafs = detect_waf_from_headers(resp.headers());
+            detected_wafs = detect_waf_from_headers(resp.headers());
             let rl_info = extract_rate_limit_info(resp.headers());
+            baseline_body = match crate::utils::network::read_http_body_text_capped(
+                resp,
+                crate::utils::safe_io::DEFAULT_BODY_CAP,
+            )
+            .await
+            {
+                Ok(b) => Some(b),
+                Err(e) => {
+                    tracing::debug!("baseline body read failed: {e:#}");
+                    None
+                }
+            };
 
             crate::mprintln!(
                 "{}",
@@ -220,12 +258,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 .cyan()
             );
 
-            if !wafs.is_empty() {
+            if !detected_wafs.is_empty() {
                 crate::mprintln!(
                     "{}",
-                    format!("  [+] WAF/CDN detected: {}", wafs.join(", ")).yellow()
+                    format!("  [+] WAF/CDN detected: {}", detected_wafs.join(", ")).yellow()
                 );
-                for waf in &wafs {
+                for waf in &detected_wafs {
                     outcome.findings.push(Finding {
                         target: target.to_string(),
                         kind: FindingKind::Banner,
@@ -239,9 +277,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             }
 
             if let Some((header, value)) = rl_info {
+                let clean_val = crate::utils::sanitize::scrub_stored_text(&value);
                 crate::mprintln!(
                     "{}",
-                    format!("  [+] Rate-limit header: {} = {}", header, value).yellow()
+                    format!("  [+] Rate-limit header: {} = {}", header, clean_val).yellow()
                 );
             }
 
@@ -259,22 +298,33 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 "/wp-admin",
                 "/wp-login.php",
             ] {
+                if ctx.is_cancelled() {
+                    break;
+                }
                 ctx.rate_limit(target).await;
                 let check_url = format!("{}{}", base, check_path);
-                if let Ok(r) = client.get(&check_url).send().await {
-                    let s = r.status().as_u16();
-                    if is_blocked(s) {
-                        crate::mprintln!(
-                            "{}",
-                            format!("  [BLOCKED] {} -> {} (status={})", check_path, check_url, s)
+                match client.get(&check_url).send().await {
+                    Ok(r) => {
+                        let s = r.status().as_u16();
+                        if is_blocked(s) {
+                            crate::mprintln!(
+                                "{}",
+                                format!(
+                                    "  [BLOCKED] {} -> {} (status={})",
+                                    check_path, check_url, s
+                                )
                                 .red()
-                        );
-                        blocked_paths.push(check_path);
-                    } else {
-                        crate::mprintln!(
-                            "{}",
-                            format!("  [ok] {} -> status={}", check_path, s).dimmed()
-                        );
+                            );
+                            blocked_paths.push(check_path);
+                        } else {
+                            crate::mprintln!(
+                                "{}",
+                                format!("  [ok] {} -> status={}", check_path, s).dimmed()
+                            );
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!("WAF sensitive-path probe {} failed: {e}", check_url);
                     }
                 }
             }
@@ -329,17 +379,23 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut threshold: Option<usize> = None;
 
     for &burst_size in BURST_SIZES {
-        if burst_size > max_burst {
+        if burst_size > max_burst || ctx.is_cancelled() {
             break;
         }
 
         let url = format!("{}/", base);
         let mut blocked_count = 0usize;
+        let mut error_count = 0usize;
         let mut slow_count = 0usize;
         let mut first_blocked_at: Option<usize> = None;
         let mut total_elapsed = Duration::ZERO;
+        let mut executed = 0usize;
 
         for i in 0..burst_size {
+            if ctx.is_cancelled() {
+                break;
+            }
+            executed += 1;
             let req_start = Instant::now();
             let result = client.get(&url).send().await;
             let req_elapsed = req_start.elapsed();
@@ -366,9 +422,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 }
                 Err(e) => {
                     tracing::debug!("request failed: {e:#}");
-                    blocked_count += 1;
-                    if first_blocked_at.is_none() {
-                        first_blocked_at = Some(i + 1);
+                    error_count += 1;
+                    // Only count transport drops as throttling if baseline was reachable
+                    // and some requests succeeded or dropped mid-burst.
+                    if baseline_ok {
+                        blocked_count += 1;
+                        if first_blocked_at.is_none() {
+                            first_blocked_at = Some(i + 1);
+                        }
                     }
                 }
             }
@@ -378,51 +439,50 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             }
 
             // Small gap between requests to avoid overwhelming
-            if i + 1 < burst_size {
+            if i + 1 < burst_size && !ctx.is_cancelled() {
                 tokio::time::sleep(Duration::from_millis(BURST_INTERVAL_MS)).await;
             }
         }
 
+        if executed == 0 {
+            break;
+        }
+
         let total_ms = total_elapsed.as_millis();
-        let avg_ms = if burst_size > 0 {
-            total_ms / burst_size as u128
-        } else {
-            0
-        };
+        let exec_u128 = u128::try_from(executed).unwrap_or(1);
+        let avg_ms = total_ms / exec_u128;
+        let blocked_pct = blocked_count.saturating_mul(100) / executed;
 
-        let blocked_ratio = if burst_size > 0 {
-            (blocked_count as f64 / burst_size as f64) * 100.0
-        } else {
-            0.0
-        };
-
-        let indicator = if blocked_count > 0 {
-            if blocked_ratio >= 50.0 {
+        let indicator = if !baseline_ok && error_count == executed {
+            "[UNREACHABLE]".red().to_string()
+        } else if blocked_count > 0 {
+            if blocked_pct >= 50 {
                 "[RATE-LIMITED]".red().bold().to_string()
             } else {
                 "[THROTTLED]".yellow().to_string()
             }
-        } else if slow_count > burst_size / 2 {
+        } else if slow_count > executed / 2 {
             "[DEGRADED]".yellow().to_string()
         } else {
             "[OK]".green().to_string()
         };
 
         crate::mprintln!(
-            "{} burst={:>3}  total={:>5}ms  avg={:>4}ms  blocked={}/{} ({:.0}%)  slow={}  first_blocked_at={}",
+            "{} burst={:>3}  total={:>5}ms  avg={:>4}ms  blocked={}/{} ({}%)  errors={}  slow={}  first_blocked_at={}",
             indicator,
-            burst_size,
+            executed,
             total_ms,
             avg_ms,
             blocked_count,
-            burst_size,
-            blocked_ratio,
+            executed,
+            blocked_pct,
+            error_count,
             slow_count,
             first_blocked_at.map_or("-".to_string(), |n| n.to_string())
         );
 
         if blocked_count > 0 && threshold.is_none() {
-            threshold = Some(burst_size);
+            threshold = Some(executed);
             rate_limit_found = true;
         }
     }
@@ -431,10 +491,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     if rate_limit_found {
         crate::mprintln!();
         let msg = if let Some(t) = threshold {
+            let window_ms = BURST_INTERVAL_MS.saturating_mul(u64::try_from(t).unwrap_or(u64::MAX));
             format!(
                 "Rate limiting detected — threshold appears around {} requests/{}ms",
-                t,
-                BURST_INTERVAL_MS * t as u64
+                t, window_ms
             )
         } else {
             "Rate limiting detected — exact threshold unclear from burst tests".to_string()
@@ -462,12 +522,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // Phase 2: WAF bypass vector testing
-    if test_waf_bypass {
+    if test_waf_bypass && !ctx.is_cancelled() {
         crate::mprintln!();
         crate::mprintln!("{}", "[*] Phase 2: WAF bypass vector testing...".bold());
         crate::mprintln!();
 
-        let mut bypass_hits: Vec<(String, u16, String)> = Vec::new();
+        let mut bypass_hits: Vec<(String, String, u16, String)> = Vec::new();
 
         // First, get baseline blocked status for wp-config.php
         let baseline_blocked = {
@@ -482,26 +542,44 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         };
 
         for (label, path) in WAF_BYPASS_PATHS {
+            if ctx.is_cancelled() {
+                break;
+            }
             ctx.rate_limit(target).await;
             let url = format!("{}{}", base, path);
             match client.get(&url).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
-                    let bypassed = if baseline_blocked && !is_blocked(status) && status < 400 {
-                        true
-                    } else {
-                        false
+                    let body = match crate::utils::network::read_http_body_text_capped(
+                        resp,
+                        crate::utils::safe_io::DEFAULT_BODY_CAP,
+                    )
+                    .await
+                    {
+                        Ok(b) => b,
+                        Err(e) => {
+                            tracing::debug!("WAF bypass probe body read failed for {}: {e:#}", url);
+                            String::new()
+                        }
                     };
+                    let same_as_home = baseline_body
+                        .as_deref()
+                        .is_some_and(|home| !home.is_empty() && body == home);
+                    let bypassed = baseline_blocked
+                        && status == 200
+                        && !body.trim().is_empty()
+                        && !same_as_home
+                        && !looks_like_waf_or_error_page(&body);
 
                     if bypassed {
                         let msg = format!("WAF bypass: '{}' -> {} status={}", label, path, status);
                         crate::mprintln!("{}", format!("  [+] {}", msg).green());
-                        bypass_hits.push((label.to_string(), status, msg));
+                        bypass_hits.push((label.to_string(), (*path).to_string(), status, msg));
                     } else if status < 400 && !is_blocked(status) {
                         crate::mprintln!(
                             "{}",
                             format!(
-                                "  [--] {} -> {} status={} (not blocked)",
+                                "  [--] {} -> {} status={} (not confirmed as bypass)",
                                 label, path, status
                             )
                             .dimmed()
@@ -532,12 +610,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 .green()
                 .bold()
             );
-            for (_label, _status, msg) in &bypass_hits {
+            for (label, path, status, msg) in &bypass_hits {
                 outcome.findings.push(Finding {
                     target: target.to_string(),
                     kind: FindingKind::Vulnerable,
                     message: msg.clone(),
-                    data: None,
+                    data: Some(serde_json::json!({
+                        "label": label,
+                        "path": path,
+                        "status": status,
+                    })),
                 });
             }
         } else {
@@ -551,17 +633,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", "=== Rate Limit / WAF Detection Summary ===".bold());
     crate::mprintln!("  Target: {}", base);
 
-    if baseline
-        .as_ref()
-        .map_or(false, |r| !detect_waf_from_headers(r.headers()).is_empty())
-    {
-        let wafs = detect_waf_from_headers(
-            baseline
-                .as_ref()
-                .map(|r| r.headers())
-                .unwrap_or(&reqwest::header::HeaderMap::new()),
+    if !detected_wafs.is_empty() {
+        crate::mprintln!(
+            "{}",
+            format!("  WAF/CDN: {}", detected_wafs.join(", ")).yellow()
         );
-        crate::mprintln!("{}", format!("  WAF/CDN: {}", wafs.join(", ")).yellow());
     }
 
     if rate_limit_found {

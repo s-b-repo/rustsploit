@@ -13,6 +13,7 @@ use crate::utils::{
 };
 use anyhow::{Context, Result};
 use colored::Colorize;
+use rand::RngExt;
 use std::net::SocketAddr;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -58,10 +59,10 @@ fn display_banner() {
     crate::mprintln!();
 }
 
-/// Build an NBNS wildcard name query packet.
+/// Build an NBNS wildcard name query packet and return `(packet, txn_id)`.
 /// Query name "*" encoded as CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA
-fn build_nbns_query() -> Vec<u8> {
-    let txn_id: u16 = rand::random();
+fn build_nbns_query() -> (Vec<u8>, u16) {
+    let txn_id: u16 = rand::rng().random();
 
     let mut packet = Vec::with_capacity(50);
 
@@ -105,7 +106,7 @@ fn build_nbns_query() -> Vec<u8> {
     packet.push(0x00);
     packet.push(0x01);
 
-    packet
+    (packet, txn_id)
 }
 
 /// NetBIOS name entry type suffixes
@@ -182,87 +183,121 @@ impl NbnsResult {
 }
 
 /// Parse an NBNS response packet
-fn parse_nbns_response(data: &[u8], host: &str) -> Option<NbnsResult> {
-    // Minimum NBNS response: 12 (header) + question + answer
+fn parse_nbns_response(data: &[u8], host: &str, expected_txn_id: u16) -> Option<NbnsResult> {
+    // Minimum NBNS response: 12 (header) + question/answer
     if data.len() < 50 {
         return None;
     }
 
+    // Verify Transaction ID and QR response bit (0x80)
+    let resp_txn_id = u16::from_be_bytes([*data.first()?, *data.get(1)?]);
+    if resp_txn_id != expected_txn_id {
+        tracing::debug!(
+            "NBNS reply TXID {:#06x} != probe {:#06x}",
+            resp_txn_id,
+            expected_txn_id
+        );
+        return None;
+    }
+    if (*data.get(2)? & 0x80) == 0 {
+        return None;
+    }
+
     // Check answer count > 0
-    let answer_count = u16::from_be_bytes([data[6], data[7]]);
+    let answer_count = u16::from_be_bytes([*data.get(6)?, *data.get(7)?]);
     if answer_count == 0 {
         return None;
     }
 
-    // Skip header (12 bytes) + question section
+    let qdcount = u16::from_be_bytes([*data.get(4)?, *data.get(5)?]);
+
+    // Skip header (12 bytes) + any question entries (NBSTAT responses typically have QDCOUNT == 0)
     let mut offset: usize = 12;
 
-    // Skip question name (0x00 terminator or 0xC0 compression pointer)
-    while offset < data.len() {
-        let b = data[offset];
+    for _ in 0..qdcount {
+        // Skip question name (0x00 terminator or 0xC0 compression pointer)
+        while let Some(&b) = data.get(offset) {
+            if b == 0x00 {
+                offset = offset.checked_add(1)?;
+                break;
+            }
+            if b & 0xC0 == 0xC0 {
+                offset = offset.checked_add(2)?;
+                break;
+            }
+            let label_len = usize::from(b);
+            offset = offset.checked_add(1)?.checked_add(label_len)?;
+        }
+
+        // Skip QTYPE (2) + QCLASS (2)
+        offset = offset.checked_add(4)?;
+        if offset >= data.len() {
+            return None;
+        }
+    }
+
+    // Skip answer name (compression pointer or labels, optionally terminated by pointer)
+    let mut terminated = false;
+    while let Some(&b) = data.get(offset) {
         if b == 0x00 {
             offset = offset.checked_add(1)?;
+            terminated = true;
             break;
         }
         if b & 0xC0 == 0xC0 {
             offset = offset.checked_add(2)?;
+            terminated = true;
             break;
         }
-        let label_len = b as usize;
+        let label_len = usize::from(b);
         offset = offset.checked_add(1)?.checked_add(label_len)?;
     }
-
-    // Skip QTYPE (2) + QCLASS (2)
-    offset = offset.checked_add(4)?;
-    if offset >= data.len() {
+    if !terminated {
         return None;
-    }
-
-    // Skip answer name (compression pointer or labels)
-    if data[offset] & 0xC0 == 0xC0 {
-        offset = offset.checked_add(2)?;
-    } else {
-        while offset < data.len() && data[offset] != 0x00 {
-            let label_len = data[offset] as usize;
-            offset = offset.checked_add(1)?.checked_add(label_len)?;
-        }
-        offset = offset.checked_add(1)?;
     }
 
     // Skip TYPE (2) + CLASS (2) + TTL (4) = 8 bytes
     offset = offset.checked_add(8)?;
-    if offset + 2 > data.len() {
-        return None;
-    }
 
     // RDLENGTH
-    let rdlength = u16::from_be_bytes([data[offset], data[offset + 1]]) as usize;
+    let rdlength = usize::from(u16::from_be_bytes([
+        *data.get(offset)?,
+        *data.get(offset.checked_add(1)?)?,
+    ]));
     offset = offset.checked_add(2)?;
 
     if rdlength < 1 || offset.checked_add(rdlength)? > data.len() {
         return None;
     }
 
-    // Number of names — cap to prevent DoS from malicious responses
-    let num_names = std::cmp::min(data[offset] as usize, 50);
+    // Number of names — cap stored entries to prevent DoS, but advance MAC offset
+    // past ALL reported entries so MAC is read from the true UNIT_ID field.
+    let total_names = usize::from(*data.get(offset)?);
+    let num_names = std::cmp::min(total_names, 50);
     offset = offset.checked_add(1)?;
+    let entries_start = offset;
 
     let mut entries = Vec::new();
 
     for _ in 0..num_names {
         // Each entry: 15 bytes name + 1 byte suffix + 2 bytes flags = 18 bytes
-        if offset.checked_add(18)? > data.len() {
+        let entry_end = offset.checked_add(18)?;
+        if entry_end > data.len() {
             break;
         }
 
-        let name_bytes = &data[offset..offset + 15];
-        let name = String::from_utf8_lossy(name_bytes).trim().to_string();
-        let suffix = data[offset + 15];
-        offset = offset.checked_add(16)?;
-
-        let flags = u16::from_be_bytes([data[offset], data[offset + 1]]);
+        let name_end = offset.checked_add(15)?;
+        let name_bytes = data.get(offset..name_end)?;
+        let raw_name = String::from_utf8_lossy(name_bytes);
+        let name = crate::utils::sanitize::scrub_stored_text(raw_name.trim());
+        let suffix = *data.get(name_end)?;
+        let flags_offset = offset.checked_add(16)?;
+        let flags = u16::from_be_bytes([
+            *data.get(flags_offset)?,
+            *data.get(flags_offset.checked_add(1)?)?,
+        ]);
         let is_group = flags & 0x8000 != 0;
-        offset = offset.checked_add(2)?;
+        offset = entry_end;
 
         entries.push(NbnsEntry {
             name,
@@ -271,16 +306,24 @@ fn parse_nbns_response(data: &[u8], host: &str) -> Option<NbnsResult> {
         });
     }
 
-    // MAC address: 6 bytes after all name entries
-    let mac = if offset.checked_add(6).is_some_and(|end| end <= data.len()) {
+    // MAC address: 6 bytes immediately after all `total_names` entries
+    let mac_offset = entries_start.checked_add(total_names.checked_mul(18)?)?;
+    let mac = if let Some(mac_bytes) = mac_offset
+        .checked_add(6)
+        .and_then(|end| data.get(mac_offset..end))
+    {
         let mut s = String::with_capacity(17);
-        for i in 0..6 {
+        for (i, &byte) in mac_bytes.iter().enumerate() {
             if i > 0 {
                 s.push(':');
             }
-            let pair = crate::native::hex::byte_to_upper(data[offset + i]);
-            s.push(pair[0] as char);
-            s.push(pair[1] as char);
+            let pair = crate::native::hex::byte_to_upper(byte);
+            if let Some(&hi) = pair.first() {
+                s.push(hi as char);
+            }
+            if let Some(&lo) = pair.get(1) {
+                s.push(lo as char);
+            }
         }
         s
     } else {
@@ -300,7 +343,7 @@ async fn query_nbns(
     remote: SocketAddr,
     timeout_dur: Duration,
 ) -> Result<Option<NbnsResult>> {
-    let packet = build_nbns_query();
+    let (packet, txn_id) = build_nbns_query();
 
     // A connected socket both filters the reply source (so an unrelated host
     // answering this ephemeral port can't fake an NBNS result) and makes Linux
@@ -321,7 +364,8 @@ async fn query_nbns(
         Ok(Ok(n)) => {
             // Pass the peer IP as a display string; `parse_nbns_response` only
             // uses it to fill the result's `host` field.
-            Ok(parse_nbns_response(&buf[..n], &remote.ip().to_string()))
+            let slice = buf.get(..n).unwrap_or(&[]);
+            Ok(parse_nbns_response(slice, &remote.ip().to_string(), txn_id))
         }
         Ok(Err(e)) => {
             tracing::debug!("NBNS recv error: {e}");
@@ -348,17 +392,40 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let port = cfg_prompt_port("port", "NBNS port", 137).await?;
     let timeout_secs =
-        cfg_prompt_int_range("timeout", "Query timeout (seconds)", 5, 1, 300).await? as u64;
-    let retries = cfg_prompt_int_range("retries", "Number of retries", 2, 1, 5).await? as u32;
+        u64::try_from(cfg_prompt_int_range("timeout", "Query timeout (seconds)", 5, 1, 300).await?)
+            .context("timeout out of range")?;
+    let retries =
+        u32::try_from(cfg_prompt_int_range("retries", "Number of retries", 2, 1, 5).await?)
+            .context("retries out of range")?;
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
+    let output_path = if save_results {
+        let default_name = format!(
+            "nbns_scan_results_{}.txt",
+            target.replace(['/', ':', '.', '[', ']', '\\'], "_")
+        );
+        Some(cfg_prompt_output_file("output_file", "Output file", &default_name).await?)
+    } else {
+        None
+    };
+
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     let timeout_dur = Duration::from_secs(timeout_secs);
     // Resolve once, in the target's address family. A bare IPv6 literal plus
     // `:port` is not a parseable SocketAddr, and `udp_bind(None)` would bind the
     // IPv4 wildcard and fail `send_to` on an IPv6 target with EAFNOSUPPORT.
-    let remote = crate::utils::network::resolve_host_port_one(target, port)
-        .await
-        .with_context(|| format!("Failed to resolve target '{}:{}'", target, port))?;
+    let remote = timeout(
+        timeout_dur,
+        crate::utils::network::resolve_host_port_one(target, port),
+    )
+    .await
+    .with_context(|| format!("DNS resolution timed out for '{}'", target))?
+    .with_context(|| format!("Failed to resolve target '{}'", target))?;
     let addr = crate::utils::network::format_host_port(target, port);
 
     let socket = crate::utils::udp_bind(Some(remote.ip()))
@@ -371,6 +438,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut result: Option<NbnsResult> = None;
 
     for attempt in 1..=retries {
+        if ctx.is_cancelled() {
+            break;
+        }
         if retries > 1 {
             crate::mprintln!(
                 "{}",
@@ -385,14 +455,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 break;
             }
             Ok(None) => {
-                if attempt < retries {
+                if attempt < retries && !ctx.is_cancelled() {
                     crate::mprintln!("{}", "  [-] No response, retrying...".dimmed());
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
             Err(e) => {
                 crate::mprintln!("{}", format!("  [!] Error: {}", e).yellow());
-                if attempt < retries {
+                if attempt < retries && !ctx.is_cancelled() {
                     tokio::time::sleep(Duration::from_millis(500)).await;
                 }
             }
@@ -497,13 +567,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
-    if save_results && let Some(r) = &result {
-        let default_name = format!(
-            "nbns_scan_results_{}.txt",
-            target.replace(['/', ':', '.', '[', ']', '\\'], "_")
-        );
-        let output_path =
-            cfg_prompt_output_file("output_file", "Output file", &default_name).await?;
+    if let (Some(output_path), Some(r)) = (output_path, &result) {
         let mut content = format!("NBNS Scan Results - {}\n\n", addr);
         content.push_str(&format!("MAC: {}\n", r.mac_address));
         if let Some(name) = r.get_computer_name() {

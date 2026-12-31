@@ -8,8 +8,6 @@
 //! per-category payload set (defaults vs custom file) used by the injection
 //! scan path.
 
-use std::fs::File;
-use std::io::{BufRead, BufReader};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -18,11 +16,13 @@ use colored::Colorize;
 use futures::{StreamExt, stream};
 use reqwest::Client;
 
+use crate::module::ModuleCtx;
 use crate::utils::{cfg_prompt_existing_file, cfg_prompt_yes_no, load_lines_cached};
 
 use super::config::Endpoint;
 
 pub(super) async fn configure_injection_payloads(
+    ctx: &ModuleCtx,
     name: &str,
     default_payloads: &[&str],
 ) -> Result<Option<Vec<String>>> {
@@ -54,9 +54,15 @@ pub(super) async fn configure_injection_payloads(
         &format!("Path to custom {} payload file", name),
     )
     .await?;
-    let file = File::open(file_path)?;
-    let reader = BufReader::new(file);
-    let payloads: Vec<String> = reader.lines().collect::<Result<_, _>>()?;
+    if ctx.prompt_only {
+        return Ok(None);
+    }
+    let content = crate::utils::safe_read_to_string_async(&file_path, None).await?;
+    let payloads: Vec<String> = content
+        .lines()
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect();
 
     if payloads.is_empty() {
         return Err(anyhow!("Payload file is empty"));
@@ -65,48 +71,34 @@ pub(super) async fn configure_injection_payloads(
     Ok(Some(payloads))
 }
 
-pub(super) fn parse_endpoint_file(path: &str) -> Result<Vec<Endpoint>> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
+pub(super) async fn parse_endpoint_file(path: &str) -> Result<Vec<Endpoint>> {
+    let content = crate::utils::safe_read_to_string_async(path, None).await?;
     let mut endpoints = Vec::new();
 
-    for (idx, line_res) in reader.lines().enumerate() {
-        let line = line_res?;
+    for line in content.lines() {
         let items: Vec<&str> = line.split_whitespace().collect();
-
-        if items.is_empty() {
-            continue;
-        }
-
-        if items.len() >= 2 {
-            endpoints.push(Endpoint {
-                key: items[0].to_string(),
-                path: items[1].to_string(),
-            });
-        } else {
-            // Single-column file: synthesise a key from the path.
-            let path_str = items[0];
-            let key = path_str
-                .replace('/', "_")
-                .trim_start_matches('_')
-                .to_string();
-            endpoints.push(Endpoint {
-                key: if key.is_empty() {
-                    "root".to_string()
-                } else {
-                    key
-                },
-                path: path_str.to_string(),
-            });
-            // (No `else` branch is reachable here — `items.is_empty()` short-
-            // circuits the only way `items.len() == 0` would occur; left
-            // unreached intentionally rather than introducing an unreachable!()
-            // that would be its own clippy lint.)
-            if false {
-                crate::mprintln!(
-                    "{}",
-                    format!("[!] Skipping line {} - unknown format: '{}'", idx + 1, line).yellow()
-                );
+        match items.as_slice() {
+            [] => continue,
+            [key, path_str, ..] => {
+                endpoints.push(Endpoint {
+                    key: (*key).to_string(),
+                    path: (*path_str).to_string(),
+                });
+            }
+            [path_str] => {
+                // Single-column file: synthesise a key from the path.
+                let key = path_str
+                    .replace('/', "_")
+                    .trim_start_matches('_')
+                    .to_string();
+                endpoints.push(Endpoint {
+                    key: if key.is_empty() {
+                        "root".to_string()
+                    } else {
+                        key
+                    },
+                    path: (*path_str).to_string(),
+                });
             }
         }
     }
@@ -114,15 +106,23 @@ pub(super) fn parse_endpoint_file(path: &str) -> Result<Vec<Endpoint>> {
 }
 
 pub(super) async fn enumerate_endpoints(
+    ctx: &ModuleCtx,
     client: &Client,
     target_base: &str,
+    target_host: &str,
     base_path: &str,
     wordlist_path: &str,
     concurrency: usize,
 ) -> Result<Vec<Endpoint>> {
+    if ctx.is_cancelled() {
+        return Ok(Vec::new());
+    }
     crate::mprintln!("{}", "\n[*] Starting Endpoint Enumeration...".cyan());
 
-    let lines = load_lines_cached(wordlist_path)?;
+    let wordlist_owned = wordlist_path.to_string();
+    let lines = tokio::task::spawn_blocking(move || load_lines_cached(&wordlist_owned))
+        .await
+        .map_err(|e| anyhow!("Wordlist load task failed: {e}"))??;
     if lines.is_empty() {
         return Err(anyhow!("Wordlist is empty"));
     }
@@ -133,28 +133,14 @@ pub(super) async fn enumerate_endpoints(
         concurrency
     );
 
-    let base_url = format!(
-        "{}{}",
-        target_base.trim_end_matches('/'),
-        if base_path.starts_with('/') {
-            base_path.to_string()
-        } else {
-            format!("/{}", base_path)
-        }
-    );
-    let base_url = if base_url.ends_with('/') {
-        base_url
+    let clean_base_path = if base_path.starts_with('/') {
+        base_path.trim_end_matches('/').to_string()
     } else {
-        format!("{}/", base_url)
+        format!("/{}", base_path.trim_end_matches('/'))
     };
+    let base_url = format!("{}{}/", target_base.trim_end_matches('/'), clean_base_path);
 
     let counter = Arc::new(AtomicUsize::new(0));
-
-    let clean_base_path = if base_path.starts_with('/') {
-        base_path.to_string()
-    } else {
-        format!("/{}", base_path)
-    };
 
     let stream = stream::iter(lines.iter().cloned().collect::<Vec<_>>())
         .map(|word| {
@@ -163,15 +149,24 @@ pub(super) async fn enumerate_endpoints(
             let base_url = base_url.clone();
             let clean_base_path = clean_base_path.clone();
             async move {
+                if ctx.is_cancelled() {
+                    return None;
+                }
+                ctx.rate_limit(target_host).await;
+                if ctx.is_cancelled() {
+                    return None;
+                }
+
                 let current = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                if current.is_multiple_of(50) || current == total {
+                if current % 50 == 0 || current == total {
                     crate::mprint!("\r[*] Brute-force Progress: {}/{}", current, total);
                     if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
                         tracing::trace!("stdout flush failed: {e}");
                     }
                 }
 
-                let encoded_word: String = word
+                let trimmed_word = word.trim_start_matches('/');
+                let encoded_word: String = trimmed_word
                     .split('/')
                     .map(crate::utils::url_encode)
                     .collect::<Vec<_>>()
@@ -181,11 +176,10 @@ pub(super) async fn enumerate_endpoints(
                     Ok(resp) => {
                         let status = resp.status();
                         if status != reqwest::StatusCode::NOT_FOUND {
-                            let clean_path = format!("{}{}", clean_base_path, word);
-                            let clean_path = clean_path.replace("//", "/");
+                            let clean_path = format!("{}/{}", clean_base_path, trimmed_word);
 
                             Some(Endpoint {
-                                key: word.to_string(),
+                                key: word,
                                 path: clean_path,
                             })
                         } else {

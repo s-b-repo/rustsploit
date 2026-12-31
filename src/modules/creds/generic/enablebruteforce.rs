@@ -48,10 +48,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("module requires a single-host target")?;
-    if !target.is_empty() {
-        crate::mprintln!("{}", format!("[*] Target context: {}", target).dimmed());
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
     }
-    raise_ulimit().await?;
+    let safe_target = crate::utils::sanitize::scrub_stored_text(target);
+    if !safe_target.is_empty() {
+        crate::mprintln!(
+            "{}",
+            format!("[*] Target context: {}", safe_target).dimmed()
+        );
+    }
+    raise_ulimit()?;
     let mut outcome = ModuleOutcome::ok();
     match get_current_limits() {
         Ok((soft, hard)) => {
@@ -89,7 +96,7 @@ fn set_file_limit(soft: u64, hard: u64) -> Result<()> {
 }
 
 /// Raise ulimit to 65535 using setrlimit syscall (actually works for current process)
-async fn raise_ulimit() -> Result<()> {
+fn raise_ulimit() -> Result<()> {
     display_banner();
 
     // Get current limits

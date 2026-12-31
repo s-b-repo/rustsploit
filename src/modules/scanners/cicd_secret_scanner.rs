@@ -20,7 +20,7 @@ use crate::utils::{build_http_client, cfg_prompt_default, cfg_prompt_yes_no, is_
 
 const CICD_CONCURRENCY: usize = 12;
 
-/// CI/CD and config paths to probe. Each entry: (label, path, expected_content_type).
+/// CI/CD and config paths to probe. Each entry: (label, path).
 const CICD_PATHS: &[(&str, &str)] = &[
     // Git exposure
     (".git HEAD", "/.git/HEAD"),
@@ -115,7 +115,7 @@ const SECRET_PATTERNS: &[(&str, &str)] = &[
         "aws[_-]?secret[_-]?access[_-]?key\\s*[=:]",
     ),
     ("Google API Key", "AIza[0-9A-Za-z\\-_]{35}"),
-    ("GitHub Token", "gh[pousr]_[A-Za-z0-9_]{36,}"),
+    ("GitHub Token", "gh(?:p|o|u|s|r)_[A-Za-z0-9_]{36,}"),
     ("GitHub PAT", "github[_-]?token\\s*[=:]\\s*[\"']?ghp_"),
     ("Stripe secret key", "sk_live_[0-9a-zA-Z]{24,}"),
     ("Stripe test key", "sk_test_[0-9a-zA-Z]{24,}"),
@@ -187,37 +187,80 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
-    } else {
-        format!("https://{}", t.trim_end_matches('/'))
+    let trimmed = t.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return trimmed.to_string();
     }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return crate::utils::sanitize::build_base_url("https", trimmed, 443);
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        if let Some(port_str) = after.strip_prefix(':') {
+            match port_str.parse::<u16>() {
+                Ok(port) => {
+                    let scheme = crate::utils::exploit_helper::scheme_for(port);
+                    return crate::utils::sanitize::build_base_url(scheme, host, port);
+                }
+                Err(e) => {
+                    tracing::trace!("ignoring non-numeric bracketed port '{}': {}", port_str, e);
+                }
+            }
+        }
+        return crate::utils::sanitize::build_base_url("https", host, 443);
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+    {
+        match port_str.parse::<u16>() {
+            Ok(port) => {
+                let scheme = crate::utils::exploit_helper::scheme_for(port);
+                return crate::utils::sanitize::build_base_url(scheme, host, port);
+            }
+            Err(e) => {
+                tracing::trace!("ignoring non-numeric port '{}': {}", port_str, e);
+            }
+        }
+    }
+    crate::utils::sanitize::build_base_url("https", trimmed, 443)
 }
+
+/// Compiled secret regexes (compiled once on first use).
+static COMPILED_SECRET_PATTERNS: std::sync::LazyLock<Vec<(&'static str, regex::Regex)>> =
+    std::sync::LazyLock::new(|| {
+        SECRET_PATTERNS
+            .iter()
+            .filter_map(
+                |(label, pattern)| match regex::Regex::new(&format!("(?i){}", pattern)) {
+                    Ok(re) => Some((*label, re)),
+                    Err(e) => {
+                        crate::meprintln!(
+                            "[!] cicd secret pattern '{}' failed to compile: {}",
+                            label,
+                            e
+                        );
+                        None
+                    }
+                },
+            )
+            .collect()
+    });
 
 /// Scan body text for secret patterns. Returns list of (label, match snippet).
 fn scan_secrets(body: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = Vec::new();
 
-    for (label, pattern) in SECRET_PATTERNS {
-        match regex::Regex::new(&format!("(?i){}", pattern)) {
-            Ok(re) => {
-                for m in re.find_iter(body).take(3) {
-                    // NEVER slice the secret into output (byte-slicing also
-                    // panicked on multibyte boundaries): record only a
-                    // redacted length marker. Char count via chars() is the
-                    // safe truncation primitive if a preview is ever needed.
-                    let redacted = format!("[REDACTED len={}]", m.as_str().chars().count());
-                    if !found.iter().any(|(l, _)| l == label) {
-                        found.push((label.to_string(), redacted));
-                    }
-                }
-            }
-            Err(e) => {
-                crate::meprintln!(
-                    "[!] cicd secret pattern '{}' failed to compile: {}",
-                    label,
-                    e
-                );
+    for (label, re) in COMPILED_SECRET_PATTERNS.iter() {
+        for m in re.find_iter(body).take(3) {
+            // NEVER slice the secret into output (byte-slicing also
+            // panicked on multibyte boundaries): record only a
+            // redacted length marker. Char count via chars() is the
+            // safe truncation primitive if a preview is ever needed.
+            let redacted = format!("[REDACTED len={}]", m.as_str().chars().count());
+            if !found.iter().any(|(l, _)| l == label) {
+                found.push(((*label).to_string(), redacted));
             }
         }
     }
@@ -225,36 +268,63 @@ fn scan_secrets(body: &str) -> Vec<(String, String)> {
     found
 }
 
-/// Check if body looks like a valid git object.
-fn is_git_content(body: &str) -> bool {
-    // Git objects start with specific markers
+/// Check if body looks like a valid git object or metadata file.
+fn is_git_content(label: &str, body: &str) -> bool {
+    if matches!(label, ".gitignore" | ".gitattributes") {
+        return false;
+    }
+    let trimmed = body.trim();
+    // Git objects and metadata start with specific markers, or detached HEAD / refs hold a 40-hex SHA1.
     body.starts_with("ref:")
         || body.starts_with("blob ")
         || body.starts_with("tree ")
         || body.starts_with("commit ")
         || body.starts_with("tag ")
+        || body.starts_with("DIRC")
         || body.contains("[core]")
         || body.contains("[remote \"origin\"]")
+        || (label.starts_with(".git")
+            && trimmed.len() == 40
+            && trimmed.chars().all(|c| c.is_ascii_hexdigit()))
 }
 
 /// Check if body looks like env/config content (key=value pairs, export statements).
 fn is_env_content(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    if lower.contains("<html") || lower.contains("<!doctype") {
+        return false;
+    }
     let lines: Vec<&str> = body.lines().take(10).collect();
     let kv_lines = lines
         .iter()
         .filter(|l| {
             let t = l.trim();
-            !t.is_empty()
-                && !t.starts_with('#')
-                && !t.starts_with("//")
-                && !t.starts_with("/*")
-                && !t.starts_with('<')
-                && (t.contains('=') || t.starts_with("export "))
+            if t.is_empty()
+                || t.starts_with('#')
+                || t.starts_with("//")
+                || t.starts_with("/*")
+                || t.starts_with('<')
+            {
+                return false;
+            }
+            let candidate = t.strip_prefix("export ").map(str::trim_start).unwrap_or(t);
+            let Some((key, val)) = candidate.split_once('=') else {
+                return false;
+            };
+            // Reject `==` comparisons (e.g. requirements.txt `pkg==1.0`) and invalid env var names.
+            !val.starts_with('=')
+                && !key.is_empty()
+                && !key.contains(char::is_whitespace)
+                && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                && key
+                    .chars()
+                    .next()
+                    .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
         })
         .count();
-    // At least half of non-blank lines should be key=value
+    // At least 40% (2/5) of non-blank lines should be key=value
     let total = lines.iter().filter(|l| !l.trim().is_empty()).count();
-    total > 0 && kv_lines as f64 / total as f64 >= 0.4
+    total > 0 && kv_lines.saturating_mul(5) >= total.saturating_mul(2)
 }
 
 /// Check if body looks like a CI/CD pipeline definition.
@@ -273,22 +343,34 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("cicd_secret_scanner requires a single-host target")?;
-    banner();
 
     let mut outcome = ModuleOutcome::ok();
     let base = cfg_prompt_default("url", "Target base URL", &url_with_scheme(target)).await?;
-    let base = base.trim_end_matches('/').to_string();
+    let base = base.trim().trim_end_matches('/').to_string();
     let scan_secrets_flag = cfg_prompt_yes_no(
         "scan_secrets",
         "Deep-scan responses for embedded secrets?",
         true,
     )
     .await?;
-    let timeout_secs: u64 = ctx.options.get_or("timeout", 12u64);
+    let timeout_secs: u64 = ctx.options.get_or("timeout", 12u64).clamp(1, 120);
+
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+    if base.is_empty() {
+        anyhow::bail!("Target base URL cannot be empty");
+    }
+
+    banner();
 
     let client = build_http_client(Duration::from_secs(timeout_secs))?;
 
     // Baseline probe for SPA detection
+    ctx.rate_limit(target).await;
     let baseline_url = format!("{}/__rustsploit_ci_nonexistent_9f2a__", base);
     let baseline_len = match client.get(&baseline_url).send().await {
         Ok(r) => {
@@ -342,7 +424,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             let full = format!("{}{}", base, path);
             let client = client.clone();
             let label = label.to_string();
-            Box::pin(async move {
+            let cancel = ctx.cancel.clone();
+            let limiter = ctx.limiter.clone();
+            let module_path = ctx.module_path.clone();
+            let rate_target = target.to_string();
+            let fut: BoxFut<ProbeResult> = Box::pin(async move {
+                if cancel.is_cancelled() || crate::context::is_cancelled() {
+                    return (label, full, None);
+                }
+                limiter.acquire(&module_path, &rate_target).await;
+                if cancel.is_cancelled() || crate::context::is_cancelled() {
+                    return (label, full, None);
+                }
                 let resp = client.get(&full).send().await;
                 match resp {
                     Ok(r) => {
@@ -350,11 +443,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         if status >= 400 {
                             return (label, full, None);
                         }
-                        let ct = r
-                            .headers()
-                            .get("content-type")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
+                        let ct = crate::utils::header_string(r.headers(), "content-type")
                             .to_ascii_lowercase();
                         let body = match crate::utils::network::read_http_body_text_capped(
                             r,
@@ -375,15 +464,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         (label, full, None)
                     }
                 }
-            }) as _
+            });
+            fut
         })
         .collect();
 
     let results = run_buffered(work, CICD_CONCURRENCY).await;
 
-    let mut hits: Vec<(String, String, String, Vec<(String, String)>)> = Vec::new();
+    type CicdHit = (String, String, String, Vec<(String, String)>);
+    let mut hits: Vec<CicdHit> = Vec::new();
 
     for (label, full, fetched) in results {
+        if ctx.is_cancelled() {
+            break;
+        }
         let (status, ct, body) = match fetched {
             Some(v) => v,
             None => continue,
@@ -393,11 +487,24 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
 
         // SPA noise filter: skip HTML responses that match baseline length
-        if spa_detected
-            && ct.contains("text/html")
-            && (body.len() as isize - baseline_len as isize).unsigned_abs() < 128
-        {
+        if spa_detected && ct.contains("text/html") && body.len().abs_diff(baseline_len) < 128 {
             continue;
+        }
+
+        // Skip HTML soft-404 / login redirects for non-HTML config/secret paths.
+        let body_lower_prefix: String = body.trim_start().chars().take(16).collect();
+        let body_looks_html = body_lower_prefix
+            .to_ascii_lowercase()
+            .starts_with("<!doctype")
+            || body_lower_prefix.to_ascii_lowercase().starts_with("<html");
+        if ct.contains("text/html") || body_looks_html {
+            if matches!(label.as_str(), "phpinfo" | "info.php" | "test.php") {
+                if !body.contains("PHP Version") && !body.contains("phpinfo()") {
+                    continue;
+                }
+            } else {
+                continue;
+            }
         }
 
         // Classify the hit
@@ -409,10 +516,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
         let mut secrets: Vec<(String, String)> = Vec::new();
 
-        if is_git_content(&body) {
+        if is_git_content(&label, &body) {
             severity = "CRITICAL";
             msg = ".git directory exposed — full source code history accessible".to_string();
-        } else if is_env_content(&body) {
+        } else if label.starts_with(".env") && label != ".env.example" && is_env_content(&body) {
             severity = "CRITICAL";
             msg = "Environment file exposed — may contain credentials and secrets".to_string();
             if scan_secrets_flag {
@@ -424,16 +531,36 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             if scan_secrets_flag {
                 secrets = scan_secrets(&body);
             }
-        } else if label.starts_with(".env") {
+        } else if label.starts_with(".env") && label != ".env.example" {
             severity = "CRITICAL";
             msg = format!("{} file exposed", label);
             if scan_secrets_flag {
                 secrets = scan_secrets(&body);
             }
+        } else if matches!(
+            label.as_str(),
+            ".terraform tfstate"
+                | "secret.key"
+                | "credentials.json"
+                | "secrets.yml"
+                | "api-keys.json"
+        ) {
+            severity = "HIGH";
+            msg = format!("Sensitive secret/state file '{}' exposed", label);
+            if scan_secrets_flag {
+                secrets = scan_secrets(&body);
+            }
+        } else if matches!(label.as_str(), "phpinfo" | "info.php" | "test.php") {
+            severity = "MEDIUM";
+            msg = format!("PHP diagnostic page '{}' exposed", label);
         } else if label.contains("Docker") {
             severity = "MEDIUM";
             msg = "Docker configuration exposed".to_string();
-        } else if label.contains("config") || label.contains(".json") || label.contains(".yml") {
+        } else if label.contains("config")
+            || label.contains(".json")
+            || label.contains(".yml")
+            || label == ".env.example"
+        {
             severity = "MEDIUM";
             msg = format!("Configuration file '{}' exposed", label);
             if scan_secrets_flag {
@@ -446,7 +573,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             let found = scan_secrets(&body);
             if !found.is_empty() {
                 secrets = found;
-                if severity == "LOW" {
+                if severity == "LOW" || severity == "MEDIUM" {
                     severity = "HIGH";
                     msg = format!(
                         "Secrets found in '{}': {} patterns matched",
@@ -467,19 +594,23 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         // First-140 preview only when NO secrets matched; a body that IS a
         // secret file must not land in persistent console/job output.
         let snippet: String = if secrets.is_empty() {
-            body.chars()
-                .take(140)
-                .collect::<String>()
-                .replace(['\n', '\r'], " ")
+            crate::utils::sanitize::scrub_stored_text(
+                &body
+                    .chars()
+                    .take(140)
+                    .collect::<String>()
+                    .replace(['\n', '\r'], " "),
+            )
         } else {
             "[body redacted — secret pattern(s) matched]".to_string()
         };
+        let safe_ct = crate::utils::sanitize::scrub_stored_text(&ct);
         crate::mprintln!(
             "[{}] {} status={} ct='{}' len={} :: {}",
             colored_sev,
             full,
             status,
-            ct,
+            safe_ct,
             body.len(),
             snippet.dimmed()
         );
@@ -526,14 +657,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             } else {
                 FindingKind::Note
             };
+            let safe_url = crate::utils::sanitize::scrub_stored_text(url);
+            let safe_msg = crate::utils::sanitize::scrub_stored_text(msg);
             outcome.findings.push(Finding {
                 target: target.to_string(),
                 kind,
-                message: format!("CI/CD exposure at {}: {}", url, msg),
+                message: format!("CI/CD exposure at {}: {}", safe_url, safe_msg),
                 data: Some(serde_json::json!({
-                    "url": url,
+                    "url": safe_url,
                     "severity": severity,
-                    "detail": msg,
+                    "detail": safe_msg,
                     "secrets_found": secrets.iter().map(|(l, _)| l).collect::<Vec<_>>(),
                 })),
             });

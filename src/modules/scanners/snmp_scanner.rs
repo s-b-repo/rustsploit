@@ -7,9 +7,11 @@
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
+use crate::utils::network::format_host_port;
+use crate::utils::sanitize::scrub_stored_text;
 use crate::utils::{
     cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_output_file, cfg_prompt_port,
-    cfg_prompt_yes_no,
+    cfg_prompt_yes_no, set_secure_permissions_async,
 };
 use anyhow::{Context, Result};
 use colored::Colorize;
@@ -80,19 +82,17 @@ fn display_banner() {
 
 /// Encode a BER length field
 fn ber_encode_length(len: usize) -> Vec<u8> {
+    let [b3, b2, b1, b0] = u32::try_from(len).unwrap_or(u32::MAX).to_be_bytes();
     if len < 0x80 {
-        vec![len as u8]
-    } else if len < 0x100 {
-        vec![0x81, len as u8]
-    } else if len < 0x10000 {
-        vec![0x82, (len >> 8) as u8, (len & 0xff) as u8]
+        vec![b0]
+    } else if len <= 0xFF {
+        vec![0x81, b0]
+    } else if len <= 0xFFFF {
+        vec![0x82, b1, b0]
+    } else if len <= 0xFF_FFFF {
+        vec![0x83, b2, b1, b0]
     } else {
-        vec![
-            0x83,
-            (len >> 16) as u8,
-            (len >> 8) as u8,
-            (len & 0xff) as u8,
-        ]
+        vec![0x84, b3, b2, b1, b0]
     }
 }
 
@@ -108,15 +108,8 @@ fn build_snmp_get(community: &str, oid: &[u8], version: u8, request_id: u32) -> 
     community_tlv.extend_from_slice(community_bytes);
 
     // Request ID: INTEGER
-    let rid_bytes = request_id.to_be_bytes();
-    let request_id_tlv = vec![
-        0x02,
-        0x04,
-        rid_bytes[0],
-        rid_bytes[1],
-        rid_bytes[2],
-        rid_bytes[3],
-    ];
+    let [r0, r1, r2, r3] = request_id.to_be_bytes();
+    let request_id_tlv = vec![0x02, 0x04, r0, r1, r2, r3];
 
     // Error status: INTEGER 0
     let error_status_tlv = vec![0x02, 0x01, 0x00];
@@ -165,99 +158,148 @@ fn build_snmp_get(community: &str, oid: &[u8], version: u8, request_id: u32) -> 
     message
 }
 
-/// Try to extract a string value from an SNMP GetResponse packet.
-/// Searches for OCTET STRING (0x04) values in the varbind area.
-fn extract_snmp_string_value(data: &[u8]) -> Option<String> {
-    // Walk backwards through the packet looking for the last 0x04 (OCTET STRING)
-    // which is typically the value in the varbind
-    let mut i = 0;
-    let mut last_string = None;
-
-    while i < data.len().saturating_sub(2) {
-        if data[i] == 0x04 {
-            let (len, hdr_len) = parse_ber_length(&data[i + 1..])?;
-            let start = i + 1 + hdr_len;
-            let end = start + len;
-            if end <= data.len() && len > 0 {
-                let s = String::from_utf8_lossy(&data[start..end]).to_string();
-                if !s.is_empty() {
-                    last_string = Some(s);
-                }
-            }
-        }
-        i += 1;
-    }
-
-    last_string
-}
-
 /// Parse a BER length field, returning (length, number_of_header_bytes)
 fn parse_ber_length(data: &[u8]) -> Option<(usize, usize)> {
-    if data.is_empty() {
-        return None;
-    }
-    if data[0] < 0x80 {
-        Some((data[0] as usize, 1))
-    } else if data[0] == 0x81 && data.len() >= 2 {
-        Some((data[1] as usize, 2))
-    } else if data[0] == 0x82 && data.len() >= 3 {
-        Some((((data[1] as usize) << 8) | data[2] as usize, 3))
+    let first = *data.first()?;
+    if first < 0x80 {
+        Some((usize::from(first), 1))
+    } else if first == 0x81 {
+        let len_byte = *data.get(1)?;
+        Some((usize::from(len_byte), 2))
+    } else if first == 0x82 {
+        let hi = usize::from(*data.get(1)?);
+        let lo = usize::from(*data.get(2)?);
+        Some(((hi << 8) | lo, 3))
     } else {
         None
     }
 }
 
-/// Check if response is a valid SNMP GetResponse (tag 0xA2)
-fn is_valid_snmp_response(data: &[u8]) -> bool {
-    // Must start with SEQUENCE (0x30) and contain GetResponse (0xA2)
-    if data.len() < 10 || data[0] != 0x30 {
-        return false;
+/// Read a single BER TLV from `data`, returning `(tag, value_slice, remainder)`.
+fn read_ber_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let tag = *data.first()?;
+    let after_tag = data.get(1..)?;
+    let (len, hdr_len) = parse_ber_length(after_tag)?;
+    let body_and_rest = after_tag.get(hdr_len..)?;
+    let val = body_and_rest.get(..len)?;
+    let rest = body_and_rest.get(len..)?;
+    Some((tag, val, rest))
+}
+
+/// Decode a big-endian BER INTEGER value into `u32` (for request_id / error_status).
+fn decode_ber_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() || bytes.len() > 4 {
+        return None;
     }
-    // Search for GetResponse PDU tag
-    data.windows(1).any(|w| w[0] == 0xA2)
+    let mut acc = 0u32;
+    for &b in bytes {
+        acc = (acc << 8) | u32::from(b);
+    }
+    Some(acc)
+}
+
+/// Parse an SNMP GetResponse packet, verify it is a valid `0xA2` GetResponse
+/// matching `expected_request_id`, and return the first varbind string value
+/// (or `<no string value>` when `error_status == 0` with a non-string type).
+fn parse_snmp_response(data: &[u8], expected_request_id: u32) -> Option<String> {
+    let (msg_tag, msg_body, _) = read_ber_tlv(data)?;
+    if msg_tag != 0x30 {
+        return None;
+    }
+    // version (INTEGER)
+    let (ver_tag, _, rest) = read_ber_tlv(msg_body)?;
+    if ver_tag != 0x02 {
+        return None;
+    }
+    // community (OCTET STRING)
+    let (comm_tag, _, rest) = read_ber_tlv(rest)?;
+    if comm_tag != 0x04 {
+        return None;
+    }
+    // PDU: GetResponse (0xA2)
+    let (pdu_tag, pdu_body, _) = read_ber_tlv(rest)?;
+    if pdu_tag != 0xA2 {
+        return None;
+    }
+    // request-id (INTEGER)
+    let (rid_tag, rid_bytes, rest) = read_ber_tlv(pdu_body)?;
+    if rid_tag != 0x02 || decode_ber_u32(rid_bytes) != Some(expected_request_id) {
+        return None;
+    }
+    // error-status (INTEGER)
+    let (err_tag, err_bytes, rest) = read_ber_tlv(rest)?;
+    if err_tag != 0x02 {
+        return None;
+    }
+    let error_status = decode_ber_u32(err_bytes)?;
+    // error-index (INTEGER)
+    let (idx_tag, _, rest) = read_ber_tlv(rest)?;
+    if idx_tag != 0x02 {
+        return None;
+    }
+    // varbind-list (SEQUENCE)
+    let (vbl_tag, vbl_body, _) = read_ber_tlv(rest)?;
+    if vbl_tag != 0x30 || error_status != 0 {
+        return None;
+    }
+    // first varbind (SEQUENCE)
+    let (vb_tag, vb_body, _) = read_ber_tlv(vbl_body)?;
+    if vb_tag != 0x30 {
+        return None;
+    }
+    // OID (OBJECT IDENTIFIER)
+    let (oid_tag, _, rest) = read_ber_tlv(vb_body)?;
+    if oid_tag != 0x06 {
+        return None;
+    }
+    // Value TLV
+    let (val_tag, val_bytes, _) = read_ber_tlv(rest)?;
+    if val_tag == 0x04 {
+        let s = scrub_stored_text(&String::from_utf8_lossy(val_bytes));
+        if s.is_empty() {
+            Some("<empty string>".into())
+        } else {
+            Some(s)
+        }
+    } else if matches!(val_tag, 0x80 | 0x81 | 0x82) {
+        // SNMPv2c noSuchObject / noSuchInstance / endOfMibView
+        None
+    } else {
+        Some("<no string value>".into())
+    }
+}
+
+struct SnmpProbeCtx<'a> {
+    ctx: &'a ModuleCtx,
+    target: &'a str,
+    socket: &'a tokio::net::UdpSocket,
+    timeout_dur: Duration,
 }
 
 /// Send SNMP GET and check for valid response
 async fn test_community(
-    ctx: &ModuleCtx,
-    target: &str,
-    socket: &tokio::net::UdpSocket,
-    remote: SocketAddr,
+    probe: &SnmpProbeCtx<'_>,
     community: &str,
     oid: &[u8],
     version: u8,
-    timeout_dur: Duration,
 ) -> Result<Option<String>> {
     let request_id = rand::random::<u32>();
     let packet = build_snmp_get(community, oid, version, request_id);
 
     // Honor the global/per-module/per-target rate limiter before every UDP probe
     // (matches nbns_scanner / reflect_scanner) so fan-out scans don't flood targets.
-    ctx.rate_limit(target).await;
-    // Connected socket: filters the reply source so an unrelated host answering
-    // this ephemeral port can't fake an SNMP response, and lets Linux deliver
-    // ICMP Port Unreachable — an unconnected socket never sees it, so every
-    // closed port would wait out the full timeout.
-    socket
-        .connect(remote)
-        .await
-        .context("Failed to connect SNMP UDP socket")?;
-    socket
+    probe.ctx.rate_limit(probe.target).await;
+    probe
+        .socket
         .send(&packet)
         .await
         .context("Failed to send SNMP packet")?;
 
     let mut buf = [0u8; 4096];
-    match timeout(timeout_dur, socket.recv(&mut buf)).await {
+    match timeout(probe.timeout_dur, probe.socket.recv(&mut buf)).await {
         Ok(Ok(n)) => {
-            let data = &buf[..n];
-            if is_valid_snmp_response(data) {
-                let value =
-                    extract_snmp_string_value(data).unwrap_or_else(|| "<no string value>".into());
-                Ok(Some(value))
-            } else {
-                Ok(None)
-            }
+            let data = buf.get(..n).unwrap_or(&[]);
+            Ok(parse_snmp_response(data, request_id))
         }
         Ok(Err(e)) => {
             tracing::debug!("SNMP recv error: {e}");
@@ -281,8 +323,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("[*] Target: {}", target).cyan());
 
     let port = cfg_prompt_port("port", "SNMP port", 161).await?;
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "Timeout per community (seconds)", 5, 1, 300).await? as u64;
+    let timeout_secs_raw =
+        cfg_prompt_int_range("timeout", "Timeout per community (seconds)", 5, 1, 300).await?;
+    let timeout_secs = u64::try_from(timeout_secs_raw).context("Invalid timeout")?;
     let version_choice =
         cfg_prompt_default("snmp_version", "SNMP version (1/2c/both)", "both").await?;
     let custom_wordlist = cfg_prompt_default(
@@ -292,6 +335,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     )
     .await?;
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
 
     let timeout_dur = Duration::from_secs(timeout_secs);
 
@@ -312,12 +359,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .await
             .with_context(|| format!("Cannot stat wordlist: {}", custom_wordlist))?;
         if meta.len() > STREAM_THRESHOLD {
+            let size_mb = f64::from(u32::try_from(meta.len() / 1024).unwrap_or(u32::MAX)) / 1024.0;
             crate::mprintln!(
                 "{}",
                 format!(
                     "[*] Large wordlist ({:.1} MB) — streaming in batches of {}",
-                    meta.len() as f64 / (1024.0 * 1024.0),
-                    BATCH_SIZE
+                    size_mb, BATCH_SIZE
                 )
                 .cyan()
             );
@@ -346,13 +393,28 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // `:port` is not a parseable SocketAddr, and `udp_bind(None)` binds the IPv4
     // wildcard so `send_to`/`connect` to an IPv6 SNMP agent fails with
     // EAFNOSUPPORT.
+    let addr = format_host_port(target, port);
     let remote = crate::utils::network::resolve_host_port_one(target, port)
         .await
-        .with_context(|| format!("Failed to resolve target '{}:{}'", target, port))?;
-    let addr = crate::utils::network::format_host_port(target, port);
+        .with_context(|| format!("Failed to resolve target '{}'", addr))?;
     let socket = crate::utils::udp_bind(Some(remote.ip()))
         .await
         .context("Failed to bind UDP socket")?;
+    // Connected socket: filters the reply source so an unrelated host answering
+    // this ephemeral port can't fake an SNMP response, and lets Linux deliver
+    // ICMP Port Unreachable — an unconnected socket never sees it, so every
+    // closed port would wait out the full timeout.
+    socket
+        .connect(remote)
+        .await
+        .context("Failed to connect SNMP UDP socket")?;
+
+    let probe = SnmpProbeCtx {
+        ctx,
+        target,
+        socket: &socket,
+        timeout_dur,
+    };
 
     crate::mprintln!();
     match &source {
@@ -386,18 +448,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Probe one batch sequentially across all configured SNMP versions.
     async fn probe_batch(
-        ctx: &ModuleCtx,
-        target: &str,
-        batch: &[String],
-        socket: &tokio::net::UdpSocket,
+        probe: &SnmpProbeCtx<'_>,
         remote: SocketAddr,
+        batch: &[String],
         versions: &[(u8, &str)],
-        timeout_dur: Duration,
         valid: &mut Vec<String>,
     ) {
         for (ver_byte, ver_name) in versions {
             for community in batch {
-                if crate::context::is_cancelled() {
+                if probe.ctx.is_cancelled() {
                     return;
                 }
                 crate::mprint!("  [*] {} '{}' ... ", ver_name, community);
@@ -405,34 +464,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     crate::meprintln!("[!] Flush failed: {}", e);
                 }
 
-                match test_community(
-                    ctx,
-                    target,
-                    socket,
-                    remote,
-                    community,
-                    OID_SYS_DESCR,
-                    *ver_byte,
-                    timeout_dur,
-                )
-                .await
-                {
+                match test_community(probe, community, OID_SYS_DESCR, *ver_byte).await {
                     Ok(Some(sys_descr)) => {
                         crate::mprintln!("{}", "VALID!".green().bold());
                         crate::mprintln!("    {}", format!("[+] sysDescr: {}", sys_descr).green());
 
-                        match test_community(
-                            ctx,
-                            target,
-                            socket,
-                            remote,
-                            community,
-                            OID_SYS_NAME,
-                            *ver_byte,
-                            timeout_dur,
-                        )
-                        .await
-                        {
+                        match test_community(probe, community, OID_SYS_NAME, *ver_byte).await {
                             Ok(Some(sys_name)) => {
                                 crate::mprintln!(
                                     "    {}",
@@ -444,18 +481,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                                 crate::meprintln!("[!] sysName query failed: {}", e);
                             }
                         }
-                        match test_community(
-                            ctx,
-                            target,
-                            socket,
-                            remote,
-                            community,
-                            OID_SYS_LOCATION,
-                            *ver_byte,
-                            timeout_dur,
-                        )
-                        .await
-                        {
+                        match test_community(probe, community, OID_SYS_LOCATION, *ver_byte).await {
                             Ok(Some(sys_loc)) => {
                                 crate::mprintln!(
                                     "    {}",
@@ -500,13 +526,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         WordlistSource::InMemory(communities) => {
             total_tested = communities.len();
             probe_batch(
-                ctx,
-                target,
-                &communities,
-                &socket,
+                &probe,
                 remote,
+                &communities,
                 &versions,
-                timeout_dur,
                 &mut valid_communities,
             )
             .await;
@@ -531,23 +554,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
             let mut batch_idx = 0usize;
             while let Some(batch) = rx.recv().await {
+                if ctx.is_cancelled() {
+                    break;
+                }
                 batch_idx += 1;
                 crate::mprintln!(
                     "{}",
                     format!("[*] Batch {}: {} communities", batch_idx, batch.len()).cyan()
                 );
                 total_tested += batch.len();
-                probe_batch(
-                    ctx,
-                    target,
-                    &batch,
-                    &socket,
-                    remote,
-                    &versions,
-                    timeout_dur,
-                    &mut valid_communities,
-                )
-                .await;
+                probe_batch(&probe, remote, &batch, &versions, &mut valid_communities).await;
             }
 
             match reader_handle.await {
@@ -568,7 +584,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Summary
     crate::mprintln!();
     crate::mprintln!("{}", "=== Scan Summary ===".bold());
-    crate::mprintln!("  Target:               {}:{}", target, port);
+    crate::mprintln!("  Target:               {}", addr);
     crate::mprintln!("  Communities tested:    {}", total_tested * versions.len());
     crate::mprintln!(
         "  Valid communities:     {}",
@@ -592,7 +608,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
             // Each valid community string is a misconfiguration (default/guessable community)
             outcome.findings.push(Finding {
-                target: crate::utils::network::format_host_port(target, port),
+                target: addr.clone(),
                 kind: FindingKind::Note,
                 message: format!("SNMP community string accepted: {}", vc),
                 data: Some(serde_json::json!({
@@ -614,11 +630,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let content = valid_communities.join("\n");
         tokio::fs::write(
             &output_path,
-            format!("SNMP Scan Results - {}:{}\n\n{}", target, port, content),
+            format!("SNMP Scan Results - {}\n\n{}", addr, content),
         )
         .await
         .with_context(|| format!("Failed to write results to {}", output_path))?;
-        if let Err(e) = crate::utils::set_secure_permissions(&output_path, 0o600) {
+        if let Err(e) = set_secure_permissions_async(&output_path, 0o600).await {
             crate::meprintln!("[!] Failed to set file permissions: {}", e);
         }
         crate::mprintln!(

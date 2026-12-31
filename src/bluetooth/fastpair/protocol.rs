@@ -126,17 +126,22 @@ pub fn is_fast_pair_characteristic(uuid: &Uuid) -> bool {
         return true;
     }
 
+    let [b0, b1, b2, b3, b4, b5, b6, b7, ..] = *uuid.as_bytes();
     // (b) Bluetooth base form: 0000fe2c-123X-1000-8000-00805f9b34fb. The
-    //     32-bit identifier straddles bits 111..80, so it is read as a
-    //     32-bit big-endian value there.
-    let id = ((value >> 80) & 0xFFFF_FFFF) as u32;
-    if FAST_PAIR_CHAR_IDS.contains(&id) && value & UUID_LOW64_MASK == BT_BASE_LOW64 {
+    //     32-bit identifier sits in bytes 2..6 with leading 0x0000 and
+    //     version/base bytes [0x10, 0x00] + BT_BASE_LOW64.
+    let base_id = u32::from_be_bytes([b2, b3, b4, b5]);
+    let is_bt_base_prefix = b0 == 0x00 && b1 == 0x00 && b6 == 0x10 && b7 == 0x00;
+    if is_bt_base_prefix
+        && FAST_PAIR_CHAR_IDS.contains(&base_id)
+        && value & UUID_LOW64_MASK == BT_BASE_LOW64
+    {
         return true;
     }
 
     // (c) vendor form with a different namespace but the same 32-bit ID.
-    let id = ((value >> 96) & 0xFFFF_FFFF) as u32;
-    FAST_PAIR_CHAR_IDS.contains(&id)
+    let top_id = u32::from_be_bytes([b0, b1, b2, b3]);
+    FAST_PAIR_CHAR_IDS.contains(&top_id)
 }
 
 // ---- Key-Based Pairing request flags (octet 1) ---------------------------
@@ -186,8 +191,11 @@ pub fn parse_mac(s: &str) -> Result<[u8; 6]> {
         return Err(anyhow!("malformed MAC address: {s}"));
     }
     let mut out = [0u8; 6];
-    for (i, p) in parts.iter().enumerate() {
-        out[i] =
+    for (slot, p) in out.iter_mut().zip(parts.iter()) {
+        if p.is_empty() || p.len() > 2 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(anyhow!("bad MAC octet '{p}' in {s}"));
+        }
+        *slot =
             u8::from_str_radix(p, 16).map_err(|e| anyhow!("bad MAC octet '{p}' in {s}: {e}"))?;
     }
     Ok(out)
@@ -220,24 +228,32 @@ pub fn build_kbp_request_block(
     salt: &[u8],
 ) -> [u8; 16] {
     let mut block = [0u8; 16];
-    block[0] = MSG_TYPE_KBP_REQUEST;
-    block[1] = flags;
-    block[2..8].copy_from_slice(provider_addr);
-    let address_present = flags & (KBP_FLAG_INITIATE_BONDING | KBP_FLAG_RETRO_ACCOUNT_KEY) != 0;
-    let (tail_start, fill) = match (seeker_br_edr_addr, address_present) {
-        (Some(addr), true) => {
-            block[8..14].copy_from_slice(addr);
-            (14usize, 2usize)
+    if let Some((hdr, rest)) = block.split_at_mut_checked(2) {
+        hdr.copy_from_slice(&[MSG_TYPE_KBP_REQUEST, flags]);
+        if let Some((prov_dst, tail)) = rest.split_at_mut_checked(6) {
+            prov_dst.copy_from_slice(provider_addr);
+            let address_present =
+                flags & (KBP_FLAG_INITIATE_BONDING | KBP_FLAG_RETRO_ACCOUNT_KEY) != 0;
+            let salt_dst = match (seeker_br_edr_addr, address_present) {
+                (Some(addr), true) => {
+                    if let Some((addr_dst, rem)) = tail.split_at_mut_checked(6) {
+                        addr_dst.copy_from_slice(addr);
+                        rem
+                    } else {
+                        tail
+                    }
+                }
+                // The flags ask for the address but the caller did not supply one: the
+                // request would be malformed, so keep the salt-only layout and let the
+                // peer reject it rather than silently sending a wrong-shaped block.
+                _ => tail,
+            };
+            let take = salt_dst.len().min(salt.len());
+            if let (Some(dst), Some(src)) = (salt_dst.get_mut(..take), salt.get(..take)) {
+                dst.copy_from_slice(src);
+            }
         }
-        // The flags ask for the address but the caller did not supply one: the
-        // request would be malformed, so keep the salt-only layout and let the
-        // peer reject it rather than silently sending a wrong-shaped block.
-        _ => (8usize, 8usize),
-    };
-    let mut salt_bytes = [0u8; 8];
-    let take = fill.min(salt.len()).min(8);
-    salt_bytes[..take].copy_from_slice(salt.get(..take).unwrap_or(&[]));
-    block[tail_start..tail_start + fill].copy_from_slice(&salt_bytes[..fill]);
+    }
     block
 }
 
@@ -333,17 +349,22 @@ pub fn random_passkey() -> u32 {
 
 /// Build the encrypted 16-byte Seeker passkey block.
 pub fn build_passkey_block(k: &[u8; 16], passkey: u32) -> Result<[u8; 16]> {
+    if passkey > 0x00FF_FFFF {
+        return Err(anyhow!(
+            "Fast Pair passkey {passkey} exceeds 24-bit wire field"
+        ));
+    }
+    let [_, p_hi, p_mid, p_lo] = passkey.to_be_bytes();
     let mut block = [0u8; 16];
-    block[0] = MSG_TYPE_SEEKER_PASSKEY;
-    block[1] = (passkey >> 16) as u8;
-    block[2] = (passkey >> 8) as u8;
-    block[3] = passkey as u8;
     let mut salt = [0u8; 12];
     {
         use rand::RngExt;
         rand::rng().fill(&mut salt);
     }
-    block[4..16].copy_from_slice(&salt);
+    if let Some((hdr, tail)) = block.split_at_mut_checked(4) {
+        hdr.copy_from_slice(&[MSG_TYPE_SEEKER_PASSKEY, p_hi, p_mid, p_lo]);
+        tail.copy_from_slice(&salt);
+    }
     crypto::aes128_ecb_encrypt_block(k, &block)
 }
 
@@ -357,7 +378,9 @@ pub fn build_account_key(k: &[u8; 16]) -> Result<([u8; 16], [u8; 16])> {
         use rand::RngExt;
         rand::rng().fill(&mut ak);
     }
-    ak[0] = ACCOUNT_KEY_TYPE;
+    if let Some(first) = ak.first_mut() {
+        *first = ACCOUNT_KEY_TYPE;
+    }
     let encrypted = crypto::aes128_ecb_encrypt_block(k, &ak)?;
     Ok((ak, encrypted))
 }
@@ -381,7 +404,9 @@ pub fn build_additional_data(key: &[u8; 16], name: &str) -> Result<Vec<u8>> {
     let tag = crypto::hmac_sha256(key, &mac_input);
 
     let mut packet = Vec::with_capacity(8 + 8 + ciphertext.len());
-    packet.extend_from_slice(&tag[..8]);
+    if let Some(tag8) = tag.get(..8) {
+        packet.extend_from_slice(tag8);
+    }
     packet.extend_from_slice(&nonce);
     packet.extend_from_slice(&ciphertext);
     Ok(packet)
@@ -408,7 +433,7 @@ mod tests {
             // it explicitly rather than through the Bluetooth base expansion.
             let uuid = Uuid::from_u128(
                 0x0000_fe2c_u128 << 96
-                    | ((id & 0xffff) as u128) << 80
+                    | u128::from(id & 0xffff) << 80
                     | 0x0000_1000_8000_0080_5f9b_34fb,
             );
             let ok = is_fast_pair_characteristic(&uuid);
@@ -463,5 +488,20 @@ mod tests {
         assert_eq!(canonical, "0000fe2c-0000-1000-8000-00805f9b34fb"); // audit-allow: test
         let alt = FAST_PAIR_SERVICE_UUID_ALT.to_string();
         assert_eq!(alt, "0000fcf1-0000-1000-8000-00805f9b34fb"); // audit-allow: test
+    }
+
+    #[test]
+    fn parse_mac_rejects_signs_and_overlong_octets() {
+        let parsed = parse_mac("AA:BB:CC:DD:EE:FF").expect("valid mac"); // audit-allow: test
+        assert_eq!(parsed, [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF]); // audit-allow: test
+        assert!(parse_mac("+1:02:03:04:05:06").is_err()); // audit-allow: test
+        assert!(parse_mac("001:02:03:04:05:06").is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn passkey_block_rejects_values_above_24_bits() {
+        let k = [0x42u8; 16];
+        assert!(build_passkey_block(&k, 999_999).is_ok()); // audit-allow: test
+        assert!(build_passkey_block(&k, 0x0100_0000).is_err()); // audit-allow: test
     }
 }

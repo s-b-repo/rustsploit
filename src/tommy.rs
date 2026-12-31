@@ -609,11 +609,11 @@ const CRED_STORE: &str = r#"
        creds search admin         filter by service/user
        creds add                  add one interactively
        creds delete <id>
-       creds validate <id>        re-verify the cred works
+       creds validate <id>        mark the cred as valid
        creds invalidate <id>      mark as stale
-       creds clear                drop everything (asks first)
+       creds clear                drop all stored creds immediately
 
-   Persistence is JSON on disk, scoped to the current workspace.
+   Persistence is JSON on disk, scoped to the current tenant.
 "#;
 
 const LOOT: &str = r#"
@@ -648,27 +648,27 @@ const JOBS: &str = r#"
 const RESOURCE: &str = r#"
    Save your commands and replay them later:
 
-       makerc /tmp/today.rc       writes the current history
+       makerc today.rc            writes the current history (relative path)
 
    Replay any file:
 
-       resource /tmp/today.rc
+       resource today.rc
 
    This makes great runbooks for repeating an engagement. Pair it with
    `setg` for portable defaults.
 "#;
 
 const SPOOL: &str = r#"
-   Mirror all console output to a file:
+   Mirror all console output to a file (relative paths only):
 
-       spool /tmp/console.log     start logging
+       spool console.log          start logging
        spool off                  stop logging
 
    At the end of the engagement, dump everything to a report:
 
-       export json   /tmp/engagement.json
-       export csv    /tmp/findings.csv
-       export summary /tmp/report.txt
+       export json    engagement.json
+       export csv     findings.csv
+       export summary report.txt
 "#;
 
 const API: &str = r#"

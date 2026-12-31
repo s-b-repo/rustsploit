@@ -58,9 +58,23 @@ struct HostResult {
 async fn scan_ip_ports(ip: &str, timeout_ms: u64) -> (usize, HostEvidence) {
     let parsed_ip: std::net::IpAddr = match ip.parse() {
         Ok(addr) => addr,
-        Err(e) => {
-            tracing::debug!("parse IP failed: {e}");
-            return (0, HostEvidence::default());
+        Err(parse_err) => {
+            match tokio::time::timeout(
+                std::time::Duration::from_secs(10),
+                crate::utils::network::resolve_host_port_one(ip, 80),
+            )
+            .await
+            {
+                Ok(Ok(sa)) => sa.ip(),
+                Ok(Err(e)) => {
+                    tracing::debug!("resolve host '{ip}' failed ({parse_err}): {e}");
+                    return (0, HostEvidence::default());
+                }
+                Err(e) => {
+                    tracing::debug!("resolve host '{ip}' timed out ({parse_err}): {e}");
+                    return (0, HostEvidence::default());
+                }
+            }
         }
     };
 
@@ -153,9 +167,11 @@ async fn scan_ip_ports(ip: &str, timeout_ms: u64) -> (usize, HostEvidence) {
         for task in banner_tasks {
             match task.await {
                 Ok(Some((port, sig, banner))) => {
+                    let safe_banner = crate::utils::sanitize::scrub_stored_text(&banner);
+                    let host_port = crate::utils::network::format_host_port(ip, port);
                     evidence
                         .signatures
-                        .push(format!("{ip}:{port} '{sig}' — {banner}"));
+                        .push(format!("{host_port} '{sig}' — {safe_banner}"));
                 }
                 Ok(None) => {}
                 Err(e) => crate::meprintln!("[!] Banner probe task failed: {e}"),
@@ -271,7 +287,7 @@ async fn scan_targets(
             // progress table would flood stdout for every host. Batch runs
             // report through ModuleOutcome.findings instead.
             if !crate::utils::is_batch_mode()
-                && (verbose || idx.is_multiple_of(20) || idx == 1 || idx == total)
+                && (verbose || idx % 20 == 0 || idx == 1 || idx == total)
             {
                 crate::mprintln!("[*] Honeypot scan progress: {}/{} hosts", idx, total);
             }
@@ -359,27 +375,20 @@ fn print_results(results: &[HostResult], verbose: bool) {
     crate::mprintln!();
 }
 
-/// Save results to a file.
-fn save_results(results: &[HostResult], output_file: &str) -> Result<()> {
-    use std::io::Write;
-    let mut file = std::fs::File::create(output_file)?;
-    if let Err(e) = crate::utils::set_secure_permissions(output_file, 0o600) {
-        crate::meprintln!(
-            "[!] Failed to chmod 0o600 on {}: {} — file may be world-readable",
-            output_file,
-            e
-        );
-    }
-    writeln!(file, "Honeypot Detection Results")?;
-    writeln!(file, "=========================")?;
+/// Save results atomically with private `0o600` permissions (no blocking I/O on the executor).
+async fn save_results(results: &[HostResult], output_file: &str) -> Result<()> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    writeln!(out, "Honeypot Detection Results")?;
+    writeln!(out, "=========================")?;
     writeln!(
-        file,
+        out,
         "Scan time: {}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     )?;
-    writeln!(file)?;
-    writeln!(file, "{:<40} {:<8} {:<22} Evidence", "IP", "Open", "Status")?;
-    writeln!(file, "{}", "-".repeat(100))?;
+    writeln!(out)?;
+    writeln!(out, "{:<40} {:<8} {:<22} Evidence", "IP", "Open", "Status")?;
+    writeln!(out, "{}", "-".repeat(100))?;
 
     for row in results {
         let ports: Vec<String> = row
@@ -389,7 +398,7 @@ fn save_results(results: &[HostResult], output_file: &str) -> Result<()> {
             .map(|p| p.to_string())
             .collect();
         writeln!(
-            file,
+            out,
             "{:<40} {:<8} {:<22} {}",
             row.ip,
             row.open_count,
@@ -397,7 +406,7 @@ fn save_results(results: &[HostResult], output_file: &str) -> Result<()> {
             ports.join(",")
         )?;
         for sig in &row.evidence.signatures {
-            writeln!(file, "    banner: {sig}")?;
+            writeln!(out, "    banner: {sig}")?;
         }
         if !row.evidence.specific_ports.is_empty() {
             let specific: Vec<String> = row
@@ -406,7 +415,7 @@ fn save_results(results: &[HostResult], output_file: &str) -> Result<()> {
                 .iter()
                 .map(|p| p.to_string())
                 .collect();
-            writeln!(file, "    honeypot-ports: {}", specific.join(","))?;
+            writeln!(out, "    honeypot-ports: {}", specific.join(","))?;
         }
     }
 
@@ -416,9 +425,9 @@ fn save_results(results: &[HostResult], output_file: &str) -> Result<()> {
         .filter(|r| !r.is_honeypot && r.open_count >= 6)
         .collect();
     let clean: Vec<_> = results.iter().filter(|r| r.open_count < 6).collect();
-    writeln!(file)?;
+    writeln!(out)?;
     writeln!(
-        file,
+        out,
         "Summary: {} total | {} honeypot | {} suspicious | {} clean",
         results.len(),
         honeypots.len(),
@@ -426,6 +435,8 @@ fn save_results(results: &[HostResult], output_file: &str) -> Result<()> {
         clean.len()
     )?;
 
+    crate::utils::persistence::atomic_write(std::path::Path::new(output_file), out.as_bytes())
+        .await?;
     Ok(())
 }
 
@@ -480,10 +491,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Prompts
     let target_input = cfg_prompt_default("target", "Target (IP/CIDR/file)", target).await?;
-    let timeout_ms =
-        cfg_prompt_int_range("port_timeout_ms", "Port timeout (ms)", 200, 50, 5000).await? as u64;
-    let concurrency =
-        cfg_prompt_int_range("concurrency", "Max concurrent hosts", 50, 1, 1000).await? as usize;
+    let timeout_ms_raw =
+        cfg_prompt_int_range("port_timeout_ms", "Port timeout (ms)", 200, 50, 5000).await?;
+    let timeout_ms = u64::try_from(timeout_ms_raw).unwrap_or(200);
+    let concurrency_raw =
+        cfg_prompt_int_range("concurrency", "Max concurrent hosts", 50, 1, 1000).await?;
+    let concurrency = usize::try_from(concurrency_raw).unwrap_or(50);
     let save_results_opt =
         cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
     let output_file = if save_results_opt {
@@ -499,6 +512,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Confirmation
     let confirm = cfg_prompt_yes_no("confirm", "Start honeypot scan?", true).await?;
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
     if !confirm {
         crate::mprintln!("{}", "[*] Scan cancelled.".yellow());
         return Ok(outcome);
@@ -507,7 +523,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let start = Instant::now();
 
     // Build target list
-    let ips: Vec<String> = if std::path::Path::new(&target_input).is_file() {
+    let ips: Vec<String> = if tokio::fs::metadata(&target_input)
+        .await
+        .is_ok_and(|m| m.is_file())
+    {
         // File-based target list
         let content = crate::utils::safe_read_to_string_async(&target_input, None).await?;
         content
@@ -603,7 +622,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Save to file
     if save_results_opt && !output_file.is_empty() {
-        match save_results(&results, &output_file) {
+        match save_results(&results, &output_file).await {
             Ok(_) => crate::mprintln!(
                 "{}",
                 format!("[+] Results saved to {}", output_file).green()

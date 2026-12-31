@@ -29,16 +29,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     use crate::bluetooth::{adapter, gatt_client, resolve_target_mac};
     use crate::module::{Finding, FindingKind};
 
-    crate::bluetooth::warn_no_fanout_once("gatt_enumerate");
     let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+    crate::bluetooth::warn_no_fanout_once("gatt_enumerate");
 
     let target = match resolve_target_mac(ctx) {
         Some(t) => t,
         None => {
             // Discover and auto-select the single visible device, else fail.
             let devices = crate::bluetooth::discovery::ble_scan(ctx).await?;
-            if devices.len() == 1 {
-                let mac = devices[0].mac.clone();
+            if ctx.is_cancelled() {
+                return Ok(outcome);
+            }
+            if let [only] = devices.as_slice() {
+                let mac = only.mac.clone();
                 crate::mprintln!("[*] Auto-selected the only visible device: {mac}");
                 mac
             } else {
@@ -49,7 +55,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     };
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     let central = adapter::open_adapter().await?;
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
     let p = gatt_client::connect(&central, &target).await?;
 
     let services = p.services();
@@ -63,12 +76,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut read_values: Vec<(String, Vec<u8>)> = Vec::new();
 
     for svc in &services {
+        if ctx.is_cancelled() {
+            break;
+        }
         crate::mprintln!("[*] Service {} (primary={})", svc.uuid, svc.primary);
         for ch in p
             .characteristics()
             .iter()
             .filter(|c| c.service_uuid == svc.uuid)
         {
+            if ctx.is_cancelled() {
+                break;
+            }
             let mut props = Vec::new();
             let pset = ch.properties;
             if pset.contains(CharPropFlags::READ) {
@@ -93,7 +112,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     Ok(val) => {
                         let shown: String =
                             val.iter().take(24).map(|b| format!("{b:02x}")).collect();
-                        crate::mprintln!("      value: {shown}{} bytes", val.len());
+                        crate::mprintln!("      value: {shown} ({} bytes)", val.len());
                         read_values.push((ch.uuid.to_string(), val));
                     }
                     Err(e) => tracing::debug!("read {} on {target}: {e:#}", ch.uuid),
@@ -103,6 +122,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     gatt_client::disconnect(&p).await;
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     crate::mprintln!(
         "[*] {target}: {} services, {} writable characteristics",

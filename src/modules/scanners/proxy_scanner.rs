@@ -5,7 +5,7 @@
 //!
 //! FOR AUTHORIZED SECURITY TESTING ONLY.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use colored::Colorize;
 use std::net::{IpAddr, SocketAddr};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -39,6 +39,16 @@ struct ProxyHit {
     port: u16,
     kind: &'static str,
     detail: String,
+    is_open: bool,
+}
+
+/// Extract the numeric HTTP status code from a raw HTTP response status line.
+fn parse_http_status_code(resp: &str) -> Option<u16> {
+    let first_line = resp.lines().next()?;
+    if !first_line.starts_with("HTTP/") {
+        return None;
+    }
+    first_line.split_whitespace().nth(1)?.parse::<u16>().ok()
 }
 
 /// Check for HTTP CONNECT proxy.
@@ -59,21 +69,21 @@ async fn check_http_connect(ip: IpAddr, port: u16, dur: Duration) -> Option<Prox
         .ok()?;
     let mut buf = [0u8; 1024];
     let n = timeout(dur, stream.read(&mut buf)).await.ok()?.ok()?;
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    if resp.starts_with("HTTP/1.1 200") || resp.starts_with("HTTP/1.0 200") {
-        Some(ProxyHit {
+    let resp = String::from_utf8_lossy(buf.get(..n)?);
+    match parse_http_status_code(&resp) {
+        Some(200) => Some(ProxyHit {
             port,
             kind: "HTTP CONNECT",
             detail: "tunnel established".to_string(),
-        })
-    } else if resp.starts_with("HTTP/") && resp.contains("407") {
-        Some(ProxyHit {
+            is_open: true,
+        }),
+        Some(407) => Some(ProxyHit {
             port,
             kind: "HTTP CONNECT (auth required)",
             detail: "proxy requires authentication".to_string(),
-        })
-    } else {
-        None
+            is_open: false,
+        }),
+        _ => None,
     }
 }
 
@@ -89,19 +99,21 @@ async fn check_socks5(ip: IpAddr, port: u16, dur: Duration) -> Option<ProxyHit> 
         .ok()?;
     let mut buf = [0u8; 2];
     timeout(dur, stream.read_exact(&mut buf)).await.ok()?.ok()?;
-    if buf[0] != 0x05 {
+    if buf.first().copied() != Some(0x05) {
         return None;
     }
-    match buf[1] {
-        0x00 => Some(ProxyHit {
+    match buf.get(1).copied() {
+        Some(0x00) => Some(ProxyHit {
             port,
             kind: "SOCKS5",
             detail: "open, no auth required".to_string(),
+            is_open: true,
         }),
-        0x02 => Some(ProxyHit {
+        Some(0x02) => Some(ProxyHit {
             port,
             kind: "SOCKS5 (auth required)",
             detail: "accepts user/pass auth".to_string(),
+            is_open: false,
         }),
         _ => None,
     }
@@ -119,20 +131,24 @@ async fn check_socks4(ip: IpAddr, port: u16, dur: Duration) -> Option<ProxyHit> 
     timeout(dur, stream.write_all(&pkt)).await.ok()?.ok()?;
     let mut buf = [0u8; 8];
     let n = timeout(dur, stream.read(&mut buf)).await.ok()?.ok()?;
-    if n >= 2 && buf[1] == 0x5A {
-        Some(ProxyHit {
+    // RFC/SOCKS4 reply frame begins with VN=0x00 followed by CD (0x5A granted, 0x5B rejected).
+    if n < 2 || buf.first().copied() != Some(0x00) {
+        return None;
+    }
+    match buf.get(1).copied() {
+        Some(0x5A) => Some(ProxyHit {
             port,
             kind: "SOCKS4",
             detail: "request granted".to_string(),
-        })
-    } else if n >= 2 && buf[1] == 0x5B {
-        Some(ProxyHit {
+            is_open: true,
+        }),
+        Some(0x5B) => Some(ProxyHit {
             port,
             kind: "SOCKS4 (rejected)",
             detail: "request rejected".to_string(),
-        })
-    } else {
-        None
+            is_open: false,
+        }),
+        _ => None,
     }
 }
 
@@ -151,12 +167,16 @@ async fn check_http_forward(ip: IpAddr, port: u16, dur: Duration) -> Option<Prox
         .ok()?;
     let mut buf = [0u8; 2048];
     let n = timeout(dur, stream.read(&mut buf)).await.ok()?.ok()?;
-    let resp = String::from_utf8_lossy(&buf[..n]);
-    if resp.starts_with("HTTP/") && resp.contains("200") && resp.contains("origin") {
+    let resp = String::from_utf8_lossy(buf.get(..n)?);
+    if parse_http_status_code(&resp) == Some(200)
+        && let Some((_, body)) = resp.split_once("\r\n\r\n")
+        && body.contains("\"origin\"")
+    {
         Some(ProxyHit {
             port,
             kind: "HTTP Forward",
             detail: "transparent proxy (forwards requests)".to_string(),
+            is_open: true,
         })
     } else {
         None
@@ -235,8 +255,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // so a global `setg timeout 10` (= 10s elsewhere) became 10ms here —
     // every TCP probe timed out before it could connect and the scanner
     // reported "no proxy detected" for every host. Read seconds, floor at 1s.
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "Timeout per probe (seconds)", 5, 1, 60).await? as u64;
+    let timeout_secs = u64::try_from(
+        cfg_prompt_int_range("timeout", "Timeout per probe (seconds)", 5, 1, 60).await?,
+    )
+    .context("timeout out of range")?;
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     let dur = Duration::from_secs(timeout_secs);
     let verbose = !crate::utils::is_batch_mode();
 
@@ -247,46 +276,69 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         crate::mprintln!();
     }
 
-    let ip: IpAddr = resolve_target(target)?;
+    let ip: IpAddr = resolve_target(target, dur).await?;
+    let ip_str = ip.to_string();
     let mut found = Vec::new();
 
     for &port in &ports {
         if ctx.is_cancelled() {
             break;
         }
+        let host_port = crate::utils::network::format_host_port(&ip_str, port);
         if verbose {
-            crate::mprintln!("[*] Probing {}:{}...", ip, port);
+            crate::mprintln!("[*] Probing {}...", host_port);
         }
         ctx.rate_limit(target).await;
         let hits = probe_port(ip, port, dur).await;
         if hits.is_empty() && verbose {
             crate::mprintln!(
                 "  {}",
-                format!("[-] {}:{} — no proxy detected", ip, port).dimmed()
+                format!("[-] {} — no proxy detected", host_port).dimmed()
             );
         }
         for h in &hits {
+            let hit_hp = crate::utils::network::format_host_port(&ip_str, h.port);
             // Always print a found proxy, even under mass/batch scan — a live
             // open proxy is exactly the high-value event the operator is here
             // for, so it must never be suppressed alongside the routine
             // "probing/no proxy" noise (which IS gated by `verbose`).
-            crate::mprintln!(
-                "  {}",
-                format!("[+] {}:{} — {} ({})", ip, h.port, h.kind, h.detail)
-                    .green()
-                    .bold()
-            );
-            outcome.findings.push(Finding {
-                target: ip.to_string(),
-                kind: FindingKind::Vulnerable,
-                message: format!("Open proxy {}:{} ({}) — {}", ip, h.port, h.kind, h.detail),
-                data: Some(serde_json::json!({
-                    "host": ip.to_string(),
-                    "port": h.port,
-                    "kind": h.kind,
-                    "detail": h.detail,
-                })),
-            });
+            if h.is_open {
+                crate::mprintln!(
+                    "  {}",
+                    format!("[+] {} — {} ({})", hit_hp, h.kind, h.detail)
+                        .green()
+                        .bold()
+                );
+                outcome.findings.push(Finding {
+                    target: ip_str.clone(),
+                    kind: FindingKind::Vulnerable,
+                    message: format!("Open proxy {} ({}) — {}", hit_hp, h.kind, h.detail),
+                    data: Some(serde_json::json!({
+                        "host": ip_str,
+                        "port": h.port,
+                        "kind": h.kind,
+                        "detail": h.detail,
+                        "open": true,
+                    })),
+                });
+            } else {
+                crate::mprintln!(
+                    "  {}",
+                    format!("[*] {} — {} ({})", hit_hp, h.kind, h.detail).yellow()
+                );
+                outcome.findings.push(Finding {
+                    target: ip_str.clone(),
+                    kind: FindingKind::Note,
+                    message: format!("Proxy detected {} ({}) — {}", hit_hp, h.kind, h.detail),
+                    data: Some(serde_json::json!({
+                        "host": ip_str,
+                        "port": h.port,
+                        "kind": h.kind,
+                        "detail": h.detail,
+                        "open": false,
+                    })),
+                });
+            }
         }
         found.extend(hits);
     }
@@ -327,17 +379,20 @@ fn parse_ports(input: &str) -> Vec<u16> {
         .collect()
 }
 
-fn resolve_target(target: &str) -> Result<IpAddr> {
-    target.parse::<IpAddr>().or_else(|e| {
-        tracing::debug!("Proxy target parse failed ({e:#}), falling back to DNS");
-        use std::net::ToSocketAddrs;
-        format!("{}:0", target)
-            .to_socket_addrs()
-            .with_context(|| format!("Cannot resolve {}", target))?
-            .next()
-            .map(|sa| sa.ip())
-            .ok_or_else(|| anyhow!("No addresses for {}", target))
-    })
+async fn resolve_target(target: &str, dur: Duration) -> Result<IpAddr> {
+    let trimmed = target.trim().trim_start_matches('[').trim_end_matches(']');
+    match trimmed.parse::<IpAddr>() {
+        Ok(ip) => return Ok(ip),
+        Err(e) => tracing::debug!("Proxy target parse failed ({e:#}), falling back to DNS"),
+    }
+    let sa = timeout(
+        dur.max(Duration::from_secs(5)),
+        crate::utils::network::resolve_host_port_one(trimmed, 0),
+    )
+    .await
+    .with_context(|| format!("DNS lookup timed out for {}", target))?
+    .with_context(|| format!("Cannot resolve {}", target))?;
+    Ok(sa.ip())
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "proxy_scanner", native);

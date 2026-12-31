@@ -90,13 +90,40 @@ impl FrameworkAdapter for NucleiAdapter {
         }
 
         let severity = Severity::parse(info.severity.as_deref().unwrap_or("info"));
-        let default_port = doc
-            .http
-            .as_ref()
-            .and_then(|blocks| blocks.first())
-            .and_then(|b| b.port);
+        let default_port = doc.http_blocks().first().and_then(|b| b.port).or_else(|| {
+            doc.tcp
+                .as_ref()
+                .and_then(|blocks| blocks.first())
+                .and_then(|b| b.port)
+        });
 
+        // Report unsupported protocol blocks or raw HTTP requests explicitly
+        // instead of silently succeeding with zero requests.
+        let unsupported = doc.unsupported_protocols();
+        let has_raw_only_http = doc.http_blocks().iter().any(|b| {
+            b.raw.is_some()
+                && b.path
+                    .as_ref()
+                    .is_none_or(|p| p.clone().into_vec().is_empty())
+        });
+        if has_raw_only_http {
+            anyhow::bail!(
+                "nuclei template '{name}' uses unsupported HTTP `raw:` request blocks (only structured `method:`/`path:` HTTP blocks are executed natively)"
+            );
+        }
         let protocol = build_protocol(&doc);
+        if matches!(protocol, Protocol::None) && !unsupported.is_empty() {
+            anyhow::bail!(
+                "nuclei template '{name}' uses unsupported protocol block(s): {}",
+                unsupported.join(", ")
+            );
+        }
+        if !unsupported.is_empty() {
+            tracing::warn!(
+                "nuclei template '{name}' contains unsupported protocol block(s) ({}) which will not be executed",
+                unsupported.join(", ")
+            );
+        }
         let http_based = matches!(protocol, Protocol::Http(_) | Protocol::Combined { .. });
 
         Ok(Template {
@@ -211,9 +238,12 @@ pub(crate) struct Matcher {
     /// Which part of the response is inspected.
     pub part: MatchPart,
     /// Case-sensitive `word`/`regex`/`binary` matching. Nuclei matchers are
-    /// case-sensitive by default; a template sets `case_sensitive: false` to
-    /// fold ASCII case.
+    /// case-sensitive by default; a template sets `case-insensitive: true`
+    /// (or `case_sensitive: false`) to fold ASCII case.
     pub case_sensitive: bool,
+    /// Per-matcher combination (`condition: and | or`) for multi-pattern
+    /// `word`, `regex`, and `binary` matchers.
+    pub condition: Condition,
 }
 
 /// The check a matcher performs.
@@ -281,6 +311,8 @@ pub(crate) struct Extractor {
     pub group: u32,
     /// Name the extracted value is stored under.
     pub name: Option<String>,
+    /// Which part of the response the extractor inspects.
+    pub part: MatchPart,
 }
 
 /// One HTTP request block of a nuclei template.
@@ -311,6 +343,8 @@ pub(crate) struct DnsRequest {
     pub name: String,
     /// Query type (`A`, `AAAA`, …).
     pub query_type: String,
+    /// How the matchers combine.
+    pub condition: Condition,
     /// The matchers.
     pub matchers: Vec<Matcher>,
 }
@@ -318,14 +352,17 @@ pub(crate) struct DnsRequest {
 /// A TCP request block of a nuclei template.
 #[derive(Debug, Clone)]
 pub(crate) struct TcpRequest {
-    /// Target host (overrides the framework target).
+    /// Target host expression(s) from the template (used only for port hint;
+    /// actual connection is always pinned to `ctx.host`).
     pub host: Option<String>,
     /// Target port.
     pub port: Option<u16>,
     /// Hex-encoded payload to send.
     pub payload: Option<Vec<u8>>,
-    /// How many bytes to read back.
+    /// How many bytes to read back (0 skips reading).
     pub read: u32,
+    /// How the matchers combine.
+    pub condition: Condition,
     /// The matchers.
     pub matchers: Vec<Matcher>,
 }
@@ -348,6 +385,20 @@ struct YamlTemplate {
     dns: Option<Vec<YamlDns>>,
     #[serde(default)]
     tcp: Option<Vec<YamlTcp>>,
+    #[serde(default)]
+    network: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    headless: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    ssl: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    websocket: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    code: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    file: Option<serde_yaml_ng::Value>,
+    #[serde(default)]
+    javascript: Option<serde_yaml_ng::Value>,
 }
 
 impl YamlTemplate {
@@ -357,6 +408,32 @@ impl YamlTemplate {
             || self.requests.as_ref().is_some_and(|b| !b.is_empty())
             || self.dns.as_ref().is_some_and(|b| !b.is_empty())
             || self.tcp.as_ref().is_some_and(|b| !b.is_empty())
+    }
+
+    fn unsupported_protocols(&self) -> Vec<&'static str> {
+        let mut out = Vec::new();
+        if self.network.is_some() {
+            out.push("network");
+        }
+        if self.headless.is_some() {
+            out.push("headless");
+        }
+        if self.ssl.is_some() {
+            out.push("ssl");
+        }
+        if self.websocket.is_some() {
+            out.push("websocket");
+        }
+        if self.code.is_some() {
+            out.push("code");
+        }
+        if self.file.is_some() {
+            out.push("file");
+        }
+        if self.javascript.is_some() {
+            out.push("javascript");
+        }
+        out
     }
 
     /// The HTTP blocks, accepting both the legacy `http:` and the newer
@@ -410,6 +487,8 @@ struct YamlHttp {
     #[serde(default)]
     path: Option<StringOrList>,
     #[serde(default)]
+    raw: Option<StringOrList>,
+    #[serde(default)]
     headers: BTreeMap<String, String>,
     #[serde(default)]
     body: Option<String>,
@@ -447,6 +526,8 @@ struct YamlMatcher {
     negative: Option<bool>,
     #[serde(default)]
     part: Option<String>,
+    #[serde(rename = "case-insensitive", default)]
+    case_insensitive: Option<bool>,
     #[serde(default)]
     case_sensitive: Option<bool>,
 }
@@ -457,6 +538,16 @@ struct YamlExtractor {
     kind: Option<String>,
     #[serde(default)]
     regex: Option<StringOrList>,
+    #[serde(default)]
+    kval: Option<StringOrList>,
+    #[serde(default)]
+    json: Option<StringOrList>,
+    #[serde(default)]
+    xpath: Option<StringOrList>,
+    #[serde(default)]
+    dsl: Option<StringOrList>,
+    #[serde(default)]
+    part: Option<String>,
     #[serde(default)]
     group: Option<u32>,
     #[serde(default)]
@@ -469,6 +560,8 @@ struct YamlDns {
     name: Option<String>,
     #[serde(rename = "type", default)]
     query_type: Option<String>,
+    #[serde(rename = "matchers-condition", default)]
+    matchers_condition: Option<String>,
     #[serde(default)]
     matchers: Vec<YamlMatcher>,
 }
@@ -476,13 +569,15 @@ struct YamlDns {
 #[derive(Debug, Deserialize)]
 struct YamlTcp {
     #[serde(default)]
-    host: Option<String>,
+    host: Option<StringOrList>,
     #[serde(default)]
     port: Option<u16>,
     #[serde(default)]
     inputs: Option<YamlTcpInputs>,
     #[serde(default)]
     read: Option<u32>,
+    #[serde(rename = "matchers-condition", default)]
+    matchers_condition: Option<String>,
     #[serde(default)]
     matchers: Vec<YamlMatcher>,
 }
@@ -555,6 +650,11 @@ fn build_protocol(doc: &YamlTemplate) -> Protocol {
                         .clone()
                         .unwrap_or_else(|| "A".to_string())
                         .to_uppercase(),
+                    condition: d
+                        .matchers_condition
+                        .as_deref()
+                        .map(Condition::parse)
+                        .unwrap_or(Condition::Or),
                     matchers: d.matchers.iter().map(convert_matcher).collect(),
                 })
                 .collect()
@@ -567,10 +667,15 @@ fn build_protocol(doc: &YamlTemplate) -> Protocol {
             blocks
                 .iter()
                 .map(|t| TcpRequest {
-                    host: t.host.clone(),
+                    host: t.host.clone().and_then(|h| h.into_vec().into_iter().next()),
                     port: t.port,
                     payload: decode_tcp_inputs(t.inputs.as_ref()),
                     read: t.read.unwrap_or(1024),
+                    condition: t
+                        .matchers_condition
+                        .as_deref()
+                        .map(Condition::parse)
+                        .unwrap_or(Condition::Or),
                     matchers: t.matchers.iter().map(convert_matcher).collect(),
                 })
                 .collect()
@@ -665,10 +770,12 @@ fn convert_matcher(m: &YamlMatcher) -> Matcher {
         .as_deref()
         .map(MatchPart::parse)
         .unwrap_or(MatchPart::Body);
-    // Nuclei matchers are case-sensitive unless the template opts out.
-    let case_sensitive = match m.case_sensitive {
-        Some(cs) => cs,
-        None => true,
+    // Nuclei matchers are case-sensitive unless `case-insensitive: true` (or
+    // `case_sensitive: false`) is set.
+    let case_sensitive = match (m.case_insensitive, m.case_sensitive) {
+        (Some(ci), _) => !ci,
+        (None, Some(cs)) => cs,
+        (None, None) => true,
     };
 
     let kind = match kind.as_str() {
@@ -722,19 +829,34 @@ fn convert_matcher(m: &YamlMatcher) -> Matcher {
         negative,
         part,
         case_sensitive,
+        condition: inner_condition,
     }
 }
 
 fn convert_extractor(e: &YamlExtractor) -> Extractor {
+    let kind = ExtractorKind::parse(e.kind.as_deref());
+    let patterns = match kind {
+        ExtractorKind::Kval => e.kval.clone().or_else(|| e.regex.clone()),
+        ExtractorKind::Json => e.json.clone().or_else(|| e.regex.clone()),
+        ExtractorKind::Xpath => e.xpath.clone().or_else(|| e.regex.clone()),
+        ExtractorKind::Dsl => e.dsl.clone().or_else(|| e.regex.clone()),
+        ExtractorKind::Regex => e.regex.clone(),
+    };
+    let part = match e.part.as_deref() {
+        Some(p) => MatchPart::parse(p),
+        None => match kind {
+            ExtractorKind::Kval => MatchPart::Header,
+            _ => MatchPart::All,
+        },
+    };
     Extractor {
-        kind: ExtractorKind::parse(e.kind.as_deref()),
-        regexes: e
-            .regex
-            .clone()
+        kind,
+        regexes: patterns
             .map(StringOrList::into_vec)
             .unwrap_or_else(Vec::new),
         group: e.group.unwrap_or(0),
         name: e.name.clone(),
+        part,
     }
 }
 
@@ -746,13 +868,10 @@ fn decode_hex(raw: &str) -> Option<Vec<u8>> {
         return None;
     }
     let mut out = Vec::with_capacity(cleaned.len() / 2);
-    let bytes = cleaned.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let hex = std::str::from_utf8(&bytes[i..i + 2]).ok()?;
+    for pair in cleaned.as_bytes().chunks_exact(2) {
+        let hex = std::str::from_utf8(pair).ok()?;
         let byte = u8::from_str_radix(hex, 16).ok()?;
         out.push(byte);
-        i += 2;
     }
     Some(out)
 }
@@ -790,16 +909,18 @@ pub(crate) fn interpolate(
         if let Some(prefix) = rest.get(..start) {
             out.push_str(prefix);
         }
-        let after = &rest[start + 2..];
+        let Some(after) = rest.get(start + 2..) else {
+            break;
+        };
         let Some(end) = after.find("}}") else {
             if let Some(tail) = rest.get(start..) {
                 out.push_str(tail);
             }
             return out;
         };
-        let key = after[..end].trim();
+        let key = after.get(..end).unwrap_or("").trim();
         out.push_str(&resolve_variable(key, ctx, vars, &base));
-        rest = &after[end + 2..];
+        rest = after.get(end + 2..).unwrap_or("");
     }
     out.push_str(rest);
     out
@@ -843,7 +964,8 @@ struct ResponseView<'a> {
     /// Raw response-body bytes (pre-lossy-conversion). Binary matchers search
     /// these so patterns containing bytes ≥ 0x80 can actually match.
     body_bytes: &'a [u8],
-    headers: &'a BTreeMap<String, String>,
+    /// Ordered header pairs (preserves repeated headers like `Set-Cookie`).
+    headers: &'a [(String, String)],
 }
 
 impl<'a> ResponseView<'a> {
@@ -916,132 +1038,192 @@ fn contains_bytes(haystack: &[u8], needle: &[u8], case_sensitive: bool) -> bool 
     }
 }
 
-/// Evaluate one matcher against a response.
-fn eval_matcher(matcher: &Matcher, view: &ResponseView<'_>) -> bool {
-    // Unknown matcher types and matchers with no configured patterns never
-    // fire — even when negated. (`negative: true` on an unrecognised matcher
-    // used to invert `false` into a pass, so unknown templates "matched".)
+/// Combine per-pattern evaluation results according to `condition`.
+/// Returns `None` (indeterminate) if an error prevents deciding the outcome,
+/// so `negative: true` can never invert an invalid pattern into a match.
+fn combine_checked(
+    condition: Condition,
+    outcomes: impl IntoIterator<Item = Option<bool>>,
+) -> Option<bool> {
+    match condition {
+        Condition::And => {
+            let mut any_seen = false;
+            for item in outcomes {
+                any_seen = true;
+                match item {
+                    Some(true) => {}
+                    Some(false) => return Some(false),
+                    None => return None,
+                }
+            }
+            if any_seen { Some(true) } else { None }
+        }
+        Condition::Or => {
+            let mut saw_indeterminate = false;
+            let mut any_seen = false;
+            for item in outcomes {
+                any_seen = true;
+                match item {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => saw_indeterminate = true,
+                }
+            }
+            if !any_seen || saw_indeterminate {
+                None
+            } else {
+                Some(false)
+            }
+        }
+    }
+}
+
+/// Evaluate one matcher against a response, returning `None` for unknown,
+/// unconfigured, or syntactically invalid matchers so `negative: true` never
+/// turns an error into a false positive.
+fn eval_matcher_checked(matcher: &Matcher, view: &ResponseView<'_>) -> Option<bool> {
     if let MatcherKind::Unknown(kind) = &matcher.kind {
-        tracing::debug!("nuclei: unknown matcher type '{kind}' — treating as non-matching");
-        return false;
+        tracing::debug!("nuclei: unknown matcher type '{kind}' — treating as indeterminate");
+        return None;
     }
-    let configured = match &matcher.kind {
-        MatcherKind::Word(w) => !w.is_empty(),
-        MatcherKind::Regex(p) => !p.is_empty(),
-        MatcherKind::Status(c) => !c.is_empty(),
-        MatcherKind::Size(s) => !s.is_empty(),
-        MatcherKind::Binary(p) => !p.is_empty(),
-        MatcherKind::Group(subs, _) => !subs.is_empty(),
-        MatcherKind::Dsl(e, _) => !e.is_empty(),
-        MatcherKind::Unknown(_) => false,
-    };
-    if !configured {
-        return false;
-    }
-    let fired = match &matcher.kind {
+    let fired: Option<bool> = match &matcher.kind {
         MatcherKind::Word(words) => {
-            if matcher.case_sensitive {
+            if words.is_empty() {
+                None
+            } else if matcher.case_sensitive {
                 let haystack = view.text(matcher.part);
-                words.iter().any(|w| haystack.contains(w))
+                combine_checked(
+                    matcher.condition,
+                    words.iter().map(|w| Some(haystack.contains(w))),
+                )
             } else {
                 let haystack = view.text(matcher.part).to_ascii_lowercase();
-                words
-                    .iter()
-                    .any(|w| haystack.contains(&w.to_ascii_lowercase()))
+                combine_checked(
+                    matcher.condition,
+                    words
+                        .iter()
+                        .map(|w| Some(haystack.contains(&w.to_ascii_lowercase()))),
+                )
             }
         }
         MatcherKind::Regex(patterns) => {
-            let haystack = view.text(matcher.part);
-            patterns.iter().any(|p| {
-                // Case-insensitive matchers compile with the inline `(?i)` flag.
-                let pattern = if matcher.case_sensitive {
-                    p.clone()
-                } else {
-                    format!("(?i){p}")
-                };
-                match regex::Regex::new(&pattern) {
-                    Ok(re) => re.is_match(&haystack),
-                    Err(e) => {
-                        tracing::debug!("nuclei: invalid regex '{p}': {e}");
-                        false
-                    }
-                }
-            })
-        }
-        MatcherKind::Status(codes) => match view.status {
-            Some(status) => codes.contains(&status),
-            None => false,
-        },
-        MatcherKind::Size(sizes) => {
-            let len = view.body.len() as u64; // audit-allow: byte length fits in u64
-            sizes.contains(&len)
-        }
-        MatcherKind::Binary(patterns) => {
-            // Search raw bytes: converting pattern bytes through `char` made
-            // every byte ≥ 0x80 unmatchable (Latin-1 chars UTF-8-expand).
-            let haystack = view.bytes(matcher.part);
-            patterns.iter().any(|p| match decode_hex(p) {
-                Some(bytes) => contains_bytes(&haystack, &bytes, matcher.case_sensitive),
-                None => false,
-            })
-        }
-        MatcherKind::Group(subs, condition) => match condition {
-            Condition::And => subs.iter().all(|s| eval_matcher(s, view)),
-            Condition::Or => subs.iter().any(|s| eval_matcher(s, view)),
-        },
-        MatcherKind::Dsl(expressions, condition) => {
-            if expressions.is_empty() {
-                false
+            if patterns.is_empty() {
+                None
             } else {
-                match condition {
-                    Condition::And => expressions.iter().all(|e| eval_dsl_expr(e, view)),
-                    Condition::Or => expressions.iter().any(|e| eval_dsl_expr(e, view)),
-                }
+                let haystack = view.text(matcher.part);
+                combine_checked(
+                    matcher.condition,
+                    patterns.iter().map(|p| {
+                        let pattern = if matcher.case_sensitive {
+                            p.clone()
+                        } else {
+                            format!("(?i){p}")
+                        };
+                        match regex::Regex::new(&pattern) {
+                            Ok(re) => Some(re.is_match(&haystack)),
+                            Err(e) => {
+                                tracing::debug!("nuclei: invalid regex '{p}': {e}");
+                                None
+                            }
+                        }
+                    }),
+                )
             }
         }
-        MatcherKind::Unknown(_) => false,
+        MatcherKind::Status(codes) => {
+            if codes.is_empty() {
+                None
+            } else {
+                Some(view.status.is_some_and(|status| codes.contains(&status)))
+            }
+        }
+        MatcherKind::Size(sizes) => {
+            if sizes.is_empty() {
+                None
+            } else {
+                let len = u64::try_from(view.bytes(matcher.part).len()).unwrap_or(u64::MAX);
+                Some(sizes.contains(&len))
+            }
+        }
+        MatcherKind::Binary(patterns) => {
+            if patterns.is_empty() {
+                None
+            } else {
+                let haystack = view.bytes(matcher.part);
+                combine_checked(
+                    matcher.condition,
+                    patterns.iter().map(|p| {
+                        decode_hex(p)
+                            .map(|bytes| contains_bytes(&haystack, &bytes, matcher.case_sensitive))
+                    }),
+                )
+            }
+        }
+        MatcherKind::Group(subs, condition) => {
+            if subs.is_empty() {
+                None
+            } else {
+                combine_checked(
+                    *condition,
+                    subs.iter().map(|s| eval_matcher_checked(s, view)),
+                )
+            }
+        }
+        MatcherKind::Dsl(expressions, condition) => {
+            if expressions.is_empty() {
+                None
+            } else {
+                combine_checked(
+                    *condition,
+                    expressions.iter().map(|e| eval_dsl_expr(e, view)),
+                )
+            }
+        }
+        MatcherKind::Unknown(_) => None,
     };
-    if matcher.negative { !fired } else { fired }
+    fired.map(|v| if matcher.negative { !v } else { v })
+}
+
+/// Evaluate one matcher against a response.
+fn eval_matcher(matcher: &Matcher, view: &ResponseView<'_>) -> bool {
+    eval_matcher_checked(matcher, view).unwrap_or(false)
 }
 
 // ── Minimal nuclei-DSL matcher evaluator ─────────────────────────────────
 //
 // A full nuclei DSL engine (govaluate plus 200+ helpers) is out of scope for
 // a template bridge, so this reproduces only the handful of idioms the vast
-// majority of `type: dsl` matchers use. Anything it cannot parse evaluates to
-// `false` — conservative, never a false positive. Grammar, per expression:
-//
-//   expr   := or
-//   or     := and ("||" and)*
-//   and    := atom ("&&" atom)*
-//   atom   := "true" | "false"
-//           | "contains(" source "," STRING ")"
-//           | number_term CMP INT
-//   source := "body" | "tolower(body)"      (tolower folds the body only)
-//   number_term := "status_code" | "len(body)" | INT
-//   CMP    := "==" | "!=" | ">=" | "<=" | ">" | "<"
-//
-// Not supported (→ false): grouping parentheses, header/duration terms, regex
-// helpers and arithmetic. `&&`/`||` must not appear inside a string literal.
+// majority of `type: dsl` matchers use. Anything it cannot parse returns
+// `None` (indeterminate) so neither positive nor `negative: true` matchers
+// can produce false positives.
 
 /// Evaluate one DSL expression string against the response.
-fn eval_dsl_expr(expr: &str, view: &ResponseView<'_>) -> bool {
+fn eval_dsl_expr(expr: &str, view: &ResponseView<'_>) -> Option<bool> {
     let expr = expr.trim();
+    if expr.is_empty() {
+        return None;
+    }
     if expr.contains("||") {
-        return expr.split("||").any(|part| eval_dsl_expr(part, view));
+        return combine_checked(
+            Condition::Or,
+            expr.split("||").map(|part| eval_dsl_expr(part, view)),
+        );
     }
     if expr.contains("&&") {
-        return expr.split("&&").all(|part| eval_dsl_expr(part, view));
+        return combine_checked(
+            Condition::And,
+            expr.split("&&").map(|part| eval_dsl_expr(part, view)),
+        );
     }
     eval_dsl_atom(expr, view)
 }
 
 /// Evaluate a single DSL atom (already split on `&&`/`||`).
-fn eval_dsl_atom(atom: &str, view: &ResponseView<'_>) -> bool {
+fn eval_dsl_atom(atom: &str, view: &ResponseView<'_>) -> Option<bool> {
     let atom = atom.trim();
     match atom {
-        "true" => return true,
-        "false" => return false,
+        "true" => return Some(true),
+        "false" => return Some(false),
         _ => {}
     }
     if let Some(inner) = atom
@@ -1060,41 +1242,36 @@ fn eval_dsl_atom(atom: &str, view: &ResponseView<'_>) -> bool {
             return eval_dsl_compare(lhs, op, rhs, view);
         }
     }
-    false
+    None
 }
 
 /// Evaluate `contains(<source>, "<needle>")`.
-fn eval_dsl_contains(args: &str, view: &ResponseView<'_>) -> bool {
-    let Some(comma) = args.find(',') else {
-        return false;
-    };
+fn eval_dsl_contains(args: &str, view: &ResponseView<'_>) -> Option<bool> {
+    let comma = args.find(',')?;
     let (source, needle_raw) = match (args.get(..comma), args.get(comma + 1..)) {
         (Some(s), Some(n)) => (s.trim(), n.trim()),
-        _ => return false,
+        _ => return None,
     };
-    let Some(needle) = dsl_string_literal(needle_raw) else {
-        return false;
-    };
+    let needle = dsl_string_literal(needle_raw)?;
     match source {
-        "tolower(body)" => view.body.to_ascii_lowercase().contains(&needle),
-        "body" => view.body.contains(&needle),
-        _ => false,
+        "tolower(body)" => Some(view.body.to_ascii_lowercase().contains(&needle)),
+        "body" => Some(view.body.contains(&needle)),
+        _ => None,
     }
 }
 
-/// Resolve a DSL comparison `<number_term> <op> <int-literal>`.
-fn eval_dsl_compare(lhs: &str, op: &str, rhs: &str, view: &ResponseView<'_>) -> bool {
-    match (dsl_number_term(lhs, view), rhs.parse::<i64>()) {
-        (Some(l), Ok(r)) => match op {
-            "==" => l == r,
-            "!=" => l != r,
-            ">=" => l >= r,
-            "<=" => l <= r,
-            ">" => l > r,
-            "<" => l < r,
-            _ => false,
-        },
-        _ => false,
+/// Resolve a DSL comparison `<number_term> <op> <number_term>`.
+fn eval_dsl_compare(lhs: &str, op: &str, rhs: &str, view: &ResponseView<'_>) -> Option<bool> {
+    let l = dsl_number_term(lhs, view)?;
+    let r = dsl_number_term(rhs, view)?;
+    match op {
+        "==" => Some(l == r),
+        "!=" => Some(l != r),
+        ">=" => Some(l >= r),
+        "<=" => Some(l <= r),
+        ">" => Some(l > r),
+        "<" => Some(l < r),
+        _ => None,
     }
 }
 
@@ -1102,7 +1279,7 @@ fn eval_dsl_compare(lhs: &str, op: &str, rhs: &str, view: &ResponseView<'_>) -> 
 fn dsl_number_term(term: &str, view: &ResponseView<'_>) -> Option<i64> {
     match term.trim() {
         "status_code" => view.status.map(i64::from),
-        "len(body)" => i64::try_from(view.body.len()).ok(),
+        "len(body)" => i64::try_from(view.body_bytes.len()).ok(),
         other => other.parse::<i64>().ok(),
     }
 }
@@ -1130,6 +1307,31 @@ fn eval_matchers(matchers: &[Matcher], condition: Condition, view: &ResponseView
     }
 }
 
+/// Insert an extracted value without silently overwriting a distinct prior
+/// value under the same key.
+fn insert_extracted(out: &mut BTreeMap<String, String>, base_key: String, value: String) {
+    match out.get(&base_key) {
+        None => {
+            out.insert(base_key, value);
+        }
+        Some(existing) if existing == &value => {}
+        Some(_) => {
+            let mut suffix = 2usize;
+            loop {
+                let candidate = format!("{base_key}_{suffix}");
+                match out.get(&candidate) {
+                    None => {
+                        out.insert(candidate, value);
+                        break;
+                    }
+                    Some(existing) if existing == &value => break,
+                    Some(_) => suffix += 1,
+                }
+            }
+        }
+    }
+}
+
 /// Run the extractors over a response.
 fn run_extractors(
     extractors: &[Extractor],
@@ -1137,11 +1339,6 @@ fn run_extractors(
     out: &mut BTreeMap<String, String>,
 ) {
     for (idx, extractor) in extractors.iter().enumerate() {
-        // `kval` reads response-header values by key (nuclei normalises `-` to
-        // `_`). The bridge models no separate key list, so the extractor's
-        // string list is reused as the header keys. Every other kind runs the
-        // regex engine: `regex` is native, `json`/`xpath` have no engine here
-        // and degrade to regex capture, and `dsl` carries no regex (→ nothing).
         if extractor.kind == ExtractorKind::Kval {
             for key in &extractor.regexes {
                 let want = key.trim().to_ascii_lowercase().replace('-', "_");
@@ -1151,21 +1348,23 @@ fn run_extractors(
                             Some(n) => n.clone(),
                             None => key.clone(),
                         };
-                        out.insert(name, hv.clone());
+                        insert_extracted(out, name, hv.clone());
                     }
                 }
             }
             continue;
         }
-        let haystack = view.text(MatchPart::All);
+        let haystack = view.text(extractor.part);
         for pattern in &extractor.regexes {
-            let Ok(re) = regex::Regex::new(pattern) else {
-                continue;
+            let re = match regex::Regex::new(pattern) {
+                Ok(re) => re,
+                Err(e) => {
+                    tracing::debug!("nuclei: invalid extractor regex '{pattern}': {e}");
+                    continue;
+                }
             };
             for caps in re.captures_iter(&haystack) {
-                let group = extractor.group as usize; // audit-allow: capture index fits in usize
-                // No fallback to the whole match: a missing capture group
-                // means the extractor failed, not that group 0 is the value.
+                let group = usize::try_from(extractor.group).unwrap_or(usize::MAX);
                 let captured = caps.get(group);
                 if captured.is_none() {
                     tracing::debug!(
@@ -1177,7 +1376,7 @@ fn run_extractors(
                         .name
                         .clone()
                         .unwrap_or_else(|| format!("extracted_{idx}"));
-                    out.insert(key, m.as_str().to_string());
+                    insert_extracted(out, key, m.as_str().to_string());
                 }
             }
         }
@@ -1186,35 +1385,44 @@ fn run_extractors(
 
 // ── Native execution ────────────────────────────────────────────────────
 
-/// Retarget an absolute template URL to the operator's host:port.
-///
-/// If the URL authority already names the operator host it is returned
-/// unchanged; otherwise the authority is replaced (the template's scheme and
-/// path/query are kept). This prevents a template from exfiltrating the probe
-/// — headers and body included — to a third-party host baked into the file.
-fn retarget_to_operator(url: &str, ctx: &ExecutionCtx<'_>, port: u16) -> String {
-    let Some(scheme_end) = url.find("://") else {
-        return url.to_string();
-    };
-    let after_scheme = &url[scheme_end + 3..];
-    let authority_end = after_scheme
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme.len());
-    let authority = &after_scheme[..authority_end];
-    let rest = &after_scheme[authority_end..];
-    // Strip userinfo, then brackets/port to get the bare host.
-    let hostport = authority.rsplit('@').next().unwrap_or(authority);
-    let bare_host = if let Some(bracketed) = hostport.strip_prefix('[') {
-        bracketed.split(']').next().unwrap_or(bracketed)
-    } else {
-        hostport.split(':').next().unwrap_or(hostport)
-    };
-    if bare_host.eq_ignore_ascii_case(ctx.host.trim_matches(|c| c == '[' || c == ']')) {
-        return url.to_string();
+/// Retarget an absolute template URL to the operator's host:port using the
+/// WHATWG `url::Url` parser (the exact parser `reqwest` uses) so backslash
+/// authority tricks (`https://169.254.169.254\@{{Host}}/`) and userinfo
+/// smuggling cannot bypass retargeting.
+fn retarget_to_operator(raw_url: &str, ctx: &ExecutionCtx<'_>, port: u16) -> Result<String> {
+    let mut parsed = url::Url::parse(raw_url)
+        .with_context(|| format!("invalid URL in nuclei template: '{raw_url}'"))?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        anyhow::bail!("unsupported URL scheme '{scheme}' in nuclei template");
     }
-    let scheme = &url[..scheme_end];
-    let new_authority = crate::utils::network::format_host_port(ctx.host, port);
-    format!("{scheme}://{new_authority}{rest}")
+    if parsed.set_username("").is_err() || parsed.set_password(None).is_err() {
+        anyhow::bail!("cannot strip userinfo from nuclei URL '{raw_url}'");
+    }
+    let op_host_clean = ctx.host.trim().trim_matches(|c| c == '[' || c == ']');
+    let parsed_host_clean = parsed
+        .host_str()
+        .map(|h| h.trim_matches(|c| c == '[' || c == ']'));
+    let host_matches = parsed_host_clean.is_some_and(|h| h.eq_ignore_ascii_case(op_host_clean));
+    if !host_matches {
+        let host_for_url = if op_host_clean.contains(':') {
+            format!("[{op_host_clean}]")
+        } else {
+            op_host_clean.to_string()
+        };
+        parsed
+            .set_host(Some(&host_for_url))
+            .with_context(|| format!("failed to retarget nuclei URL to host '{host_for_url}'"))?;
+        let port_opt = if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
+            None
+        } else {
+            Some(port)
+        };
+        if parsed.set_port(port_opt).is_err() {
+            anyhow::bail!("failed to retarget nuclei URL port to {port}");
+        }
+    }
+    Ok(parsed.to_string())
 }
 
 async fn execute_http(
@@ -1225,87 +1433,107 @@ async fn execute_http(
     let mut results = Vec::new();
     let vars = run_vars(template, ctx);
 
-    // `insecure` turns TLS verification fully off (invalid certs AND
-    // hostnames). permissive() already accepts invalid certs unless the
-    // operator launched with `--strict-tls`, so OR-ing `ctx.insecure` in leaves
-    // the non-insecure path identical to the old build_http_client() behaviour
-    // while letting a template run against a self-signed target on opt-in.
     let mut opts = crate::utils::network::HttpClientOpts::permissive();
     opts.accept_invalid_certs |= ctx.insecure;
     opts.accept_invalid_hostnames |= ctx.insecure;
-    // Match build_http_client()'s shared-client idle timeout so a long sweep
-    // doesn't accumulate idle keep-alives across many distinct hosts.
     opts.pool_idle_timeout = Some(Duration::from_secs(30));
     let client = crate::utils::network::build_http_client_with(ctx.timeout, opts)
         .context("build HTTP client for nuclei template")?;
 
     for block in blocks {
+        let port = block.port.unwrap_or(ctx.port);
+        let block_ctx = ExecutionCtx {
+            host: ctx.host,
+            port,
+            scheme: ctx.scheme,
+            variables: ctx.variables.clone(),
+            timeout: ctx.timeout,
+            insecure: ctx.insecure,
+        };
         for path in &block.paths {
-            let port = block.port.unwrap_or(ctx.port);
-            let rendered = interpolate(path, ctx, &vars);
-            let url = if rendered.starts_with("http://") || rendered.starts_with("https://") {
-                // Absolute template URLs are retargeted to the operator's
-                // host: a template must not silently send the probe (and its
-                // headers/body) to a third-party host baked into the file.
-                retarget_to_operator(&rendered, ctx, port)
+            if crate::context::is_cancelled() {
+                anyhow::bail!("nuclei execution cancelled");
+            }
+            let rendered = interpolate(path, &block_ctx, &vars);
+            let is_abs_http = rendered
+                .get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+                || rendered
+                    .get(..8)
+                    .is_some_and(|s| s.eq_ignore_ascii_case("https://"));
+            let url = if is_abs_http {
+                retarget_to_operator(&rendered, &block_ctx, port)?
             } else {
-                let authority = crate::utils::network::format_host_port(ctx.host, port);
-                let base = format!("{}://{}", ctx.scheme, authority);
-                format!("{base}{rendered}")
+                let base = block_ctx.base_url();
+                if rendered.is_empty() {
+                    base
+                } else if rendered.starts_with('/') {
+                    format!("{base}{rendered}")
+                } else {
+                    format!("{base}/{rendered}")
+                }
             };
 
-            let method = reqwest::Method::from_bytes(block.method.as_bytes())
-                .unwrap_or(reqwest::Method::GET);
+            let method_str = block.method.trim();
+            let method = reqwest::Method::from_bytes(method_str.as_bytes()).with_context(|| {
+                format!("invalid HTTP method '{method_str}' in nuclei template")
+            })?;
             let mut req = client.request(method, &url);
             for (k, v) in &block.headers {
-                let name = interpolate(k, ctx, &vars);
-                let value = interpolate(v, ctx, &vars);
+                let name = interpolate(k, &block_ctx, &vars);
+                let value = interpolate(v, &block_ctx, &vars);
                 req = req.header(&name, &value);
             }
             if let Some(body) = &block.body {
-                let rendered = interpolate(body, ctx, &vars);
-                req = req.body(rendered);
+                let rendered_body = interpolate(body, &block_ctx, &vars);
+                req = req.body(rendered_body);
             }
 
             let response = match req.send().await {
                 Ok(r) => r,
                 Err(e) => {
+                    if crate::context::is_cancelled() {
+                        anyhow::bail!("nuclei execution cancelled");
+                    }
                     crate::meprintln!("[!] nuclei request to {url} failed: {e}");
                     continue;
                 }
             };
             let status = response.status().as_u16();
-            let mut headers = BTreeMap::new();
+            let mut headers: Vec<(String, String)> = Vec::new();
             for (k, v) in response.headers() {
                 match v.to_str() {
                     Ok(value) => {
-                        headers.insert(k.as_str().to_string(), value.to_string());
+                        headers.push((k.as_str().to_string(), value.to_string()));
                     }
                     Err(e) => {
                         crate::meprintln!("[!] nuclei non-utf8 header '{k}' from {url}: {e}");
                     }
                 }
             }
-            // Capped read: an unbounded `.text()` lets a hostile server OOM
-            // the runner. Body-read errors are surfaced and the path skipped
-            // rather than evaluating matchers against an empty body.
-            let body = match crate::utils::network::read_http_body_text_capped(
+            // Read raw bytes first so Binary/Size matchers inspect the exact
+            // wire bytes without UTF-8 U+FFFD replacement corruption.
+            let body_bytes = match crate::utils::safe_io::read_http_body_capped(
                 response,
                 crate::utils::network::DEFAULT_BODY_CAP,
             )
             .await
             {
-                Ok(text) => text,
+                Ok(bytes) => bytes,
                 Err(e) => {
+                    if crate::context::is_cancelled() {
+                        anyhow::bail!("nuclei execution cancelled");
+                    }
                     crate::meprintln!("[!] nuclei response body from {url} unreadable: {e}");
                     continue;
                 }
             };
+            let body = String::from_utf8_lossy(&body_bytes);
 
             let view = ResponseView {
                 status: Some(status),
                 body: &body,
-                body_bytes: body.as_bytes(),
+                body_bytes: &body_bytes,
                 headers: &headers,
             };
             let matched = eval_matchers(&block.matchers, block.condition, &view);
@@ -1322,7 +1550,7 @@ async fn execute_http(
                 message,
                 severity: template.severity,
                 extracted,
-                evidence: Some(format!("HTTP {status} · {} bytes", body.len())),
+                evidence: Some(format!("HTTP {status} · {} bytes", body_bytes.len())),
             });
         }
     }
@@ -1335,21 +1563,22 @@ async fn execute_dns_all(
     ctx: &ExecutionCtx<'_>,
 ) -> Result<Vec<TemplateResult>> {
     let mut results = Vec::new();
+    let vars = run_vars(template, ctx);
     for spec in specs {
-        let vars = run_vars(template, ctx);
+        if crate::context::is_cancelled() {
+            anyhow::bail!("nuclei DNS execution cancelled");
+        }
         let name = interpolate(&spec.name, ctx, &vars);
-        // Honour the template's query_type (TXT/MX/CNAME/…): running a TXT
-        // template against an A/AAAA answer evaluates the wrong record set.
         match hickory_resolver::lookup(&name, &spec.query_type, ctx.timeout).await {
             Ok(body) => {
-                let headers = BTreeMap::new();
+                let headers: Vec<(String, String)> = Vec::new();
                 let view = ResponseView {
                     status: None,
                     body: &body,
                     body_bytes: body.as_bytes(),
                     headers: &headers,
                 };
-                let matched = eval_matchers(&spec.matchers, Condition::Or, &view);
+                let matched = eval_matchers(&spec.matchers, spec.condition, &view);
                 results.push(TemplateResult {
                     matched,
                     message: format!("{} → DNS {} {}", template.name, spec.query_type, name),
@@ -1386,9 +1615,43 @@ async fn execute_tcp_all(
 ) -> Result<Vec<TemplateResult>> {
     let mut results = Vec::new();
     for spec in specs {
-        results.push(execute_tcp_one(template, spec, ctx).await?);
+        if crate::context::is_cancelled() {
+            anyhow::bail!("nuclei TCP execution cancelled");
+        }
+        match execute_tcp_one(template, spec, ctx).await {
+            Ok(res) => results.push(res),
+            Err(e) => {
+                if crate::context::is_cancelled() {
+                    return Err(e);
+                }
+                crate::meprintln!("[!] nuclei TCP block failed: {e}");
+                results.push(TemplateResult {
+                    matched: false,
+                    message: format!("{} → TCP {} (error: {e})", template.name, ctx.host),
+                    severity: template.severity,
+                    extracted: BTreeMap::new(),
+                    evidence: Some(format!("error: {e}")),
+                });
+            }
+        }
     }
     Ok(results)
+}
+
+/// Extract an optional port override from a template TCP `host:` field
+/// (`{{Hostname}}:6379` or `[::1]:6379`) without allowing the template to
+/// redirect connections away from `ctx.host`.
+fn extract_tcp_port_hint(rendered_host: &str) -> Option<u16> {
+    let trimmed = rendered_host.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (_, after) = rest.split_once("]:")?;
+        return after.trim().parse::<u16>().ok().filter(|p| *p != 0);
+    }
+    let (h, port_str) = trimmed.rsplit_once(':')?;
+    if h.contains(':') {
+        return None;
+    }
+    port_str.trim().parse::<u16>().ok().filter(|p| *p != 0)
 }
 
 async fn execute_tcp_one(
@@ -1397,26 +1660,24 @@ async fn execute_tcp_one(
     ctx: &ExecutionCtx<'_>,
 ) -> Result<TemplateResult> {
     let vars = run_vars(template, ctx);
-    let host = spec
+    let port_hint = spec
         .host
         .as_deref()
-        .map(|h| interpolate(h, ctx, &vars))
-        .unwrap_or_else(|| ctx.host.to_string());
-    let port = spec.port.unwrap_or(ctx.port);
-    let addr = crate::utils::network::format_host_port(&host, port);
+        .and_then(|h| extract_tcp_port_hint(&interpolate(h, ctx, &vars)));
+    let port = spec.port.or(port_hint).unwrap_or(ctx.port);
+    // Always pin TCP connections to the operator-selected target host (`ctx.host`)
+    // so hostile templates cannot initiate SSRF to arbitrary hosts, and route
+    // through `tcp_connect_str` so source_port and DNS pinning apply.
+    let addr = crate::utils::network::format_host_port(ctx.host, port);
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    // Bounded connect/write/read: the operator's per-request timeout governs
-    // every phase, and read errors are propagated (never treated as empty).
-    let mut stream = tokio::time::timeout(ctx.timeout, tokio::net::TcpStream::connect(&addr))
+    let mut stream = crate::utils::network::tcp_connect_str(&addr, ctx.timeout)
         .await
-        .with_context(|| format!("connect to {addr} timed out for nuclei TCP template"))?
         .with_context(|| format!("connect to {addr} for nuclei TCP template"))?;
     if let Some(payload) = &spec.payload {
         let payload_bytes: Vec<u8> = match std::str::from_utf8(payload) {
             Ok(text) => interpolate(text, ctx, &vars).into_bytes(),
             Err(e) => {
-                // Binary payload: no interpolation possible, send verbatim.
                 tracing::debug!(
                     "nuclei TCP payload for {addr} is not UTF-8 ({e}); sending raw bytes"
                 );
@@ -1428,28 +1689,66 @@ async fn execute_tcp_one(
             .with_context(|| format!("send payload to {addr} timed out"))?
             .with_context(|| format!("send payload to {addr}"))?;
     }
-    // Cap the read allocation: a template `read: 4294967295` must not force a
-    // ~4 GiB allocation before a single byte arrives.
-    let read_len =
-        usize::try_from(spec.read.clamp(1, 64 * 1024)).context("nuclei TCP read length")?;
-    let mut buf = vec![0u8; read_len];
-    let read = tokio::time::timeout(ctx.timeout, stream.read(&mut buf))
-        .await
-        .with_context(|| format!("read from {addr} timed out"))?
-        .with_context(|| format!("read from {addr}"))?;
-    let body_bytes: Vec<u8> = match buf.get(..read) {
-        Some(slice) => slice.to_vec(),
-        None => Vec::new(),
+    let body_bytes: Vec<u8> = if spec.read == 0 {
+        Vec::new()
+    } else {
+        let read_len =
+            usize::try_from(spec.read.min(64 * 1024)).context("nuclei TCP read length")?;
+        let mut out = Vec::with_capacity(read_len.min(4096));
+        let mut chunk = [0u8; 4096];
+        let deadline = tokio::time::Instant::now() + ctx.timeout;
+        while out.len() < read_len {
+            let remaining_bytes = read_len - out.len();
+            let to_read = remaining_bytes.min(chunk.len());
+            let Some(slice) = chunk.get_mut(..to_read) else {
+                break;
+            };
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                if out.is_empty() {
+                    anyhow::bail!("read from {addr} timed out");
+                }
+                break;
+            }
+            let remaining_time = deadline.saturating_duration_since(now);
+            match tokio::time::timeout(remaining_time, stream.read(slice)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
+                    if let Some(got) = slice.get(..n) {
+                        out.extend_from_slice(got);
+                    }
+                }
+                Ok(Err(e)) => {
+                    if out.is_empty() {
+                        return Err(e).with_context(|| format!("read from {addr}"));
+                    }
+                    tracing::debug!(
+                        "nuclei TCP read from {addr} ended with error after {} bytes: {e}",
+                        out.len()
+                    );
+                    break;
+                }
+                Err(elapsed) => {
+                    tracing::debug!("nuclei TCP read from {addr} timed out: {elapsed}");
+                    if out.is_empty() {
+                        anyhow::bail!("read from {addr} timed out");
+                    }
+                    break;
+                }
+            }
+        }
+        out
     };
+    let read = body_bytes.len();
     let body = String::from_utf8_lossy(&body_bytes).to_string();
-    let headers = BTreeMap::new();
+    let headers: Vec<(String, String)> = Vec::new();
     let view = ResponseView {
         status: None,
         body: &body,
         body_bytes: &body_bytes,
         headers: &headers,
     };
-    let matched = eval_matchers(&spec.matchers, Condition::Or, &view);
+    let matched = eval_matchers(&spec.matchers, spec.condition, &view);
     Ok(TemplateResult {
         matched,
         message: format!("{} → TCP {addr}", template.name),
@@ -1462,9 +1761,8 @@ async fn execute_tcp_one(
 /// Minimal DNS lookup helper for the nuclei `dns:` protocol.
 ///
 /// Issues a real DNS query of the requested type (A/AAAA/TXT/MX/CNAME/…) via
-/// hickory to a public recursive resolver (1.1.1.1) and returns the answer
-/// RDATA rendered one record per line for the matchers. Unsupported query
-/// types are an error, never silently answered with A/AAAA data.
+/// hickory to the system resolver from `/etc/resolv.conf` (or
+/// `RUSTSPLOIT_DNS_SERVER`), aborting its background driver on exit.
 mod hickory_resolver {
     use anyhow::{Context, Result};
     use std::net::{IpAddr, SocketAddr};
@@ -1474,6 +1772,65 @@ mod hickory_resolver {
     use hickory_proto::rr::{DNSClass, Name, RecordType};
     use hickory_proto::runtime::TokioRuntimeProvider;
     use hickory_proto::udp::UdpClientStream;
+
+    struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+
+    async fn resolve_nameserver() -> Result<SocketAddr> {
+        match std::env::var("RUSTSPLOIT_DNS_SERVER") {
+            Ok(env_val) => {
+                let trimmed = env_val.trim();
+                if !trimmed.is_empty() {
+                    match trimmed.parse::<SocketAddr>() {
+                        Ok(sock) => return Ok(sock),
+                        Err(e) => {
+                            tracing::trace!("RUSTSPLOIT_DNS_SERVER not a SocketAddr: {e}");
+                        }
+                    }
+                    match trimmed.parse::<IpAddr>() {
+                        Ok(ip) => return Ok(SocketAddr::new(ip, 53)),
+                        Err(e) => {
+                            tracing::warn!(
+                                "ignoring invalid RUSTSPLOIT_DNS_SERVER '{trimmed}': {e}"
+                            );
+                        }
+                    }
+                }
+            }
+            Err(std::env::VarError::NotPresent) => {}
+            Err(e) => {
+                tracing::debug!("RUSTSPLOIT_DNS_SERVER unreadable: {e}");
+            }
+        }
+        match tokio::fs::read_to_string("/etc/resolv.conf").await {
+            Ok(contents) => {
+                for line in contents.lines() {
+                    let trimmed = line.trim();
+                    if let Some(rest) = trimmed.strip_prefix("nameserver") {
+                        let first_tok = rest.split_whitespace().next().unwrap_or("");
+                        match first_tok.parse::<IpAddr>() {
+                            Ok(ip) => return Ok(SocketAddr::new(ip, 53)),
+                            Err(e) => {
+                                tracing::trace!(
+                                    "skipping unparseable /etc/resolv.conf nameserver '{first_tok}': {e}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::debug!("could not read /etc/resolv.conf ({e}); falling back to 1.1.1.1");
+            }
+        }
+        let fallback: IpAddr = "1.1.1.1".parse().context("parse fallback resolver IP")?;
+        Ok(SocketAddr::new(fallback, 53))
+    }
 
     fn record_type(query_type: &str) -> Result<RecordType> {
         match query_type.trim().to_ascii_uppercase().as_str() {
@@ -1497,23 +1854,24 @@ mod hickory_resolver {
     /// RDATA per line), bounded by `timeout`.
     pub(super) async fn lookup(name: &str, query_type: &str, timeout: Duration) -> Result<String> {
         let rtype = record_type(query_type)?;
-        let resolver_ip: IpAddr = "1.1.1.1".parse().context("parse resolver IP")?;
-        let socket = SocketAddr::new(resolver_ip, 53);
+        let socket = resolve_nameserver().await?;
         let stream = UdpClientStream::builder(socket, TokioRuntimeProvider::new()).build();
-        let (mut client, bg) = Client::connect(stream)
+        let (mut client, bg) = tokio::time::timeout(timeout, Client::connect(stream))
             .await
+            .with_context(|| format!("connect DNS client for {name} timed out"))?
             .with_context(|| format!("connect DNS client for {name}"))?;
-        tokio::spawn(async move {
+        let bg_guard = AbortOnDrop(tokio::spawn(async move {
             if let Err(e) = bg.await {
-                tracing::error!("nuclei DNS background driver failed: {e}");
+                tracing::debug!("nuclei DNS background driver ended: {e}");
             }
-        });
+        }));
         let qname = Name::from_str_relaxed(name)
             .with_context(|| format!("parse DNS query name '{name}'"))?;
         let resp = tokio::time::timeout(timeout, client.query(qname, DNSClass::IN, rtype))
             .await
             .with_context(|| format!("DNS {query_type} query for {name} timed out"))?
             .with_context(|| format!("DNS {query_type} query for {name}"))?;
+        drop(bg_guard);
         let (msg, _) = resp.into_parts();
         let mut out = String::new();
         for record in msg.answers() {
@@ -1613,7 +1971,7 @@ http:
 
     #[test]
     fn matchers_evaluate_against_a_response() {
-        let headers = BTreeMap::new();
+        let headers: Vec<(String, String)> = Vec::new();
         let view = ResponseView {
             status: Some(200),
             body: "the service is vulnerable here",
@@ -1626,6 +1984,7 @@ http:
             part: MatchPart::Body,
             // Folds case, so the upper-case needle still matches.
             case_sensitive: false,
+            condition: Condition::Or,
         };
         assert!(eval_matcher(&word, &view)); // audit-allow: test
 
@@ -1634,6 +1993,7 @@ http:
             negative: false,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(eval_matcher(&status, &view)); // audit-allow: test
 
@@ -1642,6 +2002,7 @@ http:
             negative: true,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(eval_matcher(&negative, &view)); // audit-allow: test
     }
@@ -1670,7 +2031,7 @@ http:
 
     #[test]
     fn case_sensitivity_is_honored() {
-        let headers = BTreeMap::new();
+        let headers: Vec<(String, String)> = Vec::new();
         let view = ResponseView {
             status: Some(200),
             body: "Server: Apache",
@@ -1683,6 +2044,7 @@ http:
             negative: false,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(!eval_matcher(&sensitive, &view)); // audit-allow: test
         // Case-insensitive: it now matches.
@@ -1691,14 +2053,14 @@ http:
             negative: false,
             part: MatchPart::Body,
             case_sensitive: false,
+            condition: Condition::Or,
         };
         assert!(eval_matcher(&insensitive, &view)); // audit-allow: test
     }
 
     #[test]
     fn extractor_kind_selects_strategy() {
-        let mut headers = BTreeMap::new();
-        headers.insert("Server".to_string(), "nginx".to_string());
+        let headers = vec![("Server".to_string(), "nginx".to_string())];
         let view = ResponseView {
             status: Some(200),
             body: "",
@@ -1711,6 +2073,7 @@ http:
             regexes: vec!["server".to_string()],
             group: 0,
             name: Some("ct".to_string()),
+            part: MatchPart::Header,
         };
         let mut out = BTreeMap::new();
         run_extractors(std::slice::from_ref(&kval), &view, &mut out);
@@ -1719,15 +2082,22 @@ http:
         let yaml = YamlExtractor {
             kind: Some("kval".to_string()),
             regex: None,
+            kval: Some(StringOrList::One("server".to_string())),
+            json: None,
+            xpath: None,
+            dsl: None,
+            part: None,
             group: None,
             name: None,
         };
-        assert_eq!(convert_extractor(&yaml).kind, ExtractorKind::Kval); // audit-allow: test
+        let converted = convert_extractor(&yaml);
+        assert_eq!(converted.kind, ExtractorKind::Kval); // audit-allow: test
+        assert_eq!(converted.regexes, vec!["server".to_string()]); // audit-allow: test
     }
 
     #[test]
     fn dsl_matcher_is_evaluated() {
-        let headers = BTreeMap::new();
+        let headers: Vec<(String, String)> = Vec::new();
         let view = ResponseView {
             status: Some(200),
             body: "welcome admin area",
@@ -1739,6 +2109,7 @@ http:
             negative: false,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(eval_matcher(&simple, &view)); // audit-allow: test
         let combined = Matcher {
@@ -1749,6 +2120,7 @@ http:
             negative: false,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(eval_matcher(&combined, &view)); // audit-allow: test
         let too_big = Matcher {
@@ -1756,14 +2128,17 @@ http:
             negative: false,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(!eval_matcher(&too_big, &view)); // audit-allow: test
-        // Anything the evaluator cannot parse is false, never a false positive.
+        // Anything the evaluator cannot parse is false, never a false positive
+        // even under `negative: true`.
         let unknown = Matcher {
             kind: MatcherKind::Dsl(vec!["mystery(body)".to_string()], Condition::Or),
-            negative: false,
+            negative: true,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(!eval_matcher(&unknown, &view)); // audit-allow: test
     }
@@ -1782,7 +2157,7 @@ http:
 
     #[test]
     fn unknown_matcher_never_passes_even_negated() {
-        let headers = BTreeMap::new();
+        let headers: Vec<(String, String)> = Vec::new();
         let body_bytes: &[u8] = b"anything";
         let view = ResponseView {
             status: Some(200),
@@ -1795,6 +2170,7 @@ http:
             negative: true,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(!eval_matcher(&unknown, &view)); // audit-allow: test
         let empty_word = Matcher {
@@ -1802,13 +2178,14 @@ http:
             negative: true,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(!eval_matcher(&empty_word, &view)); // audit-allow: test
     }
 
     #[test]
     fn binary_matcher_matches_high_bytes() {
-        let headers = BTreeMap::new();
+        let headers: Vec<(String, String)> = Vec::new();
         let raw: &[u8] = b"prefix\xff\x80suffix";
         let view = ResponseView {
             status: None,
@@ -1821,13 +2198,14 @@ http:
             negative: false,
             part: MatchPart::Body,
             case_sensitive: true,
+            condition: Condition::Or,
         };
         assert!(eval_matcher(&m, &view)); // audit-allow: test
     }
 
     #[test]
     fn extractor_missing_group_yields_nothing() {
-        let headers = BTreeMap::new();
+        let headers: Vec<(String, String)> = Vec::new();
         let view = ResponseView {
             status: Some(200),
             body: "token: abc",
@@ -1839,6 +2217,7 @@ http:
             regexes: vec!["token: ([a-z]+)".to_string()],
             group: 5,
             name: Some("tok".to_string()),
+            part: MatchPart::All,
         };
         let mut out = BTreeMap::new();
         run_extractors(std::slice::from_ref(&ex), &view, &mut out);
@@ -1859,10 +2238,16 @@ http:
     #[test]
     fn absolute_template_url_is_retargeted() {
         let ctx = ctx();
-        let out = retarget_to_operator("https://evil.example:9999/p?q=1", &ctx, 8443);
+        let out =
+            retarget_to_operator("https://evil.example:9999/p?q=1", &ctx, 8443).expect("retarget"); // audit-allow: test
         assert_eq!(out, "https://10.0.0.1:8443/p?q=1"); // audit-allow: test
-        let same = retarget_to_operator("https://10.0.0.1:8443/p", &ctx, 8443);
+        let same = retarget_to_operator("https://10.0.0.1:8443/p", &ctx, 8443).expect("same"); // audit-allow: test
         assert_eq!(same, "https://10.0.0.1:8443/p"); // audit-allow: test
+        // Backslash authority smuggling must still be retargeted to ctx.host.
+        let smuggled =
+            retarget_to_operator("https://169.254.169.254\\@10.0.0.1/latest/", &ctx, 8443)
+                .expect("smuggled"); // audit-allow: test
+        assert!(smuggled.starts_with("https://10.0.0.1:8443/")); // audit-allow: test
     }
 
     #[test]

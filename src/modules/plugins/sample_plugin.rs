@@ -7,7 +7,7 @@
 // `crate::register_native_module!(...)`, and rebuild.
 //
 // Requirements:
-//   - Must have: `pub async fn run(ctx: &ModuleCtx) -> anyhow::Result<ModuleOutcome>`
+//   - Must have: `pub(crate) async fn run(ctx: &ModuleCtx) -> anyhow::Result<ModuleOutcome>`
 //   - Use `cfg_prompt_*` for all user input (enables API compatibility)
 //   - Mass-scan fan-out is universal — the scheduler handles CIDR/random/file
 //     targets; modules only ever see a single host.
@@ -32,6 +32,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("[*] This is a template for third-party plugins.");
     crate::mprintln!("[*] Target: {}", target);
     let action = cfg_prompt_default("action", "Action to perform", "scan").await?;
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
     crate::mprintln!("[*] Action selected: {}", action);
     crate::mprintln!("{}", "[+] Plugin executed successfully.".green());
 

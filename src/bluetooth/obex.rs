@@ -18,11 +18,15 @@
 //! `0b01`) is a byte-sequence header WITH a 2-byte length prefix like any other
 //! (IrOBEX §2.1); only the inline SetPath flags byte carries no length.
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(target_os = "linux")]
+use std::time::Instant;
 
 use anyhow::{Result, anyhow};
+#[cfg(target_os = "linux")]
 use tokio::sync::Mutex;
 
+#[cfg(target_os = "linux")]
 use super::rfcomm::RfcommSession;
 
 pub mod opcode {
@@ -31,16 +35,14 @@ pub mod opcode {
     pub const PUT: u8 = 0x02;
     pub const GET: u8 = 0x03;
     pub const SETPATH: u8 = 0x05;
-    /// Response codes, with the Final bit (0x80) stripped. On the wire a
-    /// successful response is 0xA0 and a Continue is 0x90 — matching the
-    /// bare constants without masking the Final bit rejected every real
-    /// peer (8.24).
+    /// Response codes per IrOBEX 1.2 §3.2 (with the Final bit 0x80 stripped).
     pub const CONTINUE: u8 = 0x10;
     pub const OK: u8 = 0x20;
-    pub const FORBIDDEN: u8 = 0x40;
+    pub const BAD_REQUEST: u8 = 0x40;
+    pub const FORBIDDEN: u8 = 0x43;
     pub const NOT_FOUND: u8 = 0x44;
-    pub const SERVICE_UNAVAILABLE: u8 = 0x4F;
     pub const INTERNAL_ERROR: u8 = 0x50;
+    pub const SERVICE_UNAVAILABLE: u8 = 0x53;
     /// The Final bit: the top bit of every request/response opcode octet.
     pub const FINAL: u8 = 0x80;
 
@@ -171,119 +173,216 @@ impl Profile {
     }
 }
 
-/// Build a CONNECT request.
-///
-/// IrOBEX 1.2 §3.1.1: the CONNECT request body is exactly
-/// `version(1) | flags(1) | max packet length(2)` — four octets — followed by
-/// optional headers. The previous builder appended three more octets
-/// (`0x40, 0x00, 0xFF`), which the peer parsed as a header identifier `0x40`
-/// that is not a defined OBEX header, so the very first exchange was
-/// rejected by strict servers (PBAP in particular).
+/// Encode an IrOBEX Unicode header value (HI high bits `0b00`, e.g. `hid::NAME`):
+/// big-endian UTF-16 code units terminated with a 2-byte NUL `0x0000`
+/// (IrOBEX 1.2 §2.1 & §2.2.2). An empty string encodes as 0 value bytes.
+fn encode_obex_unicode(s: &str) -> Vec<u8> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity((s.len() + 1) * 2);
+    for unit in s.encode_utf16() {
+        out.extend_from_slice(&unit.to_be_bytes());
+    }
+    out.extend_from_slice(&[0x00, 0x00]);
+    out
+}
+
+/// Decode an IrOBEX Unicode header value (UTF-16BE with optional trailing NUL).
+fn decode_obex_unicode(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    if bytes.len() % 2 == 0 {
+        let mut units: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        while units.last() == Some(&0) {
+            units.pop();
+        }
+        String::from_utf16_lossy(&units)
+    } else {
+        let mut s = String::from_utf8_lossy(bytes).into_owned();
+        while s.ends_with('\0') {
+            s.pop();
+        }
+        s
+    }
+}
+
+/// Encode an IrOBEX `Type` header value as NUL-terminated ASCII/UTF-8 bytes
+/// (IrOBEX 1.2 §2.2.6).
+fn encode_obex_type(t: &str) -> Vec<u8> {
+    let mut out = t.as_bytes().to_vec();
+    if out.last() != Some(&0) {
+        out.push(0);
+    }
+    out
+}
+
+/// Build a CONNECT request (7 octets: opcode | length | version | flags | max_packet).
 pub fn build_connect_req(max_packet: u16) -> Vec<u8> {
-    build_connect_req_with_target(max_packet, None)
+    let mut payload = Vec::with_capacity(4);
+    payload.push(0x10); // OBEX version
+    payload.push(0x00); // flags
+    payload.extend_from_slice(&max_packet.to_be_bytes());
+    match pdu(opcode::CONNECT, &payload) {
+        Ok(p) => p,
+        Err(e) => {
+            tracing::error!("OBEX fixed CONNECT PDU overflow: {e:#}");
+            Vec::new()
+        }
+    }
 }
 
 /// Build a CONNECT request that also announces the IrOBEX **Target** header
 /// for the profile being spoken (FTP, PBAP, SYNC, ...).
-///
-/// The Target header identifies the service on the RFCOMM channel; without
-/// it a server has to guess which of the OBEX profiles the channel serves.
-pub fn build_connect_req_with_target(max_packet: u16, target: Option<&[u8]>) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(4 + 19);
+pub fn build_connect_req_with_target(max_packet: u16, target: Option<&[u8]>) -> Result<Vec<u8>> {
+    let mut payload = Vec::with_capacity(4 + target.map_or(0, |t| 3 + t.len()));
     payload.push(0x10); // OBEX version
     payload.push(0x00); // flags
     payload.extend_from_slice(&max_packet.to_be_bytes());
     if let Some(t) = target {
-        push_header(&mut payload, hid::TARGET, t);
+        push_header(&mut payload, hid::TARGET, t)?;
     }
     pdu(opcode::CONNECT, &payload)
 }
 
 pub fn build_disconnect_req() -> Vec<u8> {
-    pdu(opcode::DISCONNECT, &[])
+    vec![opcode::DISCONNECT, 0x00, 0x03]
 }
 
-/// Build a `SETPATH` request.
-///
-/// SetPath has no header for its flags: the two octets immediately after the
-/// 3-byte packet header are `Flags(1) | Constants(1)` (IrOBEX 3.3.3). Sending
-/// only `[flags]` made the peer treat the following header as the constants
-/// octet; a `Name` header now rides the payload as intended.
-pub fn build_setpath_req(name: Option<&str>, flags: u8) -> Vec<u8> {
-    let mut payload = vec![flags, 0x00]; // flags | constants (reserved)
-    if let Some(n) = name {
-        if !n.is_empty() {
-            push_header(&mut payload, hid::NAME, n.as_bytes());
-        }
+fn build_disconnect_req_with_conn(connection_id: Option<u32>) -> Result<Vec<u8>> {
+    let mut payload = Vec::with_capacity(5);
+    if let Some(cid) = connection_id {
+        push_quantity_header(&mut payload, hid::CONNECTION_ID, cid);
     }
-    pdu(opcode::SETPATH, &payload)
+    pdu(opcode::DISCONNECT, &payload)
 }
 
-pub fn build_put_req(name: &str, total_len: u32) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(48);
-    push_header(&mut payload, hid::NAME, name.as_bytes());
-    // Length (0xC3) is a 4-byte quantity header: HI + raw u32, NO 2-byte
-    // length prefix (8.26). Framing it as a byte-sequence header made the
-    // peer read the quantity's top two bytes as a bogus header length.
+/// Build a `SETPATH` request (`opcode = 0x85` with Final bit, `flags | 0x00`,
+/// optional `Connection-Id`, and optional UTF-16BE `Name` header).
+pub fn build_setpath_req(name: Option<&str>, flags: u8) -> Result<Vec<u8>> {
+    build_setpath_req_with_conn(name, flags, None)
+}
+
+fn build_setpath_req_with_conn(
+    name: Option<&str>,
+    flags: u8,
+    connection_id: Option<u32>,
+) -> Result<Vec<u8>> {
+    let mut payload = vec![flags, 0x00]; // flags | constants (reserved)
+    if let Some(cid) = connection_id {
+        push_quantity_header(&mut payload, hid::CONNECTION_ID, cid);
+    }
+    if let Some(n) = name {
+        let encoded = encode_obex_unicode(n);
+        push_header(&mut payload, hid::NAME, &encoded)?;
+    }
+    pdu(opcode::SETPATH | opcode::FINAL, &payload)
+}
+
+/// Build a non-final `PUT` packet carrying `Name` (UTF-16BE) and `Length`.
+pub fn build_put_req(name: &str, total_len: u32) -> Result<Vec<u8>> {
+    build_put_req_with_conn(name, total_len, None)
+}
+
+fn build_put_req_with_conn(
+    name: &str,
+    total_len: u32,
+    connection_id: Option<u32>,
+) -> Result<Vec<u8>> {
+    let encoded_name = encode_obex_unicode(name);
+    let mut payload = Vec::with_capacity(16 + encoded_name.len());
+    if let Some(cid) = connection_id {
+        push_quantity_header(&mut payload, hid::CONNECTION_ID, cid);
+    }
+    push_header(&mut payload, hid::NAME, &encoded_name)?;
     push_quantity_header(&mut payload, hid::LENGTH, total_len);
     pdu(opcode::PUT, &payload)
 }
 
-/// Build a complete PUT of an empty object: Name + Length(0) quantity +
-/// an empty End-of-Body header, in a single final PUT packet (8.30). The
-/// previous `put_file` loop simply never ran for an empty body and
-/// reported success without sending anything.
-pub fn build_put_empty_req(name: &str) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(48);
-    push_header(&mut payload, hid::NAME, name.as_bytes());
-    push_quantity_header(&mut payload, hid::LENGTH, 0);
-    push_header(&mut payload, hid::END_OF_BODY, &[]);
-    pdu(opcode::PUT, &payload)
+/// Build a complete final `PUT` (`0x82`) of an empty object: optional
+/// `Connection-Id`, UTF-16BE `Name`, `Length(0)`, and empty `End-of-Body`.
+pub fn build_put_empty_req(name: &str) -> Result<Vec<u8>> {
+    build_put_empty_req_with_conn(name, None)
 }
 
-pub fn build_get_req(name: Option<&str>, type_: Option<&str>) -> Vec<u8> {
-    let mut payload = Vec::with_capacity(48);
-    if let Some(n) = name {
-        if !n.is_empty() {
-            push_header(&mut payload, hid::NAME, n.as_bytes());
-        }
+fn build_put_empty_req_with_conn(name: &str, connection_id: Option<u32>) -> Result<Vec<u8>> {
+    let encoded_name = encode_obex_unicode(name);
+    let mut payload = Vec::with_capacity(19 + encoded_name.len());
+    if let Some(cid) = connection_id {
+        push_quantity_header(&mut payload, hid::CONNECTION_ID, cid);
+    }
+    push_header(&mut payload, hid::NAME, &encoded_name)?;
+    push_quantity_header(&mut payload, hid::LENGTH, 0);
+    push_header(&mut payload, hid::END_OF_BODY, &[])?;
+    pdu(opcode::PUT | opcode::FINAL, &payload)
+}
+
+/// Build a final `GET` request (`0x83`) with optional UTF-16BE `Name` and
+/// NUL-terminated `Type` headers.
+pub fn build_get_req(name: Option<&str>, type_: Option<&str>) -> Result<Vec<u8>> {
+    build_get_req_with_conn(name, type_, None)
+}
+
+fn build_get_req_with_conn(
+    name: Option<&str>,
+    type_: Option<&str>,
+    connection_id: Option<u32>,
+) -> Result<Vec<u8>> {
+    let mut payload = Vec::with_capacity(64);
+    if let Some(cid) = connection_id {
+        push_quantity_header(&mut payload, hid::CONNECTION_ID, cid);
+    }
+    if let Some(n) = name
+        && !n.is_empty()
+    {
+        let encoded = encode_obex_unicode(n);
+        push_header(&mut payload, hid::NAME, &encoded)?;
     }
     if let Some(t) = type_ {
-        push_header(&mut payload, hid::TYPE, t.as_bytes());
+        let encoded = encode_obex_type(t);
+        push_header(&mut payload, hid::TYPE, &encoded)?;
     }
-    pdu(opcode::GET, &payload)
+    pdu(opcode::GET | opcode::FINAL, &payload)
 }
 
-/// Append a length-prefixed header: `HI(1) | HI length(2, INCLUDING itself)
-/// | value`. IrOBEX 2.1 counts the 3 header bytes in the length; emitting the
-/// value length alone made a peer read the packet boundary 3 bytes early and
-/// desync the stream on every request.
-fn push_header(out: &mut Vec<u8>, id: u8, value: &[u8]) {
+/// Append a length-prefixed header: `HI(1) | HI length(2 BE, INCLUDING itself) | value`.
+fn push_header(out: &mut Vec<u8>, id: u8, value: &[u8]) -> Result<()> {
+    let total = value
+        .len()
+        .checked_add(3)
+        .ok_or_else(|| anyhow!("OBEX header 0x{id:02X} length overflow"))?;
+    let len_u16 = u16::try_from(total).map_err(|e| {
+        anyhow!("OBEX header 0x{id:02X} total length {total} exceeds u16::MAX: {e}")
+    })?;
     out.push(id);
-    let len = value.len() + 3;
-    out.push((len >> 8) as u8);
-    out.push(len as u8);
+    out.extend_from_slice(&len_u16.to_be_bytes());
     out.extend_from_slice(value);
+    Ok(())
 }
 
-/// Append a 4-byte quantity header (HI high bits `0b11`: Count, Length,
-/// Connection ID, ...): the identifier byte followed by the raw big-endian
-/// u32 — no length field (IrOBEX §2.1, 8.26).
+/// Append a 4-byte quantity header (HI high bits `0b11`).
 fn push_quantity_header(out: &mut Vec<u8>, id: u8, value: u32) {
     out.push(id);
     out.extend_from_slice(&value.to_be_bytes());
 }
 
-/// Build a request PDU: `opcode(1) | packet length(2, INCLUDING these 3 bytes)
-/// | payload`. The packet length is the TOTAL packet size (IrOBEX 2.1).
-fn pdu(opcode: u8, payload: &[u8]) -> Vec<u8> {
-    let len = payload.len() + 3;
-    let mut out = Vec::with_capacity(3 + payload.len());
+/// Build a request PDU: `opcode(1) | packet length(2 BE, INCLUDING these 3 bytes) | payload`.
+fn pdu(opcode: u8, payload: &[u8]) -> Result<Vec<u8>> {
+    let total = payload
+        .len()
+        .checked_add(3)
+        .ok_or_else(|| anyhow!("OBEX PDU length overflow"))?;
+    let len_u16 = u16::try_from(total)
+        .map_err(|e| anyhow!("OBEX PDU total length {total} exceeds u16::MAX: {e}"))?;
+    let mut out = Vec::with_capacity(total);
     out.push(opcode);
-    out.push((len >> 8) as u8);
-    out.push(len as u8);
+    out.extend_from_slice(&len_u16.to_be_bytes());
     out.extend_from_slice(payload);
-    out
+    Ok(out)
 }
 
 /// Parse a response to a non-CONNECT request (PUT/GET/SETPATH/...): the
@@ -366,12 +465,27 @@ fn parse_response_inner(data: &[u8], connect: bool) -> Result<ObexResponse> {
             Some(v) => *v,
             None => return Err(anyhow!("OBEX: header offset {i} beyond body")),
         };
-        // Quantity headers (HI high bits 0b11: Count 0xC0, Length 0xC3,
-        // Connection ID 0xCB, ...) are a raw 4-byte big-endian value with
-        // NO 2-byte length prefix (IrOBEX §2.1). Reading them as byte
-        // sequences mis-parses everything that follows (8.26), and the
-        // old `i + 4` guard let a header ending exactly at i+4 slice
-        // i+1..i+5 out of bounds (8.27).
+        // 1-byte quantity headers (HI high bits 0b10: SRM 0x97, SRMP 0x98,
+        // Action ID 0x94, ...) carry 1 raw value octet with no length prefix
+        // (IrOBEX §2.1).
+        if id & 0xC0 == 0x80 {
+            let end = i
+                .checked_add(2)
+                .ok_or_else(|| anyhow!("OBEX: 1-byte quantity header offset overflow"))?;
+            let value = match body.get(i + 1..end) {
+                Some(v) => v.to_vec(),
+                None => {
+                    return Err(anyhow!(
+                        "OBEX: truncated 1-byte quantity header 0x{id:02X} at offset {i}"
+                    ));
+                }
+            };
+            headers.push((id, value));
+            i = end;
+            continue;
+        }
+        // 4-byte quantity headers (HI high bits 0b11: Count 0xC0, Length 0xC3,
+        // Connection ID 0xCB, ...): raw 4-byte big-endian value, no length prefix.
         if id & 0xC0 == 0xC0 {
             let end = match i.checked_add(5) {
                 Some(e) => e,
@@ -445,12 +559,25 @@ impl ObexResponse {
         match opcode::response_code(self.opcode) {
             opcode::OK => "OK",
             opcode::CONTINUE => "Continue",
+            opcode::BAD_REQUEST => "Bad Request",
             opcode::FORBIDDEN => "Forbidden",
             opcode::NOT_FOUND => "Not Found",
             opcode::SERVICE_UNAVAILABLE => "Service Unavailable",
             opcode::INTERNAL_ERROR => "Internal Server Error",
             _ => "Unknown",
         }
+    }
+    /// Extract the 4-byte `Connection-Id` (`0xCB`) header if present.
+    pub fn connection_id(&self) -> Option<u32> {
+        for (id, v) in &self.headers {
+            if *id == hid::CONNECTION_ID
+                && let Some(b) = v.get(..4)
+                && v.len() == 4
+            {
+                return Some(u32::from_be_bytes([b[0], b[1], b[2], b[3]]));
+            }
+        }
+        None
     }
     pub fn body_payload(&self) -> Vec<u8> {
         let mut out = Vec::new();
@@ -466,16 +593,19 @@ impl ObexResponse {
         for (id, v) in &self.headers {
             if *id == hid::APPLICATION_PARAMS {
                 let mut off = 0usize;
-                while off + 2 < v.len() {
+                while off + 2 <= v.len() {
                     let tag = v[off];
-                    let len = v[off + 1] as usize;
-                    off += 2;
-                    off += len;
+                    let len = usize::from(v[off + 1]);
+                    let end = match off.checked_add(2).and_then(|x| x.checked_add(len)) {
+                        Some(e) if e <= v.len() => e,
+                        _ => break,
+                    };
                     listings.push(ObexListing {
                         name: format!("tag_0x{:02X}", tag),
                         type_: "x-bt/folder".into(),
                         size: None,
                     });
+                    off = end;
                 }
             }
         }
@@ -484,15 +614,121 @@ impl ObexResponse {
     pub fn name(&self) -> Option<String> {
         for (id, v) in &self.headers {
             if *id == hid::NAME {
-                let mut s = String::from_utf8_lossy(v).to_string();
-                while s.ends_with('\0') {
-                    s.pop();
-                }
-                return Some(s);
+                return Some(decode_obex_unicode(v));
             }
         }
         None
     }
+}
+
+/// Unescape basic XML character entities in an OBEX folder-listing attribute.
+fn unescape_xml(s: &str) -> String {
+    s.replace("&amp;", "&")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+}
+
+/// Extract a named XML attribute value (case-insensitive) from a tag's
+/// attribute slice (everything between the tag name and `>` or `/>`).
+fn extract_xml_attr(attrs: &str, key: &str) -> Option<String> {
+    let bytes = attrs.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let name_start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
+            i += 1;
+        }
+        let attr_name = attrs.get(name_start..i)?;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if bytes.get(i) != Some(&b'=') {
+            if i == name_start {
+                i += 1;
+            }
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let quote = match bytes.get(i).copied() {
+            Some(q @ (b'"' | b'\'')) => {
+                i += 1;
+                q
+            }
+            _ => continue,
+        };
+        let val_start = i;
+        while i < bytes.len() && bytes[i] != quote {
+            i += 1;
+        }
+        let val = attrs.get(val_start..i)?;
+        if i < bytes.len() {
+            i += 1;
+        }
+        if attr_name.eq_ignore_ascii_case(key) {
+            return Some(unescape_xml(val));
+        }
+    }
+    None
+}
+
+/// Parse an `x-bt/folder-listing` XML document (Bluetooth FTP 1.1 §5.4) into
+/// [`ObexListing`] entries for `<folder .../>` and `<file .../>` elements.
+pub fn parse_folder_listing_xml(xml_bytes: &[u8]) -> Result<Vec<ObexListing>> {
+    let text = String::from_utf8_lossy(xml_bytes);
+    let mut out = Vec::new();
+    let mut rest = text.as_ref();
+    while let Some(lt) = rest.find('<') {
+        let after_lt = match rest.get(lt + 1..) {
+            Some(s) => s,
+            None => break,
+        };
+        let gt = match after_lt.find('>') {
+            Some(idx) => idx,
+            None => break,
+        };
+        let tag_body = after_lt.get(..gt).unwrap_or("").trim();
+        rest = after_lt.get(gt + 1..).unwrap_or("");
+        if tag_body.is_empty()
+            || tag_body.starts_with('/')
+            || tag_body.starts_with('?')
+            || tag_body.starts_with('!')
+        {
+            continue;
+        }
+        let clean = tag_body.trim_end_matches('/').trim();
+        let (tag_name, attrs) = match clean.find(|c: char| c.is_ascii_whitespace()) {
+            Some(ws) => (&clean[..ws], clean.get(ws..).unwrap_or("")),
+            None => (clean, ""),
+        };
+        let default_type = if tag_name.eq_ignore_ascii_case("folder") {
+            "folder"
+        } else if tag_name.eq_ignore_ascii_case("file") {
+            "file"
+        } else {
+            continue;
+        };
+        if let Some(name) = extract_xml_attr(attrs, "name")
+            && !name.is_empty()
+        {
+            let type_ = extract_xml_attr(attrs, "type").unwrap_or_else(|| default_type.to_string());
+            let size = extract_xml_attr(attrs, "size").and_then(|s| s.trim().parse::<u32>().ok());
+            out.push(ObexListing { name, type_, size });
+        }
+    }
+    Ok(out)
 }
 
 /// The OBEX minimum packet length (IrOBEX §3.3.1) — a negotiated value below
@@ -522,11 +758,14 @@ fn append_get_chunk(all: &mut Vec<u8>, chunk: &[u8]) -> Result<()> {
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub struct ObexClient {
     rfcomm: Mutex<RfcommSession>,
     max_packet_len: u16,
+    connection_id: Option<u32>,
 }
 
+#[cfg(target_os = "linux")]
 impl ObexClient {
     pub async fn connect(bdaddr: &str, server_channel: u8) -> Result<Self> {
         Self::connect_with_mtu(bdaddr, server_channel, DEFAULT_MAX_PACKET_LEN).await
@@ -544,13 +783,6 @@ impl ObexClient {
     }
 
     /// Connect and negotiate the maximum OBEX packet length.
-    ///
-    /// The CONNECT response carries the peer's `MaxPacketSize` as a 2-byte
-    /// big-endian value at response offset 3 (IrOBEX §3.3.1). It was discarded
-    /// — the client then advertised its own 1024 and used that as the chunk
-    /// size, so a peer with a smaller MTU received PDUs it had to reject and
-    /// every multi-packet Put failed. The negotiated value is now the minimum
-    /// of the two, floored at the OBEX minimum packet size.
     pub async fn connect_with_mtu(
         bdaddr: &str,
         server_channel: u8,
@@ -565,17 +797,16 @@ impl ObexClient {
         target: Option<&[u8]>,
         requested_mtu: u16,
     ) -> Result<Self> {
-        // Never advertise (or buffer for) a packet below the OBEX minimum.
         let requested_mtu = requested_mtu.max(OBEX_MIN_PACKET);
         let rfcomm = RfcommSession::connect(bdaddr, server_channel).await?;
         let mut me = Self {
             rfcomm: Mutex::new(rfcomm),
             max_packet_len: requested_mtu,
+            connection_id: None,
         };
-        let connect_pdu = build_connect_req_with_target(requested_mtu, target);
+        let connect_pdu = build_connect_req_with_target(requested_mtu, target)?;
         let resp = me.exchange_connect(&connect_pdu).await?;
-        // The CONNECT response body is `OBEX version | flags | MaxPacketSize(2
-        // BE)`. Only take the size when the response actually carries one.
+        me.connection_id = resp.connection_id();
         if let Some(body) = resp.body_bytes()
             && body.len() >= 4
         {
@@ -628,15 +859,11 @@ impl ObexClient {
                 None => anyhow::bail!("OBEX receive offset {got} beyond buffer"),
             };
             if spare.is_empty() {
-                anyhow::bail!(
-                    "OBEX peer packet exceeds the negotiated maximum of {max_len} bytes"
-                );
+                anyhow::bail!("OBEX peer packet exceeds the negotiated maximum of {max_len} bytes");
             }
             let n = rfcomm.recv(spare, Duration::from_secs(10)).await?;
             if n == 0 {
-                anyhow::bail!(
-                    "OBEX: connection closed or timed out after {got} response bytes"
-                );
+                anyhow::bail!("OBEX: connection closed or timed out after {got} response bytes");
             }
             got = match got.checked_add(n) {
                 Some(v) => v,
@@ -688,8 +915,13 @@ impl ObexClient {
 
     pub async fn disconnect(self) -> Result<()> {
         let mut rfcomm = self.rfcomm.lock().await;
-        if let Err(e) = rfcomm.send(&build_disconnect_req()).await {
-            tracing::debug!("OBEX disconnect send: {e:#}");
+        match build_disconnect_req_with_conn(self.connection_id) {
+            Ok(req) => {
+                if let Err(e) = rfcomm.send(&req).await {
+                    tracing::debug!("OBEX disconnect send: {e:#}");
+                }
+            }
+            Err(e) => tracing::debug!("OBEX disconnect build: {e:#}"),
         }
         rfcomm.close().await
     }
@@ -697,37 +929,60 @@ impl ObexClient {
     pub async fn put_file(&mut self, name: &str, body: &[u8]) -> Result<()> {
         let total_len = match u32::try_from(body.len()) {
             Ok(v) => v,
-            Err(e) => return Err(anyhow!("OBEX put body of {} bytes exceeds u32: {e}", body.len())),
+            Err(e) => {
+                return Err(anyhow!(
+                    "OBEX put body of {} bytes exceeds u32: {e}",
+                    body.len()
+                ));
+            }
         };
-        // An empty object is still a real PUT (Length 0 + empty
-        // End-of-Body), not a silent no-op (8.30).
         if body.is_empty() {
-            let req = build_put_empty_req(name);
+            let req = build_put_empty_req_with_conn(name, self.connection_id)?;
             let resp = self.exchange(&req).await?;
             if !resp.success() {
-                anyhow::bail!("OBEX empty Put final ack not OK: opcode 0x{:02X}", resp.opcode);
+                anyhow::bail!(
+                    "OBEX empty Put final ack not OK: opcode 0x{:02X}",
+                    resp.opcode
+                );
             }
             return Ok(());
         }
-        let header = build_put_req(name, total_len);
-        let chunk = (self.max_packet_len as usize).saturating_sub(header.len() + 3);
-        if chunk == 0 {
+        let first_header = build_put_req_with_conn(name, total_len, self.connection_id)?;
+        let first_chunk_max =
+            usize::from(self.max_packet_len).saturating_sub(first_header.len().saturating_add(3));
+        let cont_overhead = 3 + self.connection_id.map_or(0, |_| 5) + 3;
+        let cont_chunk_max = usize::from(self.max_packet_len).saturating_sub(cont_overhead);
+        if first_chunk_max == 0 || cont_chunk_max == 0 {
             anyhow::bail!("OBEX max_packet too small for any body fragment");
         }
         let mut sent = 0usize;
+        let mut first = true;
         while sent < body.len() {
-            let end = (sent + chunk).min(body.len());
-            let frag = &body[sent..end];
+            let chunk_cap = if first {
+                first_chunk_max
+            } else {
+                cont_chunk_max
+            };
+            let end = sent.saturating_add(chunk_cap).min(body.len());
+            let frag = body
+                .get(sent..end)
+                .ok_or_else(|| anyhow!("OBEX put fragment range out of bounds"))?;
             let is_last = end == body.len();
-            let mut pdu_payload = Vec::with_capacity(header.len() + 3 + frag.len());
-            pdu_payload.extend_from_slice(&header[3..]);
-            // Both Body (0x48) and End-of-Body (0x49) are byte-sequence headers
-            // carrying a 2-byte length prefix (IrOBEX §2.1) — frame them the same
-            // way so the final chunk is not sent as a bare, unlengthed blob a
-            // spec-compliant server would mis-parse.
-            let hid = if is_last { hid::END_OF_BODY } else { hid::BODY };
-            push_header(&mut pdu_payload, hid, frag);
-            let req = pdu(opcode::PUT, &pdu_payload);
+            let mut pdu_payload =
+                Vec::with_capacity((if first { first_header.len() } else { 8 }) + 3 + frag.len());
+            if first {
+                pdu_payload.extend_from_slice(first_header.get(3..).unwrap_or(&[]));
+            } else if let Some(cid) = self.connection_id {
+                push_quantity_header(&mut pdu_payload, hid::CONNECTION_ID, cid);
+            }
+            let body_hid = if is_last { hid::END_OF_BODY } else { hid::BODY };
+            push_header(&mut pdu_payload, body_hid, frag)?;
+            let op = if is_last {
+                opcode::PUT | opcode::FINAL
+            } else {
+                opcode::PUT
+            };
+            let req = pdu(op, &pdu_payload)?;
             let resp = self.exchange(&req).await?;
             if is_last {
                 if !resp.success() {
@@ -739,16 +994,17 @@ impl ObexClient {
                     resp.opcode
                 );
             }
+            first = false;
             sent = end;
         }
         Ok(())
     }
 
-    pub async fn get_file(&mut self, name: &str) -> Result<Vec<u8>> {
+    async fn get_object(&mut self, name: Option<&str>, type_: Option<&str>) -> Result<Vec<u8>> {
         let deadline = Instant::now()
             .checked_add(GET_OVERALL_TIMEOUT)
             .ok_or_else(|| anyhow!("OBEX GET deadline overflow"))?;
-        let req = build_get_req(Some(name), None);
+        let req = build_get_req_with_conn(name, type_, self.connection_id)?;
         let mut all = Vec::new();
         let resp = self.exchange(&req).await?;
         append_get_chunk(&mut all, &resp.body_payload())?;
@@ -762,9 +1018,11 @@ impl ObexClient {
                     all.len()
                 );
             }
-            // Continuation GET requests carry the Final bit (IrOBEX §3.3);
-            // the matching response is masked back to Continue/Success.
-            let ack = pdu(opcode::GET | opcode::FINAL, &[]);
+            let mut ack_payload = Vec::with_capacity(5);
+            if let Some(cid) = self.connection_id {
+                push_quantity_header(&mut ack_payload, hid::CONNECTION_ID, cid);
+            }
+            let ack = pdu(opcode::GET | opcode::FINAL, &ack_payload)?;
             let resp = self.exchange(&ack).await?;
             let more = resp.body_payload();
             let done = resp.success();
@@ -775,64 +1033,18 @@ impl ObexClient {
         }
     }
 
+    pub async fn get_file(&mut self, name: &str) -> Result<Vec<u8>> {
+        self.get_object(Some(name), None).await
+    }
+
     pub async fn list_folder(&mut self, name: Option<&str>) -> Result<Vec<ObexListing>> {
         self.set_path(name, 0x00).await?;
-        let req = build_get_req(None, Some("x-bt/folder-listing"));
-        let resp = self.exchange(&req).await?;
-        let mut out = Vec::new();
-        let body = resp.body_payload();
-        let mut i = 0usize;
-        while i + 2 < body.len() {
-            let len = u16::from_be_bytes([body[i], body[i + 1]]) as usize;
-            let v_start = i + 2;
-            if v_start + len > body.len() {
-                anyhow::bail!(
-                    "OBEX folder listing entry at {i} declares {len} bytes beyond the {}-byte body",
-                    body.len()
-                );
-            }
-            let v = &body[v_start..v_start + len];
-            let mut listing = ObexListing::default();
-            let mut j = 0usize;
-            while j + 2 < v.len() {
-                let tag = v[j];
-                let tlen = v[j + 1] as usize;
-                if j + 2 + tlen > v.len() {
-                    anyhow::bail!(
-                        "OBEX folder listing tag 0x{tag:02X} declares {tlen} bytes beyond its entry"
-                    );
-                }
-                let tv = &v[j + 2..j + 2 + tlen];
-                match tag {
-                    0x01 => {
-                        listing.name = String::from_utf8_lossy(tv)
-                            .trim_end_matches('\0')
-                            .to_string()
-                    }
-                    0x02 => {
-                        listing.type_ = String::from_utf8_lossy(tv)
-                            .trim_end_matches('\0')
-                            .to_string()
-                    }
-                    0x03 => {
-                        if tv.len() >= 4 {
-                            listing.size = Some(u32::from_be_bytes([tv[0], tv[1], tv[2], tv[3]]));
-                        }
-                    }
-                    _ => {}
-                }
-                j += 2 + tlen;
-            }
-            if !listing.name.is_empty() {
-                out.push(listing);
-            }
-            i = v_start + len;
-        }
-        Ok(out)
+        let xml_body = self.get_object(None, Some("x-bt/folder-listing")).await?;
+        parse_folder_listing_xml(&xml_body)
     }
 
     pub async fn set_path(&mut self, name: Option<&str>, flags: u8) -> Result<()> {
-        let req = build_setpath_req(name, flags);
+        let req = build_setpath_req_with_conn(name, flags, self.connection_id)?;
         self.exchange(&req).await?;
         Ok(())
     }
@@ -846,57 +1058,40 @@ mod tests {
     fn connect_pdu_layout() {
         let p = build_connect_req(1024);
         assert_eq!(p[0], opcode::CONNECT); // audit-allow: test
-        // IrOBEX 2.1: the packet length INCLUDES the 3-byte opcode+length
-        // header. The CONNECT body is exactly four octets
-        // (version | flags | max packet length), so the total is 7 — the
-        // previous builder appended three stray octets that the peer parsed
-        // as an undefined header.
         assert_eq!(u16::from_be_bytes([p[1], p[2]]), 7); // audit-allow: test
-        assert_eq!(p[3], 0x10); // OBEX version // audit-allow: test
-        assert_eq!(p[4], 0x00); // flags // audit-allow: test
-        assert_eq!(u16::from_be_bytes([p[5], p[6]]), 1024); // max-packet sits after the flags byte (p[4]) // audit-allow: test
-        assert_eq!(p.len(), 7); // no trailing octets // audit-allow: test
+        assert_eq!(p[3], 0x10); // audit-allow: test
+        assert_eq!(p[4], 0x00); // audit-allow: test
+        assert_eq!(u16::from_be_bytes([p[5], p[6]]), 1024); // audit-allow: test
+        assert_eq!(p.len(), 7); // audit-allow: test
     }
 
-    /// The Target header identifies the OBEX profile on the RFCOMM channel.
-    /// Its length field counts its own 3 header bytes (IrOBEX §2.1).
     #[test]
     fn connect_pdu_carries_the_target_header() {
-        let p = build_connect_req_with_target(1024, Some(&target::FTP));
+        let p = build_connect_req_with_target(1024, Some(&target::FTP)).expect("connect"); // audit-allow: test
         let pdu_len = u16::from_be_bytes([p[1], p[2]]) as usize;
         assert_eq!(pdu_len, 7 + 3 + target::FTP.len()); // audit-allow: test
         let body = p.get(3..pdu_len).expect("CONNECT request truncated"); // audit-allow: test
-        // CONNECT body: version(1) | flags(1) | max packet(2), then headers.
         assert_eq!(body.get(4), Some(&hid::TARGET)); // audit-allow: test
-        let hlen = u16::from_be_bytes([body[5], body[6]]) as usize; // audit-allow: test
+        let hlen = u16::from_be_bytes([body[5], body[6]]) as usize;
         assert_eq!(hlen, 3 + target::FTP.len()); // audit-allow: test
-        // The header length is relative to the header itself, so the value
-        // starts at body offset 4 + 3 and runs for `hlen - 3` bytes.
         let value_start = 4 + 3;
         let value_end = value_start + (hlen - 3);
         assert_eq!(body.get(value_start..value_end), Some(&target::FTP[..])); // audit-allow: test
     }
 
     #[test]
-    fn put_pdu_has_name_and_length() {
-        let p = build_put_req("hello.txt", 42);
+    fn put_pdu_has_utf16be_name_and_length() {
+        let p = build_put_req("hello.txt", 42).expect("put"); // audit-allow: test
         assert_eq!(p[0], opcode::PUT); // audit-allow: test
-        // `pdu_len` includes the 3-byte opcode+length header, so the headers
-        // occupy the remainder; `get` keeps it a checked slice.
         let pdu_len = u16::from_be_bytes([p[1], p[2]]) as usize;
         let body = p.get(3..pdu_len).expect("PUT request truncated"); // audit-allow: test
         assert_eq!(body[0], hid::NAME); // audit-allow: test
-        // A header's length includes its own 3 bytes (HI + 2-byte length),
-        // so the value is hlen-3 octets — previously the value length was
-        // emitted on its own, which read the boundary 3 bytes early.
+        let expected_name = encode_obex_unicode("hello.txt");
         let hlen = u16::from_be_bytes([body[1], body[2]]) as usize;
-        assert_eq!(hlen, 3 + b"hello.txt".len()); // audit-allow: test
-        assert_eq!(body.get(3..hlen), Some(&b"hello.txt"[..])); // audit-allow: test
+        assert_eq!(hlen, 3 + expected_name.len()); // audit-allow: test
+        assert_eq!(body.get(3..hlen), Some(expected_name.as_slice())); // audit-allow: test
         let next = hlen;
         assert_eq!(body[next], hid::LENGTH); // audit-allow: test
-        // Length (0xC3) is a quantity header: HI + raw u32, NO 2-byte
-        // length prefix, so the total is 1 + 4 = 5 bytes (8.26). The old
-        // test expected the length-prefixed form (llen == 7).
         let declared_len = u32::from_be_bytes([
             body[next + 1],
             body[next + 2],
@@ -907,49 +1102,91 @@ mod tests {
         assert_eq!(body.len(), next + 5); // audit-allow: test
     }
 
-    /// The CONNECT response carries the peer's `MaxPacketSize`; it must reach
-    /// the client's `max_packet_len` (clamped to our request) instead of being
-    /// discarded and replaced by a hardcoded 1024.
     #[test]
-    fn connect_response_exposes_the_negotiated_mtu() {
-        // A real CONNECT success response: opcode 0xA0 (Success | Final),
-        // total length (3 + 4 params) | version | flags | max MTU. The old
-        // test used the CONNECT *request* opcode (0x80) as the response,
-        // which concealed that no real response was ever recognised.
-        let pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x07, 0x10, 0x00, 0x04, 0x00];
-        let resp = parse_connect_response(&pdu).expect("parse"); // audit-allow: test
-        assert!(resp.success()); // audit-allow: test
-        let body = resp.body_bytes().expect("CONNECT response has parameters"); // audit-allow: test
-        assert_eq!(body.len(), 4); // audit-allow: test
-        let peer = u16::from_be_bytes([body[2], body[3]]); // audit-allow: test
-        assert_eq!(peer, 0x0400); // audit-allow: test
-        assert_eq!(peer.min(1024), 1024); // audit-allow: test
-        // A smaller peer MTU must win.
-        assert_eq!(1024u16.min(0x0200), 0x0200); // audit-allow: test
-        // A plain (non-connect) parse of the same bytes does not invent
-        // session parameters.
-        let plain = parse_response(&pdu).expect("plain parse may fail or carry no params"); // audit-allow: test
-        assert!(plain.body_bytes().is_none() || plain.session_parameters.is_empty()); // audit-allow: test
+    fn get_and_setpath_set_final_bit_and_nul_terminate_type() {
+        let g = build_get_req(Some("note.txt"), Some("x-bt/folder-listing")).expect("get"); // audit-allow: test
+        assert_eq!(g[0], opcode::GET | opcode::FINAL); // audit-allow: test
+        let parsed = parse_response(&g).expect("parse get"); // audit-allow: test
+        assert_eq!(parsed.name().as_deref(), Some("note.txt")); // audit-allow: test
+        let type_hdr = parsed
+            .headers
+            .iter()
+            .find(|(id, _)| *id == hid::TYPE)
+            .expect("type"); // audit-allow: test
+        assert_eq!(type_hdr.1, b"x-bt/folder-listing\0".to_vec()); // audit-allow: test
+
+        let sp = build_setpath_req(Some("sub"), 0x02).expect("setpath"); // audit-allow: test
+        assert_eq!(sp[0], opcode::SETPATH | opcode::FINAL); // audit-allow: test
+        assert_eq!(&sp[3..5], &[0x02, 0x00]); // audit-allow: test
     }
 
     #[test]
-    fn parse_ok_response() {
-        // Success with Final bit (0xA0). The Length header is a quantity:
-        // HI + 4 raw bytes. Total packet length: 3 + 5 = 8.
+    fn connect_response_exposes_mtu_and_connection_id() {
+        // CONNECT OK (0xA0), len 12 = 3 + 4 params + 5 CONNECTION_ID header.
+        let pdu = vec![
+            opcode::OK | opcode::FINAL,
+            0x00,
+            0x0C,
+            0x10,
+            0x00,
+            0x04,
+            0x00,
+            hid::CONNECTION_ID,
+            0x00,
+            0x00,
+            0x00,
+            0x07,
+        ];
+        let resp = parse_connect_response(&pdu).expect("parse"); // audit-allow: test
+        assert!(resp.success()); // audit-allow: test
+        assert_eq!(resp.connection_id(), Some(7)); // audit-allow: test
+        let body = resp.body_bytes().expect("CONNECT response has parameters"); // audit-allow: test
+        assert_eq!(u16::from_be_bytes([body[2], body[3]]), 0x0400); // audit-allow: test
+    }
+
+    #[test]
+    fn parse_one_byte_quantity_headers() {
+        // SRM (0x97) = 0x01 followed by Length (0xC3) = 42. Total = 3 + 2 + 5 = 10.
+        let pdu = vec![
+            opcode::OK | opcode::FINAL,
+            0x00,
+            0x0A,
+            0x97,
+            0x01,
+            hid::LENGTH,
+            0x00,
+            0x00,
+            0x00,
+            0x2A,
+        ];
+        let resp = parse_response(&pdu).expect("parse 1-byte qty"); // audit-allow: test
+        assert_eq!(resp.headers.len(), 2); // audit-allow: test
+        assert_eq!(resp.headers[0], (0x97, vec![0x01])); // audit-allow: test
+        assert_eq!(resp.headers[1], (hid::LENGTH, vec![0, 0, 0, 42])); // audit-allow: test
+    }
+
+    #[test]
+    fn parse_ok_response_and_status_codes() {
         let mut pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x08];
         pdu.extend_from_slice(&[hid::LENGTH, 0x00, 0x00, 0x00, 0x2A]);
         let resp = parse_response(&pdu).expect("parse"); // audit-allow: test
         assert_eq!(resp.opcode, opcode::OK | opcode::FINAL); // audit-allow: test
         assert!(resp.success()); // audit-allow: test
         assert_eq!(resp.headers.len(), 1); // audit-allow: test
-        assert_eq!(resp.headers[0].0, hid::LENGTH); // audit-allow: test
-        assert_eq!(resp.headers[0].1, vec![0x00, 0x00, 0x00, 0x2A]); // audit-allow: test
+
+        let forbidden =
+            parse_response(&[opcode::FORBIDDEN | opcode::FINAL, 0x00, 0x03]).expect("43"); // audit-allow: test
+        assert_eq!(forbidden.status_name(), "Forbidden"); // audit-allow: test
+        let unavail =
+            parse_response(&[opcode::SERVICE_UNAVAILABLE | opcode::FINAL, 0x00, 0x03]).expect("53"); // audit-allow: test
+        assert_eq!(unavail.status_name(), "Service Unavailable"); // audit-allow: test
+        let bad_req =
+            parse_response(&[opcode::BAD_REQUEST | opcode::FINAL, 0x00, 0x03]).expect("40"); // audit-allow: test
+        assert_eq!(bad_req.status_name(), "Bad Request"); // audit-allow: test
     }
 
     #[test]
     fn parse_end_of_body_header() {
-        // End-of-Body is length-prefixed: HI | length(=3+1) | value.
-        // Total packet length: 3 + 4 = 7.
         let mut pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x07];
         pdu.extend_from_slice(&[hid::END_OF_BODY, 0x00, 0x04, 0xFF]);
         let resp = parse_response(&pdu).expect("parse"); // audit-allow: test
@@ -960,13 +1197,11 @@ mod tests {
 
     #[test]
     fn final_bit_is_masked_when_matching_response_codes() {
-        // Continue with Final bit (0x90) is a continuation, not a failure.
         let cont = parse_response(&[opcode::CONTINUE | opcode::FINAL, 0x00, 0x03]).expect("parse"); // audit-allow: test
         assert!(cont.continue_()); // audit-allow: test
         assert!(!cont.success()); // audit-allow: test
         assert_eq!(cont.status_name(), "Continue"); // audit-allow: test
         assert!(cont.is_final()); // audit-allow: test
-        // Bare codes (no Final bit) match too.
         let ok = parse_response(&[opcode::OK, 0x00, 0x03]).expect("parse"); // audit-allow: test
         assert!(ok.success()); // audit-allow: test
         assert!(!ok.is_final()); // audit-allow: test
@@ -974,22 +1209,24 @@ mod tests {
 
     #[test]
     fn truncated_quantity_header_errors_instead_of_panicking() {
-        // Length quantity with only 3 of 4 value bytes: the old guard
-        // (`i + 4 > len`) let this slice i+1..i+5 out of bounds.
-        let pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x07, hid::LENGTH, 0x00, 0x00, 0x00];
+        let pdu = vec![
+            opcode::OK | opcode::FINAL,
+            0x00,
+            0x07,
+            hid::LENGTH,
+            0x00,
+            0x00,
+            0x00,
+        ];
         assert!(parse_response(&pdu).is_err()); // audit-allow: test
     }
 
     #[test]
     fn length_prefixed_header_bounds_are_exact() {
-        // NAME (0x01) with length 5 = 3 header bytes + 2 value bytes.
-        // Total packet: 3 + 5 = 8. The old `i + 3 + hlen` arithmetic
-        // over-read this by 3 bytes.
         let mut pdu = vec![opcode::OK | opcode::FINAL, 0x00, 0x08];
-        pdu.extend_from_slice(&[hid::NAME, 0x00, 0x05, b'a', b'b']);
+        pdu.extend_from_slice(&[hid::NAME, 0x00, 0x05, 0x00, b'a']);
         let resp = parse_response(&pdu).expect("parse"); // audit-allow: test
-        assert_eq!(resp.headers[0].1, b"ab".to_vec()); // audit-allow: test
-        // A length smaller than the 3 header bytes is malformed.
+        assert_eq!(resp.name().as_deref(), Some("a")); // audit-allow: test
         let mut bad = vec![opcode::OK | opcode::FINAL, 0x00, 0x06];
         bad.extend_from_slice(&[hid::NAME, 0x00, 0x02]);
         assert!(parse_response(&bad).is_err()); // audit-allow: test
@@ -997,11 +1234,43 @@ mod tests {
 
     #[test]
     fn empty_put_request_is_a_real_final_put() {
-        let req = build_put_empty_req("empty.txt");
-        assert_eq!(req[0], opcode::PUT); // audit-allow: test
+        let req = build_put_empty_req("empty.txt").expect("empty put"); // audit-allow: test
+        assert_eq!(req[0], opcode::PUT | opcode::FINAL); // audit-allow: test
         let resp = parse_response(&req).expect("parse empty put"); // audit-allow: test
-        assert!(resp.headers.iter().any(|(id, v)| *id == hid::LENGTH && v == &vec![0, 0, 0, 0])); // audit-allow: test
-        assert!(resp.headers.iter().any(|(id, v)| *id == hid::END_OF_BODY && v.is_empty())); // audit-allow: test
+        assert_eq!(resp.name().as_deref(), Some("empty.txt")); // audit-allow: test
+        let has_zero_len = resp
+            .headers
+            .iter()
+            .any(|(id, v)| *id == hid::LENGTH && v == &vec![0, 0, 0, 0]);
+        assert!(has_zero_len); // audit-allow: test
+        let has_empty_eob = resp
+            .headers
+            .iter()
+            .any(|(id, v)| *id == hid::END_OF_BODY && v.is_empty());
+        assert!(has_empty_eob); // audit-allow: test
+    }
+
+    #[test]
+    fn parse_ftp_xml_folder_listing() {
+        let xml = br#"<?xml version="1.0"?>
+<!DOCTYPE folder-listing SYSTEM "obex-folder-listing.dtd">
+<folder-listing version="1.0">
+  <folder name="DCIM"/>
+  <file name="notes &amp; todo.txt" size="128" type="text/plain"/>
+</folder-listing>"#;
+        let items = parse_folder_listing_xml(xml).expect("parse xml"); // audit-allow: test
+        assert_eq!(items.len(), 2); // audit-allow: test
+        assert_eq!(items[0].name, "DCIM"); // audit-allow: test
+        assert_eq!(items[0].type_, "folder"); // audit-allow: test
+        assert_eq!(items[1].name, "notes & todo.txt"); // audit-allow: test
+        assert_eq!(items[1].size, Some(128)); // audit-allow: test
+        assert_eq!(items[1].type_, "text/plain"); // audit-allow: test
+    }
+
+    #[test]
+    fn oversized_header_rejected_not_truncated() {
+        let huge = vec![b'A'; usize::from(u16::MAX)];
+        assert!(build_connect_req_with_target(1024, Some(&huge)).is_err()); // audit-allow: test
     }
 
     #[test]

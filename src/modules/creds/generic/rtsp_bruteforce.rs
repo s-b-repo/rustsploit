@@ -68,10 +68,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .unwrap_or_else(|| "/".to_string());
     // Prompt-harvest dry run: no network work against the placeholder host —
     // the helper call below only drives prompts and returns.
+    let base = crate::utils::sanitize::build_base_url("rtsp", &host, port);
+    let normalized_path = if path.starts_with('/') {
+        path.clone()
+    } else {
+        format!("/{path}")
+    };
     let anonymous_status = if ctx.prompt_only {
         None
     } else {
-        describe_status(&host, port, &path, None, timeout).await
+        describe_status(&host, port, &normalized_path, None, timeout).await
     };
     let server_enforces_auth = match anonymous_status {
         Some(code) => {
@@ -79,9 +85,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 crate::mprintln!(
                     "{}",
                     format!(
-                        "[!] rtsp://{}:{}{} answered {code} WITHOUT credentials — \
+                        "[!] {}{} answered {code} WITHOUT credentials — \
                          credentialed 200s will not be reported as valid",
-                        host, port, path
+                        base, normalized_path
                     )
                     .yellow()
                 );
@@ -142,9 +148,10 @@ async fn describe_status(
         Some(basic) => format!("Authorization: Basic {}\r\n", basic),
         None => String::new(),
     };
+    let base = crate::utils::sanitize::build_base_url("rtsp", host, port);
+    let slash = if path.starts_with('/') { "" } else { "/" };
     let req = format!(
-        "DESCRIBE rtsp://{}:{}{} RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: rustsploit/rtsp_bruteforce\r\n{}\r\n",
-        host, port, path, auth_line
+        "DESCRIBE {base}{slash}{path} RTSP/1.0\r\nCSeq: 1\r\nUser-Agent: rustsploit/rtsp_bruteforce\r\n{auth_line}\r\n"
     );
     if tokio::time::timeout(timeout, stream.write_all(req.as_bytes()))
         .await
@@ -197,23 +204,29 @@ async fn probe(
     };
 
     let basic = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
+    let base = crate::utils::sanitize::build_base_url("rtsp", host, port);
+    let slash = if path.starts_with('/') { "" } else { "/" };
     let req = format!(
-        "DESCRIBE rtsp://{}:{}{}{} RTSP/1.0\r\n\
+        "DESCRIBE {base}{slash}{path} RTSP/1.0\r\n\
          CSeq: 1\r\n\
          User-Agent: rustsploit/rtsp_bruteforce\r\n\
-         Authorization: Basic {}\r\n\r\n",
-        host,
-        port,
-        if path.starts_with('/') { "" } else { "/" },
-        path,
-        basic
+         Authorization: Basic {basic}\r\n\r\n"
     );
 
-    if let Err(e) = stream.write_all(req.as_bytes()).await {
-        return LoginResult::Error {
-            message: format!("write: {e}"),
-            retryable: true,
-        };
+    match tokio::time::timeout(timeout, stream.write_all(req.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return LoginResult::Error {
+                message: format!("write: {e}"),
+                retryable: true,
+            };
+        }
+        Err(e) => {
+            return LoginResult::Error {
+                message: format!("write timeout: {e}"),
+                retryable: true,
+            };
+        }
     }
 
     let mut buf = [0u8; 1024];
@@ -280,7 +293,10 @@ async fn probe(
             LoginResult::AuthFailed
         }
         None => LoginResult::Error {
-            message: format!("non-RTSP response: {status_line}"),
+            message: format!(
+                "non-RTSP response: {}",
+                crate::utils::sanitize::scrub_stored_text(status_line)
+            ),
             retryable: false,
         },
     }

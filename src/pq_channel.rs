@@ -154,11 +154,7 @@ fn atomic_write_secret_file(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
         && let Err(rm_err) = std::fs::remove_file(&tmp)
         && rm_err.kind() != std::io::ErrorKind::NotFound
     {
-        tracing::warn!(
-            "failed to clean up temp file {}: {}",
-            tmp.display(),
-            rm_err
-        );
+        tracing::warn!("failed to clean up temp file {}: {}", tmp.display(), rm_err);
     }
     res
 }
@@ -319,17 +315,35 @@ impl HostIdentity {
         derive_passphrase_key(passphrase, salt)
     }
 
-    fn check_symlink_and_perms(path: &Path) -> anyhow::Result<()> {
-        let meta = std::fs::symlink_metadata(path)
-            .with_context(|| format!("stat host-key file {}", path.display()))?;
-        if meta.file_type().is_symlink() {
+    fn read_file_nofollow(path: &Path, warn_perms: bool) -> anyhow::Result<String> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(crate::native::io::O_NOFOLLOW);
+        }
+        let mut file = opts.open(path).map_err(|e| {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                return anyhow::anyhow!(
+                    "Refusing to read host identity through symlink: {}",
+                    path.display()
+                );
+            }
+            anyhow::Error::new(e).context(format!("open host-key file {}", path.display()))
+        })?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("fstat host-key file {}", path.display()))?;
+        if !meta.is_file() {
             anyhow::bail!(
-                "Refusing to read host identity through symlink: {}",
+                "Refusing to read non-regular host identity file: {}",
                 path.display()
             );
         }
         #[cfg(unix)]
-        {
+        if warn_perms {
             use std::os::unix::fs::PermissionsExt;
             let mode = meta.permissions().mode() & 0o777;
             if mode & 0o077 != 0 {
@@ -340,16 +354,17 @@ impl HostIdentity {
                 );
             }
         }
-        Ok(())
+        let mut content = String::new();
+        std::io::Read::read_to_string(&mut file, &mut content)
+            .with_context(|| format!("read host-key file {}", path.display()))?;
+        Ok(content)
     }
 
     pub fn load(path: &Path, passphrase: Option<&str>) -> anyhow::Result<Self> {
         use base64::Engine;
         let b64 = base64::engine::general_purpose::STANDARD;
 
-        Self::check_symlink_and_perms(path)?;
-
-        let content = std::fs::read_to_string(path)?;
+        let content = Self::read_file_nofollow(path, true)?;
         let data: serde_json::Value = serde_json::from_str(&content)?;
 
         let encrypted = data
@@ -586,6 +601,42 @@ pub fn load_authorized_keys(path: &Path) -> anyhow::Result<Vec<ClientPublicIdent
     Ok(keys)
 }
 
+/// Open `path` without following symlinks and read its UTF-8 contents.
+/// Returns `Ok(None)` when the file does not exist.
+fn read_secret_text_nofollow(path: &Path) -> anyhow::Result<Option<String>> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let mut file = match opts.open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            #[cfg(unix)]
+            if e.raw_os_error() == Some(libc::ELOOP) {
+                anyhow::bail!(
+                    "refusing to read/write through symlink at {}",
+                    path.display()
+                );
+            }
+            return Err(e).with_context(|| format!("open {}", path.display()));
+        }
+    };
+    let meta = file
+        .metadata()
+        .with_context(|| format!("fstat {}", path.display()))?;
+    if !meta.is_file() {
+        anyhow::bail!("refusing to access non-regular file at {}", path.display());
+    }
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content)
+        .with_context(|| format!("read {}", path.display()))?;
+    Ok(Some(content))
+}
+
 /// Append (or replace, by `name`) one client identity into the
 /// authorized_keys file. Used by `/pq/register-key` so a remote panel can
 /// bootstrap itself without filesystem access on the server. Refuses to
@@ -594,21 +645,16 @@ pub fn upsert_authorized_key(path: &Path, key: &ClientPublicIdentity) -> anyhow:
     use base64::Engine;
     let b64 = base64::engine::general_purpose::STANDARD;
 
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)?;
     }
 
-    if path.exists() {
-        let meta = std::fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            anyhow::bail!("refusing to write through symlink at {}", path.display());
-        }
-    }
-
-    // Read existing entries (skip the one we're replacing) and append.
+    // Read existing entries via O_NOFOLLOW (skip the one we're replacing) and append.
     let mut lines: Vec<String> = Vec::new();
-    if path.exists() {
-        for line in std::fs::read_to_string(path)?.lines() {
+    if let Some(existing) = read_secret_text_nofollow(path)? {
+        for line in existing.lines() {
             let trimmed = line.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') {
                 lines.push(line.to_string());
@@ -646,17 +692,13 @@ pub fn upsert_authorized_key(path: &Path, key: &ClientPublicIdentity) -> anyhow:
 /// Refuses to follow symlinks. The in-memory `authorized_keys` list must
 /// also be updated by the caller — this helper only touches disk.
 pub fn remove_authorized_key(path: &Path, name: &str) -> anyhow::Result<bool> {
-    if !path.exists() {
+    let Some(existing) = read_secret_text_nofollow(path)? else {
         return Ok(false);
-    }
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.file_type().is_symlink() {
-        anyhow::bail!("refusing to write through symlink at {}", path.display());
-    }
+    };
 
     let mut lines: Vec<String> = Vec::new();
     let mut removed = false;
-    for line in std::fs::read_to_string(path)?.lines() {
+    for line in existing.lines() {
         let trimmed = line.trim();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             lines.push(line.to_string());
@@ -933,10 +975,16 @@ pub fn process_handshake(
     };
     let server_eph_public = PublicKey::from(&server_eph_secret);
     let ss_eph = server_eph_secret.diffie_hellman(&PublicKey::from(client_eph_arr));
+    if !ss_eph.was_contributory() {
+        anyhow::bail!("non-contributory ephemeral X25519 shared secret");
+    }
 
     // Identity X25519 DH
     let client_id_pub = PublicKey::from(client_id_arr);
     let ss_id = host_identity.x25519_secret.diffie_hellman(&client_id_pub);
+    if !ss_id.was_contributory() {
+        anyhow::bail!("non-contributory identity X25519 shared secret");
+    }
 
     // Proof of private-key possession (see `verify_client_identity_proof`).
     // Runs BEFORE the expensive KEM work so an unauthenticated peer that only
@@ -1100,13 +1148,6 @@ pub fn process_handshake(
         rand::rng().fill(&mut session_id);
     }
 
-    let ratchet_secret = {
-        let mut key_bytes = [0u8; 32];
-        rand::rng().fill(&mut key_bytes);
-        StaticSecret::from(key_bytes)
-    };
-    let ratchet_public = PublicKey::from(&ratchet_secret);
-
     // Identity proof
     let proof = {
         use sha2::Digest;
@@ -1117,6 +1158,9 @@ pub fn process_handshake(
         hex::encode(h.finalize())
     };
 
+    // Seed the server's initial DH ratchet keypair from the advertised
+    // `server_eph_*` keypair (mirroring `their_x25519_public: client_eph_arr`)
+    // so a client-initiated DH ratchet computes the same X25519 shared secret.
     let session = PqSession {
         session_id,
         client_name: authorized.name.clone(),
@@ -1125,8 +1169,8 @@ pub fn process_handshake(
         recv_chain_key: recv_chain,
         send_counter: 0,
         recv_counter: 0,
-        my_x25519_secret: ratchet_secret,
-        my_x25519_public: ratchet_public,
+        my_x25519_secret: server_eph_secret,
+        my_x25519_public: server_eph_public,
         their_x25519_public: PublicKey::from(client_eph_arr),
         rekey_after: DEFAULT_REKEY_AFTER,
         created_at: Instant::now(),
@@ -1210,6 +1254,9 @@ fn ratchet_root(session: &mut PqSession, dh: &[u8; 32]) -> anyhow::Result<()> {
 /// current public. Does NOT rotate our own keypair.
 fn dh_ratchet_receive(session: &mut PqSession, their_new_pub: PublicKey) -> anyhow::Result<()> {
     let dh_shared = session.my_x25519_secret.diffie_hellman(&their_new_pub);
+    if !dh_shared.was_contributory() {
+        anyhow::bail!("non-contributory X25519 DH ratchet shared secret");
+    }
     let dh_bytes: [u8; 32] = *dh_shared.as_bytes();
     session.their_x25519_public = their_new_pub;
     ratchet_root(session, &dh_bytes)?;
@@ -1229,6 +1276,9 @@ fn dh_ratchet_send(session: &mut PqSession) -> anyhow::Result<PublicKey> {
     };
     let new_public = PublicKey::from(&new_secret);
     let dh_shared = new_secret.diffie_hellman(&session.their_x25519_public);
+    if !dh_shared.was_contributory() {
+        anyhow::bail!("non-contributory X25519 DH ratchet shared secret");
+    }
     let dh_bytes: [u8; 32] = *dh_shared.as_bytes();
     session.my_x25519_secret = new_secret;
     session.my_x25519_public = new_public;
@@ -1444,7 +1494,11 @@ impl WsSubSession {
     /// `ws_root`. Epoch 0 keeps the legacy `ws-s2c` / `ws-c2s` labels; later
     /// epochs get a `ws-epoch-<dir>-<n>` label so every epoch has its own
     /// independent chain.
-    fn chain_for_epoch(&self, epoch: u64, direction: WsDirection) -> anyhow::Result<Zeroizing<Vec<u8>>> {
+    fn chain_for_epoch(
+        &self,
+        epoch: u64,
+        direction: WsDirection,
+    ) -> anyhow::Result<Zeroizing<Vec<u8>>> {
         if epoch == 0 {
             let (send_label, recv_label) = role_chain_labels(self.role);
             let label = match direction {
@@ -1617,12 +1671,9 @@ pub fn decrypt_ws_frame(
             sub.recv_epoch
         );
     }
-    if frame_epoch > sub.recv_epoch {
+    let (candidate_epoch, epoch_chain_opt, base_counter) = if frame_epoch > sub.recv_epoch {
         let next = sub.recv_epoch.checked_add(1).ok_or_else(|| {
-            anyhow::anyhow!(
-                "WS sub-session recv epoch exhausted ({})",
-                sub.recv_epoch
-            )
+            anyhow::anyhow!("WS sub-session recv epoch exhausted ({})", sub.recv_epoch)
         })?;
         if frame_epoch > next {
             anyhow::bail!(
@@ -1630,9 +1681,19 @@ pub fn decrypt_ws_frame(
                 sub.recv_epoch
             );
         }
-        sub.advance_epoch(WsDirection::Recv, frame_epoch)?;
-    }
-    let (candidate_chain, msg_key) = ratchet_step(&sub.recv_chain_key, sub.recv_counter)?;
+        // Derive the candidate receive chain locally without mutating `sub`
+        // so a forged or corrupted frame cannot advance `recv_epoch` before
+        // AEAD authentication succeeds.
+        let epoch_chain = sub.chain_for_epoch(frame_epoch, WsDirection::Recv)?;
+        (frame_epoch, Some(epoch_chain), 0u64)
+    } else {
+        (sub.recv_epoch, None, sub.recv_counter)
+    };
+    let chain_ref: &[u8] = match epoch_chain_opt.as_deref() {
+        Some(c) => c,
+        None => &sub.recv_chain_key,
+    };
+    let (candidate_chain, msg_key) = ratchet_step(chain_ref, base_counter)?;
     let key: [u8; 32] = msg_key
         .try_into()
         .map_err(|v: Vec<u8>| anyhow::anyhow!("Bad key len (got {} bytes)", v.len()))?;
@@ -1646,8 +1707,9 @@ pub fn decrypt_ws_frame(
             },
         )
         .map_err(|e| anyhow::anyhow!("WS decrypt failed: {e}"))?;
+    sub.recv_epoch = candidate_epoch;
     sub.recv_chain_key = candidate_chain;
-    sub.recv_counter += 1;
+    sub.recv_counter = base_counter + 1;
     Ok(plaintext)
 }
 
@@ -1797,22 +1859,14 @@ mod transactional_decrypt_tests {
         let epoch_before = client.epoch;
         let ctr_before = client.recv_counter;
 
-        assert!( // audit-allow: test
-            decrypt_request(&mut client, &garbage, &nonce, aad, Some(&forged_pub)).is_err(),
-            "forged rekey + garbage body must fail AEAD verification"
-        );
+        let forged_res = decrypt_request(&mut client, &garbage, &nonce, aad, Some(&forged_pub));
+        assert!(forged_res.is_err(), "forged rekey must fail AEAD"); // audit-allow: test
 
         // The DH ratchet must have been rolled back entirely.
-        assert_eq!( // audit-allow: test
-            client.root_key.to_vec(),
-            root_before,
-            "root key must be unchanged"
-        );
-        assert_eq!( // audit-allow: test
-            *client.their_x25519_public.as_bytes(),
-            their_pub_before,
-            "peer pubkey must be unchanged"
-        );
+        let root_after = client.root_key.to_vec();
+        assert_eq!(root_after, root_before, "root key must be unchanged"); // audit-allow: test
+        let pub_after = *client.their_x25519_public.as_bytes();
+        assert_eq!(pub_after, their_pub_before, "peer pubkey unchanged"); // audit-allow: test
         assert_eq!(client.epoch, epoch_before); // audit-allow: test
         assert_eq!(client.recv_counter, ctr_before); // audit-allow: test
 
@@ -1845,10 +1899,8 @@ mod transactional_decrypt_tests {
         assert_eq!(server.recv_counter, 1); // audit-allow: test
 
         // Replaying the exact captured request is rejected — the chain moved on.
-        assert!( // audit-allow: test
-            decrypt_request(&mut server, &ct, &nonce, aad, None).is_err(),
-            "a replayed (already-consumed) request must not decrypt"
-        );
+        let replay = decrypt_request(&mut server, &ct, &nonce, aad, None);
+        assert!(replay.is_err(), "replayed request must not decrypt"); // audit-allow: test
         // The rejected replay rolled back, so a genuine next request still works.
         assert_eq!(server.recv_counter, 1); // audit-allow: test
         let (ct2, nonce2, _r, _e) = encrypt_response(&mut client, b"action2", aad).unwrap(); // audit-allow: test
@@ -1901,16 +1953,14 @@ mod triple_hybrid_handshake_tests {
         public: ClientPublicIdentity,
     }
 
-    fn enroll_client(server: &HostIdentity, name: &str) -> EnrolledClient {
-        let b64 = base64::engine::general_purpose::STANDARD;
+    fn enroll_client(name: &str) -> EnrolledClient {
         let id_secret = rand_x25519();
         let id_pub = PublicKey::from(&id_secret);
-        let mlkem_dk = match ml_kem::DecapsulationKey::<MlKem1024>::try_generate_from_rng(
-            &mut rand::rng(),
-        ) {
-            Ok(dk) => dk,
-            Err(e) => panic!("test ml-kem keygen failed: {e:?}"), // audit-allow: test
-        };
+        let mlkem_dk =
+            match ml_kem::DecapsulationKey::<MlKem1024>::try_generate_from_rng(&mut rand::rng()) {
+                Ok(dk) => dk,
+                Err(e) => panic!("test ml-kem keygen failed: {e:?}"), // audit-allow: test
+            };
         let mlkem_ek = mlkem_dk.encapsulation_key().to_bytes().to_vec();
         let (mce_pub, _mce_sec) = classic_mceliece_rust::keypair_boxed(&mut rand08::rngs::OsRng);
         EnrolledClient {
@@ -1965,7 +2015,7 @@ mod triple_hybrid_handshake_tests {
         let b64 = base64::engine::general_purpose::STANDARD;
 
         let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
-        let client = enroll_client(&server, "test-client");
+        let client = enroll_client("test-client");
         let req = handshake_request(&server, &client, "test-client", None);
 
         let (resp, session) = process_handshake(
@@ -1977,11 +2027,11 @@ mod triple_hybrid_handshake_tests {
         .expect("triple-hybrid handshake should succeed"); // audit-allow: test
 
         // ML-KEM-1024 ciphertext is 1568 bytes; McEliece-460896 ciphertext is 156.
-        assert_eq!(b64.decode(&resp.mlkem_ciphertext).expect("mlkem ct").len(), 1568); // audit-allow: test
-        assert_eq!( // audit-allow: test
-            b64.decode(&resp.mceliece_ciphertext).expect("mceliece ct").len(), // audit-allow: test
-            classic_mceliece_rust::CRYPTO_CIPHERTEXTBYTES
-        );
+        let mlkem_ct = b64.decode(&resp.mlkem_ciphertext).expect("mlkem ct"); // audit-allow: test
+        assert_eq!(mlkem_ct.len(), 1568); // audit-allow: test
+        let mce_ct = b64.decode(&resp.mceliece_ciphertext).expect("mceliece ct"); // audit-allow: test
+        let mce_expected = classic_mceliece_rust::CRYPTO_CIPHERTEXTBYTES;
+        assert_eq!(mce_ct.len(), mce_expected); // audit-allow: test
         assert_eq!(session.client_name, "test-client"); // audit-allow: test
         assert!(!resp.session_id.is_empty()); // audit-allow: test
     }
@@ -2004,10 +2054,8 @@ mod triple_hybrid_handshake_tests {
         let err = process_handshake(&req, &server, &[], "i")
             .err()
             .expect("unenrolled client must be rejected"); // audit-allow: test
-        assert!( // audit-allow: test
-            err.to_string().contains("authorized_keys"),
-            "unenrolled rejection should name the enrollment check: {err}"
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("authorized_keys"), "err: {msg}"); // audit-allow: test
     }
 
     /// 3.8: presenting enrolled PUBLIC keys alone must not mint a session.
@@ -2016,7 +2064,7 @@ mod triple_hybrid_handshake_tests {
     #[test]
     fn handshake_without_possession_proof_is_rejected() {
         let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
-        let client = enroll_client(&server, "possession-test");
+        let client = enroll_client("possession-test");
         let req = handshake_request(&server, &client, "possession-test", Some(None));
         let err = process_handshake(
             &req,
@@ -2026,10 +2074,8 @@ mod triple_hybrid_handshake_tests {
         )
         .err()
         .expect("a proof-less handshake must be rejected"); // audit-allow: test
-        assert!( // audit-allow: test
-            err.to_string().contains("client_identity_proof"),
-            "rejection must be attributable to the missing proof: {err}"
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("client_identity_proof"), "err: {msg}"); // audit-allow: test
     }
 
     /// 3.8: a *wrong* proof (someone replaying enrolled public keys) is
@@ -2037,14 +2083,12 @@ mod triple_hybrid_handshake_tests {
     #[test]
     fn handshake_with_forged_proof_is_rejected() {
         let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
-        let client = enroll_client(&server, "forged-proof-test");
+        let client = enroll_client("forged-proof-test");
         let keys = std::slice::from_ref(&client.public);
 
         let good = handshake_request(&server, &client, "forged-proof-test", None);
-        assert!( // audit-allow: test
-            process_handshake(&good, &server, keys, "test-instance").is_ok(),
-            "the genuine proof must be accepted (fixture sanity)"
-        );
+        let good_res = process_handshake(&good, &server, keys, "test-instance");
+        assert!(good_res.is_ok(), "genuine proof must be accepted"); // audit-allow: test
 
         // A 32-byte digest that nothing derived — the "I have the public key"
         // attacker.
@@ -2059,10 +2103,8 @@ mod triple_hybrid_handshake_tests {
         let err = process_handshake(&bogus, &server, keys, "test-instance")
             .err()
             .expect("a forged proof must be rejected"); // audit-allow: test
-        assert!( // audit-allow: test
-            err.to_string().contains("client_identity_proof"),
-            "rejection must be attributable to the proof mismatch: {err}"
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("client_identity_proof"), "err: {msg}"); // audit-allow: test
     }
 
     /// 3.8: the proof is bound to THIS request's ephemeral key, so a captured
@@ -2070,7 +2112,7 @@ mod triple_hybrid_handshake_tests {
     #[test]
     fn handshake_proof_is_bound_to_the_request_ephemeral() {
         let server = HostIdentity::generate().expect("server identity"); // audit-allow: test
-        let client = enroll_client(&server, "replay-test");
+        let client = enroll_client("replay-test");
         let keys = std::slice::from_ref(&client.public);
 
         // Take a genuine request, keep its proof, but swap in a new ephemeral.
@@ -2082,10 +2124,8 @@ mod triple_hybrid_handshake_tests {
         let err = process_handshake(&replayed, &server, keys, "test-instance")
             .err()
             .expect("a proof replayed under a different ephemeral must be rejected"); // audit-allow: test
-        assert!( // audit-allow: test
-            err.to_string().contains("client_identity_proof"),
-            "rejection must be attributable to the proof binding: {err}"
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("client_identity_proof"), "err: {msg}"); // audit-allow: test
     }
 
     /// 3.8: the proof is bound to the SERVER identity too, so a client of one
@@ -2094,7 +2134,7 @@ mod triple_hybrid_handshake_tests {
     fn handshake_proof_is_bound_to_the_server_identity() {
         let server_a = HostIdentity::generate().expect("server identity"); // audit-allow: test
         let server_b = HostIdentity::generate().expect("server identity"); // audit-allow: test
-        let client = enroll_client(&server_a, "cross-server-test");
+        let client = enroll_client("cross-server-test");
 
         // Proof minted for server A (the enrolled identity), presented to server B.
         // `handshake_request` needs the server whose identity the proof binds
@@ -2109,10 +2149,8 @@ mod triple_hybrid_handshake_tests {
         )
         .err()
         .expect("a proof minted for another server must be rejected"); // audit-allow: test
-        assert!( // audit-allow: test
-            err.to_string().contains("client_identity_proof"),
-            "rejection must be attributable to the server identity binding: {err}"
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("client_identity_proof"), "err: {msg}"); // audit-allow: test
     }
 }
 
@@ -2124,9 +2162,7 @@ mod ws_epoch_rekey_tests {
 
     /// Derive a matched server/client WS pair from one parent session, as
     /// `ws.rs` does, so the two ends hold identical roots and crossed chains.
-    fn ws_pair(
-        rekey_after: u64,
-    ) -> anyhow::Result<(WsSubSession, WsSubSession)> {
+    fn ws_pair(rekey_after: u64) -> anyhow::Result<(WsSubSession, WsSubSession)> {
         let session = PqSession {
             session_id: [0x5Au8; 16],
             client_name: "ws-test".into(),
@@ -2189,22 +2225,12 @@ mod ws_epoch_rekey_tests {
 
         exchange(&mut pair, frames)?;
 
-        assert_eq!( // audit-allow: test
-            pair.0.send_epoch,
-            2,
-            "20 frames with rekey_after=8 must have crossed into epoch 2"
-        );
+        assert_eq!(pair.0.send_epoch, 2, "must have crossed into epoch 2"); // audit-allow: test
         assert_eq!(pair.1.recv_epoch, 2, "receiver adopted both epochs"); // audit-allow: test
-        assert_ne!( // audit-allow: test
-            pair.0.send_chain_key.to_vec(),
-            chain_before,
-            "chains must differ once the epoch turned"
-        );
-        assert_eq!( // audit-allow: test
-            pair.0.send_counter,
-            (frames as u64) - (rekey_after as u64) * 2,
-            "counter restarted at each epoch boundary"
-        );
+        let chain_after = pair.0.send_chain_key.to_vec();
+        assert_ne!(chain_after, chain_before, "chains must differ"); // audit-allow: test
+        let expected_ctr = (frames as u64) - (rekey_after as u64) * 2;
+        assert_eq!(pair.0.send_counter, expected_ctr); // audit-allow: test
         Ok(())
     }
 
@@ -2240,10 +2266,8 @@ mod ws_epoch_rekey_tests {
         let err = decrypt_ws_frame(&mut pair.1, &old_frame, b"ws-aad")
             .err()
             .expect("a superseded-epoch frame must be refused"); // audit-allow: test
-        assert!( // audit-allow: test
-            err.to_string().contains("superseded epoch"),
-            "rejection must name the stale epoch: {err}"
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("superseded epoch"), "err: {msg}"); // audit-allow: test
         Ok(())
     }
 
@@ -2259,10 +2283,8 @@ mod ws_epoch_rekey_tests {
         let err = decrypt_ws_frame(client, &frame, b"ws-aad")
             .err()
             .expect("a multi-epoch jump must be refused"); // audit-allow: test
-        assert!( // audit-allow: test
-            err.to_string().contains("refusing to resynchronise"),
-            "rejection must name the epoch jump: {err}"
-        );
+        let msg = err.to_string();
+        assert!(msg.contains("refusing to resynchronise"), "err: {msg}"); // audit-allow: test
         Ok(())
     }
 }

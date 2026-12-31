@@ -23,7 +23,7 @@ pub async fn open_adapter() -> Result<btleplug::platform::Adapter> {
              ('bluetoothctl power on'), and that you have permission (root or CAP_NET_RAW)."
         );
     }
-    let idx = adapter_index();
+    let idx = adapter_index_async().await;
     if idx >= count {
         anyhow::bail!(
             "Adapter index {idx} out of range — {count} present. Pick one with 'setg adapter <n>'."
@@ -35,16 +35,7 @@ pub async fn open_adapter() -> Result<btleplug::platform::Adapter> {
         .ok_or_else(|| anyhow!("adapter {idx} disappeared during enumeration"))
 }
 
-/// Selected adapter index from global options (`adapter` or `wpair_adapter`).
-pub fn adapter_index() -> usize {
-    let raw = crate::tenant::resolve()
-        .global_options()
-        .try_get("adapter")
-        .or_else(|| {
-            crate::tenant::resolve()
-                .global_options()
-                .try_get("wpair_adapter")
-        });
+fn parse_adapter_index(raw: Option<String>) -> usize {
     let Some(raw) = raw else {
         return 0;
     };
@@ -59,6 +50,36 @@ pub fn adapter_index() -> usize {
             0
         }
     }
+}
+
+/// Async variant of [`adapter_index`] for async callers (avoids `try_get`
+/// dropping values under lock contention).
+pub async fn adapter_index_async() -> usize {
+    let tenant = crate::tenant::resolve();
+    let opts = tenant.global_options();
+    let primary = opts.get("adapter").await.filter(|s| !s.trim().is_empty());
+    let raw = match primary {
+        Some(v) => Some(v),
+        None => opts
+            .get("wpair_adapter")
+            .await
+            .filter(|s| !s.trim().is_empty()),
+    };
+    parse_adapter_index(raw)
+}
+
+/// Selected adapter index from global options (`adapter` or `wpair_adapter`).
+pub fn adapter_index() -> usize {
+    let tenant = crate::tenant::resolve();
+    let opts = tenant.global_options();
+    let raw = opts
+        .try_get("adapter")
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            opts.try_get("wpair_adapter")
+                .filter(|s| !s.trim().is_empty())
+        });
+    parse_adapter_index(raw)
 }
 
 /// Operator-configured BLE scan window in seconds (`setg scan_secs <s>`).

@@ -25,6 +25,26 @@ pub struct LootStore {
     persist_disabled_reason: Option<String>,
 }
 
+fn write_loot_backup_0600_sync(backup: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let mut f = opts.open(backup)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(contents)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 impl LootStore {
     fn new() -> Self {
         match crate::config::rustsploit_home_dir() {
@@ -71,66 +91,68 @@ impl LootStore {
         let loot_dir = std::fs::canonicalize(&loot_dir).unwrap_or(loot_dir);
 
         let index_path = base.join("loot_index.json");
-        let entries = if index_path.exists() {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(crate::native::io::O_NOFOLLOW);
-            }
-            let read_res = opts.open(&index_path).and_then(|mut f| {
-                let mut s = String::new();
-                std::io::Read::read_to_string(&mut f, &mut s)?;
-                Ok(s)
-            });
-            match read_res {
-                Ok(contents) => match serde_json::from_str(&contents) {
-                    Ok(data) => data,
-                    Err(e) => {
-                        eprintln!(
-                            "[!] Warning: loot_index.json is corrupted ({}). Creating backup.",
-                            e
-                        );
-                        let backup = index_path.with_extension("json.bak");
-                        if let Err(e) = std::fs::copy(&index_path, &backup) {
-                            eprintln!("[!] Failed to backup corrupted loot index: {}", e);
-                        } else {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                if let Err(e) = std::fs::set_permissions(
-                                    &backup,
-                                    std::fs::Permissions::from_mode(0o600),
-                                ) {
-                                    eprintln!("[!] Failed to tighten loot index backup perms: {}", e);
-                                }
-                            }
-                        }
-                        Vec::new()
-                    }
-                },
+        let mut persist_disabled_reason: Option<String> = None;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(crate::native::io::O_NOFOLLOW);
+        }
+        let read_res = opts.open(&index_path).and_then(|mut f| {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut f, &mut s)?;
+            Ok(s)
+        });
+        let entries = match read_res {
+            Ok(contents) => match serde_json::from_str(&contents) {
+                Ok(data) => data,
                 Err(e) => {
+                    eprintln!(
+                        "[!] Warning: loot_index.json is corrupted ({}). Creating backup.",
+                        e
+                    );
+                    let backup = index_path.with_extension("json.bak");
+                    if let Err(be) = write_loot_backup_0600_sync(&backup, contents.as_bytes()) {
+                        eprintln!("[!] Failed to backup corrupted loot index: {}", be);
+                    }
+                    Vec::new()
+                }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                #[cfg(unix)]
+                let is_symlink = e.raw_os_error() == Some(crate::native::io::ELOOP);
+                #[cfg(not(unix))]
+                let is_symlink = false;
+                if is_symlink {
+                    eprintln!(
+                        "[!] Refusing to open symlinked loot_index.json: {}. Persistence disabled.",
+                        e
+                    );
+                    persist_disabled_reason = Some(format!("loot_index.json is a symlink: {e}"));
+                } else {
                     eprintln!(
                         "[!] Failed to read loot_index.json: {}. Preserving original.",
                         e
                     );
                     let backup = index_path.with_extension("json.unreadable");
-                    if let Err(e) = std::fs::rename(&index_path, &backup) {
-                        eprintln!("[!] Rename failed: {}", e);
+                    if let Err(re) = std::fs::rename(&index_path, &backup) {
+                        eprintln!("[!] Rename failed ({}); disabling persistence.", re);
+                        persist_disabled_reason = Some(format!(
+                            "unreadable loot_index.json could not be moved aside: {re}"
+                        ));
                     }
-                    Vec::new()
                 }
+                Vec::new()
             }
-        } else {
-            Vec::new()
         };
 
         Self {
             entries: RwLock::new(entries),
             index_path,
             loot_dir,
-            persist_disabled_reason: None,
+            persist_disabled_reason,
         }
     }
 
@@ -152,32 +174,38 @@ impl LootStore {
         source_module: &str,
     ) -> Option<String> {
         if let Some(ref reason) = self.persist_disabled_reason {
-            eprintln!("[!] Refusing to store loot on disk: {reason}");
+            crate::meprintln!("[!] Refusing to store loot on disk: {reason}");
             return None;
         }
         // Validate size
         if data.len() > Self::MAX_LOOT_SIZE {
-            eprintln!(
+            crate::meprintln!(
                 "[!] Loot too large: {} bytes (max {} MB)",
                 data.len(),
                 Self::MAX_LOOT_SIZE / 1024 / 1024
             );
             return None;
         }
-        // Validate inputs
+        // Validate inputs (both pre- and post-scrub so control-char-only hosts
+        // are rejected cleanly).
         if host.is_empty() || host.len() > 256 {
+            return None;
+        }
+        let scrubbed_host = crate::utils::scrub_stored_text(host);
+        if scrubbed_host.trim().is_empty() {
             return None;
         }
         // P2-A6: refuse to insert past the global entry cap.
         if self.entries.read().await.len() >= Self::MAX_LOOT_ENTRIES {
-            eprintln!(
+            crate::meprintln!(
                 "[!] Loot store full ({} entries) — delete or clear loot before adding more",
                 Self::MAX_LOOT_ENTRIES
             );
             return None;
         }
 
-        let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
+        let raw_uuid = uuid::Uuid::new_v4().simple().to_string();
+        let id = raw_uuid.get(..16).unwrap_or(&raw_uuid).to_string();
         let ext = match loot_type {
             "config" => "conf",
             "password_file" => "txt",
@@ -202,10 +230,10 @@ impl LootStore {
 
         // Verify both the lexical path and the canonicalized loot directory
         // (rejecting parent-directory symlinks that bypass lexical `starts_with`).
-        let canon_dir = match std::fs::canonicalize(&self.loot_dir) {
+        let canon_dir = match tokio::fs::canonicalize(&self.loot_dir).await {
             Ok(p) => p,
             Err(e) => {
-                eprintln!(
+                crate::meprintln!(
                     "[!] Failed to resolve loot directory {}: {}",
                     self.loot_dir.display(),
                     e
@@ -214,7 +242,9 @@ impl LootStore {
             }
         };
         if !file_path.starts_with(&self.loot_dir) || canon_dir != self.loot_dir {
-            eprintln!("[!] Loot path escapes loot directory (or loot dir was replaced by a symlink)");
+            crate::meprintln!(
+                "[!] Loot path escapes loot directory (or loot dir was replaced by a symlink)"
+            );
             return None;
         }
         let file_path = canon_dir.join(&filename);
@@ -231,27 +261,33 @@ impl LootStore {
             let mut file = match opts.open(&file_path).await {
                 Ok(f) => f,
                 Err(e) => {
-                    eprintln!("[!] Failed to create loot file: {}", e);
+                    crate::meprintln!("[!] Failed to create loot file: {}", e);
                     return None;
                 }
             };
             if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, data).await {
-                eprintln!("[!] Failed to write loot data: {}", e);
+                crate::meprintln!("[!] Failed to write loot data: {}", e);
                 drop(file);
                 if let Err(rm_err) = tokio::fs::remove_file(&file_path).await
                     && rm_err.kind() != std::io::ErrorKind::NotFound
                 {
-                    tracing::debug!("failed to remove partial loot file {}: {rm_err}", file_path.display());
+                    tracing::debug!(
+                        "failed to remove partial loot file {}: {rm_err}",
+                        file_path.display()
+                    );
                 }
                 return None;
             }
             if let Err(e) = file.sync_all().await {
-                eprintln!("[!] Failed to sync loot data: {}", e);
+                crate::meprintln!("[!] Failed to sync loot data: {}", e);
                 drop(file);
                 if let Err(rm_err) = tokio::fs::remove_file(&file_path).await
                     && rm_err.kind() != std::io::ErrorKind::NotFound
                 {
-                    tracing::debug!("failed to remove unsynced loot file {}: {rm_err}", file_path.display());
+                    tracing::debug!(
+                        "failed to remove unsynced loot file {}: {rm_err}",
+                        file_path.display()
+                    );
                 }
                 return None;
             }
@@ -262,7 +298,7 @@ impl LootStore {
             // both are printed raw by `loot` and could carry terminal-escape
             // bytes from an attacker-controlled banner / module string.
             id: id.clone(),
-            host: crate::utils::scrub_stored_text(host),
+            host: scrubbed_host,
             loot_type: crate::utils::scrub_stored_text(loot_type),
             filename,
             description: crate::utils::scrub_stored_text(description),
@@ -280,7 +316,7 @@ impl LootStore {
             // file we already wrote above — remove it so a rejected add doesn't
             // leave an orphan loot file on disk.
             if entries.len() >= Self::MAX_LOOT_ENTRIES {
-                eprintln!(
+                crate::meprintln!(
                     "[!] Loot store full ({} entries) — discarding just-written loot file",
                     Self::MAX_LOOT_ENTRIES
                 );
@@ -342,62 +378,43 @@ impl LootStore {
             .collect()
     }
 
-    /// Delete a loot entry by ID. Also removes the loot file from disk.
-    /// File removal happens BEFORE the index is rewritten, so that a failed
-    /// `unlink` (EACCES, EBUSY, etc.) does not orphan the file on disk while
-    /// the index forgets about it.
+    /// Delete a loot entry by ID and remove its loot file from disk.
+    ///
+    /// Saves the updated index BEFORE removing the file so a failed index
+    /// save rolls back cleanly without having destroyed the file on disk.
     pub async fn delete(&self, id: &str) -> bool {
-        // Look up the filename without mutating the index yet.
-        let filename = {
-            let entries = self.entries.read().await;
-            entries
-                .iter()
-                .find(|e| e.id == id)
-                .map(|e| e.filename.clone())
-        };
-        let Some(fname) = filename else {
+        let mut entries = self.entries.write().await;
+        let Some(pos) = entries.iter().position(|e| e.id == id) else {
             return false;
         };
-
-        // Try to remove the file first. ENOENT is fine — the index will be
-        // cleaned up either way. Any other error aborts the delete so the
-        // caller can see the entry is still present and retry.
-        if let Some(path) = self.file_path(&fname) {
+        let removed = entries.remove(pos);
+        let snapshot = entries.clone();
+        if !self.save_locked(&snapshot).await {
+            entries.insert(pos, removed);
+            return false;
+        }
+        if let Some(path) = self.file_path(&removed.filename) {
             match tokio::fs::remove_file(&path).await {
                 Ok(_) => {}
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                    tracing::debug!(path = %path.display(), "loot file already gone, removing index entry");
+                    tracing::debug!(path = %path.display(), "loot file already gone");
                 }
                 Err(e) => {
-                    eprintln!(
-                        "[!] Failed to remove loot file {}: {} — index entry preserved",
+                    crate::meprintln!(
+                        "[!] Index entry '{}' removed, but failed to unlink loot file {}: {}",
+                        id,
                         path.display(),
                         e
                     );
-                    return false;
                 }
             }
         }
-
-        // File is gone (or the path was malformed) — now drop the index entry.
-        // P1-1: lock-during-save so the index file stays consistent with
-        // the in-memory entries under concurrent ops.
-        let mut entries = self.entries.write().await;
-        let before = entries.len();
-        entries.retain(|e| e.id != id);
-        if entries.len() == before {
-            return false;
-        }
-        let snapshot = entries.clone();
-        self.save_locked(&snapshot).await
+        true
     }
 
     /// Clear all loot entries and remove loot files from disk.
-    ///
-    /// Holds the write lock across file deletion and index rewriting so a
-    /// concurrent `add()` cannot slip in between and have its entry wiped from
-    /// memory while its file is orphaned on disk.
-    pub async fn clear(&self) {
+    /// Returns `true` if every file was removed and the empty index persisted.
+    pub async fn clear(&self) -> bool {
         let mut entries = self.entries.write().await;
         let filenames: Vec<String> = entries.iter().map(|e| e.filename.clone()).collect();
         let mut removed_ids = std::collections::HashSet::new();
@@ -412,7 +429,7 @@ impl LootStore {
                         removed_ids.insert(idx);
                     }
                     Err(e) => {
-                        eprintln!(
+                        crate::meprintln!(
                             "[!] Failed to remove loot file {}: {} — loot index preserved for remaining entries",
                             path.display(),
                             e
@@ -426,9 +443,11 @@ impl LootStore {
                         });
                         let snapshot = entries.clone();
                         if !self.save_locked(&snapshot).await {
-                            tracing::warn!("loot clear aborted before finishing; index save failed");
+                            tracing::warn!(
+                                "loot clear aborted before finishing; index save failed"
+                            );
                         }
-                        return;
+                        return false;
                     }
                 }
             } else {
@@ -438,7 +457,9 @@ impl LootStore {
         entries.clear();
         if !self.save_locked(&entries).await {
             tracing::warn!("loot clear removed files but failed to persist empty index");
+            return false;
         }
+        true
     }
 
     /// Get the full path to a loot file.
@@ -467,13 +488,13 @@ impl LootStore {
 
     async fn save_locked(&self, entries: &[LootEntry]) -> bool {
         if let Some(ref reason) = self.persist_disabled_reason {
-            eprintln!("[!] Refusing to persist loot index: {reason}");
+            crate::meprintln!("[!] Refusing to persist loot index: {reason}");
             return false;
         }
         if let Err(e) =
             crate::utils::persistence::atomic_write_json(&self.index_path, &entries).await
         {
-            eprintln!("[!] Failed to persist loot index: {e:#}");
+            crate::meprintln!("[!] Failed to persist loot index: {e:#}");
             return false;
         }
         true
@@ -483,18 +504,18 @@ impl LootStore {
     pub async fn display(&self) {
         let entries = self.list().await;
         if entries.is_empty() {
-            println!("{}", "No loot stored.".dimmed());
+            crate::mprintln!("{}", "No loot stored.".dimmed());
             return;
         }
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "{}",
             format!("Loot ({} items):", entries.len())
                 .bold()
                 .underline()
         );
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "  {:<10} {:<18} {:<15} {:<30} {}",
             "ID".bold(),
             "Host".bold(),
@@ -502,14 +523,14 @@ impl LootStore {
             "Description".bold(),
             "Module".bold()
         );
-        println!("  {}", "-".repeat(90).dimmed());
+        crate::mprintln!("  {}", "-".repeat(90).dimmed());
         for e in &entries {
             let desc = if e.description.chars().count() > 28 {
                 format!("{}...", e.description.chars().take(25).collect::<String>())
             } else {
                 e.description.clone()
             };
-            println!(
+            crate::mprintln!(
                 "  {:<10} {:<18} {:<15} {:<30} {}",
                 e.id.yellow(),
                 e.host.green(),
@@ -518,7 +539,7 @@ impl LootStore {
                 e.source_module
             );
         }
-        println!();
+        crate::mprintln!();
     }
 }
 

@@ -8,6 +8,7 @@
 use anyhow::{Context, Result};
 use colored::Colorize;
 use futures::stream::StreamExt;
+use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 use tokio::time::timeout;
@@ -26,7 +27,6 @@ const CNAME_CONCURRENCY: usize = 16;
 const SUFFIXES: &[(&str, &str)] = &[
     (".cloudfront.net", "AWS CloudFront"),
     (".s3.amazonaws.com", "AWS S3"),
-    (".s3-website", "AWS S3 (region)"),
     (".elasticbeanstalk.com", "AWS Beanstalk"),
     (".herokuapp.com", "Heroku"),
     (".herokudns.com", "Heroku DNS"),
@@ -102,10 +102,24 @@ async fn dns_lookup(
     rtype: RecordType,
     resolver: &str,
 ) -> Result<Vec<String>> {
-    let resolver_ip: IpAddr = resolver.parse()?;
-    let socket = SocketAddr::new(resolver_ip, 53);
+    let trimmed = resolver.trim();
+    let socket: SocketAddr = match trimmed.parse::<SocketAddr>() {
+        Ok(sa) => sa,
+        Err(sa_err) => {
+            tracing::trace!("resolver '{}' not a socket addr ({}); trying bare IP", trimmed, sa_err);
+            let ip_str = trimmed.trim_matches(|c| c == '[' || c == ']');
+            let resolver_ip: IpAddr = ip_str
+                .parse()
+                .with_context(|| format!("invalid DNS resolver IP '{}'", trimmed))?;
+            SocketAddr::new(resolver_ip, 53)
+        }
+    };
     let stream = UdpClientStream::builder(socket, TokioRuntimeProvider::new()).build();
-    let (mut client, bg) = Client::connect(stream).await?;
+    let (mut client, bg) = timeout(
+        Duration::from_secs(DNS_TIMEOUT_SECS),
+        Client::connect(stream),
+    )
+    .await??;
     // Drive the background task via the framework's tracked spawn so it is
     // registered with the run's JoinSet and aborted on completion/cancellation
     // instead of leaking as a detached task per lookup.
@@ -121,14 +135,19 @@ async fn dns_lookup(
     )
     .await??;
     let (msg, _) = resp.into_parts();
+    // Filter answers to the requested record type: when querying A/AAAA for a
+    // host with a dangling CNAME, recursive resolvers include the CNAME RR in
+    // `answers()` with zero A/AAAA records; counting unfiltered records would
+    // misclassify every dangling CNAME as resolving.
     Ok(msg
         .answers()
         .iter()
-        .map(|r| format!("{}", r.data()))
+        .filter(|r| r.record_type() == rtype)
+        .map(|r| r.data().to_string())
         .collect())
 }
 
-/// Returns (chain, terminal-A resolution state, mid-chain lookup error).
+/// Returns (chain, terminal-A/AAAA resolution state, mid-chain lookup error).
 /// `chain_error` is Some(msg) when a CNAME hop lookup failed at the transport
 /// level, which means the chain is INCOMPLETE — the caller must not treat the
 /// truncated chain as authoritative.
@@ -140,15 +159,22 @@ async fn chain_for(
     let mut chain = Vec::new();
     let mut chain_error: Option<String> = None;
     let mut current = host.to_string();
+    let mut seen: HashSet<String> = HashSet::new();
+    seen.insert(host.to_ascii_lowercase());
+
     for _ in 0..10 {
+        if ctx.is_cancelled() {
+            break;
+        }
         match dns_lookup(ctx, &current, RecordType::CNAME, resolver).await {
             Ok(ans) => {
                 let next = ans
                     .into_iter()
                     .map(|s| s.trim_end_matches('.').to_string())
-                    .find(|s| !s.is_empty() && s != &current);
+                    .find(|s| !s.is_empty() && !seen.contains(&s.to_ascii_lowercase()));
                 match next {
                     Some(n) => {
+                        seen.insert(n.to_ascii_lowercase());
                         chain.push(n.clone());
                         current = n;
                     }
@@ -162,16 +188,21 @@ async fn chain_for(
             }
         }
     }
+    if ctx.is_cancelled() {
+        return (chain, None, chain_error);
+    }
     // Distinguish a genuine empty/NXDOMAIN answer (real non-resolution -> dangling
     // candidate) from a transport error (timeout/SERVFAIL/packet loss -> unknown).
-    // A transport error must NOT be coerced to "does not resolve", which would
-    // manufacture false-positive subdomain-takeover findings on benign hosts.
-    // Retry a couple of times before concluding non-resolution to tolerate lossy UDP.
-    let mut resolves: Option<bool> = None;
+    // Check both A and AAAA so IPv6-only targets are not falsely flagged as
+    // dangling CNAMEs. Retry a couple of times to tolerate lossy UDP.
+    let mut a_resolves: Option<bool> = None;
     for attempt in 0..3 {
+        if ctx.is_cancelled() {
+            return (chain, None, chain_error);
+        }
         match dns_lookup(ctx, host, RecordType::A, resolver).await {
             Ok(v) => {
-                resolves = Some(!v.is_empty());
+                a_resolves = Some(!v.is_empty());
                 break;
             }
             Err(e) => {
@@ -184,11 +215,46 @@ async fn chain_for(
             }
         }
     }
+    let resolves = match a_resolves {
+        Some(true) => Some(true),
+        Some(false) => {
+            let mut aaaa_resolves: Option<bool> = None;
+            for attempt in 0..3 {
+                if ctx.is_cancelled() {
+                    return (chain, None, chain_error);
+                }
+                match dns_lookup(ctx, host, RecordType::AAAA, resolver).await {
+                    Ok(v) => {
+                        aaaa_resolves = Some(!v.is_empty());
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::debug!(
+                            "AAAA lookup for {} failed (attempt {}): {}",
+                            host,
+                            attempt + 1,
+                            e
+                        );
+                    }
+                }
+            }
+            aaaa_resolves
+        }
+        None => None,
+    };
     (chain, resolves, chain_error)
 }
 
 fn tag_provider(host: &str) -> Option<&'static str> {
     let lh = host.to_ascii_lowercase();
+    if lh.ends_with(".amazonaws.com") {
+        if lh.contains(".s3-website") {
+            return Some("AWS S3 (region)");
+        }
+        if lh.contains(".s3.") || lh.contains(".s3-") {
+            return Some("AWS S3");
+        }
+    }
     for (suf, lbl) in SUFFIXES {
         if lh.ends_with(&suf.to_ascii_lowercase()) {
             return Some(lbl);
@@ -215,6 +281,10 @@ async fn resolve_host_chain(
     host: String,
     resolver: &str,
 ) -> (String, Vec<String>, Option<bool>, Option<String>) {
+    if ctx.is_cancelled() {
+        return (host, Vec::new(), None, None);
+    }
+    ctx.rate_limit(&host).await;
     let (chain, resolves, chain_error) = chain_for(ctx, &host, resolver).await;
     (host, chain, resolves, chain_error)
 }
@@ -229,6 +299,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let resolver = cfg_prompt_default("resolver", "DNS resolver", "1.1.1.1").await?;
     let from_file =
         cfg_prompt_yes_no("from_file", "Treat target as a path to a host list?", false).await?;
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
 
     // Stream the host file in bounded batches (512 lines) instead of loading
     // it whole + collecting every result into one Vec before processing.
@@ -246,6 +319,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut tagged: usize = 0;
 
     loop {
+        if ctx.is_cancelled() {
+            break;
+        }
         let hosts: Vec<String> = match file_reader.as_mut() {
             Some(reader) => {
                 let mut batch: Vec<String> = Vec::new();
@@ -268,11 +344,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 }
                 batch
             }
-            None => vec![sanitize(target)],
+            None => {
+                let cleaned = sanitize(target);
+                if cleaned.is_empty() {
+                    anyhow::bail!("empty target hostname '{}'", target);
+                }
+                vec![cleaned]
+            }
         };
 
         // Resolve up to CNAME_CONCURRENCY hosts in parallel; preserve input order.
-        let resolved: Vec<(String, Vec<String>, Option<bool>, Option<String>)> =
+        type ResolvedChain = (String, Vec<String>, Option<bool>, Option<String>);
+        let resolved: Vec<ResolvedChain> =
             futures::stream::iter(
                 hosts
                     .iter()

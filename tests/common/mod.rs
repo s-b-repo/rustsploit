@@ -34,6 +34,7 @@
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Absolute path to the compiled binary under test.
@@ -51,7 +52,7 @@ pub(crate) fn rustsploit_bin() -> &'static PathBuf {
 }
 
 /// A rustsploit invocation, with `HOME` redirected so the run cannot touch the
-/// developer's real `~/.rustsploit` (global options, loot, loot, checkpoints).
+/// developer's real `~/.rustsploit` (global options, loot, checkpoints).
 #[derive(Clone, Debug)]
 pub(crate) struct Harness {
     home: PathBuf,
@@ -120,6 +121,8 @@ impl Harness {
     /// A process that outlives `timeout` is killed and reported as a failure:
     /// that is how the deadlock-class bugs this suite guards against show up.
     pub(crate) fn run(&self) -> Output {
+        use std::io::{Read, Write};
+
         let mut cmd = Command::new(rustsploit_bin());
         cmd.args(&self.args)
             .env("HOME", &self.home)
@@ -131,23 +134,100 @@ impl Harness {
         if let Some(dir) = &self.cwd {
             cmd.current_dir(dir);
         }
-        if let Some(data) = &self.stdin {
+        if self.stdin.is_some() {
             cmd.stdin(Stdio::piped());
-            // `Command::output` would also feed stdin; write once below.
-            let mut child = cmd.spawn().expect("spawn rustsploit");
-            {
-                use std::io::Write;
-                child
-                    .stdin
-                    .as_mut()
-                    .expect("captured stdin")
-                    .write_all(data)
-                    .expect("write stdin");
-            }
-            let out = child.wait_with_output().expect("wait for rustsploit");
-            return out;
+        } else {
+            cmd.stdin(Stdio::null());
         }
-        cmd.output().expect("run rustsploit")
+
+        let mut child = cmd.spawn().expect("spawn rustsploit");
+
+        // Drain stdout and stderr concurrently so large output never fills an
+        // OS pipe buffer and deadlocks the child.
+        let stdout_handle = child.stdout.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Err(e) = pipe.read_to_end(&mut buf) {
+                    eprintln!("harness: reading child stdout failed: {e}");
+                }
+                buf
+            })
+        });
+        let stderr_handle = child.stderr.take().map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Err(e) = pipe.read_to_end(&mut buf) {
+                    eprintln!("harness: reading child stderr failed: {e}");
+                }
+                buf
+            })
+        });
+
+        // Feed stdin in a writer thread (or drop immediately) so a child that
+        // exits early or blocks reading does not stall the timeout monitor.
+        let stdin_handle = if let Some(data) = self.stdin.clone() {
+            child.stdin.take().map(|mut pipe| {
+                std::thread::spawn(move || {
+                    if let Err(e) = pipe.write_all(&data) {
+                        eprintln!("harness: writing child stdin failed: {e}");
+                    }
+                    drop(pipe);
+                })
+            })
+        } else {
+            None
+        };
+
+        let start = Instant::now();
+        let status = loop {
+            match child.try_wait().expect("poll rustsploit child") {
+                Some(status) => break status,
+                None if start.elapsed() >= self.timeout => {
+                    if let Err(e) = child.kill() {
+                        eprintln!("harness: kill timed-out child failed: {e}");
+                    }
+                    if let Err(e) = child.wait() {
+                        eprintln!("harness: wait timed-out child failed: {e}");
+                    }
+                    let out = stdout_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    let err = stderr_handle
+                        .and_then(|h| h.join().ok())
+                        .unwrap_or_default();
+                    if let Some(h) = stdin_handle
+                        && h.join().is_err()
+                    {
+                        eprintln!("harness: stdin writer thread panicked");
+                    }
+                    panic!(
+                        "rustsploit {:?} timed out after {:?}:\n--- stdout ---\n{}\n--- stderr ---\n{}",
+                        self.args,
+                        self.timeout,
+                        String::from_utf8_lossy(&out),
+                        String::from_utf8_lossy(&err),
+                    );
+                }
+                None => std::thread::sleep(Duration::from_millis(20)),
+            }
+        };
+
+        if let Some(h) = stdin_handle
+            && h.join().is_err()
+        {
+            eprintln!("harness: stdin writer thread panicked");
+        }
+        let stdout = stdout_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        let stderr = stderr_handle
+            .and_then(|h| h.join().ok())
+            .unwrap_or_default();
+        Output {
+            status,
+            stdout,
+            stderr,
+        }
     }
 
     /// Run and require a zero exit status, returning stdout.
@@ -205,13 +285,15 @@ pub(crate) fn strip_ansi(s: &str) -> String {
 /// OS-level temp reaper; each test also gets a distinct name so tests can run
 /// in parallel without sharing state.
 pub(crate) fn unique_dir(prefix: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let base = std::env::temp_dir();
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    let dir = base.join(format!("{prefix}-{pid}-{nanos}"));
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = base.join(format!("{prefix}-{pid}-{nanos}-{seq}"));
     std::fs::create_dir_all(&dir).expect("create temp home");
     dir
 }
@@ -238,7 +320,7 @@ impl HomeState {
         Self {
             global_options_json: base.join("global_options.json"),
             loot_dir: base.join("loot"),
-            checkpoint_dir: base.join("checkpoint"),
+            checkpoint_dir: base.join("checkpoints"),
         }
     }
 

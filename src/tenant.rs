@@ -18,6 +18,8 @@ use crate::cred_store::CredStore;
 use crate::global_options::GlobalOptions;
 use crate::jobs::JobManager;
 use crate::loot::LootStore;
+use crate::sessions::SessionStore;
+use crate::socks::SocksProxy;
 use crate::workspace::Workspace;
 
 const MAX_TENANTS: usize = 256;
@@ -28,6 +30,8 @@ pub struct TenantData {
     pub loot_store: LootStore,
     pub global_options: GlobalOptions,
     pub job_manager: JobManager,
+    pub session_store: Arc<tokio::sync::Mutex<SessionStore>>,
+    pub socks_proxy: SocksProxy,
     /// The tenant's on-disk root. Retained so shared utilities (the sweep
     /// accountability log) can place their files next to the stores they
     /// describe without re-deriving the path.
@@ -60,26 +64,22 @@ impl TenantData {
             base_dir: base_dir.clone(),
             global_options: GlobalOptions::with_base_dir(base_dir),
             job_manager: JobManager::new(),
+            session_store: Arc::new(tokio::sync::Mutex::new(SessionStore::new())),
+            socks_proxy: SocksProxy::new(),
         })
     }
 
     /// A throwaway, isolated store for a tenant whose registration was
     /// REJECTED (name invalid after sanitization, or server at capacity).
-    /// Used by `resolve()` so a rejected tenant degrades to a private scratch
-    /// space instead of silently falling back to the process-global stores —
-    /// which would leak this caller's loot/creds/options into shared storage
-    /// visible outside their isolation boundary. Nothing written here is ever
-    /// registered in the registry, so it is unreachable from other tenants.
-    ///
-    /// Returns a SHARED `Arc` memoized per rejected identity: a fresh store
-    /// per `resolve()` made every call land in a different directory (loot
-    /// written a moment earlier was invisible to the next call) and let an
-    /// unbounded number of stores bypass `MAX_TENANTS`. The memo is capped and
-    /// lives outside the real registry, so eviction and limits still apply.
+    /// Keyed by full SHA-256 hex of raw `tenant_id` so distinct rejected names
+    /// (e.g. `"a.b"` vs `"a/b"`) never collide on one shared store.
     fn ephemeral_rejected(tenant_id: &str) -> Arc<Self> {
         static EPHEMERAL: std::sync::LazyLock<std::sync::Mutex<HashMap<String, Arc<TenantData>>>> =
             std::sync::LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
-        let key = sanitize_tenant_name(tenant_id);
+        let key = {
+            use sha2::{Digest, Sha256};
+            hex::encode(Sha256::digest(tenant_id.as_bytes()))
+        };
         {
             let guard = EPHEMERAL.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(existing) = guard.get(&key) {
@@ -105,6 +105,8 @@ impl TenantData {
                 base_dir: dir.clone(),
                 global_options: GlobalOptions::with_base_dir(dir),
                 job_manager: JobManager::new(),
+                session_store: Arc::new(tokio::sync::Mutex::new(SessionStore::new())),
+                socks_proxy: SocksProxy::new(),
             }
         }));
         let mut guard = EPHEMERAL.lock().unwrap_or_else(|e| e.into_inner());
@@ -119,34 +121,47 @@ impl TenantData {
 
 /// Directory for a rejected tenant's ephemeral store.
 ///
-/// The path is predictable (`/tmp/rustsploit-rejected-tenant-<name>`), so a
-/// local attacker could pre-plant a SYMLINK at that exact path and redirect
-/// every subsequent store (loot, credentials, options) into a directory of
-/// their choosing. If the target path exists as a symlink, fall back to a
-/// unique per-process directory instead of following it.
-fn ephemeral_rejected_dir(sanitized_name: &str) -> PathBuf {
-    let base = std::env::temp_dir();
-    let preferred = base.join(format!("rustsploit-rejected-tenant-{}", sanitized_name));
-    match std::fs::symlink_metadata(&preferred) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            let unique = base.join(format!(
-                "rustsploit-rejected-tenant-{}-{}-{}",
-                sanitized_name,
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_nanos())
-                    .unwrap_or(0)
-            ));
-            tracing::warn!(
-                "ephemeral tenant path {} is a symlink — using unique path {} instead",
-                preferred.display(),
-                unique.display()
-            );
-            unique
+/// Placed inside a private `0700` directory under `$HOME/.rustsploit` (or a
+/// unique random per-process `0700` temp directory when `$HOME` is unset),
+/// keyed by the full SHA-256 hex of `tenant_id`, eliminating predictable `/tmp`
+/// pre-creation / symlink TOCTOU attacks.
+fn ephemeral_rejected_dir(hash_hex: &str) -> PathBuf {
+    match crate::config::rustsploit_home_dir() {
+        Ok(home) => {
+            let root = home.join("rejected-tenants");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                if let Err(e) = std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .recursive(true)
+                    .create(&root)
+                {
+                    tracing::debug!("creating {}: {e}", root.display());
+                }
+            }
+            return root.join(hash_hex);
         }
-        _ => preferred,
+        Err(e) => {
+            tracing::debug!("rustsploit home dir unavailable ({e}); using unique temp dir");
+        }
     }
+    let unique_parent = std::env::temp_dir().join(format!(
+        "rustsploit-rejected-{}-{}",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        if let Err(e) = std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&unique_parent)
+        {
+            tracing::debug!("creating {}: {e}", unique_parent.display());
+        }
+    }
+    unique_parent.join(hash_hex)
 }
 
 struct TenantRegistry {
@@ -206,7 +221,8 @@ impl TenantRegistry {
                     // detached job is still running would be evicted — orphaning the
                     // job (invisible to list()/kill()) and re-routing its loot/
                     // findings into a freshly-created store on the next resolve().
-                    let active = Arc::strong_count(data) > 1 || data.job_manager.running_count() > 0;
+                    let active =
+                        Arc::strong_count(data) > 1 || data.job_manager.running_count() > 0;
                     if !active {
                         tracing::info!("Evicting idle tenant '{}' to make room", name);
                     }
@@ -243,6 +259,24 @@ impl TenantRegistry {
         // freshly-created directories simply go unused.
         if let Some(existing) = tenants.get(&sanitized) {
             return Ok(existing.clone());
+        }
+        // Re-check MAX_TENANTS after re-acquiring the write lock (two concurrent
+        // registrations that both passed the pre-I/O check would otherwise push
+        // the map past MAX_TENANTS).
+        if tenants.len() >= MAX_TENANTS {
+            tenants.retain(|name, d| {
+                let active = Arc::strong_count(d) > 1 || d.job_manager.running_count() > 0;
+                if !active {
+                    tracing::info!("Evicting idle tenant '{}' to make room", name);
+                }
+                active
+            });
+        }
+        if tenants.len() >= MAX_TENANTS {
+            anyhow::bail!(
+                "server at capacity ({} active tenants) — connection refused",
+                MAX_TENANTS
+            );
         }
         tenants.insert(sanitized, data.clone());
         tracing::info!("Created tenant store for '{}'", tenant_id);
@@ -334,6 +368,20 @@ impl Stores {
         match &self.tenant {
             Some(t) => &t.job_manager,
             None => &crate::jobs::JOB_MANAGER,
+        }
+    }
+
+    pub fn session_store(&self) -> Arc<tokio::sync::Mutex<SessionStore>> {
+        match &self.tenant {
+            Some(t) => t.session_store.clone(),
+            None => crate::sessions::SESSION_STORE.clone(),
+        }
+    }
+
+    pub fn socks_proxy(&self) -> &SocksProxy {
+        match &self.tenant {
+            Some(t) => &t.socks_proxy,
+            None => crate::socks::global_proxy(),
         }
     }
 }

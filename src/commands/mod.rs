@@ -19,7 +19,46 @@ use crate::scheduler;
 // CLI ENTRY POINTS
 // ============================================================
 
-/// CLI subcommand dispatcher (`exploit`, `scanner`, `creds`, ...).
+/// Validate and qualify a module path under a CLI category subcommand
+/// (`exploit`, `scanner`, `creds`, `osint`, `plugins`, `post`, and their
+/// singular/plural aliases). Enforces the subcommand's category instead of
+/// blindly stripping the prefix and letting another category shadow it.
+pub(crate) fn resolve_subcommand_module(command: &str, module: &str) -> Result<String> {
+    let cat = module::Category::parse(command.trim()).ok_or_else(|| {
+        anyhow::anyhow!(
+            "Unknown subcommand '{}'. Valid categories: {}",
+            command,
+            categories().join(", ")
+        )
+    })?;
+    let trimmed = module.trim();
+    if trimmed.is_empty() {
+        return Err(anyhow::anyhow!("No module specified"));
+    }
+    let candidate = match trimmed.split_once('/') {
+        Some((lead, rest)) => match module::Category::parse(lead) {
+            Some(explicit_cat) if explicit_cat == cat => {
+                if rest.trim().is_empty() {
+                    return Err(anyhow::anyhow!("No module specified"));
+                }
+                format!("{}/{}", cat.as_str(), rest.trim())
+            }
+            Some(other_cat) => {
+                return Err(anyhow::anyhow!(
+                    "Subcommand '{}' requires a '{}' module, got '{}'",
+                    command,
+                    cat.as_str(),
+                    other_cat.as_str()
+                ));
+            }
+            None => format!("{}/{}", cat.as_str(), trimmed),
+        },
+        None => format!("{}/{}", cat.as_str(), trimmed),
+    };
+    Ok(candidate)
+}
+
+/// CLI subcommand dispatcher (`exploit`, `scanner`, `creds`, `osint`, `plugins`, `post`).
 pub(crate) async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> {
     crate::utils::verbose_log(cli_args.verbose, "Handling CLI command...");
 
@@ -27,17 +66,7 @@ pub(crate) async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> 
         Some(m) => m,
         None => return Err(anyhow::anyhow!("No module specified")),
     };
-    let stripped = match command {
-        "exploit" => module.trim_start_matches("exploits/").to_string(),
-        "scanner" => module.trim_start_matches("scanners/").to_string(),
-        "creds" => module.trim_start_matches("creds/").to_string(),
-        "plugins" => module.trim_start_matches("plugins/").to_string(),
-        "osint" => module.trim_start_matches("osint/").to_string(),
-        _ => module,
-    };
-    if stripped.is_empty() {
-        return Err(anyhow::anyhow!("No module specified"));
-    }
+    let qualified = resolve_subcommand_module(command, &module)?;
 
     // Resolve the module BEFORE enforcing the target rule. A module that
     // drives the local Bluetooth radio (target = a device address) or works
@@ -46,7 +75,7 @@ pub(crate) async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> 
     // rules (radio: a non-MAC target is ignored with a warning; local: any
     // target is dropped) are enforced downstream by the scheduler, exactly
     // as on the shell / API / MCP paths.
-    let targetless_ok = module::find(&stripped)
+    let targetless_ok = module::find(&qualified)
         .map(|m| m.capabilities().effective_target_kind())
         .is_some_and(|kind| !kind.is_network());
 
@@ -58,6 +87,8 @@ pub(crate) async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> 
         // meaningless for a module that never opens a socket (mirrors the
         // rule in run_module_collecting below).
         String::new()
+    } else if let Some(t) = config::get_run_target().filter(|s| !s.trim().is_empty()) {
+        t
     } else if config::GLOBAL_CONFIG.has_target() {
         match config::GLOBAL_CONFIG.get_target() {
             Some(t) => {
@@ -76,7 +107,7 @@ pub(crate) async fn handle_command(command: &str, cli_args: &Cli) -> Result<()> 
         ));
     };
 
-    run_module(&stripped, &raw, cli_args.verbose).await
+    run_module(&qualified, &raw, cli_args.verbose).await
 }
 
 /// Resolve the user-supplied module path/short-name and run it through the
@@ -114,7 +145,12 @@ pub(crate) async fn run_module_collecting(
         ),
     );
 
-    let module_box = match module::find(module_path) {
+    // Resolve through `resolve_full_path` first so every path accepted by
+    // `use` (including `category/leaf` and unique segment candidates) is found
+    // consistently, then fall back to `module::find`.
+    let canonical_lookup = resolve_full_path(module_path);
+    let lookup_key = canonical_lookup.as_deref().unwrap_or(module_path);
+    let module_box = match module::find(lookup_key) {
         Some(m) => m,
         None => {
             use colored::Colorize;
@@ -128,6 +164,7 @@ pub(crate) async fn run_module_collecting(
 
     // Effective, not raw: `network: false` folds onto the kind so a module
     // that never opens a socket is never required to have a network target.
+    let run_cfg = crate::config::get_module_config();
     let target_kind = module_box.capabilities().effective_target_kind();
     let target_str = if raw_target.is_empty() {
         if !target_kind.is_network() {
@@ -136,6 +173,22 @@ pub(crate) async fn run_module_collecting(
             // network module the operator ran and is meaningless for a
             // module that never opens a socket.
             String::new()
+        } else if run_cfg.api_mode || crate::tenant::current_tenant_id().is_some() {
+            // Never fall back to the process-global `GLOBAL_CONFIG` singleton
+            // in API/MCP/multi-tenant mode: consult only the per-request
+            // RunContext target or the tenant's own `__target` option.
+            if let Some(t) = config::get_run_target().filter(|s| !s.trim().is_empty()) {
+                t
+            } else if let Some(t) = crate::tenant::resolve()
+                .global_options()
+                .get("__target")
+                .await
+                .filter(|s| !s.trim().is_empty())
+            {
+                t
+            } else {
+                return Err(anyhow::anyhow!("No target specified."));
+            }
         } else if config::GLOBAL_CONFIG.has_target() {
             match config::GLOBAL_CONFIG.get_target() {
                 Some(t) => {
@@ -159,7 +212,7 @@ pub(crate) async fn run_module_collecting(
     } else {
         Target::parse(&target_str)?
     };
-    let resolved_path = resolve_full_path(module_path).unwrap_or_else(|| module_path.to_string());
+    let resolved_path = canonical_lookup.unwrap_or_else(|| module_path.to_string());
 
     crate::events::emit(crate::events::ModuleEvent::ModuleStarted {
         module: resolved_path.clone(),
@@ -175,7 +228,7 @@ pub(crate) async fn run_module_collecting(
     // `resolve()` falls back to the global store when there is no tenant (CLI).
     let scoped_opts = crate::tenant::resolve().global_options().all().await;
     for (k, v) in &scoped_opts {
-        if k.starts_with("__") {
+        if k.starts_with("__") || k.eq_ignore_ascii_case("target") {
             continue;
         }
         opts.set(k.clone(), v.clone());
@@ -183,21 +236,21 @@ pub(crate) async fn run_module_collecting(
     // Overlay per-run `ModuleConfig::custom_prompts` (e.g. from `--config` or
     // MCP/API `prompts`) so modules reading `ctx.options` directly agree with
     // modules reading through `cfg_prompt_*`.
-    let run_cfg = crate::config::get_module_config();
     for (k, v) in &run_cfg.custom_prompts {
-        if k.starts_with("__") {
+        if k.starts_with("__") || k.eq_ignore_ascii_case("target") {
             continue;
         }
         opts.set(k.clone(), v.clone());
     }
     // Auto-save: append all of this run's console output to
     // `~/.rustsploit/loot/<module> <time> results.txt`. Scoped to interactive
-    // console / CLI runs (sequential, so a single global sink is race-free);
-    // API / MCP runs return their captured output to the caller instead.
-    let autosave = !run_cfg.api_mode;
-    if autosave {
-        crate::results_sink::begin(&resolved_path);
-    }
+    // console / CLI runs only; RAII `SinkGuard` ensures cleanup on early
+    // returns, cancellation, or panic and preserves outer sinks on nested runs.
+    let sink_guard = if !run_cfg.api_mode {
+        Some(crate::results_sink::begin_scoped(&resolved_path))
+    } else {
+        None
+    };
 
     // Pass the canonical path through so rate-limit buckets, loot
     // attribution, and checkpoints key off `category/name` instead of a
@@ -205,9 +258,7 @@ pub(crate) async fn run_module_collecting(
     // two modules share an info().name).
     let result = scheduler::run(module, target, opts, verbose, &resolved_path).await;
 
-    if autosave {
-        crate::results_sink::end();
-    }
+    drop(sink_guard);
 
     crate::events::emit(crate::events::ModuleEvent::ModuleFinished {
         module: resolved_path,
@@ -304,40 +355,49 @@ pub(crate) fn resolve_full_path(module_path: &str) -> Option<String> {
     if path.is_empty() {
         return None;
     }
-    let canonical = |e: &module::ModuleEntry| format!("{}/{}", e.category.as_str(), e.name);
+    // Use the sorted cached index so first-match selection is deterministic
+    // across linkers and platforms (never dependent on raw `inventory::iter`).
+    let all = discover_modules_cached();
 
     // 1. Exact `category/name` (multi-segment names included).
-    if let Some(e) = module::registered().find(|e| canonical(e) == path) {
-        return Some(canonical(e));
+    if is_known_module_path(&path) {
+        return Some(path);
     }
     // 2. Exact entry name, any category (`generic/ssh_bruteforce`).
-    if let Some(e) = module::registered().find(|e| e.name == path) {
-        return Some(canonical(e));
+    if let Some(found) = all
+        .iter()
+        .find(|full| full.split_once('/').is_some_and(|(_, name)| name == path))
+    {
+        return Some(found.clone());
     }
     // 3. Singular category prefix + exact entry name (`exploit/foo/bar`).
-    //    `module::find` has always accepted this spelling (it canonicalises
-    //    the leading category segment); resolve it here too so `use` and
-    //    `info` agree.
     if let Some((cat, body)) = path.split_once('/')
         && let Some(category) = module::Category::parse(cat)
-        && let Some(e) = module::registered().find(|e| e.category == category && e.name == body)
     {
-        return Some(canonical(e));
+        let canonical_target = format!("{}/{}", category.as_str(), body);
+        if is_known_module_path(&canonical_target) {
+            return Some(canonical_target);
+        }
     }
     // 4. Leaf match — the final segment of the entry name (`ssh_bruteforce`).
-    //    First match wins so the result is deterministic.
-    if let Some(e) =
-        module::registered().find(|e| e.name.rsplit('/').next().unwrap_or(e.name) == path)
+    if !path.contains('/')
+        && let Some(found) = all
+            .iter()
+            .find(|full| full.rsplit('/').next().unwrap_or(full.as_str()) == path)
     {
-        return Some(canonical(e));
+        return Some(found.clone());
     }
     // 5. `category/leaf` — leaf match restricted to one category.
     if let Some((cat, leaf)) = path.split_once('/')
+        && !leaf.contains('/')
         && let Some(category) = module::Category::parse(cat)
-        && let Some(e) = module::registered()
-            .find(|e| e.category == category && e.name.rsplit('/').next().unwrap_or(e.name) == leaf)
     {
-        return Some(canonical(e));
+        let prefix = format!("{}/", category.as_str());
+        if let Some(found) = all.iter().find(|full| {
+            full.starts_with(&prefix) && full.rsplit('/').next().unwrap_or(full.as_str()) == leaf
+        }) {
+            return Some(found.clone());
+        }
     }
     // 6. Unique namespace/substring candidate (`wpair`-style fragments and
     //    single-match segment substrings). Only a SINGLE candidate
@@ -483,10 +543,10 @@ pub(crate) fn suggest_module(input: &str) -> Option<String> {
 
     // Fall back to the closest edit distance. The threshold scales with the
     // length of the input so a short typo still matches.
-    let threshold = if needle.len() <= 4 { 2 } else { 5 };
+    let threshold = if lower.len() <= 4 { 2 } else { 5 };
     let best = all
         .iter()
-        .map(|m| (m, strsim::levenshtein(needle, m)))
+        .map(|m| (m, strsim::levenshtein(&lower, &m.to_ascii_lowercase())))
         .min_by_key(|&(_, d)| d);
     match best {
         Some((suggestion, dist)) if dist < threshold => Some(suggestion.clone()),

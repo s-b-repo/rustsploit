@@ -72,9 +72,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut outcome = ModuleOutcome::ok();
 
     let port = cfg_prompt_port("port", "TLS port", 443).await?;
-    let timeout = Duration::from_secs(10);
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
-    crate::mprintln!("{}", format!("[*] Target: {}:{}", target, port).cyan());
+    let timeout = Duration::from_secs(10);
+    let host_port = crate::utils::network::format_host_port(target, port);
+
+    crate::mprintln!("{}", format!("[*] Target: {}", host_port).cyan());
     crate::mprintln!("{}", "[*] Sending 10 JARM probes...".dimmed());
 
     // Honour the rate limiter before the network round-trips. The fingerprint
@@ -84,7 +92,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let report = jarm_fingerprint(target, port, timeout)
         .await
-        .with_context(|| format!("JARM fingerprint of {}:{} failed", target, port))?;
+        .with_context(|| format!("JARM fingerprint of {} failed", host_port))?;
 
     let responsive = report.probes.iter().filter(|p| p.responded()).count();
     let all_zero = report.jarm.chars().all(|c| c == '0');
@@ -93,8 +101,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         crate::mprintln!(
             "{}",
             format!(
-                "[-] No JARM response from {}:{} (host down, not TLS, or all probes rejected)",
-                target, port
+                "[-] No JARM response from {} (host down, not TLS, or all probes rejected)",
+                host_port
             )
             .yellow()
         );
@@ -121,28 +129,30 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
     }
 
-    outcome.findings.push(Finding {
-        target: crate::utils::network::format_host_port(target, port),
-        kind: FindingKind::Banner,
-        message: format!("JARM fingerprint {} ({}:{})", report.jarm, target, port),
-        data: Some(serde_json::json!({
-            "host": target,
-            "port": port,
-            "service": "tls",
-            "jarm": report.jarm,
-            "ja3s": report.ja3s,
-            "client_ja3": report.client_ja3,
-            "probes_responded": responsive,
-            "probes_total": report.probes.len(),
-        })),
-    });
+    if !all_zero && responsive > 0 {
+        outcome.findings.push(Finding {
+            target: host_port.clone(),
+            kind: FindingKind::Banner,
+            message: format!("JARM fingerprint {} ({})", report.jarm, host_port),
+            data: Some(serde_json::json!({
+                "host": target,
+                "port": port,
+                "service": "tls",
+                "jarm": report.jarm,
+                "ja3s": report.ja3s,
+                "client_ja3": report.client_ja3,
+                "probes_responded": responsive,
+                "probes_total": report.probes.len(),
+            })),
+        });
 
-    crate::events::emit(crate::events::ModuleEvent::ServiceDetected {
-        host: target.to_string(),
-        port,
-        service: "tls".to_string(),
-        version: Some(format!("JARM={}", report.jarm)),
-    });
+        crate::events::emit(crate::events::ModuleEvent::ServiceDetected {
+            host: target.to_string(),
+            port,
+            service: "tls".to_string(),
+            version: Some(format!("JARM={}", report.jarm)),
+        });
+    }
 
     Ok(outcome)
 }

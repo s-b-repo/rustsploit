@@ -26,16 +26,69 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("module requires a single-host target")?;
-    let timeout = Duration::from_secs(
-        cfg_prompt_int_range("timeout", "Timeout (seconds)", 10, 1, 30).await? as u64,
-    );
-    let client = build_http_client(timeout).context("Failed to build HTTP client")?;
-    let base_url = if target.starts_with("http") {
-        target.to_string()
-    } else {
-        format!("https://{}", target)
-    };
+    let timeout_secs =
+        u64::try_from(cfg_prompt_int_range("timeout", "Timeout (seconds)", 10, 1, 30).await?)
+            .context("timeout out of range")?;
     let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
+    let timeout = Duration::from_secs(timeout_secs);
+    let client = build_http_client(timeout).context("Failed to build HTTP client")?;
+    let trimmed = target.trim().trim_end_matches('/');
+    let base_url = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        crate::utils::sanitize::build_base_url("https", trimmed, 443)
+    };
+
+    // Establish a true baseline using a guaranteed-unknown Host value before
+    // probing internal hostnames so `127.0.0.1` is evaluated rather than
+    // silently absorbed as the baseline.
+    ctx.rate_limit(target).await;
+    let baseline: Option<(u16, usize)> = match tokio::time::timeout(
+        timeout,
+        client
+            .get(&base_url)
+            .header("Host", "rustsploit-nonexistent-baseline.invalid")
+            .send(),
+    )
+    .await
+    {
+        Ok(Ok(resp)) => {
+            let status = resp.status().as_u16();
+            match crate::utils::network::read_http_body_text_capped(
+                resp,
+                crate::utils::safe_io::DEFAULT_BODY_CAP,
+            )
+            .await
+            {
+                Ok(b) => Some((status, b.len())),
+                Err(e) => {
+                    tracing::debug!("baseline body read failed: {e:#}");
+                    None
+                }
+            }
+        }
+        Ok(Err(e)) => {
+            tracing::debug!("baseline probe failed: {e:#}");
+            None
+        }
+        Err(e) => {
+            tracing::debug!("baseline probe timed out: {e}");
+            None
+        }
+    };
+
+    let Some((baseline_status, baseline_len)) = baseline else {
+        crate::mprintln!(
+            "{}",
+            format!("[-] Unable to reach baseline endpoint {}", base_url).yellow()
+        );
+        return Ok(outcome);
+    };
+
     let host_values = &[
         "127.0.0.1",
         "localhost",
@@ -46,7 +99,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         "192.168.0.1",
         "169.254.169.254",
     ];
-    let mut baseline_len: Option<usize> = None;
     for host in host_values {
         if ctx.is_cancelled() {
             break;
@@ -56,6 +108,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .await
         {
             Ok(Ok(resp)) => {
+                let status = resp.status().as_u16();
                 let body = match crate::utils::network::read_http_body_text_capped(
                     resp,
                     crate::utils::safe_io::DEFAULT_BODY_CAP,
@@ -64,34 +117,39 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 {
                     Ok(b) => b,
                     Err(e) => {
-                        tracing::trace!("body read failed: {}", e);
-                        String::new()
+                        tracing::trace!("body read failed for Host '{}': {}", host, e);
+                        continue;
                     }
                 };
                 let len = body.len();
-                if let Some(bl) = baseline_len {
-                    let diff = if len > bl { len - bl } else { bl - len };
-                    if diff > bl / 4 && diff > 100 {
-                        crate::mprintln!(
-                            "{}",
-                            format!(
-                                "[+] Host '{}' routes to different backend ({} vs {} bytes)",
-                                host, bl, len
-                            )
-                            .green()
-                        );
-                        outcome.findings.push(Finding {
-                            target: target.to_string(),
-                            kind: FindingKind::Note,
-                            message: format!(
-                                "Reverse proxy routes '{}' to different backend",
-                                host
-                            ),
-                            data: Some(serde_json::json!({"host": target, "routed_host": host})),
-                        });
-                    }
-                } else {
-                    baseline_len = Some(len);
+                let diff = len.abs_diff(baseline_len);
+                let len_changed = diff > baseline_len / 4 && diff > 100;
+                let status_changed = status != baseline_status;
+                if status_changed || len_changed {
+                    crate::mprintln!(
+                        "{}",
+                        format!(
+                            "[+] Host '{}' routes to different backend (HTTP {} vs {}, {} vs {} bytes)",
+                            host, status, baseline_status, len, baseline_len
+                        )
+                        .green()
+                    );
+                    outcome.findings.push(Finding {
+                        target: target.to_string(),
+                        kind: FindingKind::Note,
+                        message: format!(
+                            "Reverse proxy routes '{}' to different backend (HTTP {} vs {}, {} vs {} bytes)",
+                            host, status, baseline_status, len, baseline_len
+                        ),
+                        data: Some(serde_json::json!({
+                            "host": target,
+                            "routed_host": host,
+                            "status": status,
+                            "baseline_status": baseline_status,
+                            "length": len,
+                            "baseline_length": baseline_len,
+                        })),
+                    });
                 }
             }
             e => {

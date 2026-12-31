@@ -1,48 +1,16 @@
-use std::io::Write;
+use std::path::Path;
 
 use anyhow::{Context, Result};
 use colored::Colorize;
 use serde::Serialize;
 
-/// Write data to a file, rejecting symlinks atomically with O_NOFOLLOW.
-fn safe_write(path: &str, data: &[u8]) -> Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        // Owner-only (0o600): the export aggregates every credential secret in
-        // cleartext plus hosts/loot, so it must never be created world-readable
-        // — matching the cred/loot/workspace stores which all write 0o600.
-        let mut file = std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(path)
-            .context(format!("Failed to open '{}' (symlinks not allowed)", path))?;
-        file.write_all(data)
-            .context(format!("Failed to write to '{}'", path))?;
-        file.flush()?;
-        // `mode(0o600)` above only applies at CREATION: a pre-existing 0644
-        // export kept its world-readable mode, leaving every exported
-        // credential readable by any local user. Tighten explicitly.
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
-                crate::meprintln!(
-                    "[!] Could not tighten permissions on '{}' to 0600: {e}",
-                    path
-                );
-            }
-        }
-        file.sync_all()?;
-        Ok(())
-    }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(path, data).context(format!("Failed to write to '{}'", path))?;
-        Ok(())
-    }
+/// Write export data atomically with `O_EXCL` + `O_NOFOLLOW` + mode `0o600`
+/// (never blocking a Tokio worker thread or truncating an existing export
+/// in place).
+async fn safe_write(path: &str, data: &[u8]) -> Result<()> {
+    crate::utils::persistence::atomic_write(Path::new(path), data)
+        .await
+        .with_context(|| format!("Failed to write export '{}'", path))
 }
 
 /// Full engagement data for export.
@@ -57,12 +25,11 @@ struct EngagementExport {
 }
 
 /// Gather all engagement data atomically.
-/// Workspace data is snapshotted in a single read to avoid mixing data
-/// across concurrent workspace switches.
+/// Workspace name and data are snapshotted together under consistent locks so
+/// concurrent `workspace.switch()` calls cannot mismatch name and contents.
 async fn gather_data() -> EngagementExport {
     let s = crate::tenant::resolve();
-    let workspace_name = s.workspace().current_name().await;
-    let workspace_data = s.workspace().get_data().await;
+    let (workspace_name, workspace_data) = s.workspace().snapshot_with_name().await;
     EngagementExport {
         workspace: workspace_name,
         exported_at: chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string(),
@@ -83,7 +50,7 @@ pub async fn export_json_string() -> Result<String> {
 pub async fn export_json(path: &str) -> Result<()> {
     validate_export_path(path)?;
     let json = export_json_string().await?;
-    safe_write(path, json.as_bytes())?;
+    safe_write(path, json.as_bytes()).await?;
     crate::mprintln!("{}", format!("[+] Exported JSON to '{}'", path).green());
     Ok(())
 }
@@ -161,7 +128,7 @@ pub async fn export_csv_string() -> Result<String> {
 pub async fn export_csv(path: &str) -> Result<()> {
     validate_export_path(path)?;
     let output = export_csv_string().await?;
-    safe_write(path, output.as_bytes())?;
+    safe_write(path, output.as_bytes()).await?;
     crate::mprintln!("{}", format!("[+] Exported CSV to '{}'", path).green());
     Ok(())
 }
@@ -254,7 +221,7 @@ pub async fn export_summary_string() -> Result<String> {
 pub async fn export_summary(path: &str) -> Result<()> {
     validate_export_path(path)?;
     let report = export_summary_string().await?;
-    safe_write(path, report.as_bytes())?;
+    safe_write(path, report.as_bytes()).await?;
     crate::mprintln!(
         "{}",
         format!("[+] Exported summary report to '{}'", path).green()
@@ -451,8 +418,11 @@ pub async fn export_html_string() -> Result<String> {
 pub async fn export_html(path: &str) -> Result<()> {
     validate_export_path(path)?;
     let html = export_html_string().await?;
-    safe_write(path, html.as_bytes())?;
-    crate::mprintln!("{}", format!("[+] Exported HTML report to '{}'", path).green());
+    safe_write(path, html.as_bytes()).await?;
+    crate::mprintln!(
+        "{}",
+        format!("[+] Exported HTML report to '{}'", path).green()
+    );
     Ok(())
 }
 
@@ -502,10 +472,7 @@ fn render_sarif(data: &EngagementExport) -> Result<String> {
     for s in &data.services {
         let ver = s.version.as_deref().unwrap_or("");
         let msg = if ver.is_empty() {
-            format!(
-                "Service {}/{}: {}",
-                s.port, s.protocol, s.service_name
-            )
+            format!("Service {}/{}: {}", s.port, s.protocol, s.service_name)
         } else {
             format!(
                 "Service {}/{}: {} ({})",
@@ -654,7 +621,7 @@ pub async fn export_sarif_string() -> Result<String> {
 pub async fn export_sarif(path: &str) -> Result<()> {
     validate_export_path(path)?;
     let sarif = export_sarif_string().await?;
-    safe_write(path, sarif.as_bytes())?;
+    safe_write(path, sarif.as_bytes()).await?;
     crate::mprintln!(
         "{}",
         format!("[+] Exported SARIF report to '{}'", path).green()
@@ -664,14 +631,16 @@ pub async fn export_sarif(path: &str) -> Result<()> {
 
 fn csv_escape(s: &str) -> String {
     let mut val = s.to_string();
-    // Spreadsheets trim leading whitespace before evaluating a cell, so check
-    // the first *non-whitespace* char — otherwise " =cmd|'/c calc'!A1" (note
-    // the leading space) slips past a naive `starts_with('=')` guard.
-    let needs_formula_guard = val
-        .trim_start()
-        .chars()
-        .next()
-        .is_some_and(|c| matches!(c, '=' | '+' | '@' | '-' | '\t' | '\r'));
+    // Spreadsheets trim leading whitespace before evaluating a cell, and also
+    // treat leading TAB / CR specially. Check leading '\t'/'\r' BEFORE
+    // `trim_start()` (which would otherwise strip them), and check the first
+    // non-whitespace char for formula leaders (`=`, `+`, `@`, `-`).
+    let needs_formula_guard = val.starts_with(['\t', '\r'])
+        || val
+            .trim_start()
+            .chars()
+            .next()
+            .is_some_and(|c| matches!(c, '=' | '+' | '@' | '-'));
     if needs_formula_guard {
         val = format!("'{}", val);
     }
@@ -692,7 +661,9 @@ fn csv_escape(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EngagementExport, csv_escape, html_escape, render_html, render_sarif, split_note_module};
+    use super::{
+        EngagementExport, csv_escape, html_escape, render_html, render_sarif, split_note_module,
+    };
 
     fn check(cond: bool, what: &str) -> anyhow::Result<()> {
         if cond {
@@ -763,13 +734,19 @@ mod tests {
             "expected module prefix split",
         )?;
         let (m2, msg2) = split_note_module("plain note");
-        check(m2.is_none() && msg2 == "plain note", "expected plain fallback")
+        check(
+            m2.is_none() && msg2 == "plain note",
+            "expected plain fallback",
+        )
     }
 
     #[test]
     fn render_html_escapes_and_redacts_secrets() -> anyhow::Result<()> {
         let html = render_html(&sample_export());
-        check(html.contains("ws-&lt;test&gt;"), "workspace should be escaped")?;
+        check(
+            html.contains("ws-&lt;test&gt;"),
+            "workspace should be escaped",
+        )?;
         check(
             !html.contains("<script>"),
             "raw script tag must never appear in HTML report",
@@ -800,7 +777,10 @@ mod tests {
             .and_then(|v| v.as_array())
             .map(Vec::len)
             .unwrap_or(0);
-        check(count == 4, &format!("expected 4 SARIF results, got {count}"))
+        check(
+            count == 4,
+            &format!("expected 4 SARIF results, got {count}"),
+        )
     }
 
     /// A field carrying CR (alone or as CRLF) is a row-injection vector

@@ -29,7 +29,9 @@ hdr()   { printf '\n== %s ==\n' "$*"; }
 # ---------------------------------------------------------------------------
 hdr "1. Link check"
 # ---------------------------------------------------------------------------
-mapfile -t SRC_FILES < <(ls docs/*.md docs/perf/*.md README.md CLAUDE.md 2>/dev/null)
+shopt -s nullglob
+SRC_FILES=(docs/*.md docs/perf/*.md README.md CLAUDE.md)
+shopt -u nullglob
 link_count=0
 for f in "${SRC_FILES[@]}"; do
   # strip fenced code blocks so shell snippets don't produce false links
@@ -55,11 +57,19 @@ hdr "2. Staleness scan (current docs only)"
 # ---------------------------------------------------------------------------
 # Historical records where removed-API mentions are intentional:
 EXCLUDE='docs/Changelog\.md|docs/Legacy\.md|docs/perf/|docs/edition-2026-migration\.md'
-CURRENT_MD=$(ls docs/*.md README.md CLAUDE.md 2>/dev/null | grep -vE "$EXCLUDE")
+shopt -s nullglob
+CURRENT_MD=()
+for _md in docs/*.md README.md CLAUDE.md; do
+  if ! printf '%s\n' "$_md" | grep -qE "$EXCLUDE"; then
+    CURRENT_MD+=("$_md")
+  fi
+done
+shopt -u nullglob
 
 scan() { # scan <label> <regex> [<negation-regex>]
   local label="$1" re="$2" neg="${3:-^NOPE$}" out
-  out=$(grep -nE "$re" $CURRENT_MD 2>/dev/null | grep -vE "$neg")
+  [ ${#CURRENT_MD[@]} -gt 0 ] || return 0
+  out=$(grep -nE "$re" "${CURRENT_MD[@]}" 2>/dev/null | grep -vE "$neg")
   if [ -n "$out" ]; then
     bad "banned token [$label]:"
     printf '%s\n' "$out" | sed 's/^/      /'

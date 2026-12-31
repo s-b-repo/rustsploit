@@ -46,10 +46,7 @@ where
     match tokio::time::timeout(bound, fut).await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(anyhow!("{label}: {e}")),
-        Err(e) => Err(anyhow!(
-            "{label} timed out after {}s: {e}",
-            bound.as_secs()
-        )),
+        Err(e) => Err(anyhow!("{label} timed out after {}s: {e}", bound.as_secs())),
     }
 }
 
@@ -121,7 +118,8 @@ pub async fn connect(central: &Adapter, mac: &str) -> Result<Peripheral> {
                     continue;
                 }
                 if attempt < attempts {
-                    tokio::time::sleep(Duration::from_millis(backoff_ms * attempt as u64)).await;
+                    let delay_ms = backoff_ms.saturating_mul(u64::from(attempt));
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 }
             }
         }
@@ -178,10 +176,12 @@ async fn reacquire_by_fingerprint(central: &Adapter, mac: &str) -> Result<Option
         return Ok(None);
     }
 
-    let peripherals = central
-        .peripherals()
-        .await
-        .map_err(|e| anyhow!("listing peripherals for fingerprint re-acquisition: {e}"))?;
+    let peripherals = op_timeout(
+        "listing peripherals for fingerprint re-acquisition",
+        CONNECT_TIMEOUT,
+        central.peripherals(),
+    )
+    .await?;
 
     // Prefer the strongest match, then the strongest RSSI, so a peer that
     // advertises service data as well as a manufacturer ID wins over one that
@@ -294,10 +294,16 @@ async fn scan_for(central: &Adapter, mac: &str) {
 
 /// True when the peripheral list already contains `mac`.
 async fn peripheral_present(central: &Adapter, mac: &str) -> bool {
-    let peripherals = match central.peripherals().await {
+    let peripherals = match op_timeout(
+        "listing peripherals during scan-on-demand",
+        CONNECT_TIMEOUT,
+        central.peripherals(),
+    )
+    .await
+    {
         Ok(p) => p,
         Err(e) => {
-            tracing::debug!("listing peripherals during scan-on-demand failed: {e:#}");
+            tracing::debug!("{e:#}");
             return false;
         }
     };
@@ -324,6 +330,7 @@ async fn retry_count() -> u32 {
         .get("wpair_retries")
         .await
         .and_then(|v| v.parse::<u32>().ok())
+        .map(|n| n.clamp(1, 20))
         .unwrap_or(3)
 }
 
@@ -341,7 +348,9 @@ async fn retry_backoff_ms() -> u64 {
 /// `label` is the address the operator (and the console) knows the peer by, so
 /// it is used verbatim in every error message.
 async fn attach(p: &Peripheral, label: &str) -> Result<Peripheral> {
-    let already_connected = match tokio::time::timeout(Duration::from_secs(5), p.is_connected()).await {
+    let already_connected = match tokio::time::timeout(Duration::from_secs(5), p.is_connected())
+        .await
+    {
         Ok(Ok(c)) => c,
         Ok(Err(e)) => {
             tracing::debug!("is_connected check on {label} failed, assuming not connected: {e:#}");
@@ -374,10 +383,12 @@ async fn attach(p: &Peripheral, label: &str) -> Result<Peripheral> {
 /// One connect attempt: locate the peripheral, connect (bounded by a timeout),
 /// and run service discovery.
 async fn connect_once(central: &Adapter, mac: &str) -> Result<Peripheral> {
-    let peripherals = central
-        .peripherals()
-        .await
-        .map_err(|e| anyhow!("listing discovered peripherals: {e}"))?;
+    let peripherals = op_timeout(
+        "listing discovered peripherals",
+        CONNECT_TIMEOUT,
+        central.peripherals(),
+    )
+    .await?;
     for p in peripherals {
         let addr = match tokio::time::timeout(PROPERTIES_TIMEOUT, p.properties()).await {
             Ok(Ok(Some(props))) => props.address.to_string(),
@@ -456,25 +467,39 @@ pub async fn write_and_await(
     )
     .await?;
 
-    write(p, write_uuid, data, true).await?;
-
-    let wait = async {
-        while let Some(n) = stream.next().await {
-            if n.uuid == notify_uuid {
-                return Some(n.value);
+    let result = match write(p, write_uuid, data, true).await {
+        Ok(()) => {
+            let wait = async {
+                while let Some(n) = stream.next().await {
+                    if n.uuid == notify_uuid {
+                        return Some(n.value);
+                    }
+                }
+                None
+            };
+            match tokio::time::timeout(timeout, wait).await {
+                Ok(value) => Ok(value),
+                // The only `Err` is `tokio::time::error::Elapsed` (the deadline passed),
+                // which is a valid "no response in time" outcome, not an operation error.
+                Err(e) => {
+                    tracing::debug!("GATT characteristic read timed out: {e:#}");
+                    Ok(None)
+                }
             }
         }
-        None
+        Err(e) => Err(e),
     };
-    match tokio::time::timeout(timeout, wait).await {
-        Ok(value) => Ok(value),
-        // The only `Err` is `tokio::time::error::Elapsed` (the deadline passed),
-        // which is a valid "no response in time" outcome, not an operation error.
-        Err(e) => {
-            tracing::debug!("GATT characteristic read timed out: {e:#}");
-            Ok(None)
-        }
+    drop(stream);
+    if let Err(e) = op_timeout(
+        &format!("unsubscribing from {notify_uuid}"),
+        DISCONNECT_TIMEOUT,
+        p.unsubscribe(&notify_ch),
+    )
+    .await
+    {
+        tracing::debug!("{e:#}");
     }
+    result
 }
 
 /// Best-effort disconnect — errors are non-fatal (the device may already be gone).

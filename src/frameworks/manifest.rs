@@ -87,9 +87,17 @@ impl FrameworkAdapter for ManifestAdapter {
         let Some(obj) = value.as_object() else {
             return false;
         };
-        // A manifest always names itself; a nuclei template is YAML and a
-        // Metasploit module is Ruby, so this only fires for JSON.
-        obj.contains_key("name") && obj.contains_key("description")
+        // A manifest always names itself with a non-empty string `name`, and
+        // any present `description` must also be a string (matching JsonManifest).
+        let name_ok = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let desc_ok = match obj.get("description") {
+            None | Some(serde_json::Value::Null) => true,
+            Some(v) => v.is_string(),
+        };
+        name_ok && desc_ok
     }
 
     fn parse(&self, source: &str, path: &Path) -> Result<Template> {
@@ -97,8 +105,18 @@ impl FrameworkAdapter for ManifestAdapter {
             .with_context(|| format!("parse JSON manifest {path:?}"))?;
         let name = manifest
             .name
-            .clone()
-            .unwrap_or_else(|| "manifest template".to_string());
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                path.file_stem()
+                    .and_then(|s| s.to_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("manifest template")
+                    .to_string()
+            });
         let category = match manifest.category.as_deref() {
             Some(raw) => super::generate::validate_category(raw)
                 .with_context(|| format!("manifest category '{raw}'"))?,
@@ -118,12 +136,17 @@ impl FrameworkAdapter for ManifestAdapter {
             options: manifest
                 .options
                 .into_iter()
-                .filter(|o| !o.name.is_empty())
-                .map(|o| TemplateOption {
-                    name: o.name,
-                    default: o.default.unwrap_or_else(String::new),
-                    description: o.description.unwrap_or_else(String::new),
-                    required: o.required.unwrap_or(false),
+                .filter_map(|o| {
+                    let trimmed = o.name.trim();
+                    if trimmed.is_empty() {
+                        return None;
+                    }
+                    Some(TemplateOption {
+                        name: trimmed.to_string(),
+                        default: o.default.unwrap_or_else(String::new),
+                        description: o.description.unwrap_or_else(String::new),
+                        required: o.required.unwrap_or(false),
+                    })
                 })
                 .collect(),
             protocol: Protocol::None,

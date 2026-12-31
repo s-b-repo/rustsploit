@@ -7,28 +7,40 @@
 
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
-use regex::Regex;
-use std::fs::{File, OpenOptions};
-use std::io::{BufRead, BufReader, Write};
+use std::fs::File;
+use std::io::{BufRead, BufReader};
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
+use crate::utils::network::{format_host_port, resolve_host_port_one};
+use crate::utils::sanitize::scrub_stored_text;
 use crate::utils::{
     cfg_prompt_default, cfg_prompt_existing_file, cfg_prompt_int_range, cfg_prompt_output_file,
-    cfg_prompt_port, cfg_prompt_yes_no,
+    cfg_prompt_port, cfg_prompt_yes_no, set_secure_permissions_async,
 };
-use crossbeam_channel::unbounded;
-use std::net::ToSocketAddrs;
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use telnet::{Event, Telnet};
+use tokio::sync::mpsc;
 
 const PROGRESS_INTERVAL_SECS: u64 = 2;
 const DEFAULT_SMTP_PORT: u16 = 25;
-const DEFAULT_THREADS: usize = 10;
-const DEFAULT_TIMEOUT_MS: u64 = 3000;
+const DEFAULT_THREADS: i64 = 10;
+const DEFAULT_TIMEOUT_MS: i64 = 3000;
+/// Bounded channel capacity for queueing username probes
+const PROBE_QUEUE_CAPACITY: usize = 4096;
 /// If username wordlist is larger than this, switch to streaming mode
 const STREAMING_THRESHOLD_BYTES: u64 = 50 * 1024 * 1024; // 50 MB
+
+fn u64_to_f64(value: u64) -> f64 {
+    if let Ok(v) = u32::try_from(value) {
+        f64::from(v)
+    } else {
+        let shifted = u32::try_from(value >> 16).unwrap_or(u32::MAX);
+        f64::from(shifted) * 65536.0
+    }
+}
 
 struct Statistics {
     total_checked: AtomicU64,
@@ -67,7 +79,7 @@ impl Statistics {
         let errors = self.error_attempts.load(Ordering::Relaxed);
         let elapsed = self.start_time.elapsed().as_secs_f64();
         let rate = if elapsed > 0.0 {
-            total as f64 / elapsed
+            u64_to_f64(total) / elapsed
         } else {
             0.0
         };
@@ -103,7 +115,7 @@ impl Statistics {
         if elapsed > 0.0 {
             crate::mprintln!(
                 "  Average rate:       {:.1} checks/s",
-                total as f64 / elapsed
+                u64_to_f64(total) / elapsed
             );
         }
     }
@@ -171,61 +183,70 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         cfg_prompt_default("mode", "Select mode [1-3] (default 1)", "1").await?
     };
 
-    // Build initial target list based on selected mode
-    let mut targets: Vec<String> = Vec::new();
+    let mut include_current = false;
+    let mut target_file: Option<String> = None;
     match mode.trim() {
         "2" => {
             let file_path =
                 cfg_prompt_existing_file("target_file", "Targets file (one IP/hostname per line)")
                     .await?;
-            if file_path.trim().is_empty() {
-                return Err(anyhow!("Targets file path cannot be empty in mode 2"));
-            }
-            let loaded = load_targets_from_file(file_path.trim())?;
-            if loaded.is_empty() {
-                return Err(anyhow!("No valid targets loaded from file"));
-            }
-            targets.extend(loaded);
+            target_file = Some(file_path);
         }
         "3" => {
-            if !target.trim().is_empty() {
-                targets.push(target.trim().to_string());
-            }
+            include_current = true;
             let file_path = cfg_prompt_existing_file(
                 "additional_target_file",
                 "Additional targets file (one IP/hostname per line)",
             )
             .await?;
-            if file_path.trim().is_empty() {
-                return Err(anyhow!("Targets file path cannot be empty in mode 3"));
-            }
-            let loaded = load_targets_from_file(file_path.trim())?;
-            if loaded.is_empty() {
-                return Err(anyhow!("No valid additional targets loaded from file"));
-            }
-            targets.extend(loaded);
+            target_file = Some(file_path);
         }
         // Default: mode 1 – single target only
         _ => {
-            if !target.trim().is_empty() {
-                targets.push(target.trim().to_string());
-            }
+            include_current = true;
         }
     }
 
     let port = cfg_prompt_port("port", "SMTP Port", DEFAULT_SMTP_PORT).await?;
     let username_wordlist = cfg_prompt_existing_file("wordlist", "Username wordlist file").await?;
-    let threads =
-        cfg_prompt_int_range("threads", "Threads", DEFAULT_THREADS as i64, 1, 1024).await? as usize;
-    let timeout_ms = cfg_prompt_int_range(
+    let threads_raw = cfg_prompt_int_range("threads", "Threads", DEFAULT_THREADS, 1, 1024).await?;
+    let threads = usize::try_from(threads_raw).context("Invalid thread count")?;
+    let timeout_raw = cfg_prompt_int_range(
         "timeout_ms",
         "Timeout in milliseconds",
-        DEFAULT_TIMEOUT_MS as i64,
+        DEFAULT_TIMEOUT_MS,
         100,
         60000,
     )
-    .await? as u64;
+    .await?;
+    let timeout_ms = u64::try_from(timeout_raw).context("Invalid timeout")?;
     let verbose = cfg_prompt_yes_no("verbose", "Verbose mode?", false).await?;
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    // Build initial target list after prompt_only check to avoid blocking/file side effects
+    let mut targets: Vec<String> = Vec::new();
+    if include_current && !target.trim().is_empty() {
+        targets.push(target.trim().to_string());
+    }
+    if let Some(file_path) = target_file {
+        let trimmed = file_path.trim().to_string();
+        if trimmed.is_empty() {
+            return Err(anyhow!(
+                "Targets file path cannot be empty in mode {}",
+                mode.trim()
+            ));
+        }
+        let loaded = tokio::task::spawn_blocking(move || load_targets_from_file(&trimmed))
+            .await
+            .context("Target file reader task panicked")??;
+        if loaded.is_empty() {
+            return Err(anyhow!("No valid targets loaded from file"));
+        }
+        targets.extend(loaded);
+    }
 
     if targets.is_empty() {
         return Err(anyhow!("No targets specified for SMTP enumeration"));
@@ -243,12 +264,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     run_smtp_user_enum(ctx, config).await
 }
 
+type ProbeJob = (String, String, SocketAddr, String);
+type FoundUser = (String, String, String);
+
 async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Result<ModuleOutcome> {
-    // Normalize and validate all targets
-    let mut normalized_targets: Vec<(String, String)> = Vec::new();
+    // Normalize and resolve all targets asynchronously
+    let mut normalized_targets: Vec<(String, String, SocketAddr)> = Vec::new();
     for raw in &config.targets {
-        match normalize_target(raw, config.port) {
-            Ok(addr) => normalized_targets.push((raw.clone(), addr)),
+        if ctx.is_cancelled() {
+            return Ok(ModuleOutcome::ok());
+        }
+        match normalize_and_resolve_target(raw, config.port).await {
+            Ok((addr, socket)) => normalized_targets.push((raw.clone(), addr, socket)),
             Err(e) => {
                 crate::mprintln!(
                     "{}",
@@ -263,18 +290,20 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
     }
 
     // Decide whether to load usernames into memory or stream line-by-line
-    let metadata = std::fs::metadata(&config.username_wordlist).with_context(|| {
-        format!(
-            "Failed to stat username wordlist: {}",
-            config.username_wordlist
-        )
-    })?;
+    let metadata = tokio::fs::metadata(&config.username_wordlist)
+        .await
+        .with_context(|| {
+            format!(
+                "Failed to stat username wordlist: {}",
+                config.username_wordlist
+            )
+        })?;
     let size_bytes = metadata.len();
     let use_streaming = size_bytes > STREAMING_THRESHOLD_BYTES;
 
     // Pace one rate-limit token per host per scan invocation. The hot loop
     // sits behind a thread pool, so we record one acquire per target up front.
-    for (_raw, addr) in &normalized_targets {
+    for (_raw, addr, _socket) in &normalized_targets {
         ctx.rate_limit(addr).await;
     }
 
@@ -282,12 +311,15 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
     // server answers 250/251 anyway, every VRFY 250 verdict on that host is
     // meaningless (catch-all domain) and is downgraded to "unknown" below.
     let mut catch_all_list: Vec<String> = Vec::new();
-    for (raw, addr) in &normalized_targets {
+    for (raw, addr, socket) in &normalized_targets {
+        if ctx.is_cancelled() {
+            return Ok(ModuleOutcome::ok());
+        }
         let baseline_user = format!("rsprobe{}zzqc", rand::random::<u32>());
-        let addr_owned = addr.clone();
+        let socket_owned = *socket;
         let timeout_ms = config.timeout_ms;
         match tokio::task::spawn_blocking(move || {
-            verify_smtp_user(&addr_owned, &baseline_user, timeout_ms)
+            verify_smtp_user(socket_owned, &baseline_user, timeout_ms)
         })
         .await
         {
@@ -295,7 +327,7 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
                 crate::meprintln!(
                     "[!] Catch-all VRFY detected on {}: nonexistent baseline user also returned 250 ({}) — VRFY verdicts unreliable there",
                     raw,
-                    resp.trim()
+                    scrub_stored_text(resp.trim())
                 );
                 catch_all_list.push(addr.clone());
             }
@@ -312,8 +344,12 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
     }
     let catch_all_addrs = Arc::new(catch_all_list);
 
-    if !use_streaming {
-        let usernames = read_lines(&config.username_wordlist)?;
+    let (tx, rx) = mpsc::channel::<ProbeJob>(PROBE_QUEUE_CAPACITY);
+    let producer_handle = if !use_streaming {
+        let wordlist_path = config.username_wordlist.clone();
+        let usernames = tokio::task::spawn_blocking(move || read_lines(&wordlist_path))
+            .await
+            .context("Wordlist reader task panicked")??;
 
         if usernames.is_empty() {
             return Err(anyhow!("Username wordlist is empty."));
@@ -336,223 +372,88 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
         crate::mprintln!("{}", format!("[*] Timeout: {}ms", config.timeout_ms).cyan());
         crate::mprintln!();
 
-        let found = Arc::new(Mutex::new(Vec::new()));
-        let unknown = Arc::new(Mutex::new(Vec::new()));
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let stats = Arc::new(Statistics::new());
-        let semaphore = Arc::new(tokio::sync::Semaphore::new(config.threads));
-        let (tx, rx) = unbounded();
-
-        // Queue work: every username against every target (in-memory mode)
-        for (raw_target, addr) in &normalized_targets {
-            for username in &usernames {
-                tx.send((raw_target.clone(), addr.clone(), username.clone()))?;
-            }
-        }
-        drop(tx);
-
-        // Start progress reporter thread
-        let progress_stop = Arc::clone(&stop_flag);
-        let progress_stats = Arc::clone(&stats);
-        let progress_handle = std::thread::spawn(move || {
-            while !progress_stop.load(Ordering::Relaxed) {
-                progress_stats.print_progress();
-                std::thread::sleep(Duration::from_secs(PROGRESS_INTERVAL_SECS));
-            }
-        });
-
-        // Worker tasks
-        let mut handles = Vec::new();
-        for _ in 0..config.threads {
-            let rx = rx.clone();
-            let stop_flag = Arc::clone(&stop_flag);
-            let found = Arc::clone(&found);
-            let unknown = Arc::clone(&unknown);
-            let stats = Arc::clone(&stats);
-            let config = config.clone();
-            let semaphore = Arc::clone(&semaphore);
-            let catch_all_addrs = Arc::clone(&catch_all_addrs);
-
-            let handle = tokio::spawn(async move {
-                while let Ok((raw_target, addr, username)) = rx.recv() {
-                    if stop_flag.load(Ordering::Relaxed) {
-                        break;
+        let targets_clone = normalized_targets.clone();
+        let cancel = ctx.cancel.clone();
+        tokio::spawn(async move {
+            for (raw_target, addr, socket) in &targets_clone {
+                for username in &usernames {
+                    if cancel.is_cancelled() {
+                        return;
                     }
-
-                    // Hold the permit for the probe duration; a closed
-                    // semaphore means shutdown — skip this probe.
-                    let _permit = match semaphore.acquire().await {
-                        Ok(g) => g,
-                        Err(e) => {
-                            tracing::debug!("SMTP probe skipped: semaphore closed ({e})");
-                            continue;
-                        }
-                    };
-
-                    let addr_c = addr.clone();
-                    let username_c = username.clone();
-                    let timeout_ms = config.timeout_ms;
-                    let result = tokio::task::spawn_blocking(move || {
-                        verify_smtp_user(&addr_c, &username_c, timeout_ms)
-                    })
-                    .await;
-
-                    let result = match result {
-                        Ok(r) => r,
-                        Err(e) => Err(anyhow::anyhow!("Task join error: {}", e)),
-                    };
-
-                    // Catch-all downgrade: a 250 here proves nothing.
-                    let result = if catch_all_addrs.contains(&addr) {
-                        match result {
-                            Ok(Some(_)) => Err(anyhow!(
-                                "Unknown VRFY response for '{}': catch-all baseline (nonexistent user also 250)",
-                                username
-                            )),
-                            other => other,
-                        }
-                    } else {
-                        result
-                    };
-
-                    match result {
-                        Ok(Some(response)) => {
-                            crate::mprintln!(
-                                "\r{}",
-                                format!(
-                                    "[+] VALID: {}@{} - {}",
-                                    username,
-                                    raw_target,
-                                    response.trim()
-                                )
-                                .green()
-                                .bold()
-                            );
-                            let mut users = found.lock().unwrap_or_else(|e| e.into_inner());
-                            users.push((
-                                format!("{}@{}", username, raw_target),
-                                response.trim().to_string(),
-                            ));
-                            stats.record_check(true, false);
-                        }
-                        Ok(None) => {
-                            stats.record_check(false, false);
-                            if config.verbose {
-                                crate::mprintln!(
-                                    "\r{}",
-                                    format!("[-] Invalid: {}@{}", username, raw_target).dimmed()
-                                );
-                            }
-                        }
-                        Err(e) => {
-                            stats.record_check(false, true);
-                            let msg = e.to_string();
-                            if msg.starts_with("Unknown VRFY response for '") {
-                                {
-                                    let mut unk = unknown.lock().unwrap_or_else(|e| e.into_inner());
-                                    unk.push((format!("{}@{}", username, raw_target), msg.clone()));
-                                }
-                                if config.verbose {
-                                    crate::meprintln!(
-                                        "\r{}",
-                                        format!("[?] {}@{} -> {}", username, raw_target, msg)
-                                            .yellow()
-                                    );
-                                }
-                            } else if config.verbose {
-                                crate::meprintln!(
-                                    "\r{}",
-                                    format!("[!] {}: {}", username, msg).red()
-                                );
-                            }
-                        }
+                    if tx
+                        .send((raw_target.clone(), addr.clone(), *socket, username.clone()))
+                        .await
+                        .is_err()
+                    {
+                        return;
                     }
                 }
-            });
-            handles.push(handle);
-        }
-
-        for handle in handles {
-            if let Err(e) = handle.await {
-                crate::meprintln!("[!] Task join failed: {}", e);
             }
-        }
+        })
+    } else {
+        let size_mb = u64_to_f64(size_bytes) / (1024.0 * 1024.0);
+        crate::mprintln!(
+            "{}",
+            format!(
+                "[*] Large username wordlist detected (~{:.1} MB) – streaming line by line",
+                size_mb
+            )
+            .cyan()
+        );
+        crate::mprintln!(
+            "{}",
+            format!(
+                "[*] Total targets: {} (port {})",
+                normalized_targets.len(),
+                config.port
+            )
+            .cyan()
+        );
+        crate::mprintln!("{}", format!("[*] Threads: {}", config.threads).cyan());
+        crate::mprintln!("{}", format!("[*] Timeout: {}ms", config.timeout_ms).cyan());
+        crate::mprintln!();
 
-        // Stop progress reporter
-        stop_flag.store(true, Ordering::Relaxed);
-        if let Err(e) = progress_handle.join() {
-            crate::meprintln!("[!] Thread join failed: {:?}", e);
-        }
+        let targets_clone = normalized_targets.clone();
+        let path_clone = config.username_wordlist.clone();
+        let cancel = ctx.cancel.clone();
+        tokio::task::spawn_blocking(move || {
+            if let Err(e) = enqueue_streaming_usernames(&path_clone, &targets_clone, &tx, &cancel) {
+                crate::meprintln!("\r{}", format!("[!] Username producer error: {}", e).red());
+            }
+        })
+    };
 
-        // Final reporting including unknown responses
-        return finalize_and_report(
-            &config.targets.join(","),
-            config.port,
-            found,
-            unknown,
-            stats,
-        )
-        .await;
-    }
+    run_enumeration_workers(ctx, &config, rx, producer_handle, catch_all_addrs).await
+}
 
-    // Streaming mode for very large username lists
-    let size_mb = (size_bytes as f64) / (1024.0 * 1024.0);
-    crate::mprintln!(
-        "{}",
-        format!(
-            "[*] Large username wordlist detected (~{:.1} MB) – streaming line by line",
-            size_mb
-        )
-        .cyan()
-    );
-    crate::mprintln!(
-        "{}",
-        format!(
-            "[*] Total targets: {} (port {})",
-            normalized_targets.len(),
-            config.port
-        )
-        .cyan()
-    );
-    crate::mprintln!("{}", format!("[*] Threads: {}", config.threads).cyan());
-    crate::mprintln!("{}", format!("[*] Timeout: {}ms", config.timeout_ms).cyan());
-    crate::mprintln!();
-
-    let found = Arc::new(Mutex::new(Vec::new()));
-    let unknown = Arc::new(Mutex::new(Vec::new()));
+async fn run_enumeration_workers(
+    ctx: &ModuleCtx,
+    config: &SmtpUserEnumConfig,
+    rx: mpsc::Receiver<ProbeJob>,
+    producer_handle: tokio::task::JoinHandle<()>,
+    catch_all_addrs: Arc<Vec<String>>,
+) -> Result<ModuleOutcome> {
+    let found: Arc<Mutex<Vec<FoundUser>>> = Arc::new(Mutex::new(Vec::new()));
+    let unknown: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
     let stop_flag = Arc::new(AtomicBool::new(false));
     let stats = Arc::new(Statistics::new());
     let semaphore = Arc::new(tokio::sync::Semaphore::new(config.threads));
-    let (tx, rx) = unbounded();
+    let rx = Arc::new(tokio::sync::Mutex::new(rx));
 
-    // Producer thread: read usernames file line-by-line and enqueue work
-    {
-        let targets_clone = normalized_targets.clone();
-        let path_clone = config.username_wordlist.clone();
-        let tx_clone = tx.clone();
-
-        std::thread::spawn(move || {
-            if let Err(e) = enqueue_streaming_usernames(&path_clone, &targets_clone, tx_clone) {
-                crate::meprintln!("\r{}", format!("[!] Username producer error: {}", e).red());
-            }
-        });
-    }
-    drop(tx);
-
-    // Start progress reporter thread
+    // Start async progress reporter task (avoids blocking sleep/join on executor)
     let progress_stop = Arc::clone(&stop_flag);
     let progress_stats = Arc::clone(&stats);
-    let progress_handle = std::thread::spawn(move || {
+    let progress_handle = tokio::spawn(async move {
         while !progress_stop.load(Ordering::Relaxed) {
             progress_stats.print_progress();
-            std::thread::sleep(Duration::from_secs(PROGRESS_INTERVAL_SECS));
+            tokio::time::sleep(Duration::from_secs(PROGRESS_INTERVAL_SECS)).await;
         }
     });
 
     // Worker tasks
     let mut handles = Vec::new();
     for _ in 0..config.threads {
-        let rx = rx.clone();
+        let rx = Arc::clone(&rx);
         let stop_flag = Arc::clone(&stop_flag);
         let found = Arc::clone(&found);
         let unknown = Arc::clone(&unknown);
@@ -560,16 +461,27 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
         let config = config.clone();
         let semaphore = Arc::clone(&semaphore);
         let catch_all_addrs = Arc::clone(&catch_all_addrs);
+        let cancel = ctx.cancel.clone();
 
         let handle = tokio::spawn(async move {
-            while let Ok((raw_target, addr, username)) = rx.recv() {
-                if stop_flag.load(Ordering::Relaxed) {
+            loop {
+                if stop_flag.load(Ordering::Relaxed) || cancel.is_cancelled() {
+                    break;
+                }
+                let next_job = {
+                    let mut guard = rx.lock().await;
+                    guard.recv().await
+                };
+                let Some((raw_target, addr, socket, username)) = next_job else {
+                    break;
+                };
+                if stop_flag.load(Ordering::Relaxed) || cancel.is_cancelled() {
                     break;
                 }
 
                 // Hold the permit for the probe duration; a closed
                 // semaphore means shutdown — skip this probe.
-                let _permit = match semaphore.acquire().await {
+                let permit = match semaphore.acquire().await {
                     Ok(g) => g,
                     Err(e) => {
                         tracing::debug!("SMTP probe skipped: semaphore closed ({e})");
@@ -577,13 +489,13 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
                     }
                 };
 
-                let addr_c = addr.clone();
                 let username_c = username.clone();
                 let timeout_ms = config.timeout_ms;
                 let result = tokio::task::spawn_blocking(move || {
-                    verify_smtp_user(&addr_c, &username_c, timeout_ms)
+                    verify_smtp_user(socket, &username_c, timeout_ms)
                 })
                 .await;
+                drop(permit);
 
                 let result = match result {
                     Ok(r) => r,
@@ -605,22 +517,15 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
 
                 match result {
                     Ok(Some(response)) => {
+                        let clean_resp = scrub_stored_text(response.trim());
                         crate::mprintln!(
                             "\r{}",
-                            format!(
-                                "[+] VALID: {}@{} - {}",
-                                username,
-                                raw_target,
-                                response.trim()
-                            )
-                            .green()
-                            .bold()
+                            format!("[+] VALID: {}@{} - {}", username, raw_target, clean_resp)
+                                .green()
+                                .bold()
                         );
                         let mut users = found.lock().unwrap_or_else(|e| e.into_inner());
-                        users.push((
-                            format!("{}@{}", username, raw_target),
-                            response.trim().to_string(),
-                        ));
+                        users.push((raw_target, username, clean_resp));
                         stats.record_check(true, false);
                     }
                     Ok(None) => {
@@ -634,7 +539,7 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
                     }
                     Err(e) => {
                         stats.record_check(false, true);
-                        let msg = e.to_string();
+                        let msg = scrub_stored_text(&e.to_string());
                         if msg.starts_with("Unknown VRFY response for '") {
                             {
                                 let mut unk = unknown.lock().unwrap_or_else(|e| e.into_inner());
@@ -662,31 +567,37 @@ async fn run_smtp_user_enum(ctx: &ModuleCtx, config: SmtpUserEnumConfig) -> Resu
         }
     }
 
+    if let Err(e) = producer_handle.await {
+        crate::meprintln!("[!] Producer task failed: {}", e);
+    }
+
     // Stop progress reporter
     stop_flag.store(true, Ordering::Relaxed);
-    if let Err(e) = progress_handle.join() {
-        crate::meprintln!("[!] Thread join failed: {:?}", e);
+    progress_handle.abort();
+    if let Err(e) = progress_handle.await
+        && !e.is_cancelled()
+    {
+        crate::meprintln!("[!] Progress reporter task failed: {}", e);
     }
 
     // Final reporting including unknown responses
-    finalize_and_report(
-        &config.targets.join(","),
-        config.port,
-        found,
-        unknown,
-        stats,
-    )
-    .await
+    finalize_and_report(config.port, found, unknown, stats).await
+}
+
+/// True when `line` begins with a 3-digit SMTP reply code and is a final
+/// (non-continuation) line (`XXX ...` or `XXX`, not `XXX-...`).
+fn is_final_smtp_status_line(line: &str) -> bool {
+    let trimmed = line.trim_end_matches('\r');
+    let mut bytes = trimmed.bytes();
+    let three_digits = bytes.next().is_some_and(|c| c.is_ascii_digit())
+        && bytes.next().is_some_and(|c| c.is_ascii_digit())
+        && bytes.next().is_some_and(|c| c.is_ascii_digit());
+    three_digits && bytes.next() != Some(b'-')
 }
 
 /// Verify a username using SMTP VRFY command
 /// Returns Ok(Some(response)) if user exists, Ok(None) if user doesn't exist, Err on connection/protocol error
-fn verify_smtp_user(addr: &str, username: &str, timeout_ms: u64) -> Result<Option<String>> {
-    let socket = addr
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| anyhow!("Could not resolve address"))?;
-
+fn verify_smtp_user(socket: SocketAddr, username: &str, timeout_ms: u64) -> Result<Option<String>> {
     let stream = crate::utils::blocking_tcp_connect(&socket, Duration::from_millis(timeout_ms))
         .context("Connection timeout")?;
     if let Err(e) = stream.set_nodelay(true) {
@@ -698,17 +609,28 @@ fn verify_smtp_user(addr: &str, username: &str, timeout_ms: u64) -> Result<Optio
 
     let mut telnet = Telnet::from_stream(Box::new(stream), 256);
     let timeout = Duration::from_millis(timeout_ms);
+    const MAX_RESPONSE: usize = 8192;
 
-    // Read initial banner (220 response)
+    // Read initial banner (220 response), accumulating across TCP chunks
     let mut banner_ok = false;
+    let mut banner_text = String::new();
     let start = Instant::now();
     while start.elapsed() < timeout {
         match telnet.read() {
             Ok(Event::Data(data)) => {
-                let response = String::from_utf8_lossy(&data);
-                if response.starts_with("220") {
-                    banner_ok = true;
+                let chunk = String::from_utf8_lossy(&data);
+                if banner_text.len().saturating_add(chunk.len()) > MAX_RESPONSE {
                     break;
+                }
+                banner_text.push_str(&chunk);
+                if banner_text.contains('\n') {
+                    if let Some(final_line) = banner_text
+                        .lines()
+                        .find(|line| is_final_smtp_status_line(line))
+                    {
+                        banner_ok = final_line.trim_end_matches('\r').starts_with("220");
+                        break;
+                    }
                 }
             }
             Ok(_) => continue,
@@ -736,61 +658,59 @@ fn verify_smtp_user(addr: &str, username: &str, timeout_ms: u64) -> Result<Optio
     // Read VRFY response (cap at 8KB to prevent OOM from malicious servers)
     let start = Instant::now();
     let mut response_text = String::new();
-    const MAX_RESPONSE: usize = 8192;
 
     while start.elapsed() < timeout {
         match telnet.read() {
             Ok(Event::Data(data)) => {
-                let response = String::from_utf8_lossy(&data);
-                if response_text.len() + response.len() > MAX_RESPONSE {
+                let chunk = String::from_utf8_lossy(&data);
+                if response_text.len().saturating_add(chunk.len()) > MAX_RESPONSE {
                     break; // Cap response accumulation
                 }
-                response_text.push_str(&response);
+                response_text.push_str(&chunk);
+
+                if !response_text.contains('\n') {
+                    continue;
+                }
+
+                // Wait until a complete (non-continuation) SMTP status line arrives
+                let Some(status_line) = response_text
+                    .lines()
+                    .map(|l| l.trim_end_matches('\r'))
+                    .find(|l| is_final_smtp_status_line(l))
+                else {
+                    continue;
+                };
+
+                if let Err(e) = telnet.write(b"QUIT\r\n") {
+                    tracing::trace!("SMTP QUIT write failed: {e}");
+                }
 
                 // Check for valid user responses (250, 251)
-                if response.starts_with("250") || response.starts_with("251") {
-                    // User exists
-                    if let Err(e) = telnet.write(b"QUIT\r\n") {
-                        tracing::trace!("SMTP QUIT write failed: {e}");
-                    }
+                if status_line.starts_with("250") || status_line.starts_with("251") {
                     return Ok(Some(response_text.trim().to_string()));
                 }
 
                 // Check for invalid user responses (550, 551, 553)
-                if response.starts_with("550")
-                    || response.starts_with("551")
-                    || response.starts_with("553")
+                if status_line.starts_with("550")
+                    || status_line.starts_with("551")
+                    || status_line.starts_with("553")
                 {
-                    // User doesn't exist
-                    if let Err(e) = telnet.write(b"QUIT\r\n") {
-                        tracing::trace!("SMTP QUIT write failed: {e}");
-                    }
                     return Ok(None);
                 }
 
                 // Check for ambiguous response (252 - cannot verify)
-                if response.starts_with("252") {
-                    // Server explicitly refuses to verify (VRFY disabled) – treat as error
-                    if let Err(e) = telnet.write(b"QUIT\r\n") {
-                        tracing::trace!("SMTP QUIT write failed: {e}");
-                    }
+                if status_line.starts_with("252") {
                     return Err(anyhow!(
                         "Server returned 252 (cannot VRFY) for user '{}'",
                         username
                     ));
                 }
 
-                // If we got a complete response line but no known status code, treat as unknown
-                if response.contains("\r\n") {
-                    if let Err(e) = telnet.write(b"QUIT\r\n") {
-                        tracing::trace!("SMTP QUIT write failed: {e}");
-                    }
-                    return Err(anyhow!(
-                        "Unknown VRFY response for '{}': {}",
-                        username,
-                        response.trim()
-                    ));
-                }
+                return Err(anyhow!(
+                    "Unknown VRFY response for '{}': {}",
+                    username,
+                    response_text.trim()
+                ));
             }
             Ok(_) => continue,
             Err(e) => {
@@ -824,13 +744,17 @@ fn read_lines(path: &str) -> Result<Vec<String>> {
 
 fn enqueue_streaming_usernames(
     path: &str,
-    targets: &[(String, String)],
-    tx: crossbeam_channel::Sender<(String, String, String)>,
+    targets: &[(String, String, SocketAddr)],
+    tx: &mpsc::Sender<ProbeJob>,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> Result<()> {
     let file = File::open(path).context(format!("Failed to open username wordlist: {}", path))?;
     let reader = BufReader::new(file);
 
     for line in reader.lines() {
+        if cancel.is_cancelled() {
+            break;
+        }
         let line = line?;
         let username = line.trim();
         if username.is_empty() || username.starts_with('#') {
@@ -838,8 +762,21 @@ fn enqueue_streaming_usernames(
         }
 
         let username_owned = username.to_string();
-        for (raw_target, addr) in targets {
-            tx.send((raw_target.clone(), addr.clone(), username_owned.clone()))?;
+        for (raw_target, addr, socket) in targets {
+            if cancel.is_cancelled() {
+                return Ok(());
+            }
+            if tx
+                .blocking_send((
+                    raw_target.clone(),
+                    addr.clone(),
+                    *socket,
+                    username_owned.clone(),
+                ))
+                .is_err()
+            {
+                return Ok(());
+            }
         }
     }
 
@@ -864,9 +801,8 @@ fn load_targets_from_file(path: &str) -> Result<Vec<String>> {
 }
 
 async fn finalize_and_report(
-    target: &str,
     port: u16,
-    found: Arc<Mutex<Vec<(String, String)>>>,
+    found: Arc<Mutex<Vec<FoundUser>>>,
     unknown: Arc<Mutex<Vec<(String, String)>>>,
     stats: Arc<Statistics>,
 ) -> Result<ModuleOutcome> {
@@ -874,37 +810,46 @@ async fn finalize_and_report(
     // Print final statistics
     stats.print_final();
 
-    let found_empty = {
+    let found_snapshot = {
         let found_guard = found.lock().unwrap_or_else(|e| e.into_inner());
-        if found_guard.is_empty() {
-            crate::mprintln!("{}", "[-] No valid usernames found.".yellow());
-            true
-        } else {
-            crate::mprintln!(
-                "{}",
-                format!("[+] Found {} valid username(s):", found_guard.len())
-                    .green()
-                    .bold()
-            );
-            for (username, response) in found_guard.iter() {
-                crate::mprintln!("  {}  {} - {}", "✓".green(), username, response);
-                outcome.findings.push(Finding {
-                    target: target.to_string(),
-                    kind: FindingKind::Credential,
-                    message: format!("Valid SMTP user {} on {}:{}", username, target, port),
-                    data: Some(serde_json::json!({
-                        "host": target,
-                        "port": port,
-                        "username": username,
-                        "response": response,
-                    })),
-                });
-            }
-            false
-        }
-    }; // guard dropped here — before any .await
+        found_guard.clone()
+    };
 
-    if !found_empty && cfg_prompt_yes_no("save_valid", "Save valid usernames?", false).await? {
+    if found_snapshot.is_empty() {
+        crate::mprintln!("{}", "[-] No valid usernames found.".yellow());
+    } else {
+        crate::mprintln!(
+            "{}",
+            format!("[+] Found {} valid username(s):", found_snapshot.len())
+                .green()
+                .bold()
+        );
+        for (raw_target, username, response) in &found_snapshot {
+            crate::mprintln!(
+                "  {}  {}@{} - {}",
+                "✓".green(),
+                username,
+                raw_target,
+                response
+            );
+            let target_addr = format_host_port(raw_target, port);
+            outcome.findings.push(Finding {
+                target: raw_target.clone(),
+                kind: FindingKind::Credential,
+                message: format!("Valid SMTP user {} on {}", username, target_addr),
+                data: Some(serde_json::json!({
+                    "host": raw_target,
+                    "port": port,
+                    "username": username,
+                    "response": response,
+                })),
+            });
+        }
+    }
+
+    if !found_snapshot.is_empty()
+        && cfg_prompt_yes_no("save_valid", "Save valid usernames?", false).await?
+    {
         let filename = cfg_prompt_output_file(
             "valid_output",
             "What should the valid results be saved as?",
@@ -914,127 +859,141 @@ async fn finalize_and_report(
         if filename.is_empty() {
             crate::mprintln!("{}", "[-] Filename cannot be empty.".red());
         } else {
-            let found_guard = found.lock().unwrap_or_else(|e| e.into_inner());
-            save_results(&filename, &found_guard)?;
+            let content = format_valid_results(&found_snapshot);
+            tokio::fs::write(&filename, content)
+                .await
+                .with_context(|| format!("Failed to write results to {}", filename))?;
+            if let Err(e) = set_secure_permissions_async(&filename, 0o600).await {
+                tracing::debug!("Failed to set permissions on {}: {}", filename, e);
+            }
             crate::mprintln!("{}", format!("[+] Results saved to {}", filename).green());
         }
     }
 
-    let unknown_has_data = {
+    let unknown_snapshot = {
         let unknown_guard = unknown.lock().unwrap_or_else(|e| e.into_inner());
-        if !unknown_guard.is_empty() {
-            crate::mprintln!(
-                "{}",
-                format!(
-                    "[?] Collected {} unknown VRFY response(s).",
-                    unknown_guard.len()
-                )
-                .yellow()
-                .bold()
-            );
-            true
-        } else {
-            false
-        }
-    }; // guard dropped before await
+        unknown_guard.clone()
+    };
 
-    if unknown_has_data
-        && cfg_prompt_yes_no("save_unknown", "Save unknown responses to file?", false).await?
-    {
-        let default_name = "smtp_unknown_responses.txt";
-        let chosen = cfg_prompt_output_file(
-            "unknown_output",
-            "What should the unknown results be saved as?",
-            default_name,
-        )
-        .await?;
-        let unknown_guard = unknown.lock().unwrap_or_else(|e| e.into_inner());
-        if let Err(e) = save_unknown_responses(&chosen, &unknown_guard) {
-            crate::mprintln!(
-                "{}",
-                format!("[!] Failed to save unknown responses: {}", e).red()
-            );
-        } else {
-            crate::mprintln!(
-                "{}",
-                format!("[+] Unknown responses saved to {}", chosen).green()
-            );
+    if !unknown_snapshot.is_empty() {
+        crate::mprintln!(
+            "{}",
+            format!(
+                "[?] Collected {} unknown VRFY response(s).",
+                unknown_snapshot.len()
+            )
+            .yellow()
+            .bold()
+        );
+
+        if cfg_prompt_yes_no("save_unknown", "Save unknown responses to file?", false).await? {
+            let default_name = "smtp_unknown_responses.txt";
+            let chosen = cfg_prompt_output_file(
+                "unknown_output",
+                "What should the unknown results be saved as?",
+                default_name,
+            )
+            .await?;
+            let content = format_unknown_responses(&unknown_snapshot);
+            if let Err(e) = tokio::fs::write(&chosen, content).await {
+                crate::mprintln!(
+                    "{}",
+                    format!("[!] Failed to save unknown responses: {}", e).red()
+                );
+            } else {
+                if let Err(e) = set_secure_permissions_async(&chosen, 0o600).await {
+                    tracing::debug!("Failed to set permissions on {}: {}", chosen, e);
+                }
+                crate::mprintln!(
+                    "{}",
+                    format!("[+] Unknown responses saved to {}", chosen).green()
+                );
+            }
         }
     }
 
     Ok(outcome)
 }
 
-fn save_results(path: &str, users: &[(String, String)]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-
-    writeln!(file, "# SMTP Username Enumeration Results")?;
-    writeln!(file, "# Generated by RustSploit SMTP User Enum Scanner")?;
-    writeln!(file, "# Total: {} valid username(s)", users.len())?;
-    writeln!(file)?;
-
-    for (username, response) in users {
-        writeln!(file, "{} - {}", username, response)?;
+fn format_valid_results(users: &[FoundUser]) -> String {
+    let mut lines = vec![
+        "# SMTP Username Enumeration Results".to_string(),
+        "# Generated by RustSploit SMTP User Enum Scanner".to_string(),
+        format!("# Total: {} valid username(s)", users.len()),
+        String::new(),
+    ];
+    for (raw_target, username, response) in users {
+        lines.push(format!("{}@{} - {}", username, raw_target, response));
     }
-
-    Ok(())
+    lines.push(String::new());
+    lines.join("\n")
 }
 
-fn save_unknown_responses(path: &str, entries: &[(String, String)]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(path)?;
-
-    writeln!(file, "# SMTP Unknown VRFY Responses")?;
-    writeln!(file, "# Generated by RustSploit SMTP User Enum Scanner")?;
-    writeln!(file, "# Total: {} unknown response(s)", entries.len())?;
-    writeln!(file)?;
-
+fn format_unknown_responses(entries: &[(String, String)]) -> String {
+    let mut lines = vec![
+        "# SMTP Unknown VRFY Responses".to_string(),
+        "# Generated by RustSploit SMTP User Enum Scanner".to_string(),
+        format!("# Total: {} unknown response(s)", entries.len()),
+        String::new(),
+    ];
     for (identity, response) in entries {
-        writeln!(file, "{} - {}", identity, response)?;
+        lines.push(format!("{} - {}", identity, response));
     }
-
-    Ok(())
+    lines.push(String::new());
+    lines.join("\n")
 }
 
-fn normalize_target(host: &str, port: u16) -> Result<String> {
-    use std::sync::LazyLock;
-    static RE: LazyLock<Result<Regex>> = LazyLock::new(|| {
-        Regex::new(r"^\[*([^\]]+?)\]*(?::(\d{1,5}))?$")
-            .map_err(|e| anyhow!("broken hardcoded target regex: {}", e))
-    });
-    let result_ref = RE.as_ref();
-    let re = result_ref
-        .as_ref()
-        .map_err(|e| anyhow!("target regex compile failed: {}", e))?;
-    let t = host.trim();
-    let cap = re
-        .captures(t)
-        .ok_or_else(|| anyhow!("Invalid target: {}", host))?;
-    let addr = cap
-        .get(1)
-        .map(|m| m.as_str())
-        .ok_or_else(|| anyhow!("Target address missing"))?;
-    let p = cap
-        .get(2)
-        .and_then(|m| m.as_str().parse::<u16>().ok())
-        .unwrap_or(port);
-    let formatted = if addr.contains(':') && !addr.starts_with('[') {
-        format!("[{}]:{}", addr, p)
-    } else {
-        format!("{}:{}", addr, p)
-    };
-    if formatted.to_socket_addrs()?.next().is_none() {
-        Err(anyhow!("DNS resolution failed: {}", formatted))
-    } else {
-        Ok(formatted)
+fn split_host_and_port(raw: &str, default_port: u16) -> Result<(String, u16)> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Err(anyhow!("Empty target"));
     }
+    if t.parse::<IpAddr>().is_ok() {
+        return Ok((t.to_string(), default_port));
+    }
+    if let Some(rest) = t.strip_prefix('[') {
+        let (inside, suffix) = rest
+            .split_once(']')
+            .ok_or_else(|| anyhow!("Unclosed '[' in target: {}", raw))?;
+        if inside.is_empty() {
+            return Err(anyhow!("Empty bracketed address in target: {}", raw));
+        }
+        if suffix.is_empty() {
+            return Ok((inside.to_string(), default_port));
+        }
+        if let Some(port_str) = suffix.strip_prefix(':') {
+            let p = port_str
+                .parse::<u16>()
+                .with_context(|| format!("Invalid port in target: {}", raw))?;
+            return Ok((inside.to_string(), p));
+        }
+        return Err(anyhow!("Invalid bracketed target: {}", raw));
+    }
+    // Zoned IPv6 literal without brackets, e.g. fe80::1%eth0
+    if t.contains(':')
+        && t.split_once('%')
+            .is_some_and(|(addr, _)| addr.parse::<Ipv6Addr>().is_ok())
+    {
+        return Ok((t.to_string(), default_port));
+    }
+    if let Some((h, port_str)) = t.rsplit_once(':')
+        && !h.contains(':')
+    {
+        let p = port_str
+            .parse::<u16>()
+            .with_context(|| format!("Invalid port in target: {}", raw))?;
+        return Ok((h.to_string(), p));
+    }
+    Ok((t.to_string(), default_port))
+}
+
+async fn normalize_and_resolve_target(host: &str, port: u16) -> Result<(String, SocketAddr)> {
+    let (addr, p) = split_host_and_port(host, port)?;
+    let formatted = format_host_port(&addr, p);
+    let socket = resolve_host_port_one(&addr, p)
+        .await
+        .with_context(|| format!("DNS resolution failed: {}", formatted))?;
+    Ok((formatted, socket))
 }
 
 pub(crate) fn info() -> crate::module_info::ModuleInfo {

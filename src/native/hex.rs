@@ -38,7 +38,7 @@ pub(crate) fn encode(data: &[u8]) -> String {
 /// Returns `Err` on odd-length input or invalid hex characters.
 pub(crate) fn decode(hex: &str) -> Result<Vec<u8>, DecodeError> {
     let bytes = hex.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
+    if bytes.len() % 2 != 0 {
         return Err(DecodeError::OddLength);
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);

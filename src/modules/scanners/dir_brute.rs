@@ -10,7 +10,6 @@ use crate::utils::{
     cfg_prompt_yes_no, load_lines_cached, normalize_target, safe_read_to_string,
 };
 use rand::seq::IndexedRandom;
-use std::fs;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -120,11 +119,19 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         "1" => setup_quick_attack(target).await?,
         "2" => {
             let cfg = setup_wizard(target).await?;
+            if ctx.prompt_only {
+                return Ok(ModuleOutcome::ok());
+            }
             save_template(&cfg).await?;
             crate::mprintln!("\n{}", "Template saved. Exiting module.".green());
             return Ok(ModuleOutcome::ok());
         }
-        "3" => load_template().await?,
+        "3" => {
+            if ctx.prompt_only {
+                return Ok(ModuleOutcome::ok());
+            }
+            load_template().await?
+        }
         "4" => setup_wizard(target).await?,
         _ => {
             crate::mprintln!(
@@ -134,6 +141,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             setup_quick_attack(target).await?
         }
     };
+
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
 
     // 2. Execution
     execute_scan(ctx, config).await
@@ -277,7 +288,7 @@ async fn setup_wizard(initial_target: &str) -> Result<DirBruteConfig> {
     {
         crate::mprintln!(
             "{}",
-            "Enter cookie string (e.g. 'cf_clearance=XXX; _cfduid=YYY')".dimmed()
+            "Enter cookie string (e.g. 'cf_clearance=<token>; _cfduid=<value>')".dimmed()
         );
         Some(cfg_prompt_required("cookies", "Cookies").await?)
     } else {
@@ -305,17 +316,14 @@ async fn setup_wizard(initial_target: &str) -> Result<DirBruteConfig> {
 // Interactive target parser logic
 async fn parse_target_interactive(raw: &str) -> Result<(String, String, u16, String)> {
     // Basic normalization from utils
-    let resolved_ip = if raw.is_empty() {
+    let raw_target = if raw.is_empty() {
         cfg_prompt_required("target", "Target Host/IP").await?
     } else {
-        let normalized = normalize_target(raw)?;
-        // strip port if present in normalized, we ask for it separately to allow http/https logic
-        if let Some((host, _)) = normalized.split_once(':') {
-            host.to_string()
-        } else {
-            normalized
-        }
+        raw.to_string()
     };
+    let normalized = normalize_target(&raw_target)?;
+    // Strip port if present while preserving bare IPv6 addresses.
+    let resolved_ip = crate::utils::sanitize::sanitize_host(&normalized);
 
     let use_https = cfg_prompt_yes_no("use_https", "Use HTTPS?", true).await?;
     let proto = if use_https {
@@ -371,7 +379,9 @@ async fn save_template(config: &DirBruteConfig) -> Result<()> {
     )
     .await?;
     let json = serde_json::to_string_pretty(config)?;
-    fs::write(&name, json).context("Failed to write template file")?;
+    tokio::fs::write(&name, json)
+        .await
+        .context("Failed to write template file")?;
     crate::mprintln!("Saved config to {}", name);
     Ok(())
 }
@@ -384,10 +394,8 @@ async fn load_template() -> Result<DirBruteConfig> {
 
     crate::mprintln!("{}", "Loaded Configuration:".green());
     crate::mprintln!(
-        "Target: {}://{}:{}{}",
-        config.protocol,
-        config.target_host,
-        config.port,
+        "Target: {}{}",
+        crate::utils::sanitize::build_base_url(&config.protocol, &config.target_host, config.port),
         config.base_path
     );
     crate::mprintln!("Mode: Level {}", config.scan_mode);
@@ -465,10 +473,13 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
             .bold()
     );
 
-    let base_url = format!(
-        "{}://{}:{}{}",
-        config.protocol, config.target_host, config.port, config.base_path
-    );
+    let origin =
+        crate::utils::sanitize::build_base_url(&config.protocol, &config.target_host, config.port);
+    let base_url = if config.base_path.starts_with('/') {
+        format!("{}{}", origin, config.base_path)
+    } else {
+        format!("{}/{}", origin, config.base_path)
+    };
 
     // Build Client
     let mut headers = header::HeaderMap::new();
@@ -495,6 +506,10 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
     let soft404: Soft404Signatures = {
         let mut sigs = Vec::new();
         for _ in 0..3 {
+            if ctx.is_cancelled() || crate::context::is_cancelled() {
+                return Ok(outcome);
+            }
+            ctx.rate_limit(&config.target_host).await;
             let probe_word = format!("rsprobe{}", rand::random::<u64>());
             let probe_url = format!("{}{}", base_url, encode_word(&probe_word));
             match client.get(&probe_url).send().await {
@@ -506,7 +521,10 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
                     )
                     .await
                     {
-                        Ok(bytes) => sigs.push((st, bytes.len() as u64)),
+                        Ok(bytes) => {
+                            let len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+                            sigs.push((st, len));
+                        }
                         Err(e) => {
                             crate::meprintln!("[!] dir_brute calibration body read failed: {e}");
                         }
@@ -559,7 +577,6 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
             let limiter = ctx.limiter.clone();
             let module_path = ctx.module_path.clone();
             let cancel = ctx.cancel.clone();
-            let delay = delay;
             let soft404 = Arc::clone(&soft404);
 
             async move {
@@ -606,7 +623,7 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
                             )
                             .await
                             {
-                                Ok(bytes) => bytes.len() as u64,
+                                Ok(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                                 Err(e) => {
                                     crate::meprintln!(
                                         "[!] dir_brute body read failed for {}: {}",
@@ -687,7 +704,7 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
                 }
             }
         })
-        .buffer_unordered(config.concurrency)
+        .buffer_unordered(config.concurrency.max(1))
         .for_each(|_| async {})
         .await;
 
@@ -758,7 +775,7 @@ async fn execute_scan(ctx: &ModuleCtx, config: DirBruteConfig) -> Result<ModuleO
             .context("Failed to write to buffer")?;
         }
 
-        fs::write(&filename, file_content)?;
+        tokio::fs::write(&filename, file_content).await?;
         crate::mprintln!("Results saved to {}", filename.green());
     }
 

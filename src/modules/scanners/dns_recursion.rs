@@ -55,11 +55,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let mut outcome = ModuleOutcome::ok();
 
-    let mut targets = vec![TargetSpec {
-        input: initial_target.to_string(),
-        host: initial_target.to_string(),
-        port: None,
-    }];
+    let mut targets = vec![parse_target_spec(initial_target)];
 
     let needs_default_port = targets.iter().any(|t| t.port.is_none());
     let default_port = if needs_default_port {
@@ -79,7 +75,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     .await?;
     let record_type = parse_record_type(&record_input)?;
 
-    let timeout_secs = cfg_prompt_int_range("timeout", "Timeout (seconds)", 5, 1, 60).await? as u64;
+    let timeout_secs =
+        u64::try_from(cfg_prompt_int_range("timeout", "Timeout (seconds)", 5, 1, 60).await?)
+            .context("Invalid timeout value")?;
+
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     crate::mprintln!(
         "[*] Prepared {} query for {} across {} target(s)",
@@ -100,8 +102,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!();
 
     for spec in targets.drain(..) {
+        if ctx.is_cancelled() {
+            break;
+        }
         let port = spec.port.unwrap_or(default_port);
-        let display = format_endpoint(&spec.host, port);
+        let display = crate::utils::network::format_host_port(&spec.host, port);
         crate::mprintln!(
             "\n[*] Processing target {} (input: {})",
             display.cyan(),
@@ -124,12 +129,28 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     &name,
                     record_type,
                     timeout_secs,
-                    &mut vulnerable_count,
-                    &mut outcome,
                 )
                 .await
                 {
-                    Ok(()) => any_success = true,
+                    Ok(is_vulnerable) => {
+                        any_success = true;
+                        if is_vulnerable {
+                            vulnerable_count += 1;
+                            outcome.findings.push(Finding {
+                                target: resolved_display.clone(),
+                                kind: FindingKind::Vulnerable,
+                                message: format!(
+                                    "Open DNS recursion PROVEN at {} (recursive answer for {} {} with RD+RA, non-authoritative)",
+                                    resolved_display, name, record_type
+                                ),
+                                data: Some(serde_json::json!({
+                                    "host": resolved_display,
+                                    "port": socket_addr.port(),
+                                    "service": "dns-open-resolver",
+                                })),
+                            });
+                        }
+                    }
                     Err(err) => {
                         crate::meprintln!(
                             "{}",
@@ -179,7 +200,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
     }
 
-    if any_success {
+    if ctx.is_cancelled() || any_success {
         Ok(outcome)
     } else {
         Err(last_error.unwrap_or_else(|| anyhow!("All targets failed.")))
@@ -193,9 +214,7 @@ async fn query_target(
     name: &Name,
     record_type: RecordType,
     timeout_secs: u64,
-    vulnerable_count: &mut usize,
-    outcome: &mut ModuleOutcome,
-) -> Result<()> {
+) -> Result<bool> {
     crate::mprintln!(
         "[*] Sending {} query (timeout {}s) to {}",
         record_type,
@@ -205,8 +224,9 @@ async fn query_target(
 
     let stream = UdpClientStream::builder(socket_addr, TokioRuntimeProvider::new()).build();
 
-    let (mut client, bg) = Client::connect(stream)
+    let (mut client, bg) = timeout(Duration::from_secs(timeout_secs), Client::connect(stream))
         .await
+        .context("DNS client connect timed out")?
         .context("Failed to initiate DNS client")?;
     // Tracked spawn: aborted with the run instead of leaking detached.
     ctx.spawn(async move {
@@ -224,26 +244,7 @@ async fn query_target(
     .with_context(|| format!("DNS query to {} failed", display_target))?;
 
     let (message, _) = response.into_parts();
-    let is_vulnerable = report_result(&message, display_target, record_type);
-
-    if is_vulnerable {
-        *vulnerable_count += 1;
-        outcome.findings.push(Finding {
-            target: display_target.to_string(),
-            kind: FindingKind::Vulnerable,
-            message: format!(
-                "Open DNS recursion PROVEN at {} (recursive answer for {} {} with RD+RA, non-authoritative)",
-                display_target, name, record_type
-            ),
-            data: Some(serde_json::json!({
-                "host": display_target,
-                "port": 53,
-                "service": "dns-open-resolver",
-            })),
-        });
-    }
-
-    Ok(())
+    Ok(report_result(&message, display_target, record_type))
 }
 
 /// Pure open-recursion proof predicate (unit-tested).
@@ -304,14 +305,8 @@ fn report_result(message: &Message, display_target: &str, record_type: RecordTyp
         crate::mprintln!(
             "{}",
             format!(
-                "[+] {} PROVEN open recursion (RD+RA, non-authoritative answer) for {} {} queries.",
-                display_target,
-                record_type,
-                if authoritative {
-                    "(authoritative data returned)"
-                } else {
-                    ""
-                }
+                "[+] {} PROVEN open recursion (RD+RA, non-authoritative answer) for {} queries.",
+                display_target, record_type
             )
             .green()
             .bold()
@@ -370,30 +365,61 @@ fn parse_record_type(input: &str) -> Result<RecordType> {
     }
 }
 
-async fn resolve_target(host: &str, port: u16) -> Result<(SocketAddr, String)> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        let addr = SocketAddr::new(ip, port);
-        return Ok((addr, format_endpoint(host, port)));
+fn parse_target_spec(raw: &str) -> TargetSpec {
+    let trimmed = raw.trim();
+    match trimmed.parse::<SocketAddr>() {
+        Ok(sa) => {
+            return TargetSpec {
+                input: raw.to_string(),
+                host: sa.ip().to_string(),
+                port: Some(sa.port()),
+            };
+        }
+        Err(e) => tracing::trace!("Target '{}' is not a SocketAddr ({e})", trimmed),
     }
-
-    let mut addrs_iter = tokio::net::lookup_host((host, port))
-        .await
-        .with_context(|| format!("Unable to resolve '{}:{}'", host, port))?;
-    let addr = addrs_iter
-        .next()
-        .ok_or_else(|| anyhow!("No socket addresses resolved for '{}:{}'", host, port))?;
-    Ok((addr, addr.to_string()))
+    if trimmed.parse::<IpAddr>().is_ok() {
+        return TargetSpec {
+            input: raw.to_string(),
+            host: trimmed.to_string(),
+            port: None,
+        };
+    }
+    if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if !h.contains(':') {
+            match p.parse::<u16>() {
+                Ok(port) => {
+                    return TargetSpec {
+                        input: raw.to_string(),
+                        host: crate::utils::sanitize::sanitize_host(h),
+                        port: Some(port),
+                    };
+                }
+                Err(e) => tracing::trace!("Suffix '{}' on '{}' is not a port ({e})", p, trimmed),
+            }
+        }
+    }
+    TargetSpec {
+        input: raw.to_string(),
+        host: crate::utils::sanitize::sanitize_host(trimmed),
+        port: None,
+    }
 }
 
-// random_test_domain removed per request
-
-// Unused local functions removed
-
-fn format_endpoint(host: &str, port: u16) -> String {
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V6(_)) => format!("[{}]:{}", host, port),
-        _ => crate::utils::network::format_host_port(host, port),
-    }
+async fn resolve_target(host: &str, port: u16) -> Result<(SocketAddr, String)> {
+    let addr = crate::utils::network::resolve_host_port_one(host, port)
+        .await
+        .with_context(|| {
+            format!(
+                "Unable to resolve '{}'",
+                crate::utils::network::format_host_port(host, port)
+            )
+        })?;
+    let display = if host.parse::<IpAddr>().is_ok() {
+        crate::utils::network::format_host_port(host, port)
+    } else {
+        addr.to_string()
+    };
+    Ok((addr, display))
 }
 
 fn validate_domain_input(input: &str) -> Result<String> {

@@ -29,6 +29,8 @@ use std::sync::LazyLock;
 pub enum OptionKind {
     /// TCP/UDP port: integer 1..=65535.
     Port,
+    /// Comma-separated list of TCP/UDP ports in 1..=65535 (e.g. `80,443`).
+    PortList,
     /// Non-negative integer. `0` is meaningful (unlimited / disabled) where the
     /// description says so.
     UInt,
@@ -193,8 +195,8 @@ pub const KNOWN_OPTIONS: &[OptionSpec] = &[
     },
     OptionSpec {
         key: "prescan_port",
-        description: "Port the pre-scan probes",
-        kind: OptionKind::Port,
+        description: "Port(s) the pre-scan probes (e.g. 80 or 80,443)",
+        kind: OptionKind::PortList,
         alias: "",
     },
     OptionSpec {
@@ -254,12 +256,7 @@ const ALIASES: &[(&str, &str)] = &[
 ];
 
 static KEY_INDEX: LazyLock<std::collections::HashMap<&'static str, &'static OptionSpec>> =
-    LazyLock::new(|| {
-        KNOWN_OPTIONS
-            .iter()
-            .map(|spec| (spec.key, spec))
-            .collect()
-    });
+    LazyLock::new(|| KNOWN_OPTIONS.iter().map(|spec| (spec.key, spec)).collect());
 
 /// Canonicalise an option key: case-fold, then fold any known alias onto its
 /// canonical spelling. Unknown keys pass through lower-cased so a module key
@@ -286,18 +283,60 @@ pub fn is_framework_key(raw: &str) -> bool {
 pub fn validate(spec: &OptionSpec, value: &str) -> anyhow::Result<()> {
     let trimmed = value.trim();
     match spec.kind {
-        OptionKind::Port => match trimmed.parse::<u16>() {
-            Ok(0) => Err(anyhow::anyhow!(
-                "'{}' must be a port 1-65535 (0 clears only source_port)",
-                spec.key
-            )),
-            Ok(_) => Ok(()),
-            Err(e) => Err(anyhow::anyhow!(
-                "'{}' expects a port 1-65535, got '{}' ({e})",
-                spec.key,
-                value
-            )),
-        },
+        OptionKind::Port => {
+            if spec.key == "source_port" && (trimmed.is_empty() || trimmed == "0") {
+                return Ok(());
+            }
+            match trimmed.parse::<u16>() {
+                Ok(0) => Err(anyhow::anyhow!(
+                    "'{}' must be a port 1-65535 (0 clears only source_port)",
+                    spec.key
+                )),
+                Ok(_) => Ok(()),
+                Err(e) => Err(anyhow::anyhow!(
+                    "'{}' expects a port 1-65535, got '{}' ({e})",
+                    spec.key,
+                    value
+                )),
+            }
+        }
+        OptionKind::PortList => {
+            let mut count = 0usize;
+            for part in trimmed.split(',') {
+                let p = part.trim();
+                if p.is_empty() {
+                    return Err(anyhow::anyhow!(
+                        "'{}' contains an empty port entry (expected e.g. '80,443')",
+                        spec.key
+                    ));
+                }
+                match p.parse::<u16>() {
+                    Ok(0) => {
+                        return Err(anyhow::anyhow!(
+                            "'{}' port '{}' must be 1-65535 (port 0 is invalid)",
+                            spec.key,
+                            p
+                        ));
+                    }
+                    Ok(_) => count += 1,
+                    Err(e) => {
+                        return Err(anyhow::anyhow!(
+                            "'{}' contains invalid port '{}' ({}; expected 1-65535)",
+                            spec.key,
+                            p,
+                            e
+                        ));
+                    }
+                }
+            }
+            if count == 0 {
+                return Err(anyhow::anyhow!(
+                    "'{}' must specify at least one port 1-65535",
+                    spec.key
+                ));
+            }
+            Ok(())
+        }
         OptionKind::UInt => match trimmed.parse::<u64>() {
             Ok(_) => Ok(()),
             Err(e) => Err(anyhow::anyhow!(
@@ -338,7 +377,17 @@ pub fn validate(spec: &OptionSpec, value: &str) -> anyhow::Result<()> {
 pub fn is_bool_literal(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
-        "y" | "yes" | "true" | "1" | "on" | "n" | "no" | "false" | "0" | "off" | "enabled" | "disabled"
+        "y" | "yes"
+            | "true"
+            | "1"
+            | "on"
+            | "n"
+            | "no"
+            | "false"
+            | "0"
+            | "off"
+            | "enabled"
+            | "disabled"
     )
 }
 
@@ -357,7 +406,7 @@ pub fn suggest(typo: &str) -> Option<&'static str> {
     let mut best: Option<(usize, &'static str)> = None;
     for spec in KNOWN_OPTIONS {
         let key = spec.key;
-        let dist = if key.starts_with(&lower) || lower.starts_with(key) {
+        let dist = if key.starts_with(&lower) {
             0
         } else {
             edit_distance(&lower, key)
@@ -418,10 +467,9 @@ mod tests {
         // prefers `module_timeout`, falling back to `timeout`).
         assert!(is_framework_key("timeout")); // audit-allow: test
         assert!(is_framework_key("module_timeout")); // audit-allow: test
-        assert_ne!( // audit-allow: test
-            find("timeout").map(|s| s.key),
-            find("module_timeout").map(|s| s.key)
-        );
+        let k_timeout = find("timeout").map(|s| s.key);
+        let k_mod_timeout = find("module_timeout").map(|s| s.key);
+        assert_ne!(k_timeout, k_mod_timeout); // audit-allow: test
     }
 
     #[test]

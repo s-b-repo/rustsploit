@@ -29,6 +29,45 @@ use once_cell::sync::Lazy;
 struct ActiveSink {
     file: File,
     tag: u64,
+    /// Owning tenant id (`None` for local CLI/shell). Prevents concurrent
+    /// tenant-scoped runs from ever splicing output into a foreground file.
+    owner_tenant: Option<String>,
+    /// Nesting count so recursive `run_module_collecting` calls (e.g. attack
+    /// chains) keep the outer run's sink open until the outermost guard drops.
+    depth: usize,
+}
+
+/// RAII guard returned by [`begin_scoped`]. Drops the active sink cleanly on
+/// normal exit, early `?`, cancellation, or panic.
+pub(crate) struct SinkGuard {
+    active: bool,
+}
+
+impl Drop for SinkGuard {
+    fn drop(&mut self) {
+        if self.active {
+            end();
+        }
+    }
+}
+
+/// Begin auto-saving with an RAII drop guard. If a sink is already active for
+/// the same owner (nested module invocation such as an attack chain), bumps
+/// its nesting depth instead of overwriting and prematurely closing the outer
+/// sink.
+pub(crate) fn begin_scoped(module_path: &str) -> SinkGuard {
+    let caller_tenant = crate::tenant::current_tenant_id();
+    {
+        let mut guard = sink_write();
+        if let Some(sink) = guard.as_mut()
+            && sink.owner_tenant == caller_tenant
+        {
+            sink.depth = sink.depth.saturating_add(1);
+            return SinkGuard { active: true };
+        }
+    }
+    begin(module_path);
+    SinkGuard { active: true }
 }
 
 /// Sentinel for "no run is being saved".
@@ -165,7 +204,13 @@ pub fn begin(module_path: &str) {
                 warn_once(e);
             }
             let tag = RUN_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
-            *sink_write() = Some(ActiveSink { file, tag });
+            let owner_tenant = crate::tenant::current_tenant_id();
+            *sink_write() = Some(ActiveSink {
+                file,
+                tag,
+                owner_tenant,
+                depth: 1,
+            });
         }
         Err(e) => {
             crate::meprintln!("[!] Could not open results file {}: {e}", path.display());
@@ -173,20 +218,29 @@ pub fn begin(module_path: &str) {
     }
 }
 
-/// Stop auto-saving the current run and drop the file handle.
+/// Stop auto-saving the current run (decrementing nesting depth for nested
+/// invocations) and drop the file handle when the outermost guard exits.
 pub fn end() {
+    let mut guard = sink_write();
+    if let Some(sink) = guard.as_mut() {
+        if sink.depth > 1 {
+            sink.depth -= 1;
+            return;
+        }
+    }
     reset_warned();
-    *sink_write() = None;
+    *guard = None;
 }
 
 /// Append one entry (single `write_all`, under the write lock) to the active
-/// sink, if any and only if it still belongs to the run that was active when
-/// this line was produced (see [`ActiveSink::tag`]).
+/// sink, if any and only if it belongs to the same tenant and is not inside a
+/// captured `OUTPUT_BUFFER` (API/MCP/job/dry-run).
 fn write_entry(text: &str, newline: bool) {
     let tag = active_tag();
     if tag == NO_RUN {
         return;
     }
+    let caller_tenant = crate::tenant::current_tenant_id();
     let mut buf = String::with_capacity(text.len() + 1);
     buf.push_str(text);
     if newline {
@@ -195,6 +249,7 @@ fn write_entry(text: &str, newline: bool) {
     let mut guard = sink_write();
     if let Some(sink) = guard.as_mut()
         && sink.tag == tag
+        && sink.owner_tenant == caller_tenant
     {
         if let Err(e) = sink.file.write_all(buf.as_bytes()) {
             warn_once(e);

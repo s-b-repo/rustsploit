@@ -56,7 +56,7 @@ impl DesktopEnvironment {
 
     /// Is this a session the framework knows how to talk to?
     pub(crate) fn is_known(&self) -> bool {
-        matches!(self, DesktopEnvironment::Plasma | DesktopEnvironment::Gnome)
+        !matches!(self, DesktopEnvironment::Unknown)
     }
 }
 
@@ -138,9 +138,26 @@ pub(crate) async fn notifications_available() -> bool {
     let Ok(conn) = zbus::Connection::session().await else {
         return false;
     };
-    zbus::Proxy::new(&conn, NOTIFY_BUS_NAME, NOTIFY_OBJECT_PATH, NOTIFY_INTERFACE)
+    let Ok(dbus) = zbus::Proxy::new(
+        &conn,
+        "org.freedesktop.DBus",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus",
+    )
+    .await
+    else {
+        return false;
+    };
+    match dbus
+        .call::<_, _, bool>("NameHasOwner", &(NOTIFY_BUS_NAME,))
         .await
-        .is_ok()
+    {
+        Ok(owned) => owned,
+        Err(e) => {
+            tracing::debug!("desktop: NameHasOwner({NOTIFY_BUS_NAME}) failed: {e}");
+            false
+        }
+    }
 }
 
 /// Without the `desktop` feature there is no session-bus client, so no
@@ -185,7 +202,7 @@ pub(crate) async fn notify(title: &str, body: &str, urgency: Urgency) -> anyhow:
         body.to_string(),         // body
         Vec::<String>::new(),     // actions (none)
         hints,                    // hints: a{sv}, carries urgency as a byte
-        0i32,                     // expire_timeout (0 = server default)
+        -1i32,                    // expire_timeout (-1 = server default; 0 = never expire)
     );
     // `Proxy::call` is generic over the reply type; `Notify` returns the
     // notification id (a u32). Without the annotation Rust cannot infer it.

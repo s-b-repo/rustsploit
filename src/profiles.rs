@@ -32,12 +32,12 @@ pub struct ProfileContents {
     pub skipped: Vec<String>,
 }
 
-pub fn load_profile(path: &Path) -> Result<ProfileContents> {
-    let content = std::fs::read_to_string(path)
-        .with_context(|| format!("Failed to read profile '{}'", path.display()))?;
+/// Maximum size of a TOML profile file (1 MiB).
+const MAX_PROFILE_BYTES: u64 = 1024 * 1024;
 
-    let table: toml::Table = toml::from_str(&content)
-        .with_context(|| format!("Invalid TOML in '{}'", path.display()))?;
+fn parse_profile_str(content: &str, path: &Path) -> Result<ProfileContents> {
+    let table: toml::Table =
+        toml::from_str(content).with_context(|| format!("Invalid TOML in '{}'", path.display()))?;
 
     let mut contents = ProfileContents::default();
     for (key, value) in &table {
@@ -48,6 +48,15 @@ pub fn load_profile(path: &Path) -> Result<ProfileContents> {
             && let toml::Value::Table(sub) = value
         {
             for (sub_key, sub_val) in sub {
+                if sub_key.trim().starts_with("__") {
+                    anyhow::bail!(
+                        "Reserved key '{}.{}' is not allowed inside [{}] in '{}'",
+                        key,
+                        sub_key,
+                        key,
+                        path.display()
+                    );
+                }
                 if let Some(val_str) = toml_scalar_to_string(sub_val) {
                     contents.options.insert(sub_key.clone(), val_str);
                 } else {
@@ -76,17 +85,79 @@ pub fn load_profile(path: &Path) -> Result<ProfileContents> {
             );
             continue;
         };
-        // Reserved session-state keys are split out; everything else is an
-        // option.
+        // Reserved session-state keys are split out; any other `__*` key is
+        // rejected so a profile cannot inject internal transport state.
         match key.as_str() {
             MODULE_KEY => contents.module = Some(val_str),
             TARGET_KEY => contents.target = Some(val_str),
+            other if other.trim().starts_with("__") => {
+                anyhow::bail!(
+                    "Reserved key '{}' is not allowed in profile '{}'",
+                    other,
+                    path.display()
+                );
+            }
             _ => {
                 contents.options.insert(key.clone(), val_str);
             }
         }
     }
     Ok(contents)
+}
+
+pub fn load_profile(path: &Path) -> Result<ProfileContents> {
+    use std::io::Read;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("Failed to read profile '{}'", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(MAX_PROFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .with_context(|| format!("Failed to read profile '{}'", path.display()))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_PROFILE_BYTES {
+        anyhow::bail!(
+            "Profile '{}' exceeds {} byte limit",
+            path.display(),
+            MAX_PROFILE_BYTES
+        );
+    }
+    let content = String::from_utf8(raw)
+        .with_context(|| format!("Profile '{}' is not valid UTF-8", path.display()))?;
+    parse_profile_str(&content, path)
+}
+
+pub async fn load_profile_async(path: &Path) -> Result<ProfileContents> {
+    use tokio::io::AsyncReadExt;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::native::io::O_NOFOLLOW);
+    let file = opts
+        .open(path)
+        .await
+        .with_context(|| format!("Failed to read profile '{}'", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(MAX_PROFILE_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .await
+        .with_context(|| format!("Failed to read profile '{}'", path.display()))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_PROFILE_BYTES {
+        anyhow::bail!(
+            "Profile '{}' exceeds {} byte limit",
+            path.display(),
+            MAX_PROFILE_BYTES
+        );
+    }
+    let content = String::from_utf8(raw)
+        .with_context(|| format!("Profile '{}' is not valid UTF-8", path.display()))?;
+    parse_profile_str(&content, path)
 }
 
 fn toml_scalar_to_string(value: &toml::Value) -> Option<String> {
@@ -179,7 +250,8 @@ pub fn load_run_config(
 /// profile is never half-applied, so a failure part-way through must undo the
 /// options that already landed (bug 2.53).
 async fn restore_options(snapshot: &HashMap<String, String>) -> Result<()> {
-    let go = &crate::global_options::GLOBAL_OPTIONS;
+    let scope = crate::tenant::resolve();
+    let go = scope.global_options();
     let current = go.all().await;
     let mut failures: Vec<String> = Vec::new();
     for (key, value) in snapshot {
@@ -215,7 +287,7 @@ async fn restore_options(snapshot: &HashMap<String, String>) -> Result<()> {
 /// a half-applied profile used to look like a success while the shell ran with
 /// a mixture of old and new options (bug 2.53).
 pub async fn apply_profile(path: &Path) -> Result<ProfileContents> {
-    let contents = load_profile(path)?;
+    let contents = load_profile_async(path).await?;
     // Report the keys that could not be applied at all, with a count, so an
     // operator who pointed at a profile knows their entries were not all used
     // (bug 2.54).
@@ -232,35 +304,51 @@ pub async fn apply_profile(path: &Path) -> Result<ProfileContents> {
             contents.skipped.join(", ")
         );
     }
-    let go = &crate::global_options::GLOBAL_OPTIONS;
+    let scope = crate::tenant::resolve();
+    let go = scope.global_options();
     let before = go.all().await;
     let mut applied = 0usize;
     for (key, value) in &contents.options {
-        // `set` returns false when the key/value is too long or the store is
-        // full; roll back and surface it instead of dropping the bool, so a
-        // profile that cannot be applied is not reported as a success.
-        if go.set(key, value).await {
-            applied += 1;
-            continue;
+        let canonical = crate::options::canonical_key(key);
+        if canonical.is_empty() || canonical.starts_with("__") {
+            if applied > 0 {
+                if let Err(restore_err) = restore_options(&before).await {
+                    crate::meprintln!("[!] Profile rollback incomplete: {restore_err}");
+                }
+            }
+            return Err(anyhow::anyhow!(
+                "profile '{}' contains reserved or empty option key '{}'",
+                path.display(),
+                key
+            ));
         }
-        crate::meprintln!(
-            "[!] Profile '{}': could not apply option '{}' — rolled back the {} option(s) already applied.",
-            path.display(),
-            key,
-            applied
-        );
-        if let Err(restore_err) = restore_options(&before).await {
-            // A failed rollback must be loud: the state is now neither the old
-            // one nor the profile's.
-            crate::meprintln!("[!] Profile rollback incomplete: {restore_err}");
+        match go.set_checked(key, value).await {
+            Ok(()) => {
+                applied += 1;
+            }
+            Err(err) => {
+                crate::meprintln!(
+                    "[!] Profile '{}': could not apply option '{}' ({}) — rolled back the {} option(s) already applied.",
+                    path.display(),
+                    key,
+                    err,
+                    applied
+                );
+                if let Err(restore_err) = restore_options(&before).await {
+                    // A failed rollback must be loud: the state is now neither the old
+                    // one nor the profile's.
+                    crate::meprintln!("[!] Profile rollback incomplete: {restore_err}");
+                }
+                return Err(anyhow::anyhow!(
+                    "could not apply profile option '{}': {} \
+                     ({} of {} options had been applied; rolled back)",
+                    key,
+                    err,
+                    applied,
+                    contents.options.len()
+                ));
+            }
         }
-        return Err(anyhow::anyhow!(
-            "could not apply profile option '{}': the value is too long or the option store is full \
-             ({} of {} options had been applied; rolled back)",
-            key,
-            applied,
-            contents.options.len()
-        ));
     }
     Ok(contents)
 }
@@ -274,7 +362,7 @@ pub struct SaveProfileState<'a> {
 }
 
 pub async fn save_profile(path: &Path, state: &SaveProfileState<'_>) -> Result<()> {
-    let opts = crate::global_options::GLOBAL_OPTIONS.all().await;
+    let opts = crate::tenant::resolve().global_options().all().await;
     let mut table = toml::Table::new();
     for (key, value) in &opts {
         table.insert(key.clone(), toml::Value::String(value.clone()));
@@ -298,7 +386,9 @@ pub async fn save_profile(path: &Path, state: &SaveProfileState<'_>) -> Result<(
         }
     }
     let content = toml::to_string_pretty(&table).context("Failed to serialize profile")?;
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;

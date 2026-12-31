@@ -29,8 +29,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     use crate::bluetooth::{classic, hci, inventory, sdp};
     use crate::module::{Finding, FindingKind};
 
-    crate::bluetooth::warn_no_fanout_once("classic_scan");
     let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+    crate::bluetooth::warn_no_fanout_once("classic_scan");
     let mut devices: Vec<crate::bluetooth::BtDevice> = Vec::new();
 
     // 1. BlueZ D-Bus discovery window (best effort — daemon may be absent).
@@ -51,6 +54,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     _ = ctx.cancel.cancelled() => {}
                 }
                 classic::stop_discovery(conn).await;
+                if ctx.is_cancelled() {
+                    return Ok(outcome);
+                }
                 for d in classic::list_devices(conn).await? {
                     devices.push(d.into());
                 }
@@ -60,32 +66,47 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // 2. Raw HCI inquiry — works even when BlueZ is down (needs root).
-    if devices.is_empty() {
+    if devices.is_empty() && !ctx.is_cancelled() {
         crate::mprintln!("[*] Running raw HCI inquiry (10s, GIAC) ...");
-        let mut sock = hci::HciSocket::open(
-            crate::bluetooth::adapter::adapter_index() as u16,
-            hci::HCI_CHANNEL_RAW,
-        )?;
-        for r in sock.inquiry(10, 30)? {
-            let mac = hci::bdaddr_to_string(&r.bdaddr);
-            let mut dev = crate::bluetooth::BtDevice {
-                mac: mac.clone(),
-                classic: true,
-                class_of_device: Some(r.class_of_device),
-                rssi: r.rssi.map(i16::from),
-                ..Default::default()
-            };
-            match sock.remote_name(&r.bdaddr) {
-                Ok(name) => dev.name = name,
-                Err(e) => {
-                    tracing::debug!(
-                        "remote name for {} failed: {e:#}",
-                        hci::bdaddr_to_string(&r.bdaddr)
-                    )
+        let adapter_idx = crate::bluetooth::adapter::adapter_index_async().await;
+        let dev_id = u16::try_from(adapter_idx)
+            .map_err(|e| anyhow::anyhow!("adapter index {adapter_idx} exceeds u16::MAX: {e}"))?;
+        let cancel = ctx.cancel.clone();
+        devices =
+            tokio::task::spawn_blocking(move || -> Result<Vec<crate::bluetooth::BtDevice>> {
+                let mut sock = hci::HciSocket::open(dev_id, hci::HCI_CHANNEL_RAW)?;
+                let mut found = Vec::new();
+                for r in sock.inquiry(10, 30)? {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    let mac = hci::bdaddr_to_string(&r.bdaddr);
+                    let mut dev = crate::bluetooth::BtDevice {
+                        mac: mac.clone(),
+                        classic: true,
+                        class_of_device: Some(r.class_of_device),
+                        rssi: r.rssi.map(i16::from),
+                        ..Default::default()
+                    };
+                    match sock.remote_name(&r.bdaddr) {
+                        Ok(name) => dev.name = name,
+                        Err(e) => {
+                            tracing::debug!(
+                                "remote name for {} failed: {e:#}",
+                                hci::bdaddr_to_string(&r.bdaddr)
+                            );
+                        }
+                    }
+                    found.push(dev);
                 }
-            }
-            devices.push(dev);
-        }
+                Ok(found)
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("HCI inquiry task failed: {e}"))??;
+    }
+
+    if ctx.is_cancelled() {
+        return Ok(outcome);
     }
 
     if devices.is_empty() {
@@ -98,21 +119,29 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .global_options()
         .get("sdp_browse")
         .await
-        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .map(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let mut inv = match inventory::load() {
-        Ok(inv) => inv,
-        Err(e) => {
+    let mut inv = match tokio::task::spawn_blocking(inventory::load).await {
+        Ok(Ok(inv)) => inv,
+        Ok(Err(e)) => {
             crate::meprintln!("[!] Could not load inventory (starting fresh): {e:#}");
+            std::collections::HashMap::new()
+        }
+        Err(e) => {
+            crate::meprintln!("[!] Inventory load task failed (starting fresh): {e:#}");
             std::collections::HashMap::new()
         }
     };
     for d in &devices {
+        if ctx.is_cancelled() {
+            break;
+        }
+        let safe_name = crate::utils::scrub_stored_text(&d.name);
         crate::mprintln!(
             "[+] Classic {} ({}) [{}] CoD={:?}",
             d.mac,
-            d.name,
+            safe_name,
             d.transport(),
             d.class_of_device
         );
@@ -121,18 +150,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             kind: FindingKind::Note,
             message: format!(
                 "Classic device {} ({}) CoD={:?}",
-                d.mac, d.name, d.class_of_device
+                d.mac, safe_name, d.class_of_device
             ),
             data: Some(serde_json::json!({
                 "mac": d.mac,
-                "name": d.name,
+                "name": safe_name,
                 "class_of_device": d.class_of_device,
                 "device_class": d.device_class(),
                 "uuids": d.uuids,
             })),
         });
 
-        if do_sdp {
+        if do_sdp && !ctx.is_cancelled() {
             match tokio::task::spawn_blocking({
                 let mac = d.mac.clone();
                 move || {
@@ -162,9 +191,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
         inventory::upsert(&mut inv, d);
     }
-    match inventory::save(&inv) {
-        Ok(()) => crate::mprintln!("[*] Inventory saved ({} devices).", inv.len()),
-        Err(e) => crate::meprintln!("[!] Could not persist inventory: {e:#}"),
+    let inv_len = inv.len();
+    match tokio::task::spawn_blocking(move || inventory::save(&inv)).await {
+        Ok(Ok(())) => crate::mprintln!("[*] Inventory saved ({inv_len} devices)."),
+        Ok(Err(e)) => crate::meprintln!("[!] Could not persist inventory: {e:#}"),
+        Err(e) => crate::meprintln!("[!] Inventory save task failed: {e:#}"),
     }
     Ok(outcome)
 }

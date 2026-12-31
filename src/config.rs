@@ -125,6 +125,7 @@ impl GlobalConfig {
                     .strip_prefix("seq:")
                     .or_else(|| lower.strip_prefix("sequential:"))
                 {
+                    let rest = rest.trim();
                     if !rest.is_empty() {
                         rest.parse::<std::net::Ipv4Addr>().map_err(|e| {
                             anyhow!(
@@ -167,14 +168,10 @@ impl GlobalConfig {
             return Ok(());
         }
 
-        // Check for path traversal attempts (only for non-file targets)
-        if trimmed.contains("..") || trimmed.contains("//") {
-            return Err(anyhow!(
-                "Target contains invalid characters (path traversal)"
-            ));
-        }
-
-        // Comma-separated multi-target: "10.0.0.1, 192.168.1.0/24, example.com"
+        // Comma-separated multi-target: "10.0.0.1, 192.168.1.0/24, ../targets.txt"
+        // Handled BEFORE the bare `".."` rejection so comma lists containing a
+        // relative host-file path like `10.0.0.1, ../targets.txt` canonicalize
+        // the file member instead of failing up front.
         if trimmed.contains(',') {
             let mut targets: Vec<String> = trimmed
                 .split(',')
@@ -185,8 +182,10 @@ impl GlobalConfig {
                 return Err(anyhow!("No valid targets in comma-separated list"));
             }
             if targets.len() == 1 {
-                // Single target after parsing — recurse without comma
-                return self.set_target(&targets[0]);
+                if let Some(only) = targets.first() {
+                    return self.set_target(only);
+                }
+                return Err(anyhow!("No valid targets in comma-separated list"));
             }
             // Validate each individual target. A file member is canonicalized
             // exactly as the single-file path is (eliminating `..`, symlinks
@@ -200,25 +199,20 @@ impl GlobalConfig {
                     continue;
                 }
                 if Self::is_sequential_marker(member) {
-                    // Validate the optional start IP here too, so a bad
-                    // `seq:<ip>` member fails at set time rather than deep in
-                    // the scheduler's fan-out. Lowercase ONCE into a binding:
-                    // borrowing `rest` out of a temporary `to_ascii_lowercase()`
-                    // result does not compile (the String would be dropped
-                    // while `rest` still points into it).
                     let lowered = member.to_ascii_lowercase();
                     if let Some(rest) = lowered
                         .strip_prefix("seq:")
                         .or_else(|| lowered.strip_prefix("sequential:"))
-                        && !rest.is_empty()
                     {
-                        let rest_owned = rest.to_string();
-                        rest_owned.parse::<std::net::Ipv4Addr>().map_err(|e| {
-                            anyhow!(
-                                "Invalid sequential start IP '{}' (expected an IPv4 address): {e}",
-                                rest_owned
-                            )
-                        })?;
+                        let rest = rest.trim();
+                        if !rest.is_empty() {
+                            rest.parse::<std::net::Ipv4Addr>().map_err(|e| {
+                                anyhow!(
+                                    "Invalid sequential start IP '{}' (expected an IPv4 address): {e}",
+                                    rest
+                                )
+                            })?;
+                        }
                     }
                     continue;
                 }
@@ -236,6 +230,12 @@ impl GlobalConfig {
                     *t = canonical_str;
                     continue;
                 }
+                if member.contains("..") || member.contains("//") {
+                    return Err(anyhow!(
+                        "Target '{}' contains invalid characters (path traversal)",
+                        member
+                    ));
+                }
                 if member.parse::<IpNetwork>().is_err() {
                     Self::validate_hostname_or_ip(member)?;
                 }
@@ -246,6 +246,13 @@ impl GlobalConfig {
                 .map_err(|e| anyhow!("Config lock poisoned: {e}"))?;
             *target_guard = Some(TargetConfig::Multi(targets));
             return Ok(());
+        }
+
+        // Check for path traversal attempts (only for non-file single targets)
+        if trimmed.contains("..") || trimmed.contains("//") {
+            return Err(anyhow!(
+                "Target contains invalid characters (path traversal)"
+            ));
         }
 
         // Try to parse as CIDR subnet first — but ONLY when an explicit prefix
@@ -352,65 +359,69 @@ impl GlobalConfig {
     /// mass-scan code paths (sweep advisory, fan-out, honeypot-skip) off and
     /// runs a mass scan as if it were a single host.
     pub(crate) fn is_subnet(&self) -> bool {
-        self.target
+        let snapshot = self
+            .target
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|t| matches!(t, TargetConfig::Subnet(_) | TargetConfig::Multi(_)))
+            .clone();
+        match snapshot {
+            Some(TargetConfig::Subnet(_) | TargetConfig::Multi(_)) => true,
+            Some(TargetConfig::Single(s)) => {
+                Self::is_unbounded_sweep(&s) || std::path::Path::new(&s).is_file()
+            }
+            None => false,
+        }
     }
 
-    /// Get the size of the target (number of IPs).
-    ///
-    /// A mass scan uses this for ETA and throttling, so an inaccurate count is
-    /// not cosmetic: it drives how the scheduler paces itself.
-    ///
-    /// - A single IP/hostname is 1.
-    /// - A subnet is its address count (computed, never expanded).
-    /// - `random` / `seq:` / `0.0.0.0` (whole-internet sweeps) report
-    ///   `u64::MAX`-class "unbounded" rather than 1. They were stored as
-    ///   `Single`, so they counted as 1 host — which made the scheduler treat a
-    ///   full-internet sweep as a single-target run (no advisory, no pacing).
-    /// - A comma-list member that is a host file contributes its real line
-    ///   count, streamed with a byte cap and lossy decoding so a huge or
-    ///   partially-binary wordlist cannot be slurped whole into memory, and one
-    ///   bad byte cannot fail the whole count.
-    /// - A file member that cannot be read is **not** silently counted as 1:
-    ///   the unreadable member is surfaced and the rest of the list is still
-    ///   reported. Counting a failure as `1` made an unreadable host file look
-    ///   like a one-host scan, so the scheduler silently under-paced it.
     pub(crate) fn get_target_size(&self) -> Option<u64> {
-        let target_guard = self.target.read().unwrap_or_else(|e| e.into_inner());
-        match target_guard.as_ref() {
-            // Mass-scan markers are stored as `Single` by `set_target`; they are
-            // unbounded sweeps, not one host.
-            Some(TargetConfig::Single(s)) if Self::is_unbounded_sweep(s) => Some(u64::MAX),
+        // Clone out of the RwLock before doing any filesystem I/O so readers
+        // and `set_target` writers are never blocked on file reads.
+        let snapshot = self
+            .target
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        match snapshot {
+            Some(TargetConfig::Single(s)) if Self::is_unbounded_sweep(&s) => Some(u64::MAX),
+            Some(TargetConfig::Single(s)) if std::path::Path::new(&s).is_file() => {
+                match Self::count_file_targets(&s) {
+                    Ok(lines) => Some(lines.max(1)),
+                    Err(e) => {
+                        tracing::warn!("could not count targets in host file '{}': {:#}", s, e);
+                        Some(1)
+                    }
+                }
+            }
             Some(TargetConfig::Single(_)) => Some(1),
-            Some(TargetConfig::Subnet(net)) => Some(Self::network_size(net)),
+            Some(TargetConfig::Subnet(net)) => Some(Self::network_size(&net)),
             Some(TargetConfig::Multi(targets)) => {
                 let mut total = 0u64;
                 let mut unreadable: Vec<&str> = Vec::new();
-                for t in targets {
-                    if let Ok(net) = t.parse::<IpNetwork>() {
-                        total = total.saturating_add(Self::network_size(&net));
-                    } else if std::path::Path::new(t).is_file() {
-                        match Self::count_file_targets(t) {
-                            Ok(lines) => total = total.saturating_add(lines.max(1)),
-                            Err(e) => {
-                                // Propagate the failure to the caller's view
-                                // rather than folding it into a flat 1, which
-                                // would under-report the scan size.
-                                unreadable.push(t.as_str());
-                                tracing::warn!(
-                                    "could not count targets in host file '{}': {:#}",
-                                    t,
-                                    e
-                                );
+                for t in &targets {
+                    match t.parse::<IpNetwork>() {
+                        Ok(net) => {
+                            total = total.saturating_add(Self::network_size(&net));
+                        }
+                        Err(parse_err) => {
+                            tracing::trace!("multi-target entry '{t}' is not a CIDR ({parse_err})");
+                            if std::path::Path::new(t).is_file() {
+                                match Self::count_file_targets(t) {
+                                    Ok(lines) => total = total.saturating_add(lines.max(1)),
+                                    Err(e) => {
+                                        unreadable.push(t.as_str());
+                                        tracing::warn!(
+                                            "could not count targets in host file '{}': {:#}",
+                                            t,
+                                            e
+                                        );
+                                    }
+                                }
+                            } else if Self::is_unbounded_sweep(t) {
+                                total = total.saturating_add(u64::MAX / 2);
+                            } else {
+                                total = total.saturating_add(1);
                             }
                         }
-                    } else if Self::is_unbounded_sweep(t) {
-                        total = total.saturating_add(u64::MAX / 2);
-                    } else {
-                        total = total.saturating_add(1);
                     }
                 }
                 if !unreadable.is_empty() {

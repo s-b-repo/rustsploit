@@ -61,23 +61,16 @@ impl FastRng {
     /// Fill a buffer with pseudo-random bytes (8 at a time, remainder copied).
     #[inline]
     pub(crate) fn fill_bytes(&mut self, buf: &mut [u8]) {
-        let mut i = 0;
-        while i + 8 <= buf.len() {
+        let mut chunks = buf.chunks_exact_mut(8);
+        for chunk in &mut chunks {
             let val = self.next_u64().to_le_bytes();
-            buf[i..i + 8].copy_from_slice(&val);
-            i += 8;
+            chunk.copy_from_slice(&val);
         }
-        if i < buf.len() {
+        let rem = chunks.into_remainder();
+        if !rem.is_empty() {
             let val = self.next_u64().to_le_bytes();
-            let remaining = buf.len() - i;
-            match (buf.get_mut(i..), val.get(..remaining)) {
-                (Some(dst), Some(src)) => dst.copy_from_slice(src),
-                _ => {
-                    tracing::warn!(
-                        "FastRng::fill_bytes slice out of range (i={i}, remaining={remaining}, len={})",
-                        buf.len()
-                    );
-                }
+            if let Some(src) = val.get(..rem.len()) {
+                rem.copy_from_slice(src);
             }
         }
     }
@@ -125,35 +118,27 @@ pub(crate) fn checksum_16(data: &[u8]) -> u16 {
 /// Processes 4 bytes at a time for throughput.
 #[inline(always)]
 pub(crate) fn sum_16(data: &[u8], init: u32) -> u32 {
-    let mut sum = init;
-    let mut i = 0;
-    let len = data.len();
-    // Fold the carry into the low 16 bits every iteration so `sum` stays bounded
-    // (< 2^17). The previous plain `+=` let the accumulator grow unbounded and
-    // overflow u32 once the buffer exceeded ~128 KiB — a debug-build panic and a
-    // silently-wrong checksum in release.
-    while i + 3 < len {
-        // Indices are guarded by the loop condition (i+3 < len).
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([data[i], data[i + 1]])));
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([data[i + 2], data[i + 3]])));
-        sum = (sum & 0xFFFF) + (sum >> 16);
-        i += 4;
-    }
-    if i + 1 < len {
-        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([data[i], data[i + 1]])));
-        i += 2;
-    }
-    if i < len {
-        match data.get(i) {
-            Some(&last) => {
-                sum = sum.wrapping_add(u32::from(u16::from_be_bytes([last, 0])));
-            }
-            None => {
-                tracing::warn!("sum_16 tail index {i} out of range (len {len}); ignoring");
-            }
+    // Fold `init` at entry so a large initial value near `u32::MAX` cannot
+    // overflow `wrapping_add` and lose the one's-complement end-around carry.
+    let mut sum = (init & 0xFFFF) + (init >> 16);
+    let mut chunks4 = data.chunks_exact(4);
+    for c in &mut chunks4 {
+        if let [b0, b1, b2, b3] = *c {
+            sum = sum.wrapping_add(u32::from(u16::from_be_bytes([b0, b1])));
+            sum = sum.wrapping_add(u32::from(u16::from_be_bytes([b2, b3])));
+            sum = (sum & 0xFFFF) + (sum >> 16);
         }
     }
-    sum
+    let mut chunks2 = chunks4.remainder().chunks_exact(2);
+    for c in &mut chunks2 {
+        if let [b0, b1] = *c {
+            sum = sum.wrapping_add(u32::from(u16::from_be_bytes([b0, b1])));
+        }
+    }
+    if let Some(&last) = chunks2.remainder().first() {
+        sum = sum.wrapping_add(u32::from(u16::from_be_bytes([last, 0])));
+    }
+    (sum & 0xFFFF) + (sum >> 16)
 }
 
 /// Derive a non-zero XorShift128+ state from (time, thread, pid). The

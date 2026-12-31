@@ -225,7 +225,7 @@ fn load_from_path(path: &Path) -> Result<Checkpoint> {
             MAX_CHECKPOINT_LINE_BYTES
         );
     }
-    budget = budget.saturating_sub(header_bytes.len() as u64);
+    budget = budget.saturating_sub(u64::try_from(header_bytes.len()).unwrap_or(u64::MAX));
     let header_line = String::from_utf8_lossy(&header_bytes);
     let header: CheckpointHeader = serde_json::from_str(header_line.trim())
         .with_context(|| format!("parse header of {}", path.display()))?;
@@ -240,7 +240,7 @@ fn load_from_path(path: &Path) -> Result<Checkpoint> {
         if consumed == 0 {
             break;
         }
-        budget = budget.saturating_sub(consumed as u64);
+        budget = budget.saturating_sub(u64::try_from(consumed).unwrap_or(u64::MAX));
         if line_truncated {
             // Skip malformed over-long lines instead of keeping a chopped
             // prefix as if it were a valid target entry.
@@ -526,10 +526,13 @@ impl CheckpointWriter {
         // (on Linux), and the next open would create a NEW file — exactly the
         // headerless resurrection this guards against.
         g.handle = None;
-        if g.path.exists() {
-            tokio::fs::remove_file(&g.path)
-                .await
-                .with_context(|| format!("rm {}", g.path.display()))?;
+        match tokio::fs::remove_file(&g.path).await {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(anyhow::Error::from(e))
+                    .with_context(|| format!("rm {}", g.path.display()));
+            }
         }
         Ok(())
     }
@@ -543,36 +546,12 @@ impl CheckpointWriter {
 /// Open the one append handle a checkpoint writer uses for the file's lifetime.
 /// `O_NOFOLLOW` means a symlink planted at the checkpoint path is refused at
 /// open time, so appends can never be redirected to another file.
-async fn open_append_handle(path: &Path) -> Result<tokio::fs::File> {
-    // std OpenOptions + `from_std` is the crate's established pattern for
-    // `O_NOFOLLOW` (tokio's own ext is not available here); appends are rare
-    // and the handle is created once per writer, so the sync open is fine.
+async fn open_append_handle(path: &Path) -> std::io::Result<tokio::fs::File> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(false).write(true).create(true).append(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let file = std::fs::OpenOptions::new()
-            .read(false)
-            .write(true)
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .custom_flags(crate::native::io::O_NOFOLLOW)
-            .open(path)
-            .with_context(|| format!("open {} for append", path.display()))?;
-        return Ok(tokio::fs::File::from_std(file));
-    }
-    #[cfg(not(unix))]
-    {
-        let file = tokio::fs::OpenOptions::new()
-            .read(false)
-            .write(true)
-            .create(true)
-            .append(true)
-            .open(path)
-            .await
-            .with_context(|| format!("open {} for append", path.display()))?;
-        Ok(file)
-    }
+    opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+    opts.open(path).await
 }
 
 /// Append the not-yet-persisted suffix to the checkpoint file.
@@ -611,7 +590,7 @@ async fn flush_locked(g: &mut tokio::sync::MutexGuard<'_, Inner>, allow_defer: b
             buf.push_str(&serde_json::to_string(&header)?);
             buf.push('\n');
         }
-        for entry in &g.cp.processed[g.persisted..] {
+        for entry in g.cp.processed.get(g.persisted..).unwrap_or(&[]) {
             // Entries are IPs/hostnames; guard against any stray newline so the
             // line-delimited format stays parseable.
             buf.push_str(&entry.replace(['\n', '\r'], ""));
@@ -628,26 +607,24 @@ async fn flush_locked(g: &mut tokio::sync::MutexGuard<'_, Inner>, allow_defer: b
     // that must not overlap the mutable handle borrow below).
     let retry_bytes = g.retry_buf.clone();
     let path_display = g.path.display().to_string();
-    // `handle` is absent only after `finish()`, which `flush` guards against.
-    let write_result: std::io::Result<()> = {
+    // Open + write errors BOTH flow into the `Err(e)` backoff path below so a
+    // failed open (e.g. ENOSPC/EACCES/ELOOP) backs off cleanly instead of
+    // returning early with zero backoff.
+    let write_result: std::io::Result<()> = async {
         if g.handle.is_none() {
             g.handle = Some(open_append_handle(&g.path).await?);
         }
-        let handle = match g.handle.as_mut() {
-            Some(h) => h,
-            // A `None` immediately after a successful open is unreachable;
-            // report it rather than panicking.
-            None => bail!("internal: append handle for {} vanished", path_display),
-        };
-        let mut r = handle.write_all(retry_bytes.as_bytes()).await;
-        if r.is_ok() {
-            r = handle.flush().await;
-        }
-        if r.is_ok() {
-            r = handle.sync_all().await;
-        }
-        r
-    };
+        let handle = g.handle.as_mut().ok_or_else(|| {
+            std::io::Error::other(format!(
+                "internal: append handle for {} vanished",
+                path_display
+            ))
+        })?;
+        handle.write_all(retry_bytes.as_bytes()).await?;
+        handle.flush().await?;
+        handle.sync_all().await
+    }
+    .await;
 
     match write_result {
         Ok(()) => {
@@ -718,7 +695,7 @@ fn checkpoints_base_dir() -> Result<PathBuf> {
         )
     })?;
     let base = home.join(".rustsploit").join("checkpoints");
-    match crate::context::current_tenant_id() {
+    match crate::tenant::current_tenant_id() {
         Some(tid) => {
             let dir = hash_tenant_id(&tid);
             if dir.is_empty() {
@@ -759,10 +736,32 @@ fn scan_file_stem(scan_id: &str) -> String {
     }
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(scan_id.as_bytes());
-    format!("{}-{}", sanitized, &hex::encode(digest)[..12])
+    let encoded = hex::encode(digest);
+    format!("{}-{}", sanitized, encoded.get(..12).unwrap_or(&encoded))
 }
 
 const MAX_SCAN_STEM_LEN: usize = 96;
+const MAX_MARKER_BYTES: u64 = 128;
+
+async fn read_marker_bounded(path: &Path) -> std::io::Result<String> {
+    use tokio::io::AsyncReadExt;
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::native::io::O_NOFOLLOW);
+    let file = opts.open(path).await?;
+    let mut raw = Vec::new();
+    file.take(MAX_MARKER_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .await?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_MARKER_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "resume marker exceeds 128-byte cap",
+        ));
+    }
+    String::from_utf8(raw).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
 
 fn checkpoint_path(scan_id: &str) -> Result<PathBuf> {
     Ok(checkpoints_base_dir()?.join(format!("{}.json", scan_file_stem(scan_id))))
@@ -780,10 +779,6 @@ fn seq_marker_path(scan_id: &str) -> Result<PathBuf> {
 }
 
 /// Read the sequential resume point (last dispatched IPv4 as u32), if any.
-///
-/// Async + `tokio::fs`: called from the scheduler's async sequential fan-out;
-/// blocking I/O there would stall a runtime worker (tiny file, but the rule
-/// holds).
 pub async fn read_seq_marker(scan_id: &str) -> Option<u32> {
     let path = match seq_marker_path(scan_id) {
         Ok(p) => p,
@@ -792,7 +787,7 @@ pub async fn read_seq_marker(scan_id: &str) -> Option<u32> {
             return None;
         }
     };
-    match tokio::fs::read_to_string(&path).await {
+    match read_marker_bounded(&path).await {
         Ok(s) => match s.trim().parse::<u32>() {
             Ok(v) => Some(v),
             Err(e) => {
@@ -809,17 +804,15 @@ pub async fn read_seq_marker(scan_id: &str) -> Option<u32> {
 }
 
 /// Persist the sequential high-water IPv4.
-///
-/// Written tmp+rename behind `O_NOFOLLOW` so the marker is atomic (a crash
-/// mid-write cannot leave a half-written integer that resumes mid-sweep) and a
-/// planted symlink is refused rather than followed. Failures are surfaced: a
-/// silently-dropped marker makes a cancelled sweep restart from the beginning
-/// (billion-address re-scan) with no operator-visible reason.
 pub async fn write_seq_marker(scan_id: &str, ip: u32) {
     let path = match seq_marker_path(scan_id) {
         Ok(p) => p,
         Err(e) => {
-            crate::meprintln!("[!] Cannot resolve seq marker path for '{}': {}", scan_id, e);
+            crate::meprintln!(
+                "[!] Cannot resolve seq marker path for '{}': {}",
+                scan_id,
+                e
+            );
             return;
         }
     };
@@ -839,11 +832,6 @@ pub async fn clear_seq_marker(scan_id: &str) {
 }
 
 // ---- Streaming-bruteforce batch resume ----------------------------------
-//
-// A streaming bruteforce of a large password wordlist processes the file in
-// fixed-size batches. With `setg bruteforce_resume y` the engine records the
-// index of the last fully-completed batch, keyed by (target, port, wordlist,
-// size), so an interrupted run skips already-tried batches on restart.
 
 fn bruteforce_marker_path(key: &str) -> Result<PathBuf> {
     Ok(checkpoints_base_dir()?.join(format!("{}.bfr", scan_file_stem(key))))
@@ -851,20 +839,15 @@ fn bruteforce_marker_path(key: &str) -> Result<PathBuf> {
 
 /// Read the last fully-completed batch index for a streaming bruteforce, or 0
 /// when there is no marker (start from the beginning).
-///
-/// Async + `tokio::fs`: callers are the async bruteforce engine.
 pub async fn read_bruteforce_marker(key: &str) -> usize {
     let path = match bruteforce_marker_path(key) {
         Ok(p) => p,
         Err(e) => {
-            tracing::error!(
-                "bruteforce marker path for key unavailable: {:#}",
-                e
-            );
+            tracing::error!("bruteforce marker path for key unavailable: {:#}", e);
             return 0;
         }
     };
-    match tokio::fs::read_to_string(&path).await {
+    match read_marker_bounded(&path).await {
         Ok(s) => match s.trim().parse::<usize>() {
             Ok(v) => v,
             Err(e) => {
@@ -905,114 +888,14 @@ pub async fn clear_bruteforce_marker(key: &str) {
     remove_marker(&path, "bruteforce").await;
 }
 
-/// Atomically replace `path` with `content` (tmp + rename, `O_NOFOLLOW`,
-/// owner-only mode). Failures are reported to the operator: a silent marker
-/// write failure is indistinguishable from "no marker", which silently
-/// restarts an interrupted run from the beginning.
+/// Atomically replace `path` with `content` via `persistence::atomic_write`
+/// (`O_EXCL` + `O_NOFOLLOW` + mode `0o600` + fsync + rename).
 async fn write_marker(path: &Path, content: &str) {
-    if let Some(parent) = path.parent()
-        && let Err(e) = tokio::fs::create_dir_all(parent).await
-    {
+    if let Err(e) = crate::utils::persistence::atomic_write(path, content.as_bytes()).await {
         crate::meprintln!(
-            "[!] Cannot create checkpoint directory {}: {} — resume markers for this scan will not persist",
-            parent.display(),
-            e
+            "[!] Could not write resume marker {}: {e:#} — resume progress for this scan may not persist",
+            path.display()
         );
-        return;
-    }
-
-    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let tmp = path.with_extension(format!(
-        "{}.tmp.{}.{}",
-        path.extension().and_then(|e| e.to_str()).unwrap_or("marker"),
-        std::process::id(),
-        seq
-    ));
-
-    /// Remove the temp file after a failed marker write. A leftover temp file
-    /// in the checkpoint directory is inert (it is never collected: see
-    /// `collect_checkpoints_in`), but a binary whose disk is full or whose
-    /// marker path is unwritable would otherwise leak one per attempt. The
-    /// removal error is reported rather than swallowed, because a stale
-    /// `*.tmp.*` accumulating next to a resume marker is itself a signal.
-    async fn discard_tmp(tmp: &Path) {
-        match tokio::fs::remove_file(tmp).await {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => tracing::debug!(
-                "could not remove partial resume-marker temp file {}: {e}",
-                tmp.display()
-            ),
-        }
-    }
-
-    #[cfg(unix)]
-    let mut file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(crate::native::io::O_NOFOLLOW)
-            .open(&tmp)
-        {
-            Ok(f) => tokio::fs::File::from_std(f),
-            Err(e) => {
-                crate::meprintln!(
-                    "[!] Could not open resume-marker temp file {}: {}",
-                    tmp.display(),
-                    e
-                );
-                return;
-            }
-        }
-    };
-    #[cfg(not(unix))]
-    let mut file = match tokio::fs::OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&tmp)
-        .await
-    {
-        Ok(f) => f,
-        Err(e) => {
-            crate::meprintln!(
-                "[!] Could not open resume-marker temp file {}: {}",
-                tmp.display(),
-                e
-            );
-            return;
-        }
-    };
-    if let Err(e) = file.write_all(content.as_bytes()).await {
-        crate::meprintln!(
-            "[!] Could not write resume marker {}: {}",
-            path.display(),
-            e
-        );
-        discard_tmp(&tmp).await;
-        return;
-    }
-    if let Err(e) = file.sync_all().await {
-        crate::meprintln!(
-            "[!] Could not flush resume marker {}: {}",
-            path.display(),
-            e
-        );
-        discard_tmp(&tmp).await;
-        return;
-    }
-    drop(file);
-    if let Err(e) = tokio::fs::rename(&tmp, path).await {
-        crate::meprintln!(
-            "[!] Could not install resume marker {}: {}",
-            path.display(),
-            e
-        );
-        discard_tmp(&tmp).await;
     }
 }
 
@@ -1206,7 +1089,8 @@ mod tests {
     fn tenant_ids_hash_to_distinct_dirs() {
         assert_ne!(hash_tenant_id("a/b"), hash_tenant_id("a_b")); // audit-allow: test
         // The directory name must be filesystem-safe (hex only, no separators).
-        assert!(hash_tenant_id("../../etc").chars().all(|c| c.is_ascii_hexdigit())); // audit-allow: test
+        let hashed = hash_tenant_id("../../etc");
+        assert!(hashed.chars().all(|c| c.is_ascii_hexdigit())); // audit-allow: test
     }
 
     /// Distinct scan ids must not fold onto one file stem.

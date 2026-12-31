@@ -73,14 +73,19 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("module requires a single-host target")?;
-    let timeout = Duration::from_secs(
-        cfg_prompt_int_range("timeout", "Timeout (seconds)", 3, 1, 15).await? as u64,
-    );
+    let timeout_secs = cfg_prompt_int_range("timeout", "Timeout (seconds)", 3, 1, 15).await?;
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+    let timeout = Duration::from_secs(u64::try_from(timeout_secs).unwrap_or(3));
     let client = build_http_client(timeout).context("Failed to build HTTP client")?;
-    let base_url = if target.starts_with("http") {
-        target.to_string()
+    let lowered = target.trim().to_ascii_lowercase();
+    let base_url = if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        target.trim().trim_end_matches('/').to_string()
     } else {
-        format!("https://{}", target)
+        let (host, port) = crate::utils::creds_helper::parse_host_port(target, 443)?;
+        let scheme = crate::utils::exploit_helper::scheme_for(port);
+        crate::utils::sanitize::build_base_url(scheme, &host, port)
     };
     let mut outcome = ModuleOutcome::ok();
 
@@ -89,9 +94,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // backup files.
     let mut soft404_signatures: Vec<(u16, u64)> = Vec::new();
     for _ in 0..3 {
+        if ctx.is_cancelled() {
+            break;
+        }
         let probe_url = format!("{}/rsprobe{}", base_url, rand::random::<u64>());
-        match client.get(&probe_url).send().await {
-            Ok(resp) => {
+        match tokio::time::timeout(timeout, client.get(&probe_url).send()).await {
+            Ok(Ok(resp)) => {
                 let st = resp.status().as_u16();
                 match crate::utils::safe_io::read_http_body_capped(
                     resp,
@@ -99,14 +107,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 )
                 .await
                 {
-                    Ok(bytes) => soft404_signatures.push((st, bytes.len() as u64)),
+                    Ok(bytes) => soft404_signatures
+                        .push((st, u64::try_from(bytes.len()).unwrap_or(u64::MAX))),
                     Err(e) => {
                         crate::meprintln!("[!] backup calibration body read failed: {e}");
                     }
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 crate::meprintln!("[!] backup calibration probe failed: {e}");
+            }
+            Err(e) => {
+                crate::meprintln!("[!] backup calibration probe timed out: {e}");
             }
         }
     }
@@ -122,7 +134,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
     let soft404_signatures = Arc::new(soft404_signatures);
 
-    let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(50));
+    let sem = Arc::new(tokio::sync::Semaphore::new(50));
     let findings = Arc::new(Mutex::new(Vec::new()));
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
@@ -145,7 +157,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let h = tokio::spawn(async move {
             // Hold the permit for the whole task — binding to `let _` would
             // drop it immediately and unthrottle the scan.
-            let _guard = match permit.acquire().await {
+            let guard = match permit.acquire().await {
                 Ok(g) => g,
                 Err(e) => {
                     tracing::debug!("backup probe {} skipped: semaphore closed ({e})", url);
@@ -162,13 +174,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         )
                         .await
                         {
-                            Ok(bytes) => bytes.len() as u64,
+                            Ok(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                             Err(e) => {
                                 crate::meprintln!("[!] backup body read failed for {}: {}", url, e);
+                                drop(guard);
                                 return;
                             }
                         };
                         if sigs.contains(&(status, size)) {
+                            drop(guard);
                             return; // soft-404 catch-all, not a backup file
                         }
                         crate::mprintln!(
@@ -190,6 +204,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     tracing::debug!("backup probe {} failed: {:?}", url, e);
                 }
             }
+            drop(guard);
         });
         tasks.push(h);
     }

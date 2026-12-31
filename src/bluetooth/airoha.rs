@@ -5,10 +5,12 @@
 //! vendor-specific OGF `0x3F` (opcode `0xFC00 | OCF`) accepting memory
 //! read/write and firmware-update OCFs without authentication.
 
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
 
+#[cfg(target_os = "linux")]
 use super::hci::{HciSocket, hci_status_name};
 
 pub const OGF_VENDOR: u16 = 0x3F;
@@ -17,6 +19,9 @@ const AIROHA_OCF_READ_MEMORY: u16 = 0x0001;
 const AIROHA_OCF_WRITE_MEMORY: u16 = 0x0002;
 const AIROHA_OCF_FIRMWARE_VERSION: u16 = 0x0010;
 const AIROHA_OCF_CHIP_RESET: u16 = 0x0050;
+/// Maximum payload bytes for `build_write_memory`: HCI command parameters
+/// are capped at 255 octets and `addr(4) | len(1)` consumes 5 octets.
+pub const MAX_WRITE_MEMORY_BYTES: usize = 250;
 
 pub const AIROHA_VENDOR_OPCODE: u16 = OGF_VENDOR << OGF_SHIFT;
 
@@ -32,17 +37,14 @@ pub fn build_read_memory(addr: u32, len: u8) -> Vec<u8> {
 }
 
 pub fn build_write_memory(addr: u32, data: &[u8]) -> Result<Vec<u8>> {
-    // The vendor command's length field is ONE octet (addr(4) | len(1) |
-    // data), so `data.len() as u8` truncated the high bits while every byte
-    // was still appended: a payload over 255 bytes desynchronised the command
-    // stream, with the controller reading a body far shorter than the bytes
-    // that followed.
-    let len = u8::try_from(data.len()).map_err(|e| {
-        anyhow!(
-            "Airoha write-memory payload of {} bytes exceeds the 8-bit length field ({e})",
+    if data.len() > MAX_WRITE_MEMORY_BYTES {
+        anyhow::bail!(
+            "Airoha write-memory payload of {} bytes exceeds the {MAX_WRITE_MEMORY_BYTES}-byte HCI parameter limit",
             data.len()
-        )
-    })?;
+        );
+    }
+    let len = u8::try_from(data.len())
+        .map_err(|e| anyhow!("Airoha write-memory payload length conversion failed ({e})"))?;
     let mut out = Vec::with_capacity(5 + data.len());
     out.extend_from_slice(&addr.to_le_bytes());
     out.push(len);
@@ -50,8 +52,10 @@ pub fn build_write_memory(addr: u32, data: &[u8]) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+#[cfg(target_os = "linux")]
 pub struct AirohaHandle;
 
+#[cfg(target_os = "linux")]
 impl AirohaHandle {
     pub fn open(dev_id: u16) -> Result<HciSocket> {
         HciSocket::open(dev_id, super::hci::HCI_CHANNEL_USER)
@@ -66,20 +70,25 @@ impl AirohaHandle {
                 return Ok(false);
             }
         };
-        // A vendor Command Complete carries Num_HCI_Command_Packets(1) +
-        // Command_Opcode(2) before its return parameters, so the version
-        // string starts at offset 4 — the old code scanned the raw body and
-        // took the packet counter and opcode octets to be part of the string.
         let ret = ev.return_params()?;
-        if ret.is_empty() {
+        let status = match ret.first().copied() {
+            Some(s) => s,
+            None => return Ok(false),
+        };
+        if status != 0 {
+            tracing::debug!(
+                "Airoha detect: HCI status 0x{status:02X} ({})",
+                hci_status_name(status)
+            );
             return Ok(false);
         }
-        let start = ret
-            .iter()
-            .position(|b| *b != 0)
-            .ok_or_else(|| anyhow!("Airoha detect: empty firmware version reply"))?;
-        let slice = &ret[start..];
-        let text = String::from_utf8_lossy(slice).to_ascii_lowercase();
+        let payload = ret.get(1..).unwrap_or(&[]);
+        let Some(start) = payload.iter().position(|b| *b != 0) else {
+            return Ok(false);
+        };
+        let text = String::from_utf8_lossy(payload.get(start..).unwrap_or(&[]))
+            .trim_end_matches('\0')
+            .to_ascii_lowercase();
         Ok(text.contains("airoha") || text.contains("mtk") || text.contains("mediatek"))
     }
 
@@ -87,23 +96,34 @@ impl AirohaHandle {
         let opcode = vendor_opcode(AIROHA_OCF_FIRMWARE_VERSION);
         let ev = hci.command(opcode, &[], Duration::from_secs(2))?;
         let ret = ev.return_params()?;
-        if ret.is_empty() {
-            return Err(anyhow!("Airoha firmware-version: empty reply"));
+        let status = ret
+            .first()
+            .copied()
+            .ok_or_else(|| anyhow!("Airoha firmware-version: empty reply"))?;
+        if status != 0 {
+            anyhow::bail!(
+                "Airoha firmware-version: status 0x{status:02X} ({})",
+                hci_status_name(status)
+            );
         }
-        let start = ret
+        let payload = ret.get(1..).unwrap_or(&[]);
+        let start = payload
             .iter()
             .position(|b| *b != 0)
             .ok_or_else(|| anyhow!("Airoha firmware-version: null-padded reply"))?;
-        Ok(String::from_utf8_lossy(&ret[start..]).to_string())
+        let version = String::from_utf8_lossy(payload.get(start..).unwrap_or(&[]))
+            .trim_end_matches('\0')
+            .to_string();
+        if version.is_empty() {
+            return Err(anyhow!("Airoha firmware-version: empty version string"));
+        }
+        Ok(version)
     }
 
     pub fn read_memory(hci: &mut HciSocket, addr: u32, len: u8) -> Result<Vec<u8>> {
         let opcode = vendor_opcode(AIROHA_OCF_READ_MEMORY);
         let params = build_read_memory(addr, len);
         let ev = hci.command(opcode, &params, Duration::from_secs(2))?;
-        // Return parameters: status(1) | data — NOT the first byte of the
-        // event body, which is Num_HCI_Command_Packets and reads as status
-        // 0x01 ("unknown command") on every successful reply.
         let ret = ev.return_params()?;
         let status = ret
             .first()
@@ -138,7 +158,17 @@ impl AirohaHandle {
 
     pub fn chip_reset(hci: &mut HciSocket) -> Result<()> {
         let opcode = vendor_opcode(AIROHA_OCF_CHIP_RESET);
-        hci.command(opcode, &[], Duration::from_secs(2)).map(|_| ())
+        let ev = hci.command(opcode, &[], Duration::from_secs(2))?;
+        let ret = ev.return_params()?;
+        if let Some(status) = ret.first().copied()
+            && status != 0
+        {
+            anyhow::bail!(
+                "Airoha chip-reset: status 0x{status:02X} ({})",
+                hci_status_name(status)
+            );
+        }
+        Ok(())
     }
 }
 
@@ -161,17 +191,14 @@ mod tests {
         assert_eq!(&buf[5..], &[0xAA, 0xBB]); // audit-allow: test
     }
 
-    /// The length octet is 8 bits: `data.len() as u8` wrapped past 255 while
-    /// every byte was still appended, so an oversized payload desynchronised
-    /// the command stream. It must be refused instead.
     #[test]
     fn write_memory_rejects_an_oversized_payload() {
-        let too_big = vec![0xAAu8; 256];
+        let too_big = vec![0xAAu8; 251];
         assert!(build_write_memory(0x1000, &too_big).is_err()); // audit-allow: test
-        // 255 still fits.
-        let fits = build_write_memory(0x1000, &vec![0xAAu8; 255]).expect("build"); // audit-allow: test
-        assert_eq!(fits.len(), 4 + 1 + 255); // audit-allow: test
-        assert_eq!(fits[4], 255); // audit-allow: test
+        // 250 fits within the 255-octet HCI command parameter ceiling (4 + 1 + 250).
+        let fits = build_write_memory(0x1000, &vec![0xAAu8; 250]).expect("build"); // audit-allow: test
+        assert_eq!(fits.len(), 255); // audit-allow: test
+        assert_eq!(fits[4], 250); // audit-allow: test
     }
 
     #[test]

@@ -55,10 +55,29 @@ fn injected_header_evidence(
         "crlf_setcookie" => headers
             .get_all(reqwest::header::SET_COOKIE)
             .iter()
-            .any(|v| v.to_str().map(|s| s.contains("crlf=1")).unwrap_or(false)),
+            .any(|v| match v.to_str() {
+                Ok(s) => s.contains("crlf=1"),
+                Err(e) => {
+                    tracing::debug!("non-utf8 Set-Cookie header in CRLF check: {}", e);
+                    false
+                }
+            }),
         "crlf_location" => {
-            let loc = header_text(headers, "location");
-            !loc.is_empty() && loc != baseline_location && loc.contains("evil.com")
+            headers
+                .get_all(reqwest::header::LOCATION)
+                .iter()
+                .any(|v| match v.to_str() {
+                    Ok(s) => {
+                        let trimmed = s.trim();
+                        !trimmed.is_empty()
+                            && trimmed != baseline_location
+                            && trimmed.to_ascii_lowercase().starts_with("https://evil.com")
+                    }
+                    Err(e) => {
+                        tracing::debug!("non-utf8 Location header in CRLF check: {}", e);
+                        false
+                    }
+                })
         }
         _ => false,
     }
@@ -70,25 +89,37 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .as_single()
         .context("crlf_scanner requires a single-host target")?;
 
+    let port = ctx.options.get_or("port", 443u16);
+    let timeout_secs = ctx.options.get_or("timeout", 10u64).clamp(1, 60);
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    let host = crate::utils::sanitize::sanitize_host(target);
+    if host.is_empty() {
+        anyhow::bail!("crlf_scanner: empty host after sanitizing '{}'", target);
+    }
+
     crate::mprintln!(
         "{}",
         format!("[*] CRLF Scanner — target: {}", target).cyan()
     );
 
-    let port = ctx.options.get_or("port", 443u16);
-    let timeout_secs = ctx.options.get_or("timeout", 10u64).clamp(1, 60);
-
     let client = crate::utils::build_http_client(Duration::from_secs(timeout_secs))?;
-    let base_url = format!(
-        "https://{}",
-        crate::utils::network::format_host_port(target, port)
-    );
+    let scheme = crate::utils::exploit_helper::scheme_for(port);
+    let base_url = crate::utils::sanitize::build_base_url(scheme, &host, port);
 
     let mut outcome = ModuleOutcome::ok();
     let mut tested = 0u32;
     let mut vulnerable = 0u32;
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     // Baseline response headers (for Location/Set-Cookie diffing).
+    ctx.rate_limit(&host).await;
     let baseline_location = match client.get(&base_url).send().await {
         Ok(resp) => header_text(resp.headers(), "location"),
         Err(e) => {
@@ -100,6 +131,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Phase 1: Query-parameter injection
     crate::mprintln!("{}", "[*] Phase 1: Query-parameter CRLF injection".dimmed());
     for (param_name, payload) in CRLF_PAYLOADS {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&host).await;
         let url = format!("{}/?{}={}", base_url, param_name, payload);
         match client.get(&url).send().await {
             Ok(resp) => {
@@ -138,7 +173,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         continue;
                     }
                 };
-                if body.contains("Injected:") || body.contains("<script>alert(1)</script>") {
+                if body.contains("Injected-Header:")
+                    || body.contains("Injected:")
+                    || body.contains("<script>alert(1)</script>")
+                {
                     let msg = format!(
                         "CRLF payload reflected in response body via query param '{}' (reflection only — header splitting not confirmed)",
                         param_name
@@ -161,6 +199,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Phase 2: Header injection
     crate::mprintln!("{}", "[*] Phase 2: Header CRLF injection".dimmed());
     for (header_name, payload) in CRLF_HEADER_PAYLOADS {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&host).await;
         let req = match client
             .get(&base_url)
             .header(*header_name, *payload)

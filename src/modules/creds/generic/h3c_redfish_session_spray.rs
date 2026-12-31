@@ -135,12 +135,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     display_banner();
 
     let mut outcome = ModuleOutcome::ok();
-    let normalized = normalize_target(target)?;
-    let host_input = if normalized.is_empty() {
-        return Err(anyhow!("target is required"));
-    } else {
-        normalized
-    };
 
     // ── Configuration prompts ───────────────────────────────────────────
 
@@ -241,6 +235,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         None
     };
 
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
+    let normalized = normalize_target(target)?;
+    let host_input = if normalized.is_empty() {
+        return Err(anyhow!("target is required"));
+    } else {
+        normalized
+    };
+
     // ── Build the candidate list ────────────────────────────────────────
 
     let mut pairs: Vec<(String, String)> = Vec::new();
@@ -337,7 +342,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         pairs
     };
 
-    let host = crate::utils::network::format_host_port(&strip_scheme(&host_input), port);
+    let bare_host = strip_scheme(&host_input);
+    let host = crate::utils::network::format_host_port(&bare_host, port);
+    let base_url = crate::utils::sanitize::build_base_url("https", &bare_host, port);
+    let normalized_path = if path.starts_with('/') {
+        path.clone()
+    } else {
+        format!("/{path}")
+    };
+    let target_url = format!("{base_url}{normalized_path}");
+
     let client = build_http_client_with(
         Duration::from_secs(timeout_secs),
         HttpClientOpts::permissive_unconditional(),
@@ -347,9 +361,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!(
         "{}",
         format!(
-            "[*] Target: https://{}{}  ({} pair(s), mode={}, lockout_threshold={}, cooldown={}s)",
-            host,
-            path,
+            "[*] Target: {}  ({} pair(s), mode={}, lockout_threshold={}, cooldown={}s)",
+            target_url,
             ordered_pairs.len(),
             if spray_mode { "spray" } else { "sequential" },
             lockout_threshold,
@@ -388,13 +401,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         tried += 1;
         ctx.rate_limit(target).await;
 
-        match try_login(&client, &host, &path, user, pass).await {
+        match try_login(&client, &target_url, user, pass).await {
             LoginResult::Success(token) => {
+                let clean_token = crate::utils::sanitize::scrub_stored_text(&token);
                 crate::mprintln!(
                     "{}",
                     format!(
                         "[+] HIT: user '{}' (password redacted) -> X-Auth-Token={}",
-                        user, token
+                        user, clean_token
                     )
                     .green()
                     .bold()
@@ -404,7 +418,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 attempt_counts.insert(user.clone(), 0);
 
                 if crate::cred_store::store_credential(crate::cred_store::NewCred {
-                    host: &host,
+                    host: &bare_host,
                     port,
                     service: "redfish",
                     username: user,
@@ -430,10 +444,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         "port": port,
                         "username": user,
                         "password": "[redacted]",
-                        "token": token,
+                        "token": clean_token,
                     })),
                 });
-                found.push((user.clone(), pass.clone(), token));
+                found.push((user.clone(), pass.clone(), clean_token));
                 if stop_on_hit {
                     break 'outer;
                 }
@@ -512,21 +526,14 @@ enum LoginResult {
 /// Single login attempt against the Redfish session endpoint.
 ///
 /// On success (HTTP 201), extracts the `X-Auth-Token` response header.
-async fn try_login(
-    client: &reqwest::Client,
-    host: &str,
-    path: &str,
-    user: &str,
-    pass: &str,
-) -> LoginResult {
-    let url = format!("https://{}{}", host, path);
+async fn try_login(client: &reqwest::Client, url: &str, user: &str, pass: &str) -> LoginResult {
     let body = serde_json::json!({
         "UserName": user,
         "Password": pass,
     });
 
     let resp = match client
-        .post(&url)
+        .post(url)
         .header("Content-Type", "application/json")
         .json(&body)
         .send()
@@ -588,9 +595,16 @@ async fn try_login(
 // ── Utility helpers ─────────────────────────────────────────────────────
 
 async fn read_lines(path: &str) -> Result<Vec<String>> {
-    let content = tokio::fs::read_to_string(path)
+    let mut file = tokio::fs::File::open(path)
         .await
-        .with_context(|| format!("read {}", path))?;
+        .with_context(|| format!("open {}", path))?;
+    let bytes = crate::utils::safe_io::read_async_capped(
+        &mut file,
+        crate::utils::safe_io::DEFAULT_BODY_CAP.saturating_mul(4),
+    )
+    .await
+    .with_context(|| format!("read {}", path))?;
+    let content = String::from_utf8(bytes).with_context(|| format!("decode UTF-8 in {}", path))?;
     Ok(content
         .lines()
         .map(|l| l.trim().to_string())
@@ -612,23 +626,22 @@ fn strip_scheme(host: &str) -> String {
         .or_else(|| lowered.strip_prefix("http://"))
         .unwrap_or(&lowered)
         .to_string();
-    if let Some(slash) = t.find('/') {
-        t.truncate(slash);
+    if let Some((before_slash, _)) = t.split_once('/') {
+        t = before_slash.to_string();
     }
-    if let Some(at) = t.rfind('@') {
-        t = t[at + 1..].to_string();
+    if let Some((_, after_at)) = t.rsplit_once('@') {
+        t = after_at.to_string();
     }
     if let Some(bracketed) = t.strip_prefix('[') {
-        if let Some(end) = bracketed.find(']') {
-            return bracketed[..end].to_string();
-        }
-        return bracketed.to_string();
+        return bracketed
+            .split_once(']')
+            .map_or_else(|| bracketed.to_string(), |(h, _)| h.to_string());
     }
     if t.parse::<std::net::Ipv6Addr>().is_ok() {
         return t;
     }
-    if let Some(colon) = t.find(':') {
-        t.truncate(colon);
+    if let Some((before_colon, _)) = t.split_once(':') {
+        return before_colon.to_string();
     }
     t
 }

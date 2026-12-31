@@ -77,7 +77,13 @@ impl PortRange {
     fn port_count(&self) -> usize {
         match self {
             PortRange::All => 65535,
-            PortRange::Custom { start, end } => (*end as usize).saturating_sub(*start as usize) + 1,
+            PortRange::Custom { start, end } => {
+                if end >= start {
+                    usize::from(*end) - usize::from(*start) + 1
+                } else {
+                    0
+                }
+            }
             PortRange::Common => COMMON_PORTS.len(),
             PortRange::Top1000 => 1000,
         }
@@ -136,17 +142,12 @@ pub(crate) async fn prompt_settings_for(target: &str) -> Result<ScanSettings> {
         2 => PortRange::Common,
         3 => PortRange::Top1000,
         4 => {
-            let start_val =
-                cfg_prompt_int_range("port_start", "Start port", 1, 1, 65535).await? as usize;
-            let end_val =
-                cfg_prompt_int_range("port_end", "End port", 65535, 1, 65535).await? as usize;
+            let start_val = cfg_prompt_int_range("port_start", "Start port", 1, 1, 65535).await?;
+            let end_val = cfg_prompt_int_range("port_end", "End port", 65535, 1, 65535).await?;
 
-            let start: u16 = start_val
-                .try_into()
-                .map_err(|e| anyhow!("Invalid start port: {e}"))?;
-            let end: u16 = end_val
-                .try_into()
-                .map_err(|e| anyhow!("Invalid end port: {e}"))?;
+            let start: u16 =
+                u16::try_from(start_val).map_err(|e| anyhow!("Invalid start port: {e}"))?;
+            let end: u16 = u16::try_from(end_val).map_err(|e| anyhow!("Invalid end port: {e}"))?;
 
             if start == 0 || end == 0 {
                 return Err(anyhow!("Port 0 is reserved and cannot be scanned"));
@@ -176,16 +177,24 @@ pub(crate) async fn prompt_settings_for(target: &str) -> Result<ScanSettings> {
 
     // Advanced Options
     let ttl = if cfg_prompt_yes_no("enable_ttl", "Enable custom TTL?", false).await? {
-        Some(cfg_prompt_int_range("ttl", "TTL value", 64, 1, 255).await? as u32)
+        Some(
+            u32::try_from(cfg_prompt_int_range("ttl", "TTL value", 64, 1, 255).await?)
+                .context("TTL out of range")?,
+        )
     } else {
         None
     };
 
-    let source_port = if crate::utils::get_global_source_port().await.is_some() {
+    let source_port = if let Some(sp) = crate::utils::get_global_source_port().await {
         // Use globally configured source port
-        crate::utils::get_global_source_port().await
+        Some(sp)
     } else if cfg_prompt_yes_no("enable_source_port", "Enable custom Source Port?", false).await? {
-        Some(cfg_prompt_int_range("source_port", "Source Port", 12345, 1, 65535).await? as u16)
+        Some(
+            u16::try_from(
+                cfg_prompt_int_range("source_port", "Source Port", 12345, 1, 65535).await?,
+            )
+            .context("source port out of range")?,
+        )
     } else {
         None
     };
@@ -198,17 +207,25 @@ pub(crate) async fn prompt_settings_for(target: &str) -> Result<ScanSettings> {
     .await?
     {
         Some(
-            cfg_prompt_int_range("data_length", "Data length (bytes)", 0, 0, 65535).await? as usize,
+            usize::try_from(
+                cfg_prompt_int_range("data_length", "Data length (bytes)", 0, 0, 65535).await?,
+            )
+            .context("data length out of range")?,
         )
     } else {
         None
     };
 
+    let concurrency =
+        usize::try_from(cfg_prompt_int_range("concurrency", "Concurrency", 100, 1, 10000).await?)
+            .context("concurrency out of range")?;
+    let timeout_secs =
+        u64::try_from(cfg_prompt_int_range("timeout", "Timeout (in seconds)", 3, 1, 120).await?)
+            .context("timeout out of range")?;
+
     Ok(ScanSettings {
-        concurrency: cfg_prompt_int_range("concurrency", "Concurrency", 100, 1, 10000).await?
-            as usize,
-        timeout_secs: cfg_prompt_int_range("timeout", "Timeout (in seconds)", 3, 1, 120).await?
-            as u64,
+        concurrency,
+        timeout_secs,
         show_only_open: cfg_prompt_yes_no("show_only_open", "Show only open ports?", true).await?,
         verbose: cfg_prompt_yes_no("verbose", "Verbose output?", false).await?,
         scan_method,
@@ -228,6 +245,9 @@ pub(crate) async fn prompt_settings_for(target: &str) -> Result<ScanSettings> {
 /// Main entrypoint for interactive CLI mode
 pub(crate) async fn run_interactive(ctx: &ModuleCtx, target: &str) -> Result<ModuleOutcome> {
     let settings = prompt_settings_for(target).await?;
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
     run_with_settings(ctx, target, &settings).await
 }
 
@@ -335,7 +355,7 @@ pub(crate) async fn run_with_settings(
         // threshold by the in-flight fan-out so the heuristic measures
         // "the whole outstanding wave timed out", which is its actual intent.
         let filtered_bailout = FILTERED_BAILOUT_BASE
-            .saturating_mul(concurrency as u32)
+            .saturating_mul(u32::try_from(concurrency).unwrap_or(u32::MAX))
             .max(FILTERED_BAILOUT_BASE);
 
         for port in port_range.ports() {
@@ -345,8 +365,11 @@ pub(crate) async fn run_with_settings(
             if consecutive_filtered.load(std::sync::atomic::Ordering::Relaxed) >= filtered_bailout {
                 crate::mprintln!(
                     "{}",
-                    "[!] {} consecutive filtered ports — host appears firewalled. Aborting scan."
-                        .yellow()
+                    format!(
+                        "[!] {} consecutive filtered ports — host appears firewalled. Aborting scan.",
+                        filtered_bailout
+                    )
+                    .yellow()
                 );
                 break;
             }
@@ -376,6 +399,7 @@ pub(crate) async fn run_with_settings(
                 let mut progress_guard = progress.lock().unwrap_or_else(|e| e.into_inner());
 
                 if let Some((status, banner, service)) = result {
+                    let host_port = crate::utils::network::format_host_port(&ip_str, port);
                     match status.as_str() {
                         "OPEN" => {
                             filtered_counter.store(0, std::sync::atomic::Ordering::Relaxed);
@@ -385,16 +409,17 @@ pub(crate) async fn run_with_settings(
                             } else {
                                 &service
                             };
+                            let clean_banner =
+                                crate::utils::sanitize::scrub_stored_text(banner.trim());
                             let line = format!(
-                                "[TCP] {}:{} ({}) => {}",
-                                ip_str,
-                                port,
+                                "[TCP] {} ({}) => {}",
+                                host_port,
                                 service_name,
                                 status.green()
                             );
 
-                            let output_line = if !banner.is_empty() {
-                                format!("{} | Banner: {}", line, banner.trim().bright_black())
+                            let output_line = if !clean_banner.is_empty() {
+                                format!("{} | Banner: {}", line, clean_banner.bright_black())
                             } else {
                                 line
                             };
@@ -412,13 +437,16 @@ pub(crate) async fn run_with_settings(
                                     buf.push(Finding {
                                         target: ip_str.clone(),
                                         kind: FindingKind::OpenPort,
-                                        message: format!("TCP {}:{} open ({})", ip_str, port, service_name),
+                                        message: format!(
+                                            "TCP {} open ({})",
+                                            host_port, service_name
+                                        ),
                                         data: Some(serde_json::json!({
                                             "host": ip_str,
                                             "port": port,
                                             "transport": "tcp",
                                             "service": service_name,
-                                            "banner": if banner.is_empty() { None } else { Some(banner.trim().to_string()) },
+                                            "banner": if clean_banner.is_empty() { None } else { Some(clean_banner) },
                                         })),
                                     });
                                 }
@@ -431,19 +459,14 @@ pub(crate) async fn run_with_settings(
                             filtered_counter.store(0, std::sync::atomic::Ordering::Relaxed);
                             stats_guard.tcp_closed += 1;
                             if verbose && !show_only_open {
-                                crate::mprintln!("  {} TCP {}:{} CLOSED", "✗".red(), ip_str, port);
+                                crate::mprintln!("  {} TCP {} CLOSED", "✗".red(), host_port);
                             }
                         }
                         "TIMEOUT" | "FILTERED" => {
                             filtered_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             stats_guard.tcp_filtered += 1;
                             if verbose && !show_only_open {
-                                crate::mprintln!(
-                                    "  {} TCP {}:{} FILTERED",
-                                    "~".yellow(),
-                                    ip_str,
-                                    port
-                                );
+                                crate::mprintln!("  {} TCP {} FILTERED", "~".yellow(), host_port);
                             }
                         }
                         _ => {} // ignore any other status variants
@@ -494,14 +517,14 @@ pub(crate) async fn run_with_settings(
                 let mut progress_guard = progress.lock().unwrap_or_else(|e| e.into_inner());
 
                 if let Some(status) = result {
+                    let host_port = crate::utils::network::format_host_port(&ip_str, port);
                     match status.as_str() {
                         "OPEN" => {
                             stats_guard.udp_open += 1;
                             let service_name = get_service_name(port);
                             let line = format!(
-                                "[UDP] {}:{} ({}) => {}",
-                                ip_str,
-                                port,
+                                "[UDP] {} ({}) => {}",
+                                host_port,
                                 service_name,
                                 status.green()
                             );
@@ -518,8 +541,8 @@ pub(crate) async fn run_with_settings(
                                         target: ip_str.clone(),
                                         kind: FindingKind::OpenPort,
                                         message: format!(
-                                            "UDP {}:{} open ({})",
-                                            ip_str, port, service_name
+                                            "UDP {} open ({})",
+                                            host_port, service_name
                                         ),
                                         data: Some(serde_json::json!({
                                             "host": ip_str,
@@ -651,6 +674,7 @@ pub(crate) async fn run_with_settings(
             stats.udp_filtered
         )?;
     }
+    file.lock().unwrap_or_else(|e| e.into_inner()).flush()?;
 
     let mut outcome = ModuleOutcome::ok();
     match findings_buf.lock() {
@@ -730,10 +754,8 @@ async fn scan_tcp(
             if let Err(e) = socket.set_ttl_v4(ttl_val) {
                 crate::meprintln!("[!] Failed to set TTL: {}", e);
             }
-        } else {
-            if let Err(e) = socket.set_unicast_hops_v6(ttl_val) {
-                crate::meprintln!("[!] Failed to set hop limit: {}", e);
-            }
+        } else if let Err(e) = socket.set_unicast_hops_v6(ttl_val) {
+            crate::meprintln!("[!] Failed to set hop limit: {}", e);
         }
     }
 
@@ -790,9 +812,8 @@ async fn scan_tcp(
         }
     }
 
-    // Convert to Tokio TcpStream
-    let std_stream: std::net::TcpStream = socket.into();
-    let stream_res = TcpStream::from_std(std_stream);
+    // Convert non-blocking socket2::Socket to Tokio TcpStream
+    let stream_res = TcpStream::from_std(socket.into());
 
     match stream_res {
         Ok(mut stream) => {
@@ -867,7 +888,8 @@ async fn probe_tls_handshake(stream: &mut TcpStream) -> bool {
     hello.extend_from_slice(&[0x00, 0x00]); // extensions: none
     let mut record: Vec<u8> = Vec::with_capacity(5 + hello.len());
     record.extend_from_slice(&[0x16, 0x03, 0x01]); // handshake record, TLS 1.0 framing
-    record.extend_from_slice(&(hello.len() as u16).to_be_bytes());
+    let hello_len = u16::try_from(hello.len()).unwrap_or(0);
+    record.extend_from_slice(&hello_len.to_be_bytes());
     record.extend_from_slice(&hello);
     if let Err(e) = stream.write_all(&record).await {
         tracing::debug!("tls probe write failed: {e:#}");
@@ -901,7 +923,7 @@ async fn probe_http_banner(stream: &mut TcpStream) -> Option<(String, String)> {
     }
     match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => {
-            let response = String::from_utf8_lossy(&buf[..n]).to_string();
+            let response = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[])).to_string();
             if response.starts_with("HTTP/") {
                 if let Some(server) = extract_http_server(&response) {
                     return Some((response.trim().to_string(), format!("HTTP ({})", server)));
@@ -935,7 +957,9 @@ async fn grab_banner(stream: &mut TcpStream, port: u16) -> (String, String) {
     // Try to read initial banner (works for FTP, SMTP, POP3, etc.)
     match timeout(Duration::from_secs(2), stream.read(&mut buf)).await {
         Ok(Ok(n)) if n > 0 => {
-            let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+            let banner = String::from_utf8_lossy(buf.get(..n).unwrap_or(&[]))
+                .trim()
+                .to_string();
             let service = detect_service_from_banner(&banner, port);
             return (banner, service);
         }
@@ -982,8 +1006,8 @@ fn detect_service_from_banner(banner: &str, port: u16) -> String {
 
 fn extract_http_server(response: &str) -> Option<String> {
     for line in response.lines() {
-        if line.to_lowercase().starts_with("server:") {
-            return Some(line.split(':').nth(1).unwrap_or("").trim().to_string());
+        if line.to_ascii_lowercase().starts_with("server:") {
+            return line.split_once(':').map(|(_, val)| val.trim().to_string());
         }
     }
     None
@@ -1042,8 +1066,13 @@ async fn scan_udp(
                     tracing::debug!("socket2 UDP bind failed: {e}");
                     return Some("ERROR".into());
                 }
-                let std_sock: std::net::UdpSocket = socket.into();
-                match UdpSocket::from_std(std_sock) {
+                if let Some(ttl_val) = ttl
+                    && ip.is_ipv6()
+                    && let Err(e) = socket.set_unicast_hops_v6(ttl_val)
+                {
+                    crate::meprintln!("[!] Failed to set IPv6 hop limit: {}", e);
+                }
+                match UdpSocket::from_std(socket.into()) {
                     Ok(s) => s,
                     Err(e) => {
                         tracing::debug!("UdpSocket::from_std failed: {e}");
@@ -1065,8 +1094,9 @@ async fn scan_udp(
         }
     };
 
-    // Set TTL if configured
+    // Set IPv4 TTL if configured (set_ttl sets IP_TTL which is IPv4-only)
     if let Some(ttl_val) = ttl
+        && ip.is_ipv4()
         && let Err(e) = sock.set_ttl(ttl_val)
     {
         crate::meprintln!("[!] Failed to set TTL: {}", e);
@@ -1139,18 +1169,13 @@ async fn scan_udp(
 /// === Target Resolution ===
 async fn resolve_target(input: &str) -> Result<(String, std::net::IpAddr)> {
     let cleaned = input.trim().trim_start_matches('[').trim_end_matches(']');
-    // A bare IPv6 literal plus ":0" is not a valid SocketAddr — `lookup_host`
-    // rejects it outright. Bracket the literal so both `[2001:db8::1]` and
-    // bare `2001:db8::1` reach the resolver.
-    let lookup = if matches!(cleaned.parse::<std::net::IpAddr>(), Ok(ip) if ip.is_ipv6()) {
-        format!("[{}]:0", cleaned)
-    } else {
-        format!("{}:0", cleaned)
-    };
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host(&lookup)
-        .await
-        .with_context(|| format!("Could not resolve target '{}'", input))?
-        .collect();
+    let lookup = crate::utils::network::format_host_port(cleaned, 0);
+    let addrs: Vec<std::net::SocketAddr> =
+        timeout(Duration::from_secs(10), tokio::net::lookup_host(&lookup))
+            .await
+            .with_context(|| format!("DNS lookup timed out for target '{}'", input))?
+            .with_context(|| format!("Could not resolve target '{}'", input))?
+            .collect();
     if let Some(addr) = addrs.iter().find(|a| a.is_ipv4()) {
         Ok((addr.ip().to_string(), addr.ip()))
     } else if let Some(addr) = addrs.first() {
@@ -1209,32 +1234,33 @@ impl ProgressTracker {
     }
 
     fn should_print(&self) -> bool {
-        let diff = self.current - self.last_print;
+        let diff = self.current.saturating_sub(self.last_print);
         diff >= 100 || self.current == self.total
     }
 
     fn print_progress(&mut self) {
-        if self.current == 0 {
+        if self.current == 0 || self.total == 0 {
             return;
         }
 
-        let percentage = (self.current as f64 / self.total as f64) * 100.0;
+        let cur_f = f64::from(u32::try_from(self.current).unwrap_or(u32::MAX));
+        let tot_f = f64::from(u32::try_from(self.total).unwrap_or(u32::MAX));
+        let percentage = (cur_f / tot_f) * 100.0;
         let elapsed = match self.start_time {
             Some(s) => s.elapsed(),
             None => std::time::Duration::ZERO,
         };
 
-        let rate = if elapsed.as_secs() > 0 {
-            self.current as f64 / elapsed.as_secs() as f64
+        let elapsed_secs = elapsed.as_secs_f64();
+        let rate = if elapsed_secs >= 1.0 {
+            cur_f / elapsed_secs
         } else {
             0.0
         };
 
-        let remaining = if rate > 0.0 {
-            (self.total - self.current) as f64 / rate
-        } else {
-            0.0
-        };
+        let rem_f =
+            f64::from(u32::try_from(self.total.saturating_sub(self.current)).unwrap_or(u32::MAX));
+        let remaining = if rate > 0.0 { rem_f / rate } else { 0.0 };
 
         crate::mprint!(
             "\r{}",

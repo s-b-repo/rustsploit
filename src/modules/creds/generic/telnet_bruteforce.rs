@@ -42,6 +42,9 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     creds_helper::run(
         ctx,
         CredsRun {
@@ -64,36 +67,13 @@ async fn probe(
     pass: &str,
     timeout: std::time::Duration,
 ) -> LoginResult {
-    use std::net::SocketAddr;
-
-    // A bare IPv6 literal (`::1`) would form the unparseable `::1:23` and then
-    // fail DNS too — bracket colon-containing hosts before resolving.
-    let host_hp = if host.contains(':') && !host.starts_with('[') {
-        format!("[{}]:{}", host, port)
-    } else {
-        crate::utils::network::format_host_port(host, port)
-    };
-    let socket: SocketAddr = match host_hp.parse() {
+    let socket = match crate::utils::network::resolve_host_port_one(host, port).await {
         Ok(sa) => sa,
         Err(e) => {
-            tracing::debug!("parse socket addr failed: {e}");
-            match tokio::net::lookup_host(&host_hp).await {
-                Ok(mut iter) => match iter.next() {
-                    Some(sa) => sa,
-                    None => {
-                        return LoginResult::Error {
-                            message: "no DNS results".to_string(),
-                            retryable: false,
-                        };
-                    }
-                },
-                Err(e) => {
-                    return LoginResult::Error {
-                        message: format!("dns: {e}"),
-                        retryable: false,
-                    };
-                }
-            }
+            return LoginResult::Error {
+                message: format!("dns: {e}"),
+                retryable: false,
+            };
         }
     };
 

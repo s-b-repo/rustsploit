@@ -12,8 +12,7 @@ use colored::Colorize;
 use ssh2::Session;
 use std::{
     fs::File,
-    io::{BufRead, BufReader, Write},
-    net::ToSocketAddrs,
+    io::{BufRead, BufReader},
     time::{Duration, Instant},
 };
 
@@ -102,35 +101,15 @@ fn normalize_target(target: &str) -> String {
 }
 
 /// Time a single authentication attempt
-fn time_auth_attempt(host: &str, port: u16, username: &str, timeout_secs: u64) -> Option<f64> {
-    // `host` may be a hostname (or a bare IPv6 literal) — parse as a socket
-    // address first, and fall back to DNS so a non-IP target still works
-    // instead of silently dropping every sample.
-    let addr = crate::utils::network::format_host_port(host, port);
-    let socket = match addr.parse() {
-        Ok(sa) => sa,
-        Err(e) => {
-            tracing::trace!(target = %addr, "not a literal socket addr: {e}");
-            match addr.to_socket_addrs() {
-                Ok(mut iter) => match iter.next() {
-                    Some(sa) => sa,
-                    None => {
-                        tracing::debug!(target = %addr, "DNS returned no addresses");
-                        return None;
-                    }
-                },
-                Err(e) => {
-                    tracing::debug!(target = %addr, "DNS lookup failed: {e}");
-                    return None;
-                }
-            }
-        }
-    };
-
+fn time_auth_attempt(
+    socket: std::net::SocketAddr,
+    username: &str,
+    timeout_secs: u64,
+) -> Option<f64> {
     let tcp = match crate::utils::blocking_tcp_connect(&socket, Duration::from_secs(timeout_secs)) {
         Ok(s) => s,
         Err(e) => {
-            tracing::trace!(target = %addr, user = username, "SSH user-enum TCP connect failed: {}", e);
+            tracing::trace!(target = %socket, user = username, "SSH user-enum TCP connect failed: {}", e);
             return None;
         }
     };
@@ -145,11 +124,12 @@ fn time_auth_attempt(host: &str, port: u16, username: &str, timeout_secs: u64) -
     let mut sess = match Session::new() {
         Ok(s) => s,
         Err(e) => {
-            tracing::trace!(target = %addr, user = username, "SSH user-enum session create failed: {}", e);
+            tracing::trace!(target = %socket, user = username, "SSH user-enum session create failed: {}", e);
             return None;
         }
     };
 
+    sess.set_timeout(u32::try_from(timeout_secs.saturating_mul(1000)).unwrap_or(u32::MAX));
     sess.set_tcp_stream(tcp);
     if let Err(e) = sess.handshake() {
         tracing::trace!("SSH handshake failed: {e}");
@@ -169,7 +149,11 @@ fn time_auth_attempt(host: &str, port: u16, username: &str, timeout_secs: u64) -
             e
         );
     }
-    Some(start.elapsed().as_secs_f64())
+    let elapsed = start.elapsed().as_secs_f64();
+    if let Err(e) = sess.disconnect(None, "", None) {
+        tracing::trace!("SSH disconnect: {e}");
+    }
+    Some(elapsed)
 }
 
 /// Collect raw per-attempt auth timings for a username (empty if unreachable).
@@ -185,6 +169,17 @@ async fn collect_samples(
     samples: usize,
     timeout_secs: u64,
 ) -> Vec<f64> {
+    let socket = match crate::utils::network::resolve_host_port_one(host, port).await {
+        Ok(sa) => sa,
+        Err(e) => {
+            tracing::debug!(
+                target = %crate::utils::network::format_host_port(host, port),
+                "Target resolution failed: {e}"
+            );
+            return Vec::new();
+        }
+    };
+
     let mut times = Vec::new();
     for _ in 0..samples {
         if ctx.is_cancelled() {
@@ -192,10 +187,9 @@ async fn collect_samples(
             break;
         }
         ctx.rate_limit(host).await;
-        let host_owned = host.to_string();
         let user_owned = username.to_string();
         let measured = tokio::task::spawn_blocking(move || {
-            time_auth_attempt(&host_owned, port, &user_owned, timeout_secs)
+            time_auth_attempt(socket, &user_owned, timeout_secs)
         })
         .await;
         match measured {
@@ -315,9 +309,15 @@ fn median(xs: &[f64]) -> f64 {
     s.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let mid = s.len() / 2;
     if s.len() % 2 == 1 {
-        s[mid]
+        s.get(mid).copied().unwrap_or(0.0)
     } else {
-        (s[mid - 1] + s[mid]) / 2.0
+        let left = mid
+            .checked_sub(1)
+            .and_then(|i| s.get(i))
+            .copied()
+            .unwrap_or(0.0);
+        let right = s.get(mid).copied().unwrap_or(0.0);
+        (left + right) / 2.0
     }
 }
 
@@ -354,7 +354,11 @@ pub(crate) async fn enumerate_users(
 ) -> Vec<String> {
     crate::mprintln!(
         "{}",
-        format!("[*] Enumerating users on {}:{} (timing attack)", host, port).cyan()
+        format!(
+            "[*] Enumerating users on {} (timing attack)",
+            crate::utils::network::format_host_port(host, port)
+        )
+        .cyan()
     );
     crate::mprintln!(
         "{}",
@@ -514,46 +518,28 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         &cfg_prompt_default("threshold", "Detection cutoff (baseline std-devs)", "3.0").await?,
     );
 
-    // Get usernames
-    let mut usernames: Vec<String> = Vec::new();
-
-    if cfg_prompt_yes_no("load_usernames_file", "Load usernames from file?", false).await? {
-        let file_path = cfg_prompt_required("username_file", "Username file path").await?;
-        if !file_path.is_empty() {
-            match load_usernames(&file_path) {
-                Ok(loaded) => {
-                    crate::mprintln!(
-                        "{}",
-                        format!("[*] Loaded {} usernames from file", loaded.len()).cyan()
-                    );
-                    usernames.extend(loaded);
-                }
-                Err(e) => {
-                    crate::mprintln!("{}", format!("[-] Failed to load file: {}", e).red());
-                }
+    let username_file_path =
+        if cfg_prompt_yes_no("load_usernames_file", "Load usernames from file?", false).await? {
+            let file_path = cfg_prompt_required("username_file", "Username file path").await?;
+            if file_path.is_empty() {
+                None
+            } else {
+                Some(file_path)
             }
-        }
-    }
+        } else {
+            None
+        };
 
-    // Add default usernames?
-    if usernames.is_empty()
-        || cfg_prompt_yes_no(
+    let use_default_usernames = if username_file_path.is_some() {
+        cfg_prompt_yes_no(
             "use_default_usernames",
             "Also test default usernames?",
             true,
         )
         .await?
-    {
-        for user in DEFAULT_USERNAMES {
-            if !usernames.contains(&user.to_string()) {
-                usernames.push(user.to_string());
-            }
-        }
-    }
-
-    if usernames.is_empty() {
-        return Err(anyhow!("No usernames to test"));
-    }
+    } else {
+        true
+    };
 
     // Save prompts BEFORE enumeration: harvestable up front, and the
     // basename validation happens before the (slow) timing run, not after
@@ -598,6 +584,44 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         None
     };
 
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    // Load usernames off the async runtime
+    let mut usernames: Vec<String> = Vec::new();
+
+    if let Some(file_path) = username_file_path {
+        let loaded = tokio::task::spawn_blocking(move || load_usernames(&file_path))
+            .await
+            .context("username file loader task failed")?;
+        match loaded {
+            Ok(loaded) => {
+                crate::mprintln!(
+                    "{}",
+                    format!("[*] Loaded {} usernames from file", loaded.len()).cyan()
+                );
+                usernames.extend(loaded);
+            }
+            Err(e) => {
+                crate::mprintln!("{}", format!("[-] Failed to load file: {}", e).red());
+            }
+        }
+    }
+
+    // Add default usernames?
+    if usernames.is_empty() || use_default_usernames {
+        for user in DEFAULT_USERNAMES {
+            if !usernames.contains(&user.to_string()) {
+                usernames.push(user.to_string());
+            }
+        }
+    }
+
+    if usernames.is_empty() {
+        return Err(anyhow!("No usernames to test"));
+    }
+
     crate::mprintln!();
     crate::mprintln!(
         "{}",
@@ -609,14 +633,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // collect_samples — hundreds of connections must not share one token).
     let valid_users =
         enumerate_users(ctx, &host, port, &usernames, samples, timeout, threshold).await;
+    let host_port = crate::utils::network::format_host_port(&host, port);
     let mut outcome = ModuleOutcome::ok();
     for user in &valid_users {
         outcome.findings.push(Finding {
             target: host.clone(),
             kind: FindingKind::Note,
             message: format!(
-                "Likely-valid SSH user '{}' on {}:{} (timing side-channel)",
-                user, host, port
+                "Likely-valid SSH user '{}' on {} (timing side-channel)",
+                user, host_port
             ),
             data: Some(serde_json::json!({
                 "service": "ssh",
@@ -630,28 +655,38 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     if !valid_users.is_empty()
         && let Some(ref output_path) = save_path
     {
-        let mut file = match {
-            use std::os::unix::fs::OpenOptionsExt;
-            let mut opts = std::fs::OpenOptions::new();
-            opts.write(true).create(true).truncate(true);
-            opts.mode(0o600);
-            opts.open(output_path)
-        } {
-            Ok(f) => f,
-            Err(e) => {
+        let mut content = format!("# Valid SSH users for {}\n", host_port);
+        for user in &valid_users {
+            content.push_str(user);
+            content.push('\n');
+        }
+        let path_owned = std::path::PathBuf::from(output_path);
+        let bytes = content.into_bytes();
+        match tokio::task::spawn_blocking(move || {
+            crate::utils::persistence::atomic_write_private(&path_owned, &bytes)
+        })
+        .await
+        {
+            Ok(Ok(())) => {
+                crate::mprintln!("{}", format!("[+] Saved to: {}", output_path).green());
+            }
+            Ok(Err(e)) => {
                 crate::meprintln!(
-                    "[!] Could not open '{}': {} — results kept in loot only",
+                    "[!] Could not save '{}': {} — results kept in loot only",
                     output_path,
                     e
                 );
                 return Ok(outcome);
             }
-        };
-        writeln!(file, "# Valid SSH users for {}:{}", host, port)?;
-        for user in &valid_users {
-            writeln!(file, "{}", user)?;
+            Err(e) => {
+                crate::meprintln!(
+                    "[!] Background write task failed for '{}': {} — results kept in loot only",
+                    output_path,
+                    e
+                );
+                return Ok(outcome);
+            }
         }
-        crate::mprintln!("{}", format!("[+] Saved to: {}", output_path).green());
     }
 
     crate::mprintln!();

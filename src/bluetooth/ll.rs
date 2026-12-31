@@ -34,13 +34,14 @@ pub struct AdvHeader {
 }
 
 impl AdvHeader {
-    /// Parse the 2-byte advertising header.
+    /// Parse the 2-byte advertising header (preserving all 8 length bits for
+    /// BLE 4.2/5.x extended advertising PDUs).
     pub fn parse(header: [u8; 2]) -> Self {
         Self {
             pdu_type: header[0] & 0x0F,
             tx_add: header[0] & 0x40 != 0,
             rx_add: header[0] & 0x80 != 0,
-            length: header[1] & 0x3F,
+            length: header[1],
         }
     }
 
@@ -53,7 +54,7 @@ impl AdvHeader {
         if self.rx_add {
             b0 |= 0x80;
         }
-        [b0, self.length & 0x3F]
+        [b0, self.length]
     }
 }
 
@@ -264,6 +265,14 @@ mod tests {
         let encoded = header.encode();
         let parsed = AdvHeader::parse(encoded);
         assert_eq!(header, parsed); // audit-allow: test
+
+        let ext = AdvHeader {
+            pdu_type: ADV_TYPE_ADV_EXT_IND,
+            tx_add: false,
+            rx_add: true,
+            length: 254,
+        };
+        assert_eq!(AdvHeader::parse(ext.encode()), ext); // audit-allow: test
     }
 
     #[test]

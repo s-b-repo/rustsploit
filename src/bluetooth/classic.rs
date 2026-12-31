@@ -40,10 +40,7 @@ where
     match tokio::time::timeout(bound, fut).await {
         Ok(Ok(v)) => Ok(v),
         Ok(Err(e)) => Err(anyhow!("{label}: {e}")),
-        Err(e) => Err(anyhow!(
-            "{label} timed out after {}s: {e}",
-            bound.as_secs()
-        )),
+        Err(e) => Err(anyhow!("{label} timed out after {}s: {e}", bound.as_secs())),
     }
 }
 
@@ -83,10 +80,7 @@ impl From<BluezDevice> for BtDevice {
 }
 
 /// Extract a property out of an ObjectManager interface map.
-fn prop_str<'v>(
-    iface: &std::collections::HashMap<String, OwnedValue>,
-    key: &str,
-) -> Option<String> {
+fn prop_str(iface: &std::collections::HashMap<String, OwnedValue>, key: &str) -> Option<String> {
     iface
         .get(key)
         .and_then(|v| v.try_clone().ok())
@@ -244,7 +238,11 @@ pub async fn stop_discovery(conn: &zbus::Connection) {
 /// mean the same controller every time, matching
 /// [`adapter_object_path`].
 fn sorted_adapter_paths(
-    objects: &[(String, String, std::collections::HashMap<String, OwnedValue>)],
+    objects: &[(
+        String,
+        String,
+        std::collections::HashMap<String, OwnedValue>,
+    )],
 ) -> Vec<String> {
     let mut paths: Vec<String> = objects
         .iter()
@@ -262,9 +260,10 @@ fn select_adapter_path(paths: &[String], idx: usize) -> Result<String> {
     if paths.is_empty() {
         anyhow::bail!("no org.bluez.Adapter1 present — is a Classic controller available?");
     }
-    paths.get(idx).cloned().ok_or_else(|| {
-        anyhow!("adapter index {idx} out of range — {} present", paths.len())
-    })
+    paths
+        .get(idx)
+        .cloned()
+        .ok_or_else(|| anyhow!("adapter index {idx} out of range — {} present", paths.len()))
 }
 
 /// Find the `Adapter1` object path selected by the operator
@@ -272,7 +271,7 @@ fn select_adapter_path(paths: &[String], idx: usize) -> Result<String> {
 pub async fn default_adapter_path(conn: &zbus::Connection) -> Result<String> {
     let objects = managed_objects(conn).await?;
     let paths = sorted_adapter_paths(&objects);
-    select_adapter_path(&paths, super::adapter::adapter_index())
+    select_adapter_path(&paths, super::adapter::adapter_index_async().await)
 }
 
 /// The BlueZ object path of the adapter selected by the operator.
@@ -284,7 +283,7 @@ pub async fn adapter_object_path() -> Result<String> {
     let conn = connect_system_bus().await?;
     let objects = managed_objects(&conn).await?;
     let paths = sorted_adapter_paths(&objects);
-    select_adapter_path(&paths, super::adapter::adapter_index())
+    select_adapter_path(&paths, super::adapter::adapter_index_async().await)
 }
 
 /// Read a string property off a BlueZ `Adapter1` object.
@@ -410,10 +409,9 @@ fn parse_bluez_services(json: &str) -> Result<Vec<BluezService>> {
             continue;
         }
         let primary = match object.get("Primary") {
-            Some(v) => {
-                v.as_bool()
-                    .ok_or_else(|| anyhow!("GetServices record {idx}: Primary is not a boolean"))?
-            }
+            Some(v) => v
+                .as_bool()
+                .ok_or_else(|| anyhow!("GetServices record {idx}: Primary is not a boolean"))?,
             None => false,
         };
         out.push(BluezService {
@@ -505,6 +503,7 @@ pub async fn remove_device(conn: &zbus::Connection, mac: &str) -> Result<()> {
     let parent = path
         .rsplit_once('/')
         .map(|(p, _)| p.to_string())
+        .filter(|p| !p.is_empty())
         .ok_or_else(|| anyhow!("malformed device path {path}"))?;
     let adapter = zbus::Proxy::new(conn, BLUEZ_SERVICE, parent, "org.bluez.Adapter1")
         .await
@@ -613,7 +612,13 @@ mod tests {
         assert!(services[0].profiles[0].starts_with("00001001")); // audit-allow: test
     }
 
-    fn adapter_obj(path: &str) -> (String, String, std::collections::HashMap<String, OwnedValue>) {
+    fn adapter_obj(
+        path: &str,
+    ) -> (
+        String,
+        String,
+        std::collections::HashMap<String, OwnedValue>,
+    ) {
         (
             path.to_string(),
             "org.bluez.Adapter1".to_string(),
@@ -636,16 +641,16 @@ mod tests {
             ),
         ];
         let paths = sorted_adapter_paths(&objects);
-        assert_eq!( // audit-allow: test
-            paths,
-            vec![
-                "/org/bluez/hci0".to_string(),
-                "/org/bluez/hci1".to_string(),
-                "/org/bluez/hci2".to_string()
-            ]
-        );
-        assert_eq!(select_adapter_path(&paths, 0).expect("idx0"), "/org/bluez/hci0"); // audit-allow: test
-        assert_eq!(select_adapter_path(&paths, 2).expect("idx2"), "/org/bluez/hci2"); // audit-allow: test
+        let expected = vec![
+            "/org/bluez/hci0".to_string(),
+            "/org/bluez/hci1".to_string(),
+            "/org/bluez/hci2".to_string(),
+        ];
+        assert_eq!(paths, expected); // audit-allow: test
+        let idx0 = select_adapter_path(&paths, 0).expect("idx0"); // audit-allow: test
+        assert_eq!(idx0, "/org/bluez/hci0"); // audit-allow: test
+        let idx2 = select_adapter_path(&paths, 2).expect("idx2"); // audit-allow: test
+        assert_eq!(idx2, "/org/bluez/hci2"); // audit-allow: test
         assert!(select_adapter_path(&paths, 3).is_err()); // audit-allow: test
         assert!(select_adapter_path(&[], 0).is_err()); // audit-allow: test
     }

@@ -3,9 +3,8 @@
 //! streaming, retries, loot) live in `creds_helper` + the engine.
 
 use anyhow::{Context, Result};
-use std::io::{Read, Write};
-use std::net::ToSocketAddrs;
 use std::time::Duration;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::LoginResult;
@@ -98,6 +97,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         false,
     )
     .await?;
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
 
     // Pre-flight PING (skipped on the prompt-harvest dry run): if Redis
     // answers +PONG without authentication the instance is wide open and
@@ -113,16 +115,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         )?;
         let ping_secs = resolve_timeout_secs();
         ctx.rate_limit(&host).await;
-        let host_owned = host.clone();
-        let ping_result =
-            tokio::task::spawn_blocking(move || redis_ping(&host_owned, port, ping_secs)).await;
-        match ping_result {
-            Ok(Ok(true)) => {
+        let host_port = crate::utils::network::format_host_port(&host, port);
+        match redis_ping(&host, port, ping_secs).await {
+            Ok(true) => {
                 crate::mprintln!(
                     "{}",
                     format!(
-                        "[+] {}:{} responded +PONG without auth — no credentials required.",
-                        host, port
+                        "[+] {} responded +PONG without auth — no credentials required.",
+                        host_port
                     )
                     .green()
                     .bold()
@@ -137,26 +137,27 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     target: host.clone(),
                     kind: FindingKind::Vulnerable,
                     message: format!(
-                        "Redis {}:{} unauthenticated — no credentials required",
-                        host, port
+                        "Redis {} unauthenticated — no credentials required",
+                        host_port
                     ),
                     data: Some(serde_json::json!({"service": "redis", "port": port})),
                 });
                 return Ok(outcome);
             }
-            Ok(Ok(false)) => {
+            Ok(false) => {
                 crate::mprintln!(
                     "{}",
                     "[*] Redis returned -NOAUTH; authentication required.".dimmed()
                 );
             }
-            Ok(Err(e)) => {
+            Err(e) => {
                 tracing::debug!(host = %host, "redis ping failed: {}", e.message);
             }
-            Err(e) => {
-                tracing::debug!(host = %host, "redis ping task panic: {}", e);
-            }
         }
+    }
+
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
     }
 
     let defaults = if use_acl {
@@ -176,34 +177,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             skip_precheck: false,
         },
         move |host, port, user, pass, timeout| async move {
-            // Blocking RESP probe off the async runtime; the helper's outer
-            // timeout bounds the attempt.
-            let host_for_probe = host.clone();
-            let joined = tokio::task::spawn_blocking(move || {
-                attempt_redis_login(&host_for_probe, port, &user, &pass, use_acl, timeout)
-            })
-            .await;
-            match joined {
-                Ok(Ok(RedisAttempt::Success { version })) => {
-                    // Printed here (async context) rather than inside the
-                    // blocking probe, whose task-locals — and thus output
-                    // capture in API/job mode — do not apply.
+            match attempt_redis_login(&host, port, &user, &pass, use_acl, timeout).await {
+                Ok(RedisAttempt::Success { version }) => {
                     if let Some(v) = version {
+                        let host_port = crate::utils::network::format_host_port(&host, port);
                         crate::mprintln!(
                             "{}",
-                            format!("  [i] Redis version on {}:{} -> {}", host, port, v).cyan()
+                            format!("  [i] Redis version on {} -> {}", host_port, v).cyan()
                         );
                     }
                     LoginResult::Success
                 }
-                Ok(Ok(RedisAttempt::AuthFailed)) => LoginResult::AuthFailed,
-                Ok(Err(f)) => LoginResult::Error {
+                Ok(RedisAttempt::AuthFailed) => LoginResult::AuthFailed,
+                Err(f) => LoginResult::Error {
                     message: f.message,
                     retryable: f.retryable,
-                },
-                Err(e) => LoginResult::Error {
-                    message: format!("task panic: {e}"),
-                    retryable: false,
                 },
             }
         },
@@ -216,59 +204,53 @@ enum RedisAttempt {
     AuthFailed,
 }
 
-/// Connect with the standard socket timeouts; shared by PING and AUTH so the
-/// two paths cannot drift (resolution errors are retryable either way).
-fn connect_redis(
+/// Connect asynchronously via framework TCP wrapper (handles DNS timeout,
+/// IPv6 bracketing, and global `source_port`).
+async fn connect_redis(
     target: &str,
     port: u16,
     timeout: Duration,
-) -> std::result::Result<std::net::TcpStream, ProbeFailure> {
+) -> std::result::Result<tokio::net::TcpStream, ProbeFailure> {
     let addr = crate::utils::network::format_host_port(target, port);
-    let socket_addr = addr
-        .to_socket_addrs()
-        .map_err(|e| fail(format!("resolve {addr}: {e}"), true))?
-        .next()
-        .ok_or_else(|| fail("Resolution failed", true))?;
-
-    let stream = crate::utils::blocking_tcp_connect(&socket_addr, timeout)
-        .map_err(|e| fail(format!("connect: {e}"), true))?;
+    let stream = crate::utils::network::tcp_connect_str(&addr, timeout)
+        .await
+        .map_err(|e| fail(format!("connect {addr}: {e}"), true))?;
     if let Err(e) = stream.set_nodelay(true) {
-        crate::meprintln!("[!] Socket option error: {}", e);
+        tracing::debug!("redis set_nodelay failed: {e}");
     }
-    stream
-        .set_read_timeout(Some(timeout))
-        .map_err(|e| fail(format!("set read timeout: {e}"), false))?;
-    stream
-        .set_write_timeout(Some(timeout))
-        .map_err(|e| fail(format!("set write timeout: {e}"), false))?;
     Ok(stream)
 }
 
 /// Send a PING to Redis. Returns Ok(true) if we get +PONG without auth,
 /// Ok(false) if auth is required (-NOAUTH), Err on connection failure.
-fn redis_ping(
+async fn redis_ping(
     target: &str,
     port: u16,
     timeout_secs: u64,
 ) -> std::result::Result<bool, ProbeFailure> {
     let timeout = Duration::from_secs(timeout_secs);
-    let mut stream = connect_redis(target, port, timeout)?;
+    let mut stream = connect_redis(target, port, timeout).await?;
 
-    stream
-        .write_all(&resp_cmd(&[b"PING"]))
-        .map_err(|e| fail(format!("PING write: {e}"), true))?;
+    match tokio::time::timeout(timeout, stream.write_all(&resp_cmd(&[b"PING"]))).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(fail(format!("PING write: {e}"), true)),
+        Err(e) => return Err(fail(format!("PING write timeout: {e}"), true)),
+    }
 
     let mut buffer = [0u8; 1024];
-    let n = stream
-        .read(&mut buffer)
-        .map_err(|e| fail(format!("PING read: {e}"), true))?;
+    let n = match tokio::time::timeout(timeout, stream.read(&mut buffer)).await {
+        Ok(Ok(0)) => return Err(fail("PING empty response (connection closed)", true)),
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(fail(format!("PING read: {e}"), true)),
+        Err(e) => return Err(fail(format!("PING read timeout: {e}"), true)),
+    };
     let bytes: &[u8] = match buffer.get(..n) {
         Some(b) => b,
         None => return Err(fail("PING response slice out of range", false)),
     };
     let response = String::from_utf8_lossy(bytes);
 
-    if response.contains("+PONG") {
+    if response.lines().next().is_some_and(|l| l.trim() == "+PONG") {
         Ok(true)
     } else if response.contains("-NOAUTH") {
         Ok(false)
@@ -317,13 +299,14 @@ fn redis_auth_succeeded(response: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Extract `redis_version:<v>` from an INFO server reply, if present.
+/// Extract `redis_version:<v>` from an INFO server reply, scrubbed for safe output.
 fn redis_version_of(response: &str) -> Option<String> {
     for line in response.lines() {
         if let Some(v) = line.trim().strip_prefix("redis_version:") {
-            let v = v.trim();
-            if !v.is_empty() {
-                return Some(v.to_string());
+            let clean = crate::utils::sanitize::scrub_stored_text(v);
+            let trimmed = clean.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
             }
         }
     }
@@ -333,7 +316,7 @@ fn redis_version_of(response: &str) -> Option<String> {
 /// Attempt Redis AUTH login using safe RESP protocol framing.
 /// Returns Success (with the server version when INFO answers) on +OK,
 /// AuthFailed on any error reply, Err on connection/protocol faults.
-fn attempt_redis_login(
+async fn attempt_redis_login(
     target: &str,
     port: u16,
     user: &str,
@@ -341,7 +324,7 @@ fn attempt_redis_login(
     acl_mode: bool,
     timeout: Duration,
 ) -> std::result::Result<RedisAttempt, ProbeFailure> {
-    let mut stream = connect_redis(target, port, timeout)?;
+    let mut stream = connect_redis(target, port, timeout).await?;
 
     // Build AUTH command using RESP array format (injection-safe)
     let auth_cmd = if acl_mode {
@@ -350,14 +333,19 @@ fn attempt_redis_login(
         resp_cmd(&[b"AUTH", pass.as_bytes()])
     };
 
-    stream
-        .write_all(&auth_cmd)
-        .map_err(|e| fail(format!("AUTH write: {e}"), true))?;
+    match tokio::time::timeout(timeout, stream.write_all(&auth_cmd)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(fail(format!("AUTH write: {e}"), true)),
+        Err(e) => return Err(fail(format!("AUTH write timeout: {e}"), true)),
+    }
 
     let mut buffer = [0u8; 2048];
-    let n = stream
-        .read(&mut buffer)
-        .map_err(|e| fail(format!("AUTH read: {e}"), true))?;
+    let n = match tokio::time::timeout(timeout, stream.read(&mut buffer)).await {
+        Ok(Ok(0)) => return Err(fail("Empty AUTH response (connection closed)", true)),
+        Ok(Ok(n)) => n,
+        Ok(Err(e)) => return Err(fail(format!("AUTH read: {e}"), true)),
+        Err(e) => return Err(fail(format!("AUTH read timeout: {e}"), true)),
+    };
     let bytes: &[u8] = match buffer.get(..n) {
         Some(b) => b,
         None => return Err(fail("AUTH response slice out of range", false)),
@@ -374,23 +362,30 @@ fn attempt_redis_login(
         // Auth succeeded — gather server info (best-effort: a failed INFO
         // read does not un-validate the credential).
         let mut version = None;
-        if let Err(e) = stream.write_all(&resp_cmd(&[b"INFO", b"server"])) {
-            crate::meprintln!("[!] Redis INFO write failed: {e}");
-        } else {
-            let mut info_buf = [0u8; 4096];
-            match stream.read(&mut info_buf) {
-                Ok(info_n) => {
-                    if let Some(info_bytes) = info_buf.get(..info_n) {
-                        let info_response = String::from_utf8_lossy(info_bytes);
-                        version = redis_version_of(&info_response);
+        match tokio::time::timeout(timeout, stream.write_all(&resp_cmd(&[b"INFO", b"server"])))
+            .await
+        {
+            Ok(Ok(())) => {
+                let mut info_buf = [0u8; 4096];
+                match tokio::time::timeout(timeout, stream.read(&mut info_buf)).await {
+                    Ok(Ok(info_n)) => {
+                        if let Some(info_bytes) = info_buf.get(..info_n) {
+                            let info_response = String::from_utf8_lossy(info_bytes);
+                            version = redis_version_of(&info_response);
+                        }
                     }
+                    Ok(Err(e)) => tracing::debug!("Redis INFO read failed: {e}"),
+                    Err(e) => tracing::debug!("Redis INFO read timed out: {e}"),
                 }
-                Err(e) => crate::meprintln!("[!] Redis INFO read failed: {e}"),
             }
+            Ok(Err(e)) => tracing::debug!("Redis INFO write failed: {e}"),
+            Err(e) => tracing::debug!("Redis INFO write timed out: {e}"),
         }
         // Clean disconnect
-        if let Err(e) = stream.write_all(&resp_cmd(&[b"QUIT"])) {
-            crate::meprintln!("[!] Redis QUIT write error: {}", e);
+        match tokio::time::timeout(timeout, stream.write_all(&resp_cmd(&[b"QUIT"]))).await {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => tracing::debug!("Redis QUIT write error: {e}"),
+            Err(e) => tracing::debug!("Redis QUIT write timed out: {e}"),
         }
         return Ok(RedisAttempt::Success { version });
     }

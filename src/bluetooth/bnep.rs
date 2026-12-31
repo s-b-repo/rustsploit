@@ -12,14 +12,20 @@
 //! All packet builders are pure (no I/O); the async helpers take a
 //! `&mut L2capChannel` and run the blocking I/O on `spawn_blocking`.
 
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
+#[cfg(target_os = "linux")]
 use std::time::Duration;
 
 use anyhow::{Result, anyhow};
+#[cfg(target_os = "linux")]
 use tokio::sync::Mutex;
+#[cfg(target_os = "linux")]
 use tokio::task;
 
+#[cfg(target_os = "linux")]
 use super::hci::L2capChannel;
+#[cfg(target_os = "linux")]
 use super::lmp::PSM_BNEP;
 
 /// BNEP header octet 0 is `packet type (7 bits) | extension flag (bit 7)`.
@@ -125,61 +131,47 @@ pub fn build_setup_request_16byte(src_uuid: &[u8; 16], dst_uuid: &[u8; 16]) -> V
     control_packet(BNEP_CMD_SETUP_REQ, &body)
 }
 
+/// Build a BNEP 1.0 §1.1.3.2 `SETUP_CONNECTION_RESPONSE_MSG`
+/// (`[0x01, 0x02, code_hi, code_lo]`).
 pub fn build_setup_response_2byte(src_uuid: u16, dst_uuid: u16, code: u16) -> Vec<u8> {
-    let mut body = Vec::with_capacity(7);
-    // UUID size = 2 bytes (this previously emitted 0x01, so the parser read
-    // the destination/source UUIDs one byte wide).
-    body.push(0x02);
-    body.extend_from_slice(&code.to_be_bytes());
-    body.extend_from_slice(&dst_uuid.to_be_bytes());
-    body.extend_from_slice(&src_uuid.to_be_bytes());
-    control_packet(BNEP_CMD_SETUP_RESP, &body)
+    tracing::trace!(
+        "BNEP setup response code=0x{code:04X} (src=0x{src_uuid:04X}, dst=0x{dst_uuid:04X})"
+    );
+    control_packet(BNEP_CMD_SETUP_RESP, &code.to_be_bytes())
 }
 
-/// The Filter Net Type list-length field is the list length *in octets*
-/// (BNEP 1.0 §4.3; Linux `bnep_set_filter_req.len`), not a count of entries
-/// (8.35). Derived from the list itself so the two can never disagree.
-fn filter_list_len(types: &[u8]) -> u16 {
-    match u16::try_from(types.len()) {
-        Ok(n) => n,
-        Err(e) => {
-            tracing::error!(
-                "BNEP filter list of {} bytes exceeds the u16 length field ({e}); clamping",
-                types.len()
-            );
-            u16::MAX
-        }
-    }
+/// Build a BNEP 1.0 §1.1.3.2 `SETUP_CONNECTION_RESPONSE_MSG` with response `code`.
+pub fn build_setup_response(code: u16) -> Vec<u8> {
+    control_packet(BNEP_CMD_SETUP_RESP, &code.to_be_bytes())
 }
 
-/// Build a Filter Net Type Set. `cnt` is retained for call-site
-/// compatibility (deliberately-malformed probe builders pass a mismatched
-/// declared length); the wire field is always the list's byte length, and
-/// a mismatch is logged rather than silently emitted.
+/// Build a Filter Net Type Set control packet, truncating `types` to `u16::MAX`
+/// (even octet boundary) if oversized so the wire length and payload always match.
 pub fn build_filter_net_type_set(cnt: u16, types: &[u8]) -> Vec<u8> {
-    let byte_len = filter_list_len(types);
+    let capped_len = types.len().min(usize::from(u16::MAX) & !1);
+    let capped = types.get(..capped_len).unwrap_or(types);
+    let byte_len = u16::try_from(capped.len()).unwrap_or(u16::MAX);
+    if capped_len < types.len() {
+        tracing::error!(
+            "BNEP filter list of {} bytes exceeds u16 ceiling; truncating to {capped_len} bytes",
+            types.len()
+        );
+    }
     if cnt != byte_len {
         tracing::warn!(
             "BNEP filter-net-type-set: declared cnt {cnt} != list byte length {byte_len}; emitting byte length"
         );
     }
-    let mut body = Vec::with_capacity(2 + types.len());
+    let mut body = Vec::with_capacity(2 + capped.len());
     body.extend_from_slice(&byte_len.to_be_bytes());
-    body.extend_from_slice(types);
+    body.extend_from_slice(capped);
     control_packet(BNEP_CMD_FILTER_NET_TYPE_SET, &body)
 }
 
-pub fn build_filter_net_type_response(cnt: u16, types: &[u8]) -> Vec<u8> {
-    let byte_len = filter_list_len(types);
-    if cnt != byte_len {
-        tracing::warn!(
-            "BNEP filter-net-type-response: declared cnt {cnt} != list byte length {byte_len}; emitting byte length"
-        );
-    }
-    let mut body = Vec::with_capacity(2 + types.len());
-    body.extend_from_slice(&byte_len.to_be_bytes());
-    body.extend_from_slice(types);
-    control_packet(BNEP_CMD_FILTER_NET_TYPE_RESP, &body)
+/// Build a BNEP 1.0 §1.1.3.4 `FILTER_NET_TYPE_RESPONSE_MSG` carrying a 2-byte
+/// big-endian response message code.
+pub fn build_filter_net_type_response(code: u16) -> Vec<u8> {
+    control_packet(BNEP_CMD_FILTER_NET_TYPE_RESP, &code.to_be_bytes())
 }
 
 pub fn build_filter_add(dst_mac: &[u8; 6]) -> Vec<u8> {
@@ -235,14 +227,13 @@ pub enum BnepControl {
         src: Vec<u8>,
     },
     FilterNetTypeSet {
-        /// List length in octets, as carried on the wire (8.35).
+        /// List length in octets, as carried on the wire.
         len: u16,
         types: Vec<u8>,
     },
+    /// BNEP 1.0 §1.1.3.4 2-byte response message code.
     FilterNetTypeResponse {
-        /// List length in octets, as carried on the wire (8.35).
-        len: u16,
-        types: Vec<u8>,
+        code: u16,
     },
     FilterAdd([u8; 6]),
     FilterDelete([u8; 6]),
@@ -327,9 +318,16 @@ pub fn parse_control(data: &[u8]) -> Result<BnepControl> {
                 Some(s) => *s as usize,
                 None => return Err(anyhow!("BNEP: setup-req missing size")),
             };
+            validate_uuid_size(size)?;
             let list = take_exact(body, 1, size * 2, "setup-req UUIDs")?;
-            let dst = list.get(..size).ok_or_else(|| anyhow!("BNEP: setup-req dst truncated"))?.to_vec();
-            let src = list.get(size..).ok_or_else(|| anyhow!("BNEP: setup-req src truncated"))?.to_vec();
+            let dst = list
+                .get(..size)
+                .ok_or_else(|| anyhow!("BNEP: setup-req dst truncated"))?
+                .to_vec();
+            let src = list
+                .get(size..)
+                .ok_or_else(|| anyhow!("BNEP: setup-req src truncated"))?
+                .to_vec();
             Ok(BnepControl::Setup {
                 uuid_size: size as u8,
                 dst,
@@ -337,42 +335,18 @@ pub fn parse_control(data: &[u8]) -> Result<BnepControl> {
             })
         }
         BNEP_CMD_SETUP_RESP => {
-            // Linux's BNEP stack replies with the short form — a bare
-            // 2-byte response code and no UUID fields (`bnep_control_rsp`)
-            // — while BNEP 1.0 peers send size|code|dst|src. Accept both,
-            // explicitly, instead of misreading the code as a size (8.34).
-            if body.len() == 2 {
-                let code = be16(body, "setup-resp code")?;
-                return Ok(BnepControl::SetupResponse {
-                    uuid_size: 0,
-                    code,
-                    dst: Vec::new(),
-                    src: Vec::new(),
-                });
-            }
-            let size = match body.first() {
-                Some(s) => *s as usize,
-                None => return Err(anyhow!("BNEP: setup-resp missing size")),
-            };
-            let code = be16(
-                take_exact(body, 1, 2, "setup-resp code")?,
-                "setup-resp code",
-            )?;
-            let list = take_exact(body, 3, size * 2, "setup-resp UUIDs")?;
-            let dst = list.get(..size).ok_or_else(|| anyhow!("BNEP: setup-resp dst truncated"))?.to_vec();
-            let src = list.get(size..).ok_or_else(|| anyhow!("BNEP: setup-resp src truncated"))?.to_vec();
+            // BNEP 1.0 §1.1.3.2: SETUP_CONNECTION_RESPONSE_MSG is always a
+            // 2-byte big-endian response code (any trailing bytes when
+            // BNEP_EXT_HEADER is set belong to extension headers).
+            let code = be16(body, "setup-resp code")?;
             Ok(BnepControl::SetupResponse {
-                uuid_size: size as u8,
+                uuid_size: 0,
                 code,
-                dst,
-                src,
+                dst: Vec::new(),
+                src: Vec::new(),
             })
         }
-        BNEP_CMD_FILTER_NET_TYPE_SET | BNEP_CMD_FILTER_NET_TYPE_RESP => {
-            // The length field is the list length in octets (8.35): the
-            // packet must actually carry that many list bytes (previously
-            // whatever followed was swallowed as the list), and protocol
-            // types are 2-byte values, so an odd length is malformed.
+        BNEP_CMD_FILTER_NET_TYPE_SET => {
             let len = be16(body, "filter-net-type length")? as usize;
             if len % 2 != 0 {
                 return Err(anyhow!(
@@ -380,17 +354,15 @@ pub fn parse_control(data: &[u8]) -> Result<BnepControl> {
                 ));
             }
             let types = take_exact(body, 2, len, "filter-net-type list")?.to_vec();
-            Ok(if ctrl == BNEP_CMD_FILTER_NET_TYPE_SET {
-                BnepControl::FilterNetTypeSet {
-                    len: len as u16,
-                    types,
-                }
-            } else {
-                BnepControl::FilterNetTypeResponse {
-                    len: len as u16,
-                    types,
-                }
+            Ok(BnepControl::FilterNetTypeSet {
+                len: len as u16,
+                types,
             })
+        }
+        BNEP_CMD_FILTER_NET_TYPE_RESP => {
+            // BNEP 1.0 §1.1.3.4: 2-byte big-endian response message code.
+            let code = be16(body, "filter-net-type-resp code")?;
+            Ok(BnepControl::FilterNetTypeResponse { code })
         }
         BNEP_CMD_FILTER_ADD_REQ | BNEP_CMD_FILTER_DELETE_REQ => {
             let mac_slice = take_exact(body, 0, 6, "filter-add/delete address")?;
@@ -437,6 +409,7 @@ pub fn parse_control(data: &[u8]) -> Result<BnepControl> {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub async fn setup_connection(
     channel: Arc<Mutex<L2capChannel>>,
     src_uuid: u16,
@@ -452,7 +425,10 @@ pub async fn setup_connection(
         if n < 4 {
             return Err(anyhow!("BNEP: setup response truncated: {n} bytes"));
         }
-        let parsed = parse_control(&buf[..n])?;
+        let slice = buf
+            .get(..n)
+            .ok_or_else(|| anyhow!("BNEP: read length {n} out of range"))?;
+        let parsed = parse_control(slice)?;
         match parsed {
             BnepControl::SetupResponse { code, .. } => Ok(code),
             other => Err(anyhow!("BNEP: expected setup-response, got {other:?}")),
@@ -467,6 +443,7 @@ pub async fn setup_connection(
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub async fn send_ethernet_frame(channel: Arc<Mutex<L2capChannel>>, frame: &[u8]) -> Result<()> {
     let pkt = build_ethernet_packet(frame);
     let payload = pkt.clone();
@@ -479,15 +456,25 @@ pub async fn send_ethernet_frame(channel: Arc<Mutex<L2capChannel>>, frame: &[u8]
     .map_err(|e| anyhow!("BNEP ethernet send task: {e}"))?
 }
 
+#[cfg(target_os = "linux")]
 fn send_exact(channel: &mut L2capChannel, data: &[u8]) -> Result<()> {
     let mut off = 0usize;
     while off < data.len() {
-        let n = channel.send(&data[off..])?;
-        off += n;
+        let chunk = data
+            .get(off..)
+            .ok_or_else(|| anyhow!("BNEP: send offset {off} out of range"))?;
+        let n = channel.send(chunk)?;
+        if n == 0 {
+            return Err(anyhow!("BNEP: L2CAP send returned 0 bytes"));
+        }
+        off = off
+            .checked_add(n)
+            .ok_or_else(|| anyhow!("BNEP: send offset overflow"))?;
     }
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 pub async fn connect_bnep(bdaddr: &str) -> Result<Arc<Mutex<L2capChannel>>> {
     let bdaddr_owned = bdaddr.to_string();
     let channel = task::spawn_blocking(move || -> Result<L2capChannel> {
@@ -523,13 +510,56 @@ mod tests {
     }
 
     #[test]
-    fn setup_resp_success() {
+    fn setup_resp_is_four_bytes_and_handles_ext_header() {
         let resp =
             build_setup_response_2byte(BNEP_SERVICE_PANU, BNEP_SERVICE_NAP, BNEP_SETUP_SUCCESS);
+        let expected = vec![BNEP_TYPE_CONTROL, BNEP_CMD_SETUP_RESP, 0x00, 0x00];
+        assert_eq!(resp, expected); // audit-allow: test
         let parsed = parse_control(&resp).expect("parse"); // audit-allow: test
         match parsed {
             BnepControl::SetupResponse { code, .. } => assert_eq!(code, BNEP_SETUP_SUCCESS), // audit-allow: test
             _ => panic!("wrong variant"), // audit-allow: test
+        }
+        // SETUP_RESP with BNEP_EXT_HEADER and trailing extension bytes.
+        let with_ext = [
+            BNEP_TYPE_CONTROL | BNEP_EXT_HEADER,
+            BNEP_CMD_SETUP_RESP,
+            0x00,
+            0x01,
+            0x00,
+            0x02,
+            0xAA,
+            0xBB,
+        ];
+        let parsed_ext = parse_control(&with_ext).expect("parse ext setup-resp"); // audit-allow: test
+        match parsed_ext {
+            BnepControl::SetupResponse { code, .. } => assert_eq!(code, 0x0001), // audit-allow: test
+            other => panic!("wrong variant: {other:?}"), // audit-allow: test
+        }
+        // Invalid UUID size in SETUP_REQ is rejected.
+        let bad_setup = [
+            BNEP_TYPE_CONTROL,
+            BNEP_CMD_SETUP_REQ,
+            0x03,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+        ];
+        assert!(parse_control(&bad_setup).is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn filter_net_type_response_is_two_byte_code() {
+        let resp = build_filter_net_type_response(0x0001);
+        let expected = vec![BNEP_TYPE_CONTROL, BNEP_CMD_FILTER_NET_TYPE_RESP, 0x00, 0x01];
+        assert_eq!(resp, expected); // audit-allow: test
+        let parsed = parse_control(&resp).expect("parse filter resp"); // audit-allow: test
+        match parsed {
+            BnepControl::FilterNetTypeResponse { code } => assert_eq!(code, 0x0001), // audit-allow: test
+            other => panic!("wrong variant: {other:?}"), // audit-allow: test
         }
     }
 
@@ -553,9 +583,10 @@ mod tests {
         let mut ext = req.clone();
         ext[0] = BNEP_TYPE_CONTROL | BNEP_EXT_HEADER;
         assert!(bnep_has_extension(ext[0])); // audit-allow: test
-        match parse_control(&ext).expect("parse 0x81 header") { // audit-allow: test
+        let parsed_ext = parse_control(&ext).expect("parse 0x81 header"); // audit-allow: test
+        match parsed_ext {
             BnepControl::Setup { uuid_size, .. } => assert_eq!(uuid_size, 2), // audit-allow: test
-            other => panic!("wrong variant: {other:?}"), // audit-allow: test
+            other => panic!("wrong variant: {other:?}"),                      // audit-allow: test
         }
         // A data packet is not a control packet.
         assert!(parse_control(&build_ethernet_packet(&[0xAA; 14])).is_err()); // audit-allow: test
@@ -565,7 +596,8 @@ mod tests {
     fn setup_resp_short_form_from_linux_parses() {
         // Linux kernel BNEP setup response: [CONTROL, SETUP_RESP, code].
         let pkt = [BNEP_TYPE_CONTROL, BNEP_CMD_SETUP_RESP, 0x00, 0x00];
-        match parse_control(&pkt).expect("parse short setup-resp") { // audit-allow: test
+        let parsed = parse_control(&pkt).expect("parse short setup-resp"); // audit-allow: test
+        match parsed {
             BnepControl::SetupResponse { code, dst, src, .. } => {
                 assert_eq!(code, BNEP_SETUP_SUCCESS); // audit-allow: test
                 assert!(dst.is_empty() && src.is_empty()); // audit-allow: test
@@ -592,18 +624,50 @@ mod tests {
             other => panic!("wrong variant: {other:?}"), // audit-allow: test
         }
         // Truncated and odd-length lists are errors, not silent short reads.
-        let short = [BNEP_TYPE_CONTROL, BNEP_CMD_FILTER_NET_TYPE_SET, 0x00, 0x04, 0x08];
+        let short = [
+            BNEP_TYPE_CONTROL,
+            BNEP_CMD_FILTER_NET_TYPE_SET,
+            0x00,
+            0x04,
+            0x08,
+        ];
         assert!(parse_control(&short).is_err()); // audit-allow: test
-        let odd = [BNEP_TYPE_CONTROL, BNEP_CMD_FILTER_NET_TYPE_SET, 0x00, 0x03, 0x08, 0x00, 0x86];
+        let odd = [
+            BNEP_TYPE_CONTROL,
+            BNEP_CMD_FILTER_NET_TYPE_SET,
+            0x00,
+            0x03,
+            0x08,
+            0x00,
+            0x86,
+        ];
         assert!(parse_control(&odd).is_err()); // audit-allow: test
     }
 
     #[test]
     fn connect_rejects_bad_uuid_sizes_and_truncation() {
         // Invalid size class (not 2/4/16) errors (8.36).
-        let bad_size = [BNEP_TYPE_CONTROL, BNEP_CMD_CONNECT_REQ, 0x03, 0x01, 0x02, 0x03];
+        let bad_size = [
+            BNEP_TYPE_CONTROL,
+            BNEP_CMD_CONNECT_REQ,
+            0x03,
+            0x01,
+            0x02,
+            0x03,
+        ];
         assert!(parse_control(&bad_size).is_err()); // audit-allow: test
-        let bad_resp = [BNEP_TYPE_CONTROL, BNEP_CMD_CONNECT_RESP, 0x05, 0x00, 0x00, 1, 2, 3, 4, 5];
+        let bad_resp = [
+            BNEP_TYPE_CONTROL,
+            BNEP_CMD_CONNECT_RESP,
+            0x05,
+            0x00,
+            0x00,
+            1,
+            2,
+            3,
+            4,
+            5,
+        ];
         assert!(parse_control(&bad_resp).is_err()); // audit-allow: test
         // Valid size class but truncated UUID errors instead of silently
         // truncating (the old `unwrap_or(&[])` behaviour).
@@ -611,7 +675,8 @@ mod tests {
         assert!(parse_control(&truncated).is_err()); // audit-allow: test
         // A well-formed connect request round-trips.
         let pkt = build_connect_request(2, &BNEP_SERVICE_PANU.to_be_bytes());
-        match parse_control(&pkt).expect("parse connect") { // audit-allow: test
+        let parsed = parse_control(&pkt).expect("parse connect"); // audit-allow: test
+        match parsed {
             BnepControl::Connect { uuid_size, src } => {
                 assert_eq!(uuid_size, 2); // audit-allow: test
                 assert_eq!(src, BNEP_SERVICE_PANU.to_be_bytes()); // audit-allow: test
@@ -623,9 +688,10 @@ mod tests {
     #[test]
     fn not_understood_roundtrip() {
         let p = build_command_not_understood(0x55);
-        match parse_control(&p).expect("parse") { // audit-allow: test
+        let parsed = parse_control(&p).expect("parse"); // audit-allow: test
+        match parsed {
             BnepControl::NotUnderstood(c) => assert_eq!(c, 0x55), // audit-allow: test
-            _ => panic!("wrong variant"), // audit-allow: test
+            _ => panic!("wrong variant"),                         // audit-allow: test
         }
     }
 }

@@ -53,8 +53,19 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .as_single()
         .context("sgbox_siem_recon requires a single-host target")?;
     display_banner();
+
+    let want_report = if crate::utils::is_batch_mode() {
+        true
+    } else {
+        cfg_prompt_yes_no("write_report", "Save markdown report to loot?", true).await?
+    };
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
     let host = strip_scheme(target).to_string();
     let port: u16 = 443;
+    let base_url = crate::utils::sanitize::build_base_url("https", &host, port);
     let mut report = ReportBuilder::new(&host, port);
     let client = build_http_client_with(
         Duration::from_secs(DEFAULT_TIMEOUT_SECS),
@@ -65,27 +76,34 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut outcome = ModuleOutcome::ok();
 
     // 1. Pre-auth disclosure: HTML version + license owner.
-    let url = format!("https://{}/sgbox/", host);
+    let url = format!("{}/sgbox/", base_url);
     ctx.rate_limit(&host).await;
     let body = match client.get(&url).send().await {
-        Ok(resp) => match crate::utils::network::read_http_body_text_capped(
-            resp,
-            crate::utils::safe_io::DEFAULT_BODY_CAP,
-        )
-        .await
-        {
-            Ok(b) => b,
-            Err(e) => {
-                crate::meprintln!("[!] {}: failed to read body: {e:#}", host);
-                return Ok(outcome);
+        Ok(resp) => {
+            let server_hdr = crate::utils::network::header_string(resp.headers(), "server");
+            if !server_hdr.is_empty() {
+                report.server = Some(crate::utils::sanitize::scrub_stored_text(&server_hdr));
             }
-        },
+            report.hsts_present = Some(resp.headers().contains_key("strict-transport-security"));
+            match crate::utils::network::read_http_body_text_capped(
+                resp,
+                crate::utils::safe_io::DEFAULT_BODY_CAP,
+            )
+            .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    crate::meprintln!("[!] {}: failed to read body: {e:#}", host);
+                    return Ok(outcome);
+                }
+            }
+        }
         Err(e) => {
             tracing::debug!("request failed: {e}");
             if !crate::utils::is_batch_mode() {
                 crate::mprintln!(
                     "{}",
-                    format!("[-] {} not reachable on https://{}/sgbox/", host, host).dimmed()
+                    format!("[-] {} not reachable on {}", host, url).dimmed()
                 );
             }
             return Ok(outcome);
@@ -102,8 +120,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         return Ok(outcome);
     }
 
-    let version = extract_version_from_html(&body);
-    let owner = extract_license_owner_from_vars(&body);
+    let version =
+        extract_version_from_html(&body).map(|v| crate::utils::sanitize::scrub_stored_text(&v));
+    let owner = extract_license_owner_from_vars(&body)
+        .map(|o| crate::utils::sanitize::scrub_stored_text(&o));
     if version.is_some() || owner.is_some() {
         crate::mprintln!(
             "{}",
@@ -145,9 +165,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     // 2. Module enumeration (passive — only HTTP HEAD/GET on common module URLs).
-    ctx.rate_limit(&host).await;
-    let modules = enumerate_modules(&client, &host).await;
+    let modules = enumerate_modules(ctx, &client, &base_url, &host).await;
     if !modules.is_empty() {
         crate::mprintln!(
             "{}",
@@ -181,10 +204,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         });
     }
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     // 3. Login rate-limit probe (single low-volume probe, not a brute-force).
-    let login_url = format!("https://{}/sgbox/login.php", host);
-    ctx.rate_limit(&host).await;
-    match probe_login_rate_limit(&client, &login_url).await {
+    let login_url = format!("{}/sgbox/login.php", base_url);
+    match probe_login_rate_limit(ctx, &client, &login_url, &host).await {
         Ok(p) => {
             // "No rate limit" may only be asserted when the server ACCEPTED
             // normal-attempt responses the whole time. 429/503 (with or
@@ -241,11 +267,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // 4. Markdown report — store as loot so it shows up in the workspace.
-    let want_report = if crate::utils::is_batch_mode() {
-        true
-    } else {
-        cfg_prompt_yes_no("write_report", "Save markdown report to loot?", true).await?
-    };
     if want_report {
         let md = report.to_markdown();
         let label = sanitize_filename(&format!("sgbox_recon_{}.md", host));
@@ -303,23 +324,29 @@ fn strip_scheme(t: &str) -> &str {
 }
 
 fn extract_version_from_html(body: &str) -> Option<String> {
-    if let Some(start) = body.find("Version ") {
-        let tail = &body[start + 8..];
+    if let Some(start) = body.find("Version ")
+        && let Some(tail) = body.get(start + 8..)
+    {
         let end = tail
             .find(|c: char| !(c.is_ascii_digit() || c == '.'))
             .unwrap_or(tail.len());
-        let v = &tail[..end];
-        if !v.is_empty() && v.contains('.') {
+        if let Some(v) = tail.get(..end)
+            && !v.is_empty()
+            && v.contains('.')
+        {
             return Some(v.to_string());
         }
     }
-    if let Some(idx) = body.find("app.css?v=") {
-        let tail = &body[idx + "app.css?v=".len()..];
+    if let Some(idx) = body.find("app.css?v=")
+        && let Some(tail) = body.get(idx + "app.css?v=".len()..)
+    {
         let end = tail
             .find(|c: char| !(c.is_ascii_digit() || c == '.'))
             .unwrap_or(tail.len());
-        let v = &tail[..end];
-        if !v.is_empty() && v.contains('.') {
+        if let Some(v) = tail.get(..end)
+            && !v.is_empty()
+            && v.contains('.')
+        {
             return Some(v.to_string());
         }
     }
@@ -347,11 +374,11 @@ fn extract_license_owner_from_vars(body: &str) -> Option<String> {
 fn decode_window_vars(body: &str) -> Option<String> {
     let key = "window._vars";
     let pos = body.find(key)?;
-    let rest = &body[pos + key.len()..];
+    let rest = body.get(pos + key.len()..)?;
     let q1 = rest.find('"')?;
-    let after_q1 = &rest[q1 + 1..];
+    let after_q1 = rest.get(q1 + 1..)?;
     let q2 = after_q1.find('"')?;
-    let b64 = &after_q1[..q2];
+    let b64 = after_q1.get(..q2)?;
     let bytes = match base64::engine::general_purpose::STANDARD.decode(b64) {
         Ok(b) => b,
         Err(e) => {
@@ -368,9 +395,20 @@ fn decode_window_vars(body: &str) -> Option<String> {
     }
 }
 
-async fn enumerate_modules(client: &reqwest::Client, base: &str) -> Vec<(String, String, usize)> {
+async fn enumerate_modules(
+    ctx: &ModuleCtx,
+    client: &reqwest::Client,
+    base: &str,
+    host: &str,
+) -> Vec<(String, String, usize)> {
     let mut found = Vec::new();
+    let min_placeholder_len = SIZE_MODULE_PLACEHOLDER.saturating_mul(9) / 10;
+    let max_placeholder_len = SIZE_MODULE_PLACEHOLDER.saturating_mul(11) / 10;
     for (code, name) in KNOWN_MODULES {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(host).await;
         let url = format!("{}/sgbox/{}/pages/dashboard.php", base, code);
         let resp = match client.get(&url).send().await {
             Ok(r) => r,
@@ -396,11 +434,8 @@ async fn enumerate_modules(client: &reqwest::Client, base: &str) -> Vec<(String,
             }
         };
         let len = body.len();
-        // Installed: 200 OK with placeholder-sized body (≈19143). Allow ±5%.
-        if status == 200
-            && len > (SIZE_MODULE_PLACEHOLDER as f64 * 0.9) as usize
-            && len < (SIZE_MODULE_PLACEHOLDER as f64 * 1.1) as usize
-        {
+        // Installed: 200 OK with placeholder-sized body (≈19143). Allow ±10%.
+        if status == 200 && len > min_placeholder_len && len < max_placeholder_len {
             found.push((code.to_string(), name.to_string(), len));
         } else if status == 404 && len.abs_diff(SIZE_SGBOX_404) < 200 {
             // Not installed (SGBox-themed 404)
@@ -424,8 +459,10 @@ struct LoginRateProbe {
 }
 
 async fn probe_login_rate_limit(
+    ctx: &ModuleCtx,
     client: &reqwest::Client,
     login_url: &str,
+    host: &str,
 ) -> Result<LoginRateProbe> {
     let mut p = LoginRateProbe {
         successes: 0,
@@ -435,6 +472,10 @@ async fn probe_login_rate_limit(
         saw_retry_after: false,
     };
     for i in 0..5 {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(host).await;
         let form = [
             ("username", "rs_recon_invalid"),
             ("pass", &format!("invalid_{}", i)),
@@ -546,8 +587,8 @@ impl ReportBuilder {
         let mut out = String::new();
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         out.push_str(&format!(
-            "# SGBox NG-SIEM Recon — {}:{}\n\n",
-            self.host, self.port
+            "# SGBox NG-SIEM Recon — {}\n\n",
+            crate::utils::network::format_host_port(&self.host, self.port)
         ));
         out.push_str(&format!("Generated: {}\n\n", ts));
         out.push_str("## Pre-auth disclosure\n\n");

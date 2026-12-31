@@ -65,10 +65,11 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
+    let trimmed = t.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
     } else {
-        format!("https://{}", t.trim_end_matches('/'))
+        crate::utils::sanitize::build_base_url("https", trimmed, 443)
     }
 }
 
@@ -81,6 +82,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let url = cfg_prompt_default("url", "Target URL", &url_with_scheme(target)).await?;
 
     let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     // Follow redirects so we audit the headers of the *final* response, matching
     // browser behaviour. Otherwise a 301 to the canonical host would mask its CSP/HSTS.
@@ -110,17 +114,26 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // (instead of silently collapsing them) and "" when the header is absent.
     let get = |name: &str| -> Option<String> {
         let v = crate::utils::network::header_string(&headers, name);
-        if v.is_empty() { None } else { Some(v) }
+        if v.is_empty() {
+            None
+        } else {
+            Some(crate::utils::sanitize::scrub_stored_text(&v))
+        }
     };
 
     // HSTS
     match get("strict-transport-security") {
         Some(v) => {
             let lower = v.to_ascii_lowercase();
-            let max_age: u64 = match lower
-                .split(';')
-                .find_map(|p| p.trim().strip_prefix("max-age="))
-            {
+            let max_age: u64 = match lower.split(';').find_map(|p| {
+                let p = p.trim();
+                let (k, val) = p.split_once('=')?;
+                if k.trim() == "max-age" {
+                    Some(val.trim().trim_matches('"'))
+                } else {
+                    None
+                }
+            }) {
                 Some(n) => match n.parse::<u64>() {
                     Ok(parsed) => parsed,
                     Err(e) => {
@@ -143,7 +156,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 crate::mprintln!("{}", format!("[+] HSTS: {}", v).green());
             }
         }
-        None if url.starts_with("https://") => {
+        None if final_url.starts_with("https://") => {
             findings.push("Missing Strict-Transport-Security header on HTTPS endpoint".to_string());
             crate::mprintln!("{}", "[!] HSTS missing".red());
         }
@@ -178,7 +191,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // X-Frame-Options
     match get("x-frame-options") {
         Some(v) => {
-            let l = v.to_ascii_lowercase();
+            let l = v.trim().to_ascii_lowercase();
             if l == "deny" || l == "sameorigin" {
                 crate::mprintln!("{}", format!("[+] X-Frame-Options: {}", v).green());
             } else {
@@ -312,6 +325,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         findings.push(c.clone());
     }
 
+    let safe_final_url = crate::utils::sanitize::scrub_stored_text(&final_url);
     crate::mprintln!();
     crate::mprintln!("{}", "=== Summary ===".bold());
     if findings.is_empty() {
@@ -322,7 +336,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             outcome.findings.push(Finding {
                 target: target.to_string(),
                 kind: FindingKind::Vulnerable,
-                message: format!("Security header issue at {}: {}", final_url, f),
+                message: format!("Security header issue at {}: {}", safe_final_url, f),
                 data: None,
             });
         }

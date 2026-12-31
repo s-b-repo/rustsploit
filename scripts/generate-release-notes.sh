@@ -35,7 +35,14 @@ shift
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --from) FROM_REF="${2:-}"; shift 2 ;;
+        --from)
+            if [ $# -lt 2 ] || [ -z "${2:-}" ]; then
+                echo "error: --from requires a git ref" >&2
+                exit 2
+            fi
+            FROM_REF="$2"
+            shift 2
+            ;;
         -h|--help) sed -n '/^# /p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac

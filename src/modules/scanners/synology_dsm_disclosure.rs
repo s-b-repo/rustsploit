@@ -17,7 +17,7 @@
 //! This module is detection-only — it sends GET requests against the public
 //! webapi dispatcher and records which endpoints leaked usable data.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 use std::time::Duration;
 
@@ -88,15 +88,35 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("synology_dsm_disclosure requires a single-host target")?;
-    let normalized = normalize_target(target)?;
     let port = cfg_prompt_port(
         "port",
         "DSM HTTP port (often 5000, 5001 HTTPS)",
         DEFAULT_PORT,
     )
     .await?;
-    let scheme = cfg_prompt_default("scheme", "Scheme (http/https)", "http").await?;
-    let base = format!("{}://{}:{}", scheme, normalized, port);
+    let default_scheme = if port == 5001 {
+        "https"
+    } else {
+        crate::utils::exploit_helper::scheme_for(port)
+    };
+    let scheme_raw = cfg_prompt_default("scheme", "Scheme (http/https)", default_scheme).await?;
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    let scheme = match scheme_raw.trim().to_ascii_lowercase().as_str() {
+        "http" => "http",
+        "https" => "https",
+        other => {
+            return Err(anyhow!(
+                "Invalid scheme '{}' (expected http or https)",
+                other
+            ));
+        }
+    };
+    let normalized = normalize_target(target)?;
+    let base = crate::utils::sanitize::build_base_url(scheme, &normalized, port);
 
     let client = crate::utils::build_http_client(Duration::from_secs(TIMEOUT_SECS))
         .context("HTTP client")?;
@@ -127,70 +147,93 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut dsm_fingerprinted = false;
 
     for (path, api_name, label) in PROBE_APIS {
+        if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&normalized).await;
         let url = format!("{}{}", base, path);
-        if let Ok(r) = client.get(&url).send().await {
-            let status = r.status();
-            if !status.is_success() {
+        let r = match client.get(&url).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                tracing::debug!("Synology DSM probe {} failed: {e}", api_name);
                 continue;
             }
-            let body = match crate::utils::network::read_http_body_text_capped(r, DEFAULT_BODY_CAP)
-                .await
-            {
+        };
+        let status = r.status();
+        if !status.is_success() {
+            continue;
+        }
+        let body =
+            match crate::utils::network::read_http_body_text_capped(r, DEFAULT_BODY_CAP).await {
                 Ok(b) => b,
                 Err(e) => {
                     crate::mprintln!("{} {} body read failed: {}", "[-]".yellow(), api_name, e);
                     continue;
                 }
             };
-            // Synology returns JSON-like text — looking for {"success":true,"data":...}
-            if !body.contains("\"success\":true") && !body.contains("\"data\"") {
-                continue;
-            }
-            dsm_fingerprinted = true;
-            crate::mprintln!(
-                "{} {} reachable ({} bytes)",
-                "[+]".green(),
-                api_name,
-                body.len()
-            );
-            leaked_apis.push((*api_name).to_string());
+        let Some(data_obj) = parse_synology_api_data(label, &body) else {
+            continue;
+        };
+        dsm_fingerprinted = true;
+        crate::mprintln!(
+            "{} {} reachable ({} bytes)",
+            "[+]".green(),
+            api_name,
+            body.len()
+        );
+        leaked_apis.push((*api_name).to_string());
 
-            match *label {
-                "api_catalog" => {
-                    // Count distinct "SYNO." references as a coarse API count
-                    let count = body.matches("\"SYNO.").count();
-                    if count > 0 {
-                        api_count = Some(count);
-                    }
+        match *label {
+            "api_catalog" => {
+                let count = data_obj
+                    .as_object()
+                    .map(|m| m.keys().filter(|k| k.starts_with("SYNO.")).count())
+                    .unwrap_or(0);
+                if count > 0 {
+                    api_count = Some(count);
                 }
-                "session_data" | "initdata" => {
-                    if let Some(h) = extract_string_value(&body, "hostname") {
-                        hostname.get_or_insert(h);
-                    }
-                    if let Some(p) = extract_num_value(&body, "dsm_http_port") {
-                        http_port_internal.get_or_insert(p);
-                    }
-                    if let Some(p) = extract_num_value(&body, "dsm_https_port") {
-                        https_port_internal.get_or_insert(p);
-                    }
-                    if let Some(b) = extract_bool_value(&body, "is_secure") {
-                        is_secure.get_or_insert(b);
-                    }
-                    // Scan for installed packages — extract names referenced as keys
-                    let lower = body.to_lowercase();
-                    for pkg in PIRATED_PACKAGES {
-                        if lower.contains(&pkg.to_lowercase()) {
-                            pirated_hits.push((*pkg).to_string());
-                        }
-                    }
-                    for pkg in UNOFFICIAL_PACKAGES {
-                        if lower.contains(&pkg.to_lowercase()) {
-                            detected_packages.push((*pkg).to_string());
-                        }
-                    }
-                }
-                _ => {}
             }
+            "session_data" | "initdata" => {
+                if let Some(h) = find_json_string(&data_obj, "hostname")
+                    .or_else(|| extract_string_value(&body, "hostname"))
+                {
+                    let scrubbed = crate::utils::sanitize::scrub_stored_text(&h);
+                    if !scrubbed.is_empty() {
+                        hostname.get_or_insert(scrubbed);
+                    }
+                }
+                if let Some(p) = find_json_u32(&data_obj, "dsm_http_port")
+                    .or_else(|| extract_num_value(&body, "dsm_http_port"))
+                {
+                    http_port_internal.get_or_insert(p);
+                }
+                if let Some(p) = find_json_u32(&data_obj, "dsm_https_port")
+                    .or_else(|| extract_num_value(&body, "dsm_https_port"))
+                {
+                    https_port_internal.get_or_insert(p);
+                }
+                if let Some(b) = find_json_bool(&data_obj, "is_secure")
+                    .or_else(|| extract_bool_value(&body, "is_secure"))
+                {
+                    is_secure.get_or_insert(b);
+                }
+                // Scan for installed packages — deduplicate across session_data + initdata
+                let lower = body.to_lowercase();
+                for pkg in PIRATED_PACKAGES {
+                    if lower.contains(&pkg.to_lowercase()) && !pirated_hits.iter().any(|p| p == pkg)
+                    {
+                        pirated_hits.push((*pkg).to_string());
+                    }
+                }
+                for pkg in UNOFFICIAL_PACKAGES {
+                    if lower.contains(&pkg.to_lowercase())
+                        && !detected_packages.iter().any(|p| p == pkg)
+                    {
+                        detected_packages.push((*pkg).to_string());
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
@@ -274,19 +317,108 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
+/// Validates that `body` is a genuine Synology WebAPI JSON success payload
+/// (`{"success": true, "data": { ... }}`) carrying endpoint-appropriate fields
+/// so unrelated JSON/HTML servers do not trigger false positives.
+fn parse_synology_api_data(label: &str, body: &str) -> Option<serde_json::Value> {
+    let parsed: serde_json::Value = match serde_json::from_str(body) {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::trace!("Synology DSM {} response was not valid JSON: {}", label, e);
+            return None;
+        }
+    };
+    if parsed.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let data = parsed.get("data")?;
+    let obj = data.as_object()?;
+    if obj.is_empty() {
+        return None;
+    }
+    let matches_endpoint = match label {
+        "api_catalog" => obj.keys().any(|k| k.starts_with("SYNO.")),
+        "rsa_pubkey" => obj.contains_key("cipherkey") || obj.contains_key("public_key"),
+        "auth_type" => {
+            obj.contains_key("type")
+                || obj.contains_key("enable_device_token")
+                || obj.contains_key("account")
+        }
+        "auth_ui_config" => {
+            obj.contains_key("login_style")
+                || obj.contains_key("login_welcome_title")
+                || obj.contains_key("enable_sso")
+                || obj.contains_key("login_background_enable")
+        }
+        "session_data" | "initdata" => {
+            find_json_string(data, "hostname").is_some()
+                || find_json_u32(data, "dsm_http_port").is_some()
+                || find_json_u32(data, "dsm_https_port").is_some()
+                || find_json_bool(data, "is_secure").is_some()
+                || obj.contains_key("Session")
+                || obj.contains_key("AppPrivilege")
+                || obj.contains_key("UserSettings")
+        }
+        _ => false,
+    };
+    if matches_endpoint {
+        Some(data.clone())
+    } else {
+        None
+    }
+}
+
+fn find_json_field<'a>(val: &'a serde_json::Value, key: &str) -> Option<&'a serde_json::Value> {
+    match val {
+        serde_json::Value::Object(map) => {
+            if let Some(v) = map.get(key) {
+                return Some(v);
+            }
+            for child in map.values() {
+                if let Some(found) = find_json_field(child, key) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn find_json_string(val: &serde_json::Value, key: &str) -> Option<String> {
+    find_json_field(val, key)
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+}
+
+fn find_json_u32(val: &serde_json::Value, key: &str) -> Option<u32> {
+    let field = find_json_field(val, key)?;
+    if let Some(n) = field.as_u64() {
+        u32::try_from(n).ok()
+    } else if let Some(s) = field.as_str() {
+        s.parse::<u32>().ok()
+    } else {
+        None
+    }
+}
+
+fn find_json_bool(val: &serde_json::Value, key: &str) -> Option<bool> {
+    find_json_field(val, key).and_then(|v| v.as_bool())
+}
+
 fn extract_string_value(body: &str, key: &str) -> Option<String> {
     let needle = format!("\"{}\":", key);
     let idx = body.find(&needle)?;
-    let tail = &body[idx + needle.len()..].trim_start();
+    let tail = body.get(idx + needle.len()..)?.trim_start();
     let tail = tail.strip_prefix('"')?;
     let end = tail.find('"')?;
-    Some(tail[..end].to_string())
+    tail.get(..end).map(str::to_string)
 }
 
 fn extract_num_value(body: &str, key: &str) -> Option<u32> {
     let needle = format!("\"{}\":", key);
     let idx = body.find(&needle)?;
-    let tail = body[idx + needle.len()..].trim_start();
+    let tail = body.get(idx + needle.len()..)?.trim_start();
     let digits: String = tail.chars().take_while(|c| c.is_ascii_digit()).collect();
     if digits.is_empty() {
         None
@@ -298,7 +430,7 @@ fn extract_num_value(body: &str, key: &str) -> Option<u32> {
 fn extract_bool_value(body: &str, key: &str) -> Option<bool> {
     let needle = format!("\"{}\":", key);
     let idx = body.find(&needle)?;
-    let tail = body[idx + needle.len()..].trim_start();
+    let tail = body.get(idx + needle.len()..)?.trim_start();
     if tail.starts_with("true") {
         Some(true)
     } else if tail.starts_with("false") {
@@ -310,33 +442,51 @@ fn extract_bool_value(body: &str, key: &str) -> Option<bool> {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        extract_bool_value, extract_num_value, extract_string_value, parse_synology_api_data,
+    };
 
     #[test]
     fn parses_string_value() {
         let body = r#"{"hostname":"ChenHome","other":"x"}"#;
-        assert_eq!(
-            extract_string_value(body, "hostname"),
-            Some("ChenHome".to_string())
-        );
+        let got = extract_string_value(body, "hostname");
+        assert_eq!(got.as_deref(), Some("ChenHome")); // audit-allow: test
     }
 
     #[test]
     fn parses_num_value() {
         let body = r#"{"dsm_http_port":5000,"dsm_https_port":5001}"#;
-        assert_eq!(extract_num_value(body, "dsm_http_port"), Some(5000));
+        assert_eq!(extract_num_value(body, "dsm_http_port"), Some(5000)); // audit-allow: test
     }
 
     #[test]
     fn parses_bool_value() {
-        assert_eq!(
-            extract_bool_value(r#"{"is_secure":false}"#, "is_secure"),
-            Some(false)
+        let f = extract_bool_value(r#"{"is_secure":false}"#, "is_secure");
+        assert_eq!(f, Some(false)); // audit-allow: test
+        let t = extract_bool_value(r#"{"is_secure":true}"#, "is_secure");
+        assert_eq!(t, Some(true)); // audit-allow: test
+    }
+
+    #[test]
+    fn rejects_non_synology_or_failed_json() {
+        let failed =
+            parse_synology_api_data("api_catalog", r#"{"success":false,"data":{"SYNO.A":{}}}"#);
+        let no_success = parse_synology_api_data("api_catalog", r#"{"data":{"unrelated":1}}"#);
+        let unrelated =
+            parse_synology_api_data("api_catalog", r#"{"success":true,"data":{"other":1}}"#);
+        let ok_catalog = parse_synology_api_data(
+            "api_catalog",
+            r#"{"success":true,"data":{"SYNO.API.Info":{"maxVersion":1}}}"#,
         );
-        assert_eq!(
-            extract_bool_value(r#"{"is_secure":true}"#, "is_secure"),
-            Some(true)
+        let ok_rsa = parse_synology_api_data(
+            "rsa_pubkey",
+            r#"{"success":true,"data":{"cipherkey":"abc"}}"#,
         );
+        assert!(failed.is_none()); // audit-allow: test
+        assert!(no_success.is_none()); // audit-allow: test
+        assert!(unrelated.is_none()); // audit-allow: test
+        assert!(ok_catalog.is_some()); // audit-allow: test
+        assert!(ok_rsa.is_some()); // audit-allow: test
     }
 }
 

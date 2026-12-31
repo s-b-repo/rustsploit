@@ -5,7 +5,6 @@ use colored::Colorize;
 use ssh2::Session;
 use std::time::Duration;
 use suppaftp::tokio::AsyncFtpStream;
-use telnet::{Event, Telnet};
 use tokio::{join, task};
 
 const DEFAULT_TIMEOUT_SECS: u64 = 10;
@@ -63,92 +62,93 @@ pub(crate) struct Config {
     pub verbosity: bool,
 }
 
-/// Helper to normalize IPv4, IPv6 (with any amount of brackets)
-fn normalize_target(target: &str, port: u16) -> String {
-    let cleaned = target.trim_matches(|c| c == '[' || c == ']');
-    if cleaned.contains(':') && !cleaned.contains('.') {
-        format!("[{}]:{}", cleaned, port) // IPv6
-    } else {
-        format!("{}:{}", cleaned, port) // IPv4 or hostname
-    }
-}
-
 /// FTP check (async)
-pub(crate) async fn check_ftp(config: &Config) -> Result<Option<(ServiceType, String, String)>> {
+pub(crate) async fn check_ftp(
+    ctx: &ModuleCtx,
+    config: &Config,
+) -> Result<Option<(ServiceType, String, String)>> {
+    let target_hp = crate::utils::network::format_host_port(&config.target, config.port);
     crate::mprintln!(
         "{}",
-        format!(
-            "[*] Checking FTP credentials on {}:{}",
-            config.target, config.port
-        )
-        .cyan()
+        format!("[*] Checking FTP credentials on {target_hp}").cyan()
     );
 
     // First valid credential seen while `stop_on_success` is false (the loop
     // keeps going, but the first hit is still the one reported).
     let mut first_hit: Option<(ServiceType, String, String)> = None;
+    let timeout_dur = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
 
     for (username, password) in &config.credentials {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&config.target).await;
         if config.verbosity {
             crate::mprintln!(
                 "{}",
-                format!("[*] Trying FTP: {}:{}", username, password).dimmed()
+                format!("[*] Trying FTP: {username}:{password}").dimmed()
             );
         }
 
-        let address = normalize_target(&config.target, config.port);
-        let tcp_stream = match crate::utils::network::tcp_connect_str(
-            &address,
-            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        )
-        .await
+        let tcp_stream = match crate::utils::network::tcp_connect_str(&target_hp, timeout_dur).await
         {
             Ok(s) => s,
             Err(e) => {
-                tracing::trace!(target = %config.target, port = config.port, user = %username, "TCP connect failed: {}", e);
+                tracing::trace!(target = %config.target, port = config.port, user = %username, "TCP connect failed: {e}");
                 continue;
             }
         };
-        match AsyncFtpStream::connect_with_stream(tcp_stream).await {
-            Ok(mut ftp) => {
-                // Distinguish an explicit rejection from a transport error in the
-                // trace log, but treat both as "this credential did not work" and
-                // keep iterating (same semantics as before, minus the `.is_ok()`
-                // conflation).
-                match ftp.login(username, password).await {
-                    Ok(()) => {
-                        crate::mprintln!(
-                            "{}",
-                            format!("[+] FTP credentials valid: {}:{}", username, password)
-                                .green()
-                                .bold()
-                        );
-                        if let Err(e) = ftp.quit().await {
-                            crate::meprintln!("[!] FTP quit failed: {}", e);
-                        }
-                        let hit = (ServiceType::Ftp, username.to_string(), password.to_string());
-                        // Respect stop_on_success: when true (the default) the
-                        // scan stops at the first valid credential.
-                        if config.stop_on_success {
-                            return Ok(Some(hit));
-                        }
-                        // Otherwise keep testing the rest of the list and report
-                        // the first hit afterwards.
-                        if first_hit.is_none() {
-                            first_hit = Some(hit);
-                        }
-                    }
-                    Err(e) => {
-                        tracing::trace!(target = %config.target, port = config.port, user = %username, "FTP login rejected/failed: {}", e);
-                        if let Err(e) = ftp.quit().await {
-                            crate::meprintln!("[!] FTP quit failed: {}", e);
-                        }
-                    }
+        let mut ftp = match tokio::time::timeout(
+            timeout_dur,
+            AsyncFtpStream::connect_with_stream(tcp_stream),
+        )
+        .await
+        {
+            Ok(Ok(f)) => f,
+            Ok(Err(e)) => {
+                tracing::trace!(target = %config.target, port = config.port, user = %username, "FTP banner/connect failed: {e}");
+                continue;
+            }
+            Err(e) => {
+                tracing::trace!(target = %config.target, port = config.port, user = %username, "FTP connect timed out: {e}");
+                continue;
+            }
+        };
+
+        // Distinguish an explicit rejection from a transport error in the
+        // trace log, but treat both as "this credential did not work" and
+        // keep iterating.
+        match tokio::time::timeout(timeout_dur, ftp.login(username, password)).await {
+            Ok(Ok(())) => {
+                crate::mprintln!(
+                    "{}",
+                    format!("[+] FTP credentials valid: {username}:{password}")
+                        .green()
+                        .bold()
+                );
+                match tokio::time::timeout(timeout_dur, ftp.quit()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => crate::meprintln!("[!] FTP quit failed: {e}"),
+                    Err(e) => tracing::trace!("FTP quit timed out: {e}"),
+                }
+                let hit = (ServiceType::Ftp, username.to_string(), password.to_string());
+                if config.stop_on_success {
+                    return Ok(Some(hit));
+                }
+                if first_hit.is_none() {
+                    first_hit = Some(hit);
+                }
+            }
+            Ok(Err(e)) => {
+                tracing::trace!(target = %config.target, port = config.port, user = %username, "FTP login rejected/failed: {e}");
+                match tokio::time::timeout(timeout_dur, ftp.quit()).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(qe)) => crate::meprintln!("[!] FTP quit failed: {qe}"),
+                    Err(qe) => tracing::trace!("FTP quit timed out: {qe}"),
                 }
             }
             Err(e) => {
-                tracing::trace!(target = %config.target, port = config.port, user = %username, "FTP login attempt failed: {}", e);
-                continue;
+                tracing::trace!(target = %config.target, port = config.port, user = %username, "FTP login timed out: {e}");
             }
         }
     }
@@ -156,107 +156,163 @@ pub(crate) async fn check_ftp(config: &Config) -> Result<Option<(ServiceType, St
     if first_hit.is_none() {
         crate::mprintln!(
             "{}",
-            format!(
-                "[-] No valid FTP credentials found on {}:{}",
-                config.target, config.port
-            )
-            .yellow()
+            format!("[-] No valid FTP credentials found on {target_hp}").yellow()
         );
     }
     Ok(first_hit)
 }
 
-/// SSH check (blocking, so we use spawn_blocking)
-pub(crate) fn check_ssh_blocking(config: &Config) -> Result<Option<(ServiceType, String, String)>> {
+/// SSH check (resolves hostname/IPv6 async, runs libssh2 per attempt off-runtime)
+pub(crate) async fn check_ssh(
+    ctx: &ModuleCtx,
+    config: &Config,
+) -> Result<Option<(ServiceType, String, String)>> {
+    let target_hp = crate::utils::network::format_host_port(&config.target, config.port);
     crate::mprintln!(
         "{}",
-        format!(
-            "[*] Checking SSH credentials on {}:{}",
-            config.target, config.port
-        )
-        .cyan()
+        format!("[*] Checking SSH credentials on {target_hp}").cyan()
     );
 
+    let timeout_dur = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
+    let socket_addr = match tokio::time::timeout(
+        timeout_dur,
+        crate::utils::network::resolve_host_port_one(&config.target, config.port),
+    )
+    .await
+    {
+        Ok(Ok(sa)) => sa,
+        Ok(Err(e)) => {
+            tracing::debug!(addr = %target_hp, "SSH target resolution failed: {e}");
+            crate::mprintln!(
+                "{}",
+                format!("[-] No valid SSH credentials found on {target_hp}").yellow()
+            );
+            return Ok(None);
+        }
+        Err(e) => {
+            tracing::debug!(addr = %target_hp, "SSH target resolution timed out: {e}");
+            crate::mprintln!(
+                "{}",
+                format!("[-] No valid SSH credentials found on {target_hp}").yellow()
+            );
+            return Ok(None);
+        }
+    };
+
     for (username, password) in &config.credentials {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&config.target).await;
         if config.verbosity {
             crate::mprintln!(
                 "{}",
-                format!("[*] Trying SSH: {}:{}", username, password).dimmed()
+                format!("[*] Trying SSH: {username}:{password}").dimmed()
             );
         }
 
-        let address = normalize_target(&config.target, config.port);
-        let socket_addr: std::net::SocketAddr = match address.parse() {
-            Ok(sa) => sa,
-            Err(e) => {
-                tracing::debug!(addr = %address, "SSH target parse failed: {}", e);
-                continue;
+        let user = (*username).to_string();
+        let pass = (*password).to_string();
+        let authed = task::spawn_blocking(move || -> Result<bool> {
+            // libssh2 needs a blocking std stream — blocking_tcp_connect honors
+            // `setg src_port` which raw connect_timeout silently skipped.
+            let stream = match crate::utils::network::blocking_tcp_connect(&socket_addr, timeout_dur)
+            {
+                Ok(s) => s,
+                Err(e) => {
+                    tracing::debug!("ACTi SSH TCP connect to {socket_addr} failed: {e}");
+                    return Ok(false);
+                }
+            };
+            if let Err(e) = stream.set_read_timeout(Some(timeout_dur)) {
+                tracing::trace!("SSH set_read_timeout failed: {e}");
             }
-        };
-        // libssh2 needs a blocking std stream — blocking_tcp_connect honors
-        // `setg src_port` which the raw connect_timeout silently skipped.
-        let stream = match crate::utils::network::blocking_tcp_connect(
-            &socket_addr,
-            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!("ACTi SSH TCP connect to {socket_addr} failed: {e}");
-                continue;
+            if let Err(e) = stream.set_write_timeout(Some(timeout_dur)) {
+                tracing::trace!("SSH set_write_timeout failed: {e}");
             }
-        };
-        let mut session = Session::new().context("Failed to create SSH session")?;
-        session.set_tcp_stream(stream);
-        session.handshake().context("SSH handshake failed")?;
+            let mut session = Session::new().context("Failed to create SSH session")?;
+            session.set_timeout(u32::try_from(timeout_dur.as_millis()).unwrap_or(u32::MAX));
+            session.set_tcp_stream(stream);
+            session.handshake().context("SSH handshake failed")?;
 
-        match session.userauth_password(username, password) {
-            Ok(()) if session.authenticated() => {
-                crate::mprintln!(
-                    "{}",
-                    format!("[+] SSH credentials valid: {}:{}", username, password)
-                        .green()
-                        .bold()
-                );
-                return Ok(Some((
-                    ServiceType::Ssh,
-                    username.to_string(),
-                    password.to_string(),
-                )));
+            match session.userauth_password(&user, &pass) {
+                Ok(()) if session.authenticated() => Ok(true),
+                Ok(()) => {
+                    tracing::trace!(user = %user, "SSH auth completed but session not authenticated");
+                    Ok(false)
+                }
+                Err(e) => {
+                    tracing::trace!(addr = %socket_addr, user = %user, "SSH auth rejected: {e}");
+                    Ok(false)
+                }
             }
-            Ok(()) => {
-                tracing::trace!(user = %username, "SSH auth completed but session not authenticated");
-            }
-            Err(e) => {
-                tracing::trace!(target = %config.target, user = %username, "SSH auth rejected: {}", e);
-            }
+        })
+        .await??;
+
+        if authed {
+            crate::mprintln!(
+                "{}",
+                format!("[+] SSH credentials valid: {username}:{password}")
+                    .green()
+                    .bold()
+            );
+            return Ok(Some((
+                ServiceType::Ssh,
+                username.to_string(),
+                password.to_string(),
+            )));
         }
     }
 
     crate::mprintln!(
         "{}",
-        format!(
-            "[-] No valid SSH credentials found on {}:{}",
-            config.target, config.port
-        )
-        .yellow()
+        format!("[-] No valid SSH credentials found on {target_hp}").yellow()
     );
     Ok(None)
 }
 
-/// Telnet check (blocking)
-pub(crate) fn check_telnet_blocking(
+/// Telnet check (async via `telnet_hose::try_login`)
+pub(crate) async fn check_telnet(
+    ctx: &ModuleCtx,
     config: &Config,
 ) -> Result<Option<(ServiceType, String, String)>> {
+    let target_hp = crate::utils::network::format_host_port(&config.target, config.port);
     crate::mprintln!(
         "{}",
-        format!(
-            "[*] Checking Telnet credentials on {}:{}",
-            config.target, config.port
-        )
-        .cyan()
+        format!("[*] Checking Telnet credentials on {target_hp}").cyan()
     );
 
+    let timeout_dur = Duration::from_secs(DEFAULT_TIMEOUT_SECS);
+    let socket_addr = match tokio::time::timeout(
+        timeout_dur,
+        crate::utils::network::resolve_host_port_one(&config.target, config.port),
+    )
+    .await
+    {
+        Ok(Ok(sa)) => sa,
+        Ok(Err(e)) => {
+            tracing::debug!(addr = %target_hp, "Telnet target resolution failed: {e}");
+            crate::mprintln!(
+                "{}",
+                format!("[-] No valid Telnet credentials found on {target_hp}").yellow()
+            );
+            return Ok(None);
+        }
+        Err(e) => {
+            tracing::debug!(addr = %target_hp, "Telnet target resolution timed out: {e}");
+            crate::mprintln!(
+                "{}",
+                format!("[-] No valid Telnet credentials found on {target_hp}").yellow()
+            );
+            return Ok(None);
+        }
+    };
+
     for (username, password) in &config.credentials {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&config.target).await;
         // CRLF injection guard: credentials are written as bare telnet lines.
         if username.contains(['\r', '\n']) || password.contains(['\r', '\n']) {
             crate::meprintln!(
@@ -267,190 +323,99 @@ pub(crate) fn check_telnet_blocking(
         if config.verbosity {
             crate::mprintln!(
                 "{}",
-                format!("[*] Trying Telnet user '{}' (password redacted)", username).dimmed()
+                format!("[*] Trying Telnet user '{username}' (password redacted)").dimmed()
             );
         }
 
-        let address = normalize_target(&config.target, config.port);
-        // rsplitn(2, ':') yields at most two parts; peel them via the iterator
-        // (no indexing) and surface a malformed port instead of a silent default.
-        let mut rsplit = address.rsplitn(2, ':');
-        let port_str = match rsplit.next() {
-            Some(p) => p,
-            None => continue,
-        };
-        let host = match rsplit.next() {
-            Some(h) => h,
-            None => continue,
-        };
-        let port: u16 = match port_str.parse() {
-            Ok(p) => p,
-            Err(e) => {
-                tracing::debug!(
-                    "Telnet port '{}' invalid ({}), defaulting to 23",
-                    port_str,
-                    e
-                );
-                23
-            }
-        };
-
-        let socket_addr: std::net::SocketAddr =
-            match crate::utils::network::format_host_port(host, port).parse() {
-                Ok(sa) => sa,
-                Err(e) => {
-                    tracing::debug!(addr = %address, "Telnet target parse failed: {}", e);
-                    continue;
-                }
-            };
-        let tcp_stream = match crate::utils::network::blocking_tcp_connect(
+        match crate::modules::creds::generic::telnet_hose::try_login(
             &socket_addr,
-            Duration::from_secs(DEFAULT_TIMEOUT_SECS),
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::debug!("ACTi Telnet TCP connect to {socket_addr} failed: {e}");
-                continue;
-            }
-        };
-        let mut telnet = Telnet::from_stream(Box::new(tcp_stream), 500);
-        if let Err(e) = telnet.write(format!("{}\r\n", username).as_bytes()) {
-            crate::meprintln!("[!] Write failed: {}", e);
-        }
-        if let Err(e) = telnet.write(format!("{}\r\n", password).as_bytes()) {
-            crate::meprintln!("[!] Write failed: {}", e);
-        }
-
-        // Give device time to respond
-        std::thread::sleep(Duration::from_millis(500));
-
-        match telnet.read_timeout(Duration::from_millis(800)) {
-            Ok(Event::Data(buffer)) => {
-                let response = String::from_utf8_lossy(&buffer);
-                // Explicit failure indicators -> auth failed
-                if response.contains("incorrect") || response.contains("failed") {
-                    continue;
-                }
-                // A prompt character alone is hearsay (login prompts contain
-                // $/> too): corroborate by sending a harmless command and
-                // requiring a session-like response before reporting success.
-                let has_shell_prompt = response.contains('$')
-                    || response.contains('#')
-                    || response.contains('>')
-                    || response.contains('~');
-                let has_welcome = response.contains("Welcome") || response.contains("Last login");
-                if has_shell_prompt || has_welcome {
-                    if let Err(e) = telnet.write(b"help\r\n") {
-                        crate::meprintln!("[!] ACTi corroboration write failed: {}", e);
-                        continue;
-                    }
-                    match telnet.read_timeout(Duration::from_millis(800)) {
-                        Ok(Event::Data(help_buf)) => {
-                            let help_resp = String::from_utf8_lossy(&help_buf).to_lowercase();
-                            let denied = help_resp.contains("incorrect")
-                                || help_resp.contains("failed")
-                                || help_resp.contains("denied");
-                            let session_like = [
-                                "help", "show", "system", "exit", "menu", "command", "config",
-                            ]
-                            .iter()
-                            .any(|kw| help_resp.contains(kw))
-                                || help_resp.contains('$')
-                                || help_resp.contains('#')
-                                || help_resp.contains('>');
-                            if !denied && session_like {
-                                crate::mprintln!(
-                                    "{}",
-                                    format!("[+] Telnet credentials valid for user '{}' (password redacted)", username)
-                                        .green()
-                                        .bold()
-                                );
-                                return Ok(Some((
-                                    ServiceType::Telnet,
-                                    username.to_string(),
-                                    password.to_string(),
-                                )));
-                            }
-                            crate::meprintln!(
-                                "[!] ACTi telnet login for '{}' not corroborated — inconclusive",
-                                username
-                            );
-                        }
-                        Ok(other) => {
-                            crate::meprintln!(
-                                "[!] ACTi telnet corroboration inconclusive for '{}': {:?}",
-                                username,
-                                other
-                            );
-                        }
-                        Err(e) => {
-                            crate::meprintln!(
-                                "[!] ACTi telnet corroboration read failed for '{}' (inconclusive): {}",
-                                username,
-                                e
-                            );
-                        }
-                    }
-                    continue;
-                }
-                // Otherwise the response is inconclusive (e.g. empty,
-                // connection-closed, re-prompt of "login:") — not a definitive
-                // rejection, but no success is reported either.
-            }
-            // A timeout/no-data event is inconclusive (not a rejection).
-            Ok(other) => {
-                crate::meprintln!(
-                    "[!] ACTi telnet attempt for '{}' inconclusive (no data): {:?}",
-                    username,
-                    other
+            username,
+            password,
+            timeout_dur,
+            timeout_dur,
+        )
+        .await
+        {
+            Ok(true) => {
+                crate::mprintln!(
+                    "{}",
+                    format!(
+                        "[+] Telnet credentials valid for user '{username}' (password redacted)"
+                    )
+                    .green()
+                    .bold()
                 );
+                return Ok(Some((
+                    ServiceType::Telnet,
+                    username.to_string(),
+                    password.to_string(),
+                )));
             }
+            Ok(false) => {}
             Err(e) => {
-                tracing::trace!(addr = %socket_addr, "Telnet read failed: {}", e);
+                tracing::trace!(addr = %socket_addr, user = %username, "Telnet attempt inconclusive/failed: {e:#}");
             }
         }
     }
 
     crate::mprintln!(
         "{}",
-        format!(
-            "[-] No valid Telnet credentials found on {}:{}",
-            config.target, config.port
-        )
-        .yellow()
+        format!("[-] No valid Telnet credentials found on {target_hp}").yellow()
     );
     Ok(None)
 }
 
 /// HTTP Web Login check (async)
 pub(crate) async fn check_http_form(
+    ctx: &ModuleCtx,
     config: &Config,
 ) -> Result<Option<(ServiceType, String, String)>> {
+    let target_hp = crate::utils::network::format_host_port(&config.target, config.port);
     crate::mprintln!(
         "{}",
-        format!(
-            "[*] Checking HTTP Web Form credentials on {}:{}",
-            config.target, config.port
-        )
-        .cyan()
+        format!("[*] Checking HTTP Web Form credentials on {target_hp}").cyan()
     );
 
     let client = crate::utils::build_http_client(Duration::from_secs(DEFAULT_TIMEOUT_SECS))?;
 
-    // normalize_target brackets IPv6 hosts, so reqwest receives a valid URL.
-    // The old hand-rolled form emitted `http://::1:80/video.htm` for a bare
-    // IPv6 literal — an unparseable URL, so every credential attempt failed
-    // with a transport error and the service silently reported "not found".
-    let url = format!(
-        "http://{}/video.htm",
-        normalize_target(&config.target, config.port)
-    );
+    let scheme = crate::utils::exploit_helper::scheme_for(config.port);
+    let base_url = crate::utils::sanitize::build_base_url(scheme, &config.target, config.port);
+    let url = format!("{base_url}/video.htm");
+
+    // Pre-flight baseline GET so a generic non-ACTi server returning the same
+    // 200 OK body for every POST (e.g. nginx welcome / SPA fallback) cannot
+    // trigger a false-positive login verdict.
+    let baseline_body: Option<String> = match client.get(&url).send().await {
+        Ok(resp) if resp.status().is_success() => {
+            match crate::utils::network::read_http_body_text_capped(
+                resp,
+                crate::utils::safe_io::DEFAULT_BODY_CAP,
+            )
+            .await
+            {
+                Ok(text) => Some(text),
+                Err(e) => {
+                    tracing::trace!(target = %config.target, port = config.port, "HTTP baseline GET body failed: {e}");
+                    None
+                }
+            }
+        }
+        Ok(_) => None,
+        Err(e) => {
+            tracing::trace!(target = %config.target, port = config.port, "HTTP baseline GET failed: {e}");
+            None
+        }
+    };
 
     for (username, password) in &config.credentials {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&config.target).await;
         if config.verbosity {
             crate::mprintln!(
                 "{}",
-                format!("[*] Trying HTTP: {}:{}", username, password).dimmed()
+                format!("[*] Trying HTTP: {username}:{password}").dimmed()
             );
         }
 
@@ -461,7 +426,6 @@ pub(crate) async fn check_http_form(
             ("btnSubmit", "Login"),
         ];
 
-        // Manual form construction
         let mut body = String::new();
         for (key, val) in &data {
             if !body.is_empty() {
@@ -470,9 +434,6 @@ pub(crate) async fn check_http_form(
             body.push_str(&format!("{}={}", key, url_encode(val)));
         }
 
-        // Treat a transient request failure as a retryable/transport error: skip
-        // this credential and continue, mirroring the FTP/SSH/Telnet loops above
-        // instead of `?`-aborting the whole HTTP service check.
         let res = match client
             .post(&url)
             .header("Content-Type", "application/x-www-form-urlencoded")
@@ -482,7 +443,7 @@ pub(crate) async fn check_http_form(
         {
             Ok(r) => r,
             Err(e) => {
-                tracing::trace!(target = %config.target, port = config.port, user = %username, "HTTP form request failed: {}", e);
+                tracing::trace!(target = %config.target, port = config.port, user = %username, "HTTP form request failed: {e}");
                 continue;
             }
         };
@@ -490,8 +451,6 @@ pub(crate) async fn check_http_form(
         let status = res.status();
 
         // A failed body read is a transport error, NOT evidence of valid creds.
-        // Previously this was mapped to an empty String, which trivially does not
-        // contain the login-form marker and was misreported as a successful login.
         let body = match crate::utils::network::read_http_body_text_capped(
             res,
             crate::utils::safe_io::DEFAULT_BODY_CAP,
@@ -500,22 +459,31 @@ pub(crate) async fn check_http_form(
         {
             Ok(t) => t,
             Err(e) => {
-                tracing::trace!(target = %config.target, port = config.port, user = %username, "HTTP form response body read failed: {}", e);
+                tracing::trace!(target = %config.target, port = config.port, user = %username, "HTTP form response body read failed: {e}");
                 continue;
             }
         };
 
-        // Require a POSITIVE success signal rather than inferring success from the
-        // mere absence of the ">Password<" login-form token:
-        //  - HTTP status must indicate success/redirect (200 / 3xx login-redirect)
-        //  - the login form must NO LONGER be presented (no LOGIN_PASSWORD field
-        //    and no ">Password<" prompt — both are present on the re-served form)
-        let still_login_form = body.contains(">Password<") || body.contains("LOGIN_PASSWORD");
-        if (status.is_success() || status.is_redirection()) && !still_login_form && !body.is_empty()
+        // Require a positive transition away from the login form and away from
+        // the unauthenticated baseline response, without failure phrases.
+        let still_login_form = body.contains(">Password<")
+            || body.contains("LOGIN_PASSWORD")
+            || body.contains("LOGIN_ACCOUNT");
+        let body_lower = body.to_ascii_lowercase();
+        let has_failure_marker = body_lower.contains("login fail")
+            || body_lower.contains("invalid password")
+            || body_lower.contains("incorrect")
+            || body_lower.contains("unauthorized");
+        let matches_baseline = baseline_body.as_deref() == Some(body.as_str());
+        if (status.is_success() || status.is_redirection())
+            && !still_login_form
+            && !has_failure_marker
+            && !matches_baseline
+            && !body.is_empty()
         {
             crate::mprintln!(
                 "{}",
-                format!("[+] HTTP credentials valid: {}:{}", username, password)
+                format!("[+] HTTP credentials valid: {username}:{password}")
                     .green()
                     .bold()
             );
@@ -529,11 +497,7 @@ pub(crate) async fn check_http_form(
 
     crate::mprintln!(
         "{}",
-        format!(
-            "[-] No valid HTTP credentials found on {}:{}",
-            config.target, config.port
-        )
-        .yellow()
+        format!("[-] No valid HTTP credentials found on {target_hp}").yellow()
     );
     Ok(None)
 }
@@ -545,8 +509,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .as_single()
         .context("acti_camera_default requires a single-host target")?;
 
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+
     display_banner();
-    crate::mprintln!("{}", format!("[*] Target: {}", target).cyan());
+    crate::mprintln!("{}", format!("[*] Target: {target}").cyan());
     crate::mprintln!();
 
     let mut outcome = ModuleOutcome::ok();
@@ -581,14 +549,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     };
     let http_conf = Config {
         port: 80,
-        ..base_config.clone()
+        ..base_config
     };
 
     let (ftp_res, ssh_res, telnet_res, http_res) = join!(
-        check_ftp(&ftp_conf),
-        async { task::spawn_blocking(move || check_ssh_blocking(&ssh_conf)).await? },
-        async { task::spawn_blocking(move || check_telnet_blocking(&telnet_conf)).await? },
-        check_http_form(&http_conf),
+        check_ftp(ctx, &ftp_conf),
+        check_ssh(ctx, &ssh_conf),
+        check_telnet(ctx, &telnet_conf),
+        check_http_form(ctx, &http_conf),
     );
 
     // Collect all successful results
@@ -605,7 +573,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         match res {
             Ok(Some((service, user, pass))) => found_credentials.push((service, user, pass)),
             Ok(None) => {}
-            Err(e) => crate::meprintln!("[!] {} service check failed: {}", svc, e),
+            Err(e) => crate::meprintln!("[!] {svc} service check failed: {e}"),
         }
     }
 
@@ -639,12 +607,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             {
                 crate::meprintln!("[!] Failed to store credential");
             }
+            let target_hp = crate::utils::network::format_host_port(target, svc_port);
             outcome.findings.push(Finding {
                 target: target.to_string(),
                 kind: FindingKind::Credential,
                 message: format!(
-                    "ACTi default credentials valid {}:{} on {} ({}:{})",
-                    user, pass, svc_name, target, svc_port
+                    "ACTi default credentials valid {user}:{pass} on {svc_name} ({target_hp})"
                 ),
                 data: Some(serde_json::json!({
                     "service": svc_name,

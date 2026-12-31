@@ -61,7 +61,7 @@ fn is_jwks_url(url: &str) -> bool {
         None => url,
     };
     let path = match after_scheme.find('/') {
-        Some(idx) => &after_scheme[idx..],
+        Some(idx) => after_scheme.get(idx..).unwrap_or(""),
         None => "",
     };
     let path = path.split(['?', '#']).next().unwrap_or("");
@@ -88,10 +88,44 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
+    let trimmed = t.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
     } else {
-        format!("https://{}", t.trim_end_matches('/'))
+        let host = trimmed.trim_end_matches('/');
+        if host.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("https://[{}]", host)
+        } else {
+            format!("https://{}", host)
+        }
+    }
+}
+
+/// Strip ASCII control characters from untrusted remote JSON fields before
+/// printing or storing in findings.
+fn scrub_inline(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// Compute the true bit length of a big-endian unsigned integer, stripping any
+/// non-canonical leading zero bytes (e.g. BigInteger sign bytes).
+fn rsa_modulus_bits(bytes: &[u8]) -> usize {
+    let trimmed = match bytes.iter().position(|&b| b != 0) {
+        Some(first_nz) => bytes.get(first_nz..).unwrap_or(&[]),
+        None => &[],
+    };
+    match trimmed.first() {
+        Some(&top) => {
+            let leading = usize::try_from(top.leading_zeros()).unwrap_or(0);
+            trimmed
+                .len()
+                .saturating_sub(1)
+                .saturating_mul(8)
+                .saturating_add(8usize.saturating_sub(leading))
+        }
+        None => 0,
     }
 }
 
@@ -125,10 +159,10 @@ fn pem_from_rsa_n_e(n_b64: &str, e_b64: &str) -> Option<String> {
     fn der_int(mut bytes: Vec<u8>) -> Vec<u8> {
         // Strip leading zeros (DER canonical form) but keep one if MSB is set
         // so the integer is interpreted as positive. Caller guarantees non-empty.
-        while bytes.len() > 1 && bytes[0] == 0 {
+        while bytes.len() > 1 && bytes.first() == Some(&0) {
             bytes.remove(0);
         }
-        if bytes[0] & 0x80 != 0 {
+        if bytes.first().is_some_and(|&b| b & 0x80 != 0) {
             bytes.insert(0, 0x00);
         }
         let mut out = vec![0x02];
@@ -137,14 +171,17 @@ fn pem_from_rsa_n_e(n_b64: &str, e_b64: &str) -> Option<String> {
         out
     }
     fn der_len(n: usize) -> Vec<u8> {
+        let [b3, b2, b1, b0] = u32::try_from(n).unwrap_or(u32::MAX).to_be_bytes();
         if n < 0x80 {
-            vec![n as u8]
-        } else if n < 0x100 {
-            vec![0x81, n as u8]
-        } else if n < 0x10000 {
-            vec![0x82, (n >> 8) as u8, n as u8]
+            vec![b0]
+        } else if n <= 0xFF {
+            vec![0x81, b0]
+        } else if n <= 0xFFFF {
+            vec![0x82, b1, b0]
+        } else if n <= 0xFF_FFFF {
+            vec![0x83, b2, b1, b0]
         } else {
-            vec![0x83, (n >> 16) as u8, (n >> 8) as u8, n as u8]
+            vec![0x84, b3, b2, b1, b0]
         }
     }
     fn der_seq(inner: Vec<u8>) -> Vec<u8> {
@@ -197,8 +234,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     .await?;
     let export = cfg_prompt_yes_no("export_pem", "Export RSA public keys as PEM?", false).await?;
     let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
 
-    let client = build_http_client(Duration::from_secs(10))?;
+    let timeout_secs: u64 = ctx.options.get_or("timeout", 10u64).max(1);
+    let client = build_http_client(Duration::from_secs(timeout_secs))?;
 
     let candidates: Vec<String> = if is_jwks_url(&base) {
         vec![base.clone()]
@@ -217,6 +258,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // transient connectivity failure is never reported as "no JWKS exists".
     let mut transport_errors: Vec<String> = Vec::new();
     for url in &candidates {
+        if ctx.is_cancelled() {
+            return Ok(outcome);
+        }
+        ctx.rate_limit(target).await;
         let r = match client.get(url).send().await {
             Ok(r) => r,
             Err(e) => {
@@ -305,25 +350,40 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("[*] {} keys in JWKS", keys.len()).cyan());
 
     for (i, k) in keys.iter().enumerate() {
-        let kid = jstr(k, "kid", "(none)");
-        let kty = jstr(k, "kty", "?");
-        let alg = jstr(k, "alg", "(none)");
-        let use_ = jstr(k, "use", "(none)");
+        let kid = scrub_inline(&jstr(k, "kid", "(none)"));
+        let kty = scrub_inline(&jstr(k, "kty", "?"));
+        let alg = scrub_inline(&jstr(k, "alg", "(none)"));
+        let use_ = scrub_inline(&jstr(k, "use", "(none)"));
         let n = jstr(k, "n", "");
         let e = jstr(k, "e", "");
+        let has_private_d = k
+            .get("d")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
+        let has_symmetric_k = k
+            .get("k")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.is_empty());
         let modulus_bits = match b64url_decode(&n) {
-            Some(b) => b.len() * 8,
+            Some(b) => rsa_modulus_bits(&b),
             None => 0,
         };
 
-        let (warning, vuln_kind) = if alg.eq_ignore_ascii_case("none") {
+        let (warning, vuln_kind) = if has_private_d {
+            (
+                " [!!] private key component 'd' exposed in public JWKS".to_string(),
+                Some("private_key_exposed"),
+            )
+        } else if alg.eq_ignore_ascii_case("none") {
             (
                 " [!!] alg=none — token forgery trivial".to_string(),
                 Some("alg_none"),
             )
-        } else if alg.starts_with("HS") {
+        } else if alg.to_ascii_uppercase().starts_with("HS")
+            || (kty.eq_ignore_ascii_case("oct") && has_symmetric_k)
+        {
             (
-                " [!] symmetric HS — JWKS exposing secret breaks signing".to_string(),
+                " [!] symmetric HS/oct — JWKS exposing secret breaks signing".to_string(),
                 Some("hs_secret_exposed"),
             )
         } else if modulus_bits != 0 && modulus_bits < 2048 {
@@ -391,6 +451,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         '_'
                     }
                 })
+                .take(64)
                 .collect();
             let safe_target: String = target
                 .chars()
@@ -401,12 +462,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         '_'
                     }
                 })
+                .take(64)
                 .collect();
             let path = format!("jwks_{}_{}_{}.pem", safe_target, safe_kid, i);
             let mut f = tokio::fs::File::create(&path).await?;
             f.write_all(pem.as_bytes()).await?;
-            if let Err(e) = crate::utils::set_secure_permissions(&path, 0o600) {
-                crate::meprintln!("[!] chmod 0600 {}: {}", path, e);
+            let perm_path = path.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::utils::set_secure_permissions(&perm_path, 0o600)
+            })
+            .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => crate::meprintln!("[!] chmod 0600 {}: {}", path, e),
+                Err(e) => crate::meprintln!("[!] chmod task failed for {}: {}", path, e),
             }
             crate::mprintln!("{}", format!("    -> wrote {}", path).green());
         }

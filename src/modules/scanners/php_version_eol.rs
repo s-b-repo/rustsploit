@@ -14,7 +14,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::{build_http_client, cfg_prompt_int_range, cfg_prompt_yes_no};
 
-const HTTP_TIMEOUT_SECS: u64 = 8;
+const HTTP_TIMEOUT_SECS: i64 = 8;
 
 const VICIDIAL_PATHS: &[&str] = &[
     "/vicidial/welcome.php",
@@ -71,44 +71,64 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .as_single()
         .context("php_version_eol requires a single-host target")?;
     display_banner();
-    let host = sanitize_host(target);
+    let (host, explicit_port) = parse_host_and_port(target);
     crate::mprintln!("{}", format!("[*] Target: {}", host).cyan());
 
     let mut outcome = ModuleOutcome::ok();
 
-    let timeout_secs = cfg_prompt_int_range(
-        "timeout",
-        "Per-request HTTP timeout (seconds)",
-        HTTP_TIMEOUT_SECS as i64,
-        2,
-        60,
+    let timeout_secs = u64::try_from(
+        cfg_prompt_int_range(
+            "timeout",
+            "Per-request HTTP timeout (seconds)",
+            HTTP_TIMEOUT_SECS,
+            2,
+            60,
+        )
+        .await?,
     )
-    .await? as u64;
+    .context("timeout out of range")?;
     let probe_vicidial =
         cfg_prompt_yes_no("probe_vicidial", "Probe common Vicidial paths?", true).await?;
+
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     let client = build_http_client(Duration::from_secs(timeout_secs))
         .context("Failed to build HTTP client")?;
 
+    let url_for = |scheme: &str, path: &str| -> String {
+        let port = explicit_port.unwrap_or(if scheme == "https" { 443 } else { 80 });
+        format!(
+            "{}{}",
+            crate::utils::sanitize::build_base_url(scheme, &host, port),
+            path
+        )
+    };
+
     let mut php_seen: Option<(String, String)> = None;
+    let mut eol_reported = false;
     for scheme in ["https", "http"] {
-        let url = format!("{}://{}/", scheme, host);
+        if ctx.is_cancelled() {
+            break;
+        }
+        let url = url_for(scheme, "/");
         ctx.rate_limit(&host).await;
         match client.get(&url).send().await {
             Ok(resp) => {
-                let powered_by = match resp.headers().get("x-powered-by") {
-                    Some(v) => match v.to_str() {
-                        Ok(s) => Some(s.to_string()),
-                        Err(e) => {
-                            tracing::debug!("X-Powered-By header not UTF-8: {e}");
-                            None
-                        }
-                    },
-                    None => None,
+                let raw = crate::utils::network::header_string(resp.headers(), "x-powered-by");
+                let powered_by = if raw.is_empty() || raw == "<non-utf8>" {
+                    None
+                } else {
+                    Some(crate::utils::sanitize::scrub_stored_text(&raw))
                 };
                 if let Some(banner) = powered_by {
                     php_seen = Some((url.clone(), banner.clone()));
                     if is_eol_php(&banner) {
+                        eol_reported = true;
                         crate::mprintln!(
                             "{}",
                             format!("[!] EOL PHP detected via {}: X-Powered-By: {}", url, banner)
@@ -154,13 +174,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
     }
 
-    if probe_vicidial {
+    if probe_vicidial && !ctx.is_cancelled() {
         crate::mprintln!();
         crate::mprintln!("{}", "[*] Probing Vicidial paths...".cyan());
         let mut vicidial_hit = false;
-        for path in VICIDIAL_PATHS {
+        'vicidial: for path in VICIDIAL_PATHS {
             for scheme in ["http", "https"] {
-                let url = format!("{}://{}{}", scheme, host, path);
+                if ctx.is_cancelled() {
+                    break 'vicidial;
+                }
+                let url = url_for(scheme, path);
                 ctx.rate_limit(&host).await;
                 let resp = match client.get(&url).send().await {
                     Ok(r) => r,
@@ -174,16 +197,32 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     }
                 };
                 let status = resp.status();
-                let banner = match resp.headers().get("x-powered-by") {
-                    Some(v) => match v.to_str() {
-                        Ok(s) => s.to_string(),
-                        Err(e) => {
-                            tracing::debug!("X-Powered-By header not UTF-8: {e}");
-                            String::new()
-                        }
-                    },
-                    None => String::new(),
+                let raw_banner =
+                    crate::utils::network::header_string(resp.headers(), "x-powered-by");
+                let banner = if raw_banner.is_empty() || raw_banner == "<non-utf8>" {
+                    String::new()
+                } else {
+                    crate::utils::sanitize::scrub_stored_text(&raw_banner)
                 };
+                if !eol_reported && !banner.is_empty() && is_eol_php(&banner) {
+                    eol_reported = true;
+                    crate::mprintln!(
+                        "{}",
+                        format!("[!] EOL PHP detected via {}: X-Powered-By: {}", url, banner)
+                            .red()
+                            .bold()
+                    );
+                    outcome.findings.push(Finding {
+                        target: host.clone(),
+                        kind: FindingKind::Vulnerable,
+                        message: format!("EOL PHP at {}: {}", url, banner),
+                        data: Some(serde_json::json!({
+                            "host": host,
+                            "url": url,
+                            "x_powered_by": banner,
+                        })),
+                    });
+                }
                 if !(status.is_success() || status.as_u16() == 401 || status.as_u16() == 302) {
                     continue;
                 }
@@ -271,11 +310,32 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 fn is_eol_php(banner: &str) -> bool {
-    if !banner.starts_with("PHP/") {
+    let trimmed = banner.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    let Some(rest) = lower.strip_prefix("php/") else {
         return false;
+    };
+    let mut parts = rest.split('.');
+    let major: u32 = match parts.next().and_then(|p| p.parse().ok()) {
+        Some(m) => m,
+        None => return false,
+    };
+    if major < 8 {
+        return true;
     }
-    let rest = banner.trim_start_matches("PHP/");
-    rest.starts_with("4.") || rest.starts_with("5.") || rest.starts_with("7.")
+    if major == 8
+        && let Some(minor_part) = parts.next()
+    {
+        let minor_str: String = minor_part
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        match minor_str.parse::<u32>() {
+            Ok(minor) => return minor <= 1,
+            Err(e) => tracing::trace!("PHP minor version '{}' not numeric: {e}", minor_str),
+        }
+    }
+    false
 }
 
 /// Returns true only when the response body carries a Vicidial-specific
@@ -293,15 +353,35 @@ fn redact_err(s: &str) -> String {
     s.replace('\n', " ").chars().take(200).collect()
 }
 
-fn sanitize_host(target: &str) -> String {
+fn parse_host_and_port(target: &str) -> (String, Option<u16>) {
     let t = target.trim();
     let t = t
         .strip_prefix("https://")
         .or_else(|| t.strip_prefix("http://"))
         .unwrap_or(t);
-    let t = t.split('/').next().unwrap_or(t);
-    let t = t.split(':').next().unwrap_or(t);
-    t.to_string()
+    let authority = t.split('/').next().unwrap_or(t);
+    if authority.parse::<std::net::IpAddr>().is_ok() {
+        return (authority.to_string(), None);
+    }
+    if let Some(stripped) = authority.strip_prefix('[')
+        && let Some((ipv6, rest)) = stripped.split_once(']')
+    {
+        let port = rest
+            .strip_prefix(':')
+            .and_then(|p| p.parse::<u16>().ok())
+            .filter(|&p| p > 0);
+        return (ipv6.to_string(), port);
+    }
+    if authority.matches(':').count() == 1
+        && let Some((before, after)) = authority.rsplit_once(':')
+    {
+        match after.parse::<u16>() {
+            Ok(port) if port > 0 => return (before.to_string(), Some(port)),
+            Ok(_) => {}
+            Err(e) => tracing::trace!("non-numeric port suffix '{}' ignored: {e}", after),
+        }
+    }
+    (authority.to_string(), None)
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "php_version_eol", native);

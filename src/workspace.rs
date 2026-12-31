@@ -114,62 +114,91 @@ impl Workspace {
         self.base_dir.join(format!("{}.json", name))
     }
 
+    /// Write `contents` to a mode-0600 backup file without following symlinks.
+    fn write_backup_0600_sync(backup: &Path, contents: &[u8]) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+        }
+        let mut f = opts.open(backup)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(contents)?;
+        f.sync_all()?;
+        Ok(())
+    }
+
+    fn is_symlink_eloop(err: &std::io::Error) -> bool {
+        #[cfg(unix)]
+        {
+            err.raw_os_error() == Some(crate::native::io::ELOOP)
+        }
+        #[cfg(not(unix))]
+        {
+            tracing::trace!("symlink ELOOP check unavailable on non-unix: {err}");
+            false
+        }
+    }
+
     /// Sync load used only during initial construction (Lazy init).
     fn load_sync(base_dir: &Path, name: &str) -> WorkspaceData {
         let path = base_dir.join(format!("{}.json", name));
-        if path.exists() {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(crate::native::io::O_NOFOLLOW);
-            }
-            let read_res = opts.open(&path).and_then(|mut f| {
-                let mut s = String::new();
-                std::io::Read::read_to_string(&mut f, &mut s)?;
-                Ok(s)
-            });
-            match read_res {
-                Ok(contents) => match serde_json::from_str(&contents) {
-                    Ok(data) => data,
-                    Err(e) => {
-                        eprintln!(
-                            "[!] Warning: Workspace '{}' is corrupted ({}). Creating backup.",
-                            name, e
-                        );
-                        let backup = path.with_extension("json.bak");
-                        if let Err(e) = std::fs::copy(&path, &backup) {
-                            eprintln!("[!] Failed to backup corrupted workspace '{}': {}", name, e);
-                        } else {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                if let Err(e) = std::fs::set_permissions(
-                                    &backup,
-                                    std::fs::Permissions::from_mode(0o600),
-                                ) {
-                                    eprintln!("[!] Failed to tighten workspace backup perms: {}", e);
-                                }
-                            }
-                        }
-                        WorkspaceData::default()
-                    }
-                },
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(crate::native::io::O_NOFOLLOW);
+        }
+        let read_res = opts.open(&path).and_then(|mut f| {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut f, &mut s)?;
+            Ok(s)
+        });
+        match read_res {
+            Ok(contents) => match serde_json::from_str(&contents) {
+                Ok(data) => data,
                 Err(e) => {
                     eprintln!(
-                        "[!] Failed to read workspace '{}': {}. Preserving original.",
+                        "[!] Warning: Workspace '{}' is corrupted ({}). Creating backup.",
                         name, e
                     );
-                    let backup = path.with_extension("json.unreadable");
-                    if let Err(e) = std::fs::rename(&path, &backup) {
-                        eprintln!("[!] Rename failed: {}", e);
+                    let backup = path.with_extension("json.bak");
+                    if let Err(be) = Self::write_backup_0600_sync(&backup, contents.as_bytes()) {
+                        eprintln!(
+                            "[!] Failed to backup corrupted workspace '{}': {}",
+                            name, be
+                        );
                     }
                     WorkspaceData::default()
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => WorkspaceData::default(),
+            Err(e) if Self::is_symlink_eloop(&e) => {
+                eprintln!(
+                    "[!] Refusing to open symlinked workspace '{}': {}. Leaving symlink untouched.",
+                    name, e
+                );
+                WorkspaceData::default()
             }
-        } else {
-            WorkspaceData::default()
+            Err(e) => {
+                eprintln!(
+                    "[!] Failed to read workspace '{}': {}. Preserving original.",
+                    name, e
+                );
+                let backup = path.with_extension("json.unreadable");
+                if let Err(re) = std::fs::rename(&path, &backup) {
+                    eprintln!("[!] Rename failed: {}", re);
+                }
+                WorkspaceData::default()
+            }
         }
     }
 
@@ -197,75 +226,75 @@ impl Workspace {
         // into the NEW workspace's file.
         let save_guard = self.save_mutex.lock().await;
         let path = self.file_path(name);
-        let data = if path.exists() {
-            let mut opts = tokio::fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            opts.custom_flags(crate::native::io::O_NOFOLLOW);
-            let read_res = match opts.open(&path).await {
-                Ok(mut f) => {
-                    let mut s = String::new();
-                    tokio::io::AsyncReadExt::read_to_string(&mut f, &mut s)
-                        .await
-                        .map(|_| s)
-                }
-                Err(e) => Err(e),
-            };
-            match read_res {
-                Ok(contents) => match serde_json::from_str(&contents) {
-                    Ok(data) => data,
-                    Err(e) => {
-                        eprintln!(
-                            "[!] Warning: Workspace '{}' is corrupted ({}). Creating backup.",
-                            name, e
-                        );
-                        let backup = path.with_extension("json.bak");
-                        if let Err(e) = tokio::fs::copy(&path, &backup).await {
-                            eprintln!("[!] Failed to backup corrupted workspace '{}': {}", name, e);
-                        } else {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                if let Err(e) = tokio::fs::set_permissions(
-                                    &backup,
-                                    std::fs::Permissions::from_mode(0o600),
-                                )
-                                .await
-                                {
-                                    eprintln!("[!] Failed to tighten workspace backup perms: {}", e);
-                                }
-                            }
-                        }
-                        drop(save_guard);
-                        return Err(anyhow!(
-                            "workspace '{}' is corrupted ({}); kept the current workspace",
-                            name,
-                            e
-                        ));
-                    }
-                },
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        opts.custom_flags(crate::native::io::O_NOFOLLOW);
+        let read_res = match opts.open(&path).await {
+            Ok(mut f) => {
+                let mut s = String::new();
+                tokio::io::AsyncReadExt::read_to_string(&mut f, &mut s)
+                    .await
+                    .map(|_| s)
+            }
+            Err(e) => Err(e),
+        };
+        let data = match read_res {
+            Ok(contents) => match serde_json::from_str(&contents) {
+                Ok(data) => data,
                 Err(e) => {
-                    // Read errors (EACCES/EIO) leave the original file
-                    // intact. Move it aside so a subsequent successful
-                    // start doesn't silently overwrite the original.
-                    eprintln!(
-                        "[!] Warning: Failed to read workspace '{}': {}. Preserving original.",
-                        name, e
+                    crate::meprintln!(
+                        "[!] Warning: Workspace '{}' is corrupted ({}). Creating backup.",
+                        name,
+                        e
                     );
-                    let backup = path.with_extension("json.unreadable");
-                    if let Err(e) = tokio::fs::rename(&path, &backup).await {
-                        eprintln!("[!] Rename failed: {}", e);
+                    let backup = path.with_extension("json.bak");
+                    if let Err(be) =
+                        crate::utils::persistence::atomic_write(&backup, contents.as_bytes()).await
+                    {
+                        crate::meprintln!(
+                            "[!] Failed to backup corrupted workspace '{}': {}",
+                            name,
+                            be
+                        );
                     }
                     drop(save_guard);
                     return Err(anyhow!(
-                        "could not read workspace '{}' ({}); kept the current workspace",
+                        "workspace '{}' is corrupted ({}); kept the current workspace",
                         name,
                         e
                     ));
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => WorkspaceData::default(),
+            Err(e) if Self::is_symlink_eloop(&e) => {
+                crate::meprintln!("[!] Refusing to open symlinked workspace '{}': {}", name, e);
+                drop(save_guard);
+                return Err(anyhow!(
+                    "refusing to open symlinked workspace '{}'; kept the current workspace",
+                    name
+                ));
             }
-        } else {
-            WorkspaceData::default()
+            Err(e) => {
+                // Read errors (EACCES/EIO) leave the original file
+                // intact. Move it aside so a subsequent successful
+                // start doesn't silently overwrite the original.
+                crate::meprintln!(
+                    "[!] Warning: Failed to read workspace '{}': {}. Preserving original.",
+                    name,
+                    e
+                );
+                let backup = path.with_extension("json.unreadable");
+                if let Err(re) = tokio::fs::rename(&path, &backup).await {
+                    crate::meprintln!("[!] Rename failed: {}", re);
+                }
+                drop(save_guard);
+                return Err(anyhow!(
+                    "could not read workspace '{}' ({}); kept the current workspace",
+                    name,
+                    e
+                ));
+            }
         };
         // Update name and data TOGETHER. The previous code took the two write
         // guards in two separate statements, so the `name` guard was released
@@ -367,7 +396,7 @@ impl Workspace {
         let mut entries = match tokio::fs::read_dir(&self.base_dir).await {
             Ok(entries) => entries,
             Err(e) => {
-                eprintln!(
+                crate::meprintln!(
                     "[!] Failed to read workspaces directory {}: {}",
                     self.base_dir.display(),
                     e
@@ -395,7 +424,7 @@ impl Workspace {
                     // A transient read error must be distinguishable from
                     // end-of-directory — don't silently return a partial list as
                     // if it were complete.
-                    eprintln!(
+                    crate::meprintln!(
                         "[!] Error while listing workspaces in {}: {}",
                         self.base_dir.display(),
                         e
@@ -433,21 +462,48 @@ impl Workspace {
     /// list, and keeps the shape check in ONE place instead of copying it
     /// into each mutator.
     fn valid_host_key(host: &str) -> Option<String> {
-        if host.is_empty() || host.len() > 256 || host.chars().any(|c| c.is_control()) {
+        let host = host.trim();
+        if host.is_empty() || host.len() > 253 || host.chars().any(|c| c.is_control()) {
             return None;
         }
         if host.parse::<std::net::IpAddr>().is_ok() {
             return Some(Self::normalize_host_key(host));
         }
-        if host.contains('.')
-            && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
-        {
-            Some(Self::normalize_host_key(host))
-        } else {
-            None
+        if host.eq_ignore_ascii_case("localhost") {
+            return Some("localhost".to_string());
         }
+        // Dotted RFC-1123 hostname (allowing '_' inside interior label chars
+        // for legacy service/AD names, rejecting empty labels like `"..."`
+        // and leading/trailing hyphens like `"-.-"`).
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if !trimmed.contains('.') {
+            return None;
+        }
+        let mut has_alpha = false;
+        for label in trimmed.split('.') {
+            if label.is_empty() || label.len() > 63 {
+                return None;
+            }
+            let bytes = label.as_bytes();
+            let first_ok = bytes.first().is_some_and(u8::is_ascii_alphanumeric);
+            let last_ok = bytes.last().is_some_and(u8::is_ascii_alphanumeric);
+            if !first_ok || !last_ok {
+                return None;
+            }
+            if !label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+            {
+                return None;
+            }
+            if label.chars().any(|c| c.is_ascii_alphabetic()) {
+                has_alpha = true;
+            }
+        }
+        if !has_alpha {
+            return None;
+        }
+        Some(Self::normalize_host_key(trimmed))
     }
 
     /// Apply `mutate` to the in-memory state and persist it — ATOMICALLY.
@@ -474,7 +530,10 @@ impl Workspace {
         // Boundless guard (not `let _ =`) so the audit sees it bound, and so
         // the save mutex is held until this function returns.
         let save_guard = self.save_mutex.lock().await;
-        let snapshot = { let data = self.data.read().await; data.clone() };
+        let snapshot = {
+            let data = self.data.read().await;
+            data.clone()
+        };
         let changed = {
             let mut data = self.data.write().await;
             mutate(&mut data)
@@ -766,6 +825,14 @@ impl Workspace {
         self.data.read().await.clone()
     }
 
+    /// Snapshot both workspace name and data atomically under consistent lock
+    /// order (`name` then `data`, matching `load()` and `save_locked()`).
+    pub async fn snapshot_with_name(&self) -> (String, WorkspaceData) {
+        let name_g = self.name.read().await;
+        let data_g = self.data.read().await;
+        (name_g.clone(), data_g.clone())
+    }
+
     /// Display hosts table.
     ///
     /// Routed through `crate::mprintln!` (not raw `println!`) so the table
@@ -861,13 +928,13 @@ pub static WORKSPACE: Lazy<Workspace> = Lazy::new(Workspace::new);
 /// `ModuleEvent::Finding` so panel / MCP / WS subscribers see the
 /// discovery in real time without each module having to call
 /// `events::emit` itself.
-pub async fn track_host(ip: &str, hostname: Option<&str>, os_guess: Option<&str>) {
+pub async fn track_host(ip: &str, hostname: Option<&str>, os_guess: Option<&str>) -> bool {
     let s = crate::tenant::resolve();
     // Only announce the host when the write actually landed: a rejected key or
     // a failed persist must not fake a "host up" event that panel / MCP / WS
     // subscribers will act on (bug 2.48).
     if !s.workspace().add_host(ip, hostname, os_guess).await {
-        return;
+        return false;
     }
     // Typed event so subscribers get machine-readable fields, plus the legacy
     // Finding (human string) for backward compatibility.
@@ -885,6 +952,7 @@ pub async fn track_host(ip: &str, hostname: Option<&str>, os_guess: Option<&str>
             (None, None) => "host up".to_string(),
         },
     });
+    true
 }
 
 pub async fn track_service(
@@ -893,7 +961,7 @@ pub async fn track_service(
     protocol: &str,
     service_name: &str,
     version: Option<&str>,
-) {
+) -> bool {
     let s = crate::tenant::resolve();
     // Only announce the service when the write landed — an untracked host or a
     // persist failure is surfaced, never a phantom ServiceDetected event.
@@ -903,7 +971,7 @@ pub async fn track_service(
         .await
     {
         crate::meprintln!("[!] {}", e);
-        return;
+        return false;
     }
     let version_str = match version {
         Some(v) => format!(" {v}"),
@@ -922,6 +990,7 @@ pub async fn track_service(
         kind: "service".to_string(),
         message: format!("{protocol}/{service_name}{version_str}"),
     });
+    true
 }
 
 pub async fn add_note(host: &str, note: &str) {

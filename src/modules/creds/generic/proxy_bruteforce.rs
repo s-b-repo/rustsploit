@@ -89,14 +89,26 @@ fn probe_targets() -> ProbeTargets {
         .try_get("proxy_forward_url")
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "http://httpbin.org/ip".to_string());
-    // Host header = authority component of the forward URL.
-    let after_scheme = match forward_url.split_once("://") {
-        Some((_, rest)) => rest,
-        None => forward_url.as_str(),
-    };
-    let forward_host = match after_scheme.split('/').next() {
-        Some(h) if !h.is_empty() => h.to_string(),
-        _ => "httpbin.org".to_string(),
+    let forward_host = match url::Url::parse(&forward_url) {
+        Ok(parsed) => match (parsed.host_str(), parsed.port()) {
+            (Some(h), Some(p)) => crate::utils::network::format_host_port(h, p),
+            (Some(h), None) => h.to_string(),
+            _ => "httpbin.org".to_string(),
+        },
+        Err(e) => {
+            tracing::trace!(
+                "proxy_forward_url '{}' not a full URL ({e}); parsing authority",
+                forward_url
+            );
+            let after_scheme = match forward_url.split_once("://") {
+                Some((_, rest)) => rest,
+                None => forward_url.as_str(),
+            };
+            match after_scheme.split('/').next() {
+                Some(h) if !h.is_empty() => h.to_string(),
+                _ => "httpbin.org".to_string(),
+            }
+        }
     };
     ProbeTargets {
         connect_target,
@@ -112,9 +124,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         "http_connect",
     )
     .await?;
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     let proxy_type = ProxyType::from_str(&proxy_type_input);
     let targets = probe_targets();
-    if !crate::utils::is_batch_mode() {
+    if !ctx.prompt_only && !crate::utils::is_batch_mode() {
         crate::mprintln!("[*] Proxy type: {}", proxy_type.name().cyan());
     }
 
@@ -203,12 +218,17 @@ async fn try_http_connect_auth(
     let mut stream = stream;
 
     // Basic auth header (base64 alphabet makes header injection impossible).
-    let cred = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
-    let connect_host = targets
-        .connect_target
-        .rsplit_once(':')
-        .map(|(h, _)| h)
-        .unwrap_or(&targets.connect_target);
+    let cred = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+    let connect_host = match targets.connect_target.rsplit_once(':') {
+        Some((h, p))
+            if !p.is_empty()
+                && p.chars().all(|c| c.is_ascii_digit())
+                && (!h.contains(':') || h.starts_with('[')) =>
+        {
+            h
+        }
+        _ => &targets.connect_target,
+    };
     // The header block must be terminated by a blank line. Without it the proxy
     // never sees end-of-headers, waits for more, and the attempt always ends
     // in a read timeout — no credential could ever be confirmed.
@@ -303,7 +323,14 @@ async fn try_socks5_auth(
         Ok(Ok(n)) => {
             tracing::trace!("SOCKS5 greeting read_exact returned {n} bytes");
         }
-        _ => return err("Greeting response timeout", true),
+        Ok(Err(e)) => {
+            tracing::trace!("SOCKS5 greeting read failed: {e}");
+            return err(format!("Greeting read failed: {e}"), true);
+        }
+        Err(e) => {
+            tracing::trace!("SOCKS5 greeting read timed out: {e}");
+            return err("Greeting response timeout", true);
+        }
     }
 
     let [version, method] = buf;
@@ -347,7 +374,14 @@ async fn try_socks5_auth(
         Ok(Ok(n)) => {
             tracing::trace!("SOCKS5 auth read_exact returned {n} bytes");
         }
-        _ => return err("Auth response timeout", true),
+        Ok(Err(e)) => {
+            tracing::trace!("SOCKS5 auth read failed: {e}");
+            return err(format!("Auth read failed: {e}"), true);
+        }
+        Err(e) => {
+            tracing::trace!("SOCKS5 auth read timed out: {e}");
+            return err("Auth response timeout", true);
+        }
     }
 
     // RFC 1929: reply is [version=0x01, status]; status 0x00 == success. Require
@@ -377,7 +411,7 @@ async fn try_http_forward_auth(
         Err(e) => return err(e.to_string(), true),
     };
 
-    let cred = base64::engine::general_purpose::STANDARD.encode(format!("{}:{}", user, pass));
+    let cred = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
     let req = format!(
         "GET {} HTTP/1.1\r\nHost: {}\r\nProxy-Authorization: Basic {}\r\nConnection: close\r\n\r\n",
         targets.forward_url, targets.forward_host, cred
@@ -395,26 +429,84 @@ async fn try_http_forward_auth(
         }
     }
 
-    let mut buf = [0u8; 2048];
-    let n = match tokio::time::timeout(dur, stream.read(&mut buf)).await {
-        Ok(Ok(n)) if n > 0 => n,
-        _ => return err("Read timeout", true),
-    };
+    const MAX_FWD_RESP: usize = 4096;
+    let expect_httpbin_origin = targets.forward_url.contains("httpbin.org");
+    let deadline = tokio::time::Instant::now() + dur;
+    let mut collected: Vec<u8> = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
 
-    let resp = match lossy_prefix(&buf, n) {
-        Ok(s) => s,
-        Err(e) => return e,
-    };
+    loop {
+        let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+            if collected.is_empty() {
+                return err("Read timeout", true);
+            }
+            break;
+        };
+        if remaining.is_zero() {
+            if collected.is_empty() {
+                return err("Read timeout", true);
+            }
+            break;
+        }
+        match tokio::time::timeout(remaining, stream.read(&mut chunk)).await {
+            Ok(Ok(0)) => {
+                if collected.is_empty() {
+                    tracing::trace!("HTTP forward proxy returned empty response");
+                    return err("Empty response", false);
+                }
+                break;
+            }
+            Ok(Ok(n)) => {
+                let take = n.min(MAX_FWD_RESP.saturating_sub(collected.len()));
+                if let Some(slice) = chunk.get(..take) {
+                    collected.extend_from_slice(slice);
+                }
+                let text = String::from_utf8_lossy(&collected);
+                if let Some(code) = http_status_code(&text) {
+                    if !(200..=299).contains(&code) {
+                        break;
+                    }
+                    if !expect_httpbin_origin || text.contains("origin") {
+                        break;
+                    }
+                }
+                if collected.len() >= MAX_FWD_RESP {
+                    break;
+                }
+            }
+            Ok(Err(e)) => {
+                if collected.is_empty() {
+                    return err(format!("Read error: {e}"), true);
+                }
+                break;
+            }
+            Err(e) => {
+                if collected.is_empty() {
+                    return err(format!("Read timeout: {e}"), true);
+                }
+                break;
+            }
+        }
+    }
+
+    let resp = String::from_utf8_lossy(&collected);
     // Status code from the status line, not a substring scan (a `200` in a header
     // value would false-positive). httpbin echoes the client IP in an "origin"
     // field, so a genuine forward succeeds with 2xx + that marker.
-    let code = http_status_code(&resp);
-    if matches!(code, Some(c) if (200..=299).contains(&c)) && resp.contains("origin") {
-        LoginResult::Success
-    } else if matches!(code, Some(407) | Some(401) | Some(403)) {
-        LoginResult::AuthFailed
-    } else {
-        err(format!("HTTP {}", first_line(&resp)), false)
+    match http_status_code(&resp) {
+        Some(c) if (200..=299).contains(&c) => {
+            if !expect_httpbin_origin || resp.contains("origin") {
+                LoginResult::Success
+            } else {
+                err(
+                    format!("HTTP {} (missing expected body marker)", first_line(&resp)),
+                    false,
+                )
+            }
+        }
+        Some(407) | Some(401) | Some(403) => LoginResult::AuthFailed,
+        Some(408 | 502 | 503 | 504) => err("HTTP 502/503/504/408 — upstream/proxy transient", true),
+        _ => err(format!("HTTP {}", first_line(&resp)), false),
     }
 }
 

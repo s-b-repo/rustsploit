@@ -52,6 +52,7 @@ impl FrameworkAdapter for MsfAdapter {
             "Excellent" => Severity::Critical,
             "Great" => Severity::High,
             "Good" => Severity::Medium,
+            "Low" | "Manual" => Severity::Low,
             _ => Severity::Info,
         };
         Ok(Template {
@@ -116,7 +117,7 @@ pub(crate) fn extract_msf_meta(source: &str, module_path: &Path) -> MsfMeta {
             continue;
         }
         // 'Author' => ['alice', 'bob'],
-        if let Some(authors) = extract_array_strings(trimmed, "Author") {
+        if let Some(authors) = extract_array_strings(trimmed, "Author", &mut lines) {
             meta.authors = authors;
             continue;
         }
@@ -148,6 +149,10 @@ pub(crate) fn extract_msf_meta(source: &str, module_path: &Path) -> MsfMeta {
                 meta.rank = "Great".into();
             } else if trimmed.contains("Good") {
                 meta.rank = "Good".into();
+            } else if trimmed.contains("Low") {
+                meta.rank = "Low".into();
+            } else if trimmed.contains("Manual") {
+                meta.rank = "Manual".into();
             } else {
                 meta.rank = "Normal".into();
             }
@@ -174,7 +179,7 @@ fn extract_single_quoted(line: &str, key: &str) -> Option<String> {
     if !key_ok {
         return None;
     }
-    let after_arrow = trimmed.split("=>").nth(1)?;
+    let (_, after_arrow) = trimmed.split_once("=>")?;
     let after_arrow = after_arrow.trim_start();
     parse_quoted_at_start(after_arrow)
 }
@@ -286,32 +291,41 @@ fn extract_multiline_desc<'a>(
     if let Some(v) = extract_single_quoted(first_line, "Description") {
         return Some(v);
     }
-    // Multi-line: 'Description' => %q| ... |
-    let after_arrow = trimmed.split("=>").nth(1)?;
-    let delimiter = if after_arrow.contains("%q|") {
-        '|'
-    } else if after_arrow.contains("%q{") {
-        '}'
-    } else if after_arrow.contains("%q(") {
-        ')'
-    } else {
-        return None;
-    };
+    // Multi-line (or single-line) %q/%Q literal: %q|...|, %q{...}, %q(...), %q[...]
+    let (_, after_arrow) = trimmed.split_once("=>")?;
+    let (token, close_delim) = [
+        ("%q|", '|'),
+        ("%Q|", '|'),
+        ("%q{", '}'),
+        ("%Q{", '}'),
+        ("%q(", ')'),
+        ("%Q(", ')'),
+        ("%q[", ']'),
+        ("%Q[", ']'),
+    ]
+    .into_iter()
+    .find(|(tok, _)| after_arrow.contains(tok))?;
+
+    let open_pos = after_arrow.find(token)?;
+    let first_rest = after_arrow.get(open_pos + token.len()..).unwrap_or("");
+    if let Some(end) = first_rest.find(close_delim) {
+        return Some(first_rest.get(..end).unwrap_or("").trim().to_string());
+    }
 
     let mut desc = String::new();
-    // If the first line already has content after the delimiter
-    if let Some(start) = after_arrow.find(delimiter) {
-        desc.push_str(&after_arrow[start + 1..]);
+    if !first_rest.is_empty() {
+        desc.push_str(first_rest);
+        desc.push('\n');
     }
-    while let Some(line) = lines.next() {
-        if line.contains(delimiter) {
-            // Last line — capture up to the delimiter
-            if let Some(end) = line.find(delimiter) {
-                if let Some(prefix) = line.get(..end) {
-                    desc.push_str(prefix);
-                }
-                break;
+    for _ in 0..500 {
+        let Some(line) = lines.next() else {
+            break;
+        };
+        if let Some(end) = line.find(close_delim) {
+            if let Some(prefix) = line.get(..end) {
+                desc.push_str(prefix);
             }
+            break;
         }
         desc.push_str(line);
         desc.push('\n');
@@ -319,15 +333,72 @@ fn extract_multiline_desc<'a>(
     Some(desc.trim().to_string())
 }
 
-fn extract_array_strings(line: &str, key: &str) -> Option<Vec<String>> {
-    let trimmed = line.trim();
+/// Track quote-aware bracket balance (`[` minus `]`) across `s`.
+fn quote_aware_bracket_depth(s: &str) -> i32 {
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in s.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '[' => depth += 1,
+            ']' => depth -= 1,
+            _ => {}
+        }
+    }
+    depth
+}
+
+fn extract_array_strings<'a>(
+    first_line: &str,
+    key: &str,
+    lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
+) -> Option<Vec<String>> {
+    let trimmed = first_line.trim();
     if !trimmed.starts_with(&format!("'{key}'")) && !trimmed.starts_with(&format!("\"{key}\"")) {
         return None;
     }
-    let after_bracket = line.find('[')?;
-    let content = &line[after_bracket + 1..];
-    let end = content.rfind(']')?;
-    let inner = content.get(..end)?;
+    let mut collector = String::new();
+    if let Some(open) = trimmed.find('[') {
+        if let Some(rest) = trimmed.get(open..) {
+            collector.push_str(rest);
+        }
+    } else if lines
+        .peek()
+        .is_some_and(|next| next.trim_start().starts_with('['))
+    {
+        if let Some(next) = lines.next() {
+            collector.push_str(next.trim());
+        }
+    } else {
+        return None;
+    }
+
+    let mut consumed = 0usize;
+    while quote_aware_bracket_depth(&collector) > 0 && consumed < 100 {
+        match lines.next() {
+            Some(line) => {
+                collector.push('\n');
+                collector.push_str(line);
+                consumed += 1;
+            }
+            None => break,
+        }
+    }
+
+    let inner = collector
+        .strip_prefix('[')
+        .and_then(|s| s.rsplit_once(']').map(|(head, _)| head))?;
     // Quote-aware extraction: commas inside a quoted author name survive.
     let authors = parse_quoted_strings(inner);
     if authors.is_empty() {
@@ -349,17 +420,26 @@ fn extract_references<'a>(
     let mut refs = Vec::new();
     let mut collector = String::new();
 
-    // If there's content after the opening bracket on the first line
+    // If there's content after the opening bracket on the first line, or on the next line
     if let Some(bracket) = trimmed.find('[') {
         if let Some(rest) = trimmed.get(bracket..) {
             collector.push_str(rest);
         }
+    } else if lines
+        .peek()
+        .is_some_and(|next| next.trim_start().starts_with('['))
+    {
+        if let Some(next) = lines.next() {
+            collector.push_str(next.trim());
+        }
+    } else {
+        return None;
     }
 
-    // Collect lines until the outer array is balanced (bounded: at most 200
-    // lines, so an unbalanced block cannot consume the rest of the file).
+    // Collect lines until the outer array is balanced (quote-aware and bounded
+    // to 200 lines so URLs containing `[`/`]` cannot corrupt collection).
     let mut consumed = 0usize;
-    while collector.matches('[').count() > collector.matches(']').count() && consumed < 200 {
+    while quote_aware_bracket_depth(&collector) > 0 && consumed < 200 {
         match lines.next() {
             Some(line) => {
                 collector.push_str(line);
@@ -468,30 +548,88 @@ fn extract_default_port<'a>(
     }
 
     let mut collector = String::from(trimmed);
-    while !collector.contains('}') {
+    let mut consumed = 0usize;
+    while !collector.contains('}') && consumed < 100 {
         match lines.next() {
-            Some(line) => collector.push_str(line.trim()),
+            Some(line) => {
+                collector.push_str(line.trim());
+                consumed += 1;
+            }
             None => break,
         }
     }
 
-    // Look for RPORT => <number>
-    for part in collector.split(',') {
-        // Take the first contiguous run of ASCII digits after `RPORT =>`, so a
-        // value wrapped in block/quote syntax (`{ 'RPORT' => 8080 }`) still reads.
-        if let Some(rport) = part.split("RPORT").nth(1)
-            && let Some(val) = rport.split("=>").nth(1)
-            && let Ok(port) = val
-                .chars()
-                .skip_while(|c| !c.is_ascii_digit())
-                .take_while(|c| c.is_ascii_digit())
-                .collect::<String>()
-                .parse::<u16>()
-        {
-            return Some(port);
+    // Extract the `{ ... }` hash body before splitting key/value entries so
+    // the outer `'DefaultOptions' => { ... }` arrow does not swallow the first
+    // inner key.
+    let body = match collector.find('{') {
+        Some(open) => {
+            let after = collector.get(open + 1..).unwrap_or("");
+            match after.rfind('}') {
+                Some(close) => after.get(..close).unwrap_or(after),
+                None => after,
+            }
+        }
+        None => return None,
+    };
+
+    // Look for 'RPORT' => <number> or "RPORT" => <number> (key-boundary checked)
+    for part in body.split(',') {
+        let Some((lhs, rhs)) = part.split_once("=>") else {
+            continue;
+        };
+        let key_clean = lhs.trim().trim_matches('\'').trim_matches('"').trim();
+        if key_clean != "RPORT" {
+            continue;
+        }
+        let digits: String = rhs
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        match digits.parse::<u16>() {
+            Ok(port) if port != 0 => return Some(port),
+            Ok(_) => {}
+            Err(e) => {
+                tracing::debug!("msf DefaultOptions RPORT not a valid u16: {e}");
+            }
         }
     }
     None
+}
+
+/// Track quote-aware parenthesis balance starting from the first `(` in `s`.
+/// Returns `Some(depth)` if an opening `(` was seen, or `None` otherwise.
+fn paren_depth_from_call(s: &str) -> Option<i32> {
+    let open_idx = s.find('(')?;
+    let slice = s.get(open_idx..)?;
+    let mut depth = 0i32;
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in slice.chars() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                quote = None;
+            }
+            continue;
+        }
+        match c {
+            '\'' | '"' => quote = Some(c),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth <= 0 {
+                    return Some(0);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(depth)
 }
 
 fn extract_options<'a>(
@@ -500,57 +638,74 @@ fn extract_options<'a>(
     lines: &mut std::iter::Peekable<impl Iterator<Item = &'a str>>,
 ) {
     let mut collector = String::from(first_line.trim());
-    while !collector.contains("])") && !collector.contains(")]") {
+    let mut consumed = 0usize;
+    while consumed < 200 {
+        match paren_depth_from_call(&collector) {
+            Some(depth) if depth <= 0 => break,
+            _ => {}
+        }
         match lines.next() {
-            Some(line) => collector.push_str(line.trim()),
+            Some(line) => {
+                collector.push(' ');
+                collector.push_str(line.trim());
+                consumed += 1;
+            }
             None => break,
         }
     }
 
-    // Parse Opt::RPORT(default) patterns
+    // Parse Opt::NAME(default) patterns across ALL occurrences so `Opt::RHOST`
+    // is not masked by an earlier `Opt::RHOSTS`.
     for opt in [
         "RPORT", "RHOST", "RHOSTS", "THREADS", "TIMEOUT", "SSL", "Proxies", "VHOST", "URIPATH",
     ] {
-        let Some(rest) = collector.split(&format!("Opt::{opt}")).nth(1) else {
-            continue;
-        };
-        let rest = rest.trim_start();
-        // Read the value from the form right after the option name:
-        //   `Opt::NAME(default)`                     -> the parenthesised default;
-        //   `Opt::NAME` with no default (`,`/`]`/`}`/EOL) -> empty default;
-        //   anything else is a prefix match (`Opt::RHOST` inside `Opt::RHOSTS`)
-        //   and must be skipped, or it emits a bogus duplicate option.
-        let val = match rest.chars().next() {
-            Some('(') => {
-                // `rest` starts with '('; take everything up to the matching ')'.
-                let Some(paren_end) = rest.find(')') else {
-                    continue;
-                };
-                rest.get(1..paren_end)
-                    .unwrap_or("")
-                    .trim()
-                    .trim_matches('\'')
-                    .trim_matches('"')
-            }
-            Some(',') | Some(']') | Some('}') | None => "",
-            _ => continue,
-        };
-        // Special-case known options
-        match opt {
-            "RPORT" => match val.parse::<u16>() {
-                Ok(port) => meta.default_port = Some(port),
-                Err(e) => {
-                    tracing::debug!(error = %e, default = val, "msf: ignoring non-numeric RPORT default")
+        let needle = format!("Opt::{opt}");
+        let mut search_from = 0usize;
+        while let Some(rel) = collector.get(search_from..).and_then(|s| s.find(&needle)) {
+            let after_pos = search_from + rel + needle.len();
+            search_from = after_pos;
+            let Some(rest) = collector.get(after_pos..).map(str::trim_start) else {
+                break;
+            };
+            // Read the value from the form right after the option name:
+            //   `Opt::NAME(default)`                        -> the parenthesised default;
+            //   `Opt::NAME` with no default (`,`/`]`/`}`/`)`/EOL) -> empty default;
+            //   anything else is a prefix match (`Opt::RHOST` inside `Opt::RHOSTS`)
+            //   and must be skipped, or it emits a bogus duplicate option.
+            let val = match rest.chars().next() {
+                Some('(') => {
+                    let Some(paren_end) = rest.find(')') else {
+                        continue;
+                    };
+                    rest.get(1..paren_end)
+                        .unwrap_or("")
+                        .trim()
+                        .trim_matches('\'')
+                        .trim_matches('"')
                 }
-            },
-            _ => {
-                meta.options.push(TemplateOption {
-                    name: rustsploit_name(opt).to_string(),
-                    default: val.to_string(),
-                    description: msf_option_description(opt),
-                    required: matches!(opt, "RHOST" | "RHOSTS"),
-                });
+                Some(',') | Some(']') | Some('}') | Some(')') | None => "",
+                _ => continue,
+            };
+            match opt {
+                "RPORT" => match val.parse::<u16>() {
+                    Ok(port) => meta.default_port = Some(port),
+                    Err(e) => {
+                        tracing::debug!(error = %e, default = val, "msf: ignoring non-numeric RPORT default")
+                    }
+                },
+                _ => {
+                    let mapped_name = rustsploit_name(opt);
+                    if !meta.options.iter().any(|o| o.name == mapped_name) {
+                        meta.options.push(TemplateOption {
+                            name: mapped_name.to_string(),
+                            default: val.to_string(),
+                            description: msf_option_description(opt),
+                            required: matches!(opt, "RHOST" | "RHOSTS"),
+                        });
+                    }
+                }
             }
+            break;
         }
     }
 }
@@ -562,6 +717,10 @@ fn rustsploit_name(msf_opt: &str) -> &'static str {
         "LPORT" => "source_port",
         "THREADS" => "concurrency",
         "TIMEOUT" => "timeout",
+        "SSL" => "ssl",
+        "Proxies" => "proxies",
+        "VHOST" => "vhost",
+        "URIPATH" => "uripath",
         _ => "custom",
     }
 }
@@ -645,7 +804,7 @@ end
         // duplicate "target". There must be exactly one.
         assert_eq!(names.iter().filter(|n| **n == "target").count(), 1); // audit-allow: test
         assert!(names.contains(&"concurrency")); // audit-allow: test
-        assert!(names.contains(&"custom")); // audit-allow: test
+        assert!(names.contains(&"uripath")); // audit-allow: test
     }
 
     #[test]
@@ -655,6 +814,10 @@ end
         let line = "'DefaultOptions' => { 'RPORT' => 8080 },";
         let mut rest = std::iter::empty::<&str>().peekable();
         assert_eq!(extract_default_port(line, &mut rest), Some(8080)); // audit-allow: test
+
+        let multi = "'DefaultOptions' => { 'SSL' => true, \"RPORT\" => 8443 },";
+        let mut rest2 = std::iter::empty::<&str>().peekable();
+        assert_eq!(extract_default_port(multi, &mut rest2), Some(8443)); // audit-allow: test
     }
 
     #[test]

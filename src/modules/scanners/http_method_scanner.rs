@@ -3,12 +3,11 @@ use chrono::Utc;
 use colored::Colorize;
 use reqwest::{Client, Method, StatusCode, Url};
 use std::collections::HashSet;
-use std::fs;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::{
     cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_output_file, cfg_prompt_yes_no,
-    safe_read_to_string,
+    safe_read_to_string_async,
 };
 use std::time::{Duration, Instant};
 
@@ -60,10 +59,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let file_path =
         cfg_prompt_default("target_file", "Path to file with targets (optional)", "").await?;
-    if !file_path.is_empty() {
-        let file_targets = load_targets_from_file(&file_path)?;
-        targets.extend(file_targets);
-    }
 
     let default_scheme_input =
         cfg_prompt_default("scheme", "Preferred scheme (http/https)", "https").await?;
@@ -86,15 +81,34 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         Vec::new()
     };
 
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "Request timeout in seconds", 10, 1, 120).await? as u64;
+    let timeout_secs_raw =
+        cfg_prompt_int_range("timeout", "Request timeout in seconds", 10, 1, 120).await?;
+    let timeout_secs = u64::try_from(timeout_secs_raw).unwrap_or(10);
 
     let verbose = cfg_prompt_yes_no("verbose", "Enable verbose output?", false).await?;
     let save_output = cfg_prompt_yes_no("save_results", "Save results to file?", true).await?;
+    let output_path = if save_output {
+        let default_name = format!(
+            "http_method_scan_{}.txt",
+            Utc::now().format("%Y%m%d_%H%M%S")
+        );
+        cfg_prompt_output_file("output_file", "Enter output file path", &default_name).await?
+    } else {
+        String::new()
+    };
+
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+
+    if !file_path.is_empty() {
+        let file_targets = load_targets_from_file(&file_path).await?;
+        targets.extend(file_targets);
+    }
 
     let mut normalized = normalize_targets(targets, default_scheme);
     if !ports.is_empty() {
-        let expanded = expand_targets_with_ports(&normalized, &ports);
+        let expanded = expand_targets_with_ports(&normalized, &ports, default_scheme);
         if expanded.is_empty() {
             crate::mprintln!(
                 "[!] No valid port combinations derived; continuing without port tunneling."
@@ -256,7 +270,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     let total_elapsed = start_time.elapsed();
-    let total_requests = normalized.len() * METHODS.len();
+    let total_requests = all_results.iter().map(|r| r.results.len()).sum::<usize>();
 
     // Print statistics
     crate::mprintln!();
@@ -268,20 +282,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("  Errors:         {}", total_errors.to_string().red());
     crate::mprintln!("  Duration:       {:.2}s", total_elapsed.as_secs_f64());
     if total_elapsed.as_secs() > 0 {
+        let reqs_f64 = f64::from(u32::try_from(total_requests).unwrap_or(u32::MAX));
         crate::mprintln!(
             "  Rate:           {:.1} requests/s",
-            total_requests as f64 / total_elapsed.as_secs_f64()
+            reqs_f64 / total_elapsed.as_secs_f64()
         );
     }
 
-    if save_output {
-        let default_name = format!(
-            "http_method_scan_{}.txt",
-            Utc::now().format("%Y%m%d_%H%M%S")
-        );
-        let output_path =
-            cfg_prompt_output_file("output_file", "Enter output file path", &default_name).await?;
-        write_report(&output_path, &all_results)?;
+    if save_output && !output_path.is_empty() {
+        write_report(&output_path, &all_results).await?;
         crate::mprintln!("[*] Results saved to {}", output_path);
     }
 
@@ -329,8 +338,9 @@ fn split_targets(input: &str) -> Vec<String> {
         .collect()
 }
 
-fn load_targets_from_file(path: &str) -> Result<Vec<String>> {
-    let data = safe_read_to_string(path, None)
+async fn load_targets_from_file(path: &str) -> Result<Vec<String>> {
+    let data = safe_read_to_string_async(path, None)
+        .await
         .with_context(|| format!("Failed to read target file: {}", path))?;
     Ok(split_targets(&data))
 }
@@ -349,6 +359,8 @@ fn normalize_targets(targets: Vec<String>, default_scheme: &str) -> Vec<String> 
             || target.contains("://")
         {
             target.to_string()
+        } else if target.parse::<std::net::Ipv6Addr>().is_ok() {
+            format!("{}://[{}]", default_scheme, target)
         } else {
             format!("{}://{}", default_scheme, target)
         };
@@ -367,25 +379,37 @@ fn parse_ports_from_string(s: &str) -> Vec<u16> {
         .collect()
 }
 
-fn expand_targets_with_ports(targets: &[String], ports: &[u16]) -> Vec<String> {
+fn expand_targets_with_ports(
+    targets: &[String],
+    ports: &[u16],
+    default_scheme: &str,
+) -> Vec<String> {
     let mut expanded = Vec::new();
     let mut seen = HashSet::new();
 
     for target in targets {
-        if let Ok(mut url) = Url::parse(target) {
-            for port in ports {
-                if url.set_port(Some(*port)).is_ok() {
-                    let final_url = url.to_string();
-                    if seen.insert(final_url.clone()) {
-                        expanded.push(final_url);
+        match Url::parse(target) {
+            Ok(mut url) => {
+                for port in ports {
+                    if url.set_port(Some(*port)).is_ok() {
+                        let final_url = url.to_string();
+                        if seen.insert(final_url.clone()) {
+                            expanded.push(final_url);
+                        }
                     }
                 }
             }
-        } else {
-            for port in ports {
-                let final_url = crate::utils::network::format_host_port(target, *port);
-                if seen.insert(final_url.clone()) {
-                    expanded.push(final_url);
+            Err(e) => {
+                tracing::trace!(
+                    "target '{}' is not a full URL ({e}); expanding as host",
+                    target
+                );
+                for port in ports {
+                    let final_url =
+                        crate::utils::sanitize::build_base_url(default_scheme, target, *port);
+                    if seen.insert(final_url.clone()) {
+                        expanded.push(final_url);
+                    }
                 }
             }
         }
@@ -394,7 +418,7 @@ fn expand_targets_with_ports(targets: &[String], ports: &[u16]) -> Vec<String> {
     expanded
 }
 
-fn write_report(path: &str, results: &[TargetResult]) -> Result<()> {
+async fn write_report(path: &str, results: &[TargetResult]) -> Result<()> {
     let mut lines = Vec::new();
     lines.push("HTTP Method Scanner Report".to_string());
     lines.push(format!("Generated at: {}", Utc::now()));
@@ -421,7 +445,9 @@ fn write_report(path: &str, results: &[TargetResult]) -> Result<()> {
         lines.push(String::new());
     }
 
-    fs::write(path, lines.join("\n")).with_context(|| format!("Failed to write report to {}", path))
+    crate::utils::persistence::atomic_write(std::path::Path::new(path), lines.join("\n").as_bytes())
+        .await
+        .with_context(|| format!("Failed to write report to {}", path))
 }
 
 pub(crate) fn info() -> crate::module_info::ModuleInfo {

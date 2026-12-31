@@ -34,12 +34,17 @@ fn report_entries(entries: &[String], verbose: bool) {
             format!("[VERBOSE] LIST returned {} entries", entries.len()).dimmed()
         );
         for entry in entries.iter().take(20) {
-            crate::mprintln!("{}", format!("[VERBOSE]   {}", entry).dimmed());
+            let clean = crate::utils::sanitize::scrub_stored_text(entry);
+            crate::mprintln!("{}", format!("[VERBOSE]   {}", clean).dimmed());
         }
         if entries.len() > 20 {
             crate::mprintln!(
                 "{}",
-                format!("[VERBOSE]   ... and {} more entries", entries.len() - 20).dimmed()
+                format!(
+                    "[VERBOSE]   ... and {} more entries",
+                    entries.len().saturating_sub(20)
+                )
+                .dimmed()
             );
         }
     }
@@ -63,10 +68,11 @@ async fn anon_finding(domain: &str, port: u16, tls: bool) -> Finding {
         crate::meprintln!("[!] Failed to store credential");
     }
     let proto = if tls { "FTPS" } else { "FTP" };
+    let host_port = crate::utils::network::format_host_port(domain, port);
     Finding {
         target: domain.to_string(),
         kind: FindingKind::Credential,
-        message: format!("{} anonymous login at {}:{}", proto, domain, port),
+        message: format!("{} anonymous login at {}", proto, host_port),
         data: Some(serde_json::json!({
             "service": "ftp", "host": domain, "port": port,
             "username": "anonymous", "password": "anonymous",
@@ -85,7 +91,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // --- Standard Single Target Logic ---
     let verbose = cfg_prompt_yes_no("verbose", "Verbose output?", false).await?;
-    if ctx.prompt_only {
+    if ctx.prompt_only || ctx.is_cancelled() {
         return Ok(outcome);
     }
 
@@ -124,74 +130,105 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     )
     .await;
     match tcp_result {
-        Ok(Ok(tcp_stream)) => match AsyncFtpStream::connect_with_stream(tcp_stream).await {
-            Ok(mut ftp) => {
-                if verbose {
-                    crate::mprintln!(
-                        "{}",
-                        format!("[VERBOSE] FTP connection established to {}", addr).dimmed()
-                    );
-                    crate::mprintln!(
-                        "{}",
-                        "[VERBOSE] Sending USER anonymous / PASS anonymous ...".dimmed()
-                    );
-                }
-                let result = ftp.login("anonymous", "anonymous").await;
-                if result.is_ok() {
-                    crate::mprintln!("{}", "[+] Anonymous login successful (FTP)".green().bold());
-                    match ftp.list(None).await {
-                        Ok(entries) => report_entries(&entries, verbose),
-                        Err(e) => crate::mprintln!(
-                            "{}",
-                            format!("[-] Login worked but LIST failed: {}", e).yellow()
-                        ),
-                    }
-                    outcome
-                        .findings
-                        .push(anon_finding(domain, port, false).await);
-                    if let Err(e) = ftp.quit().await {
-                        crate::meprintln!("[!] FTP quit failed: {}", e);
-                    }
-                    return Ok(outcome);
-                } else if let Err(e) = result {
-                    if e.to_string().contains("530") {
-                        crate::mprintln!("{}", "[-] Anonymous login rejected (FTP)".yellow());
-                        if verbose {
-                            crate::mprintln!(
-                                "{}",
-                                format!("[VERBOSE] Server response: {}", e).dimmed()
-                            );
-                        }
-                        if let Err(e) = ftp.quit().await {
-                            tracing::debug!("FTP quit failed: {e}");
-                        }
-                        return Ok(outcome);
-                    } else if e.to_string().contains("550 SSL") {
+        Ok(Ok(tcp_stream)) => {
+            match timeout(
+                Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+                AsyncFtpStream::connect_with_stream(tcp_stream),
+            )
+            .await
+            {
+                Ok(Ok(mut ftp)) => {
+                    if verbose {
                         crate::mprintln!(
                             "{}",
-                            "[*] FTP server requires TLS — upgrading to FTPS...".cyan()
+                            format!("[VERBOSE] FTP connection established to {}", addr).dimmed()
                         );
-                        if verbose {
+                        crate::mprintln!(
+                            "{}",
+                            "[VERBOSE] Sending USER anonymous / PASS anonymous ...".dimmed()
+                        );
+                    }
+                    let login_res = timeout(
+                        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+                        ftp.login("anonymous", "anonymous"),
+                    )
+                    .await;
+                    match login_res {
+                        Ok(Ok(())) => {
                             crate::mprintln!(
                                 "{}",
-                                format!("[VERBOSE] SSL required response: {}", e).dimmed()
+                                "[+] Anonymous login successful (FTP)".green().bold()
                             );
+                            match timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS), ftp.list(None))
+                                .await
+                            {
+                                Ok(Ok(entries)) => report_entries(&entries, verbose),
+                                Ok(Err(e)) => crate::mprintln!(
+                                    "{}",
+                                    format!("[-] Login worked but LIST failed: {}", e).yellow()
+                                ),
+                                Err(e) => crate::mprintln!(
+                                    "{}",
+                                    format!("[-] Login worked but LIST timed out: {}", e).yellow()
+                                ),
+                            }
+                            outcome
+                                .findings
+                                .push(anon_finding(domain, port, false).await);
+                            if let Err(e) = ftp.quit().await {
+                                crate::meprintln!("[!] FTP quit failed: {}", e);
+                            }
+                            return Ok(outcome);
                         }
-                    } else {
-                        return Err(anyhow!("FTP error: {}", e));
+                        Ok(Err(e)) => {
+                            if e.to_string().contains("530") {
+                                crate::mprintln!(
+                                    "{}",
+                                    "[-] Anonymous login rejected (FTP)".yellow()
+                                );
+                                if verbose {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("[VERBOSE] Server response: {}", e).dimmed()
+                                    );
+                                }
+                                if let Err(e) = ftp.quit().await {
+                                    tracing::debug!("FTP quit failed: {e}");
+                                }
+                                return Ok(outcome);
+                            } else if e.to_string().contains("550 SSL") {
+                                crate::mprintln!(
+                                    "{}",
+                                    "[*] FTP server requires TLS — upgrading to FTPS...".cyan()
+                                );
+                                if verbose {
+                                    crate::mprintln!(
+                                        "{}",
+                                        format!("[VERBOSE] SSL required response: {}", e).dimmed()
+                                    );
+                                }
+                            } else {
+                                return Err(anyhow!("FTP error: {}", e));
+                            }
+                        }
+                        Err(e) => return Err(anyhow!("FTP login timed out: {e}")),
                     }
                 }
-            }
-            Err(e) => {
-                crate::mprintln!("{}", format!("[!] FTP handshake error: {}", e).red());
-                if verbose {
-                    crate::mprintln!(
-                        "{}",
-                        format!("[VERBOSE] FTP handshake error details: {:?}", e).dimmed()
-                    );
+                Ok(Err(e)) => {
+                    crate::mprintln!("{}", format!("[!] FTP handshake error: {}", e).red());
+                    if verbose {
+                        crate::mprintln!(
+                            "{}",
+                            format!("[VERBOSE] FTP handshake error details: {:?}", e).dimmed()
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!("FTP handshake timeout: {e}");
+                    crate::mprintln!("{}", "[-] FTP handshake timed out".yellow());
                 }
             }
-        },
+        }
         Ok(Err(e)) => {
             crate::mprintln!("{}", format!("[!] FTP connection error: {}", e).red());
             if verbose {
@@ -217,6 +254,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     // 2. Fallback to FTPS
     crate::mprintln!("{}", "[*] Attempting FTPS connection...".cyan());
     if verbose {
@@ -234,9 +275,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     .map_err(|e| anyhow!("FTPS connection timed out: {e}"))?
     .context("FTPS TCP connect failed")?;
 
-    let ftp_plain = AsyncNativeTlsFtpStream::connect_with_stream(tcp_stream)
-        .await
-        .context("FTPS FTP handshake failed")?;
+    let ftp_plain = timeout(
+        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        AsyncNativeTlsFtpStream::connect_with_stream(tcp_stream),
+    )
+    .await
+    .map_err(|e| anyhow!("FTPS FTP handshake timed out: {e}"))?
+    .context("FTPS FTP handshake failed")?;
 
     if verbose {
         crate::mprintln!(
@@ -251,10 +296,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .danger_accept_invalid_hostnames(true),
     );
 
-    let mut ftps = ftp_plain
-        .into_secure(connector, domain)
-        .await
-        .context("FTPS TLS upgrade failed")?;
+    let mut ftps = timeout(
+        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        ftp_plain.into_secure(connector, domain),
+    )
+    .await
+    .map_err(|e| anyhow!("FTPS TLS upgrade timed out: {e}"))?
+    .context("FTPS TLS upgrade failed")?;
 
     if verbose {
         crate::mprintln!(
@@ -263,14 +311,24 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
     }
 
-    match ftps.login("anonymous", "anonymous").await {
-        Ok(_) => {
+    match timeout(
+        Duration::from_secs(DEFAULT_TIMEOUT_SECS),
+        ftps.login("anonymous", "anonymous"),
+    )
+    .await
+    .map_err(|e| anyhow!("FTPS login timed out: {e}"))?
+    {
+        Ok(()) => {
             crate::mprintln!("{}", "[+] Anonymous login successful (FTPS)".green().bold());
-            match ftps.list(None).await {
-                Ok(entries) => report_entries(&entries, verbose),
-                Err(e) => crate::mprintln!(
+            match timeout(Duration::from_secs(DEFAULT_TIMEOUT_SECS), ftps.list(None)).await {
+                Ok(Ok(entries)) => report_entries(&entries, verbose),
+                Ok(Err(e)) => crate::mprintln!(
                     "{}",
                     format!("[-] Login worked but LIST failed: {}", e).yellow()
+                ),
+                Err(e) => crate::mprintln!(
+                    "{}",
+                    format!("[-] Login worked but LIST timed out: {}", e).yellow()
                 ),
             }
             outcome

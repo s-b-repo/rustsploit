@@ -1,9 +1,9 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::RwLock;
 
 use colored::Colorize;
 use once_cell::sync::Lazy;
-use tokio::sync::RwLock;
 
 /// Persistent global options that apply across all modules.
 /// Like Metasploit's `setg` — values are checked by `cfg_prompt_*`
@@ -57,9 +57,11 @@ impl GlobalOptions {
                 opts.custom_flags(crate::native::io::O_NOFOLLOW);
             }
             let read_res = opts.open(&file_path).and_then(|mut f| {
-                let mut s = String::new();
-                std::io::Read::read_to_string(&mut f, &mut s)?;
-                Ok(s)
+                const MAX_OPTIONS_FILE_BYTES: usize = 8 * 1024 * 1024;
+                let bytes = crate::utils::safe_io::read_sync_capped(&mut f, MAX_OPTIONS_FILE_BYTES)
+                    .map_err(|e| std::io::Error::other(e.to_string()))?;
+                String::from_utf8(bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
             });
             match read_res {
                 Ok(contents) => match serde_json::from_str::<HashMap<String, String>>(&contents) {
@@ -70,19 +72,21 @@ impl GlobalOptions {
                             e
                         );
                         let backup = file_path.with_extension("json.bak");
-                        if let Err(e) = std::fs::copy(&file_path, &backup) {
-                            eprintln!("[!] Failed to backup corrupted global_options.json: {}", e);
-                        } else {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                if let Err(e) = std::fs::set_permissions(
-                                    &backup,
-                                    std::fs::Permissions::from_mode(0o600),
-                                ) {
-                                    eprintln!("[!] Failed to tighten global_options.json.bak perms: {}", e);
-                                }
-                            }
+                        let mut bopts = std::fs::OpenOptions::new();
+                        bopts.write(true).create_new(true);
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::OpenOptionsExt;
+                            bopts
+                                .mode(0o600)
+                                .custom_flags(crate::native::io::O_NOFOLLOW);
+                        }
+                        if let Err(be) = bopts.open(&backup).and_then(|mut bf| {
+                            use std::io::Write;
+                            bf.write_all(contents.as_bytes())?;
+                            bf.sync_all()
+                        }) {
+                            eprintln!("[!] Failed to backup corrupted global_options.json: {}", be);
                         }
                         HashMap::new()
                     }
@@ -149,7 +153,7 @@ impl GlobalOptions {
     /// `crate::options`) are type-checked and stored under their canonical
     /// spelling; module-scoped keys stay free-form. Persists to disk.
     pub async fn set_checked(&self, key: &str, value: &str) -> anyhow::Result<()> {
-        if key.is_empty() || key.len() > Self::MAX_KEY_LEN || value.len() > Self::MAX_VALUE_LEN {
+        if key.len() > Self::MAX_KEY_LEN || value.len() > Self::MAX_VALUE_LEN {
             return Err(anyhow::anyhow!(
                 "key/value too long (max {}/{} bytes)",
                 Self::MAX_KEY_LEN,
@@ -157,10 +161,20 @@ impl GlobalOptions {
             ));
         }
         let canonical = crate::options::canonical_key(key);
+        if canonical.is_empty() {
+            return Err(anyhow::anyhow!("option key cannot be empty"));
+        }
         if let Some(spec) = crate::options::find(&canonical) {
             if let Err(e) = crate::options::validate(spec, value) {
                 return Err(e);
             }
+        }
+        if let Some(ref reason) = self.persist_disabled_reason {
+            return Err(anyhow::anyhow!(
+                "failed to persist option '{}': {}",
+                key,
+                reason
+            ));
         }
         // Persist ordering (see `save_lock`): acquire it before the map guard so
         // concurrent writers queue instead of interleaving snapshots and
@@ -168,38 +182,20 @@ impl GlobalOptions {
         // concurrently-set key was in memory but absent on disk and a restart
         // silently reverted it. The map guard is now held only for the clone.
         let save_guard = self.save_lock.lock().await;
-        let mut opts = self.options.write().await;
-        if opts.len() >= Self::MAX_ENTRIES && !opts.contains_key(&canonical) {
-            return Err(anyhow::anyhow!("option limit reached"));
-        }
-        // Remember the previous value so a persist failure can roll the
-        // in-memory map back: previously the failure was only `eprintln!`ed
-        // and the caller was told the set succeeded, so the operator saw
-        // "port => 2323" while a restart silently reverted the option.
-        let canonical_for_rollback = canonical.clone();
-        let previous = opts.insert(canonical, value.to_string());
-        let snapshot = opts.clone();
-        drop(opts);
-        if let Some(ref reason) = self.persist_disabled_reason {
-            let mut opts = self.options.write().await;
-            match previous {
-                Some(old) => {
-                    opts.insert(canonical_for_rollback, old);
-                }
-                None => {
-                    opts.remove(&canonical_for_rollback);
-                }
+        let (canonical_for_rollback, previous, snapshot) = {
+            let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
+            if opts.len() >= Self::MAX_ENTRIES && !opts.contains_key(&canonical) {
+                return Err(anyhow::anyhow!("option limit reached"));
             }
-            return Err(anyhow::anyhow!(
-                "failed to persist option '{}': {}",
-                key,
-                reason
-            ));
-        }
+            let canonical_for_rollback = canonical.clone();
+            let previous = opts.insert(canonical, value.to_string());
+            let snapshot = opts.clone();
+            (canonical_for_rollback, previous, snapshot)
+        };
         if let Err(e) =
             crate::utils::persistence::atomic_write_json(&self.file_path, &snapshot).await
         {
-            let mut opts = self.options.write().await;
+            let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
             match previous {
                 Some(old) => {
                     opts.insert(canonical_for_rollback, old);
@@ -228,27 +224,27 @@ impl GlobalOptions {
         // — the old code kept the removal in memory and only `eprintln!`ed, so
         // the option looked unset until the next restart brought it back.
         let canonical = crate::options::canonical_key(key);
-        let save_guard = self.save_lock.lock().await;
-        let mut opts = self.options.write().await;
-        let removed = match opts.remove(&canonical) {
-            Some(v) => v,
-            None => return false,
-        };
-        let snapshot = opts.clone();
-        drop(opts);
         if let Some(ref reason) = self.persist_disabled_reason {
-            let mut opts = self.options.write().await;
-            opts.insert(canonical, removed);
             tracing::error!("cannot persist unset of global option: {reason}");
             return false;
         }
+        let save_guard = self.save_lock.lock().await;
+        let (removed, snapshot) = {
+            let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
+            let removed = match opts.remove(&canonical) {
+                Some(v) => v,
+                None => return false,
+            };
+            let snapshot = opts.clone();
+            (removed, snapshot)
+        };
         if let Err(e) =
             crate::utils::persistence::atomic_write_json(&self.file_path, &snapshot).await
         {
             // Restore the in-memory entry (keeps memory matching disk) and
             // surface the failure — the entry "was not unset" as far as the
             // operator is concerned, so the caller must be able to say so.
-            let mut opts = self.options.write().await;
+            let mut opts = self.options.write().unwrap_or_else(|e| e.into_inner());
             opts.insert(canonical, removed);
             tracing::error!("failed to persist unset of global option: {e:#}");
             return false;
@@ -261,61 +257,57 @@ impl GlobalOptions {
     /// (`RPORT` reads the same entry as `port`).
     pub async fn get(&self, key: &str) -> Option<String> {
         let canonical = crate::options::canonical_key(key);
-        self.options.read().await.get(&canonical).cloned()
+        self.options
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&canonical)
+            .cloned()
     }
 
-    /// Synchronous blocking get for use in non-async contexts.
-    /// Spins briefly if a writer holds the lock, so user-set values
-    /// are never silently replaced by defaults during a concurrent save.
-    /// If all retries are exhausted (only possible if a long-running writer
-    /// holds the lock), logs a debug warning so the silent-default fallback
-    /// is observable in tracing.
+    /// Synchronous get for non-async callers. Because `options` uses a
+    /// short-held `std::sync::RwLock` (never held across `.await`), this read
+    /// never spins or drops user-configured options back to defaults under
+    /// brief writer contention.
     pub fn try_get(&self, key: &str) -> Option<String> {
         let canonical = crate::options::canonical_key(key);
-        for _ in 0..50 {
-            if let Ok(guard) = self.options.try_read() {
-                return guard.get(&canonical).cloned();
-            }
-            // Yield rather than sleep: `try_get` is called from async
-            // workers, and sleeping parks a runtime thread for the full
-            // millisecond even when the writer releases in microseconds.
-            std::thread::yield_now();
-        }
-        tracing::debug!(
-            key,
-            "global_options try_get gave up after 50 yield attempts — caller will fall back to default"
-        );
-        None
+        self.options
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&canonical)
+            .cloned()
     }
 
     /// Get all global options.
     pub async fn all(&self) -> HashMap<String, String> {
-        self.options.read().await.clone()
+        self.options
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Display all global options in a formatted table.
     pub async fn display(&self) {
         let opts = self.all().await;
         if opts.is_empty() {
-            println!(
+            crate::mprintln!(
                 "{}",
                 "No global options set. Use 'setg <key> <value>' to set one.".dimmed()
             );
             return;
         }
-        println!();
-        println!("{}", "Global Options:".bold().underline());
-        println!();
-        println!("  {:<30} {}", "Key".bold(), "Value".bold());
-        println!("  {:<30} {}", "---".dimmed(), "-----".dimmed());
+        crate::mprintln!();
+        crate::mprintln!("{}", "Global Options:".bold().underline());
+        crate::mprintln!();
+        crate::mprintln!("  {:<30} {}", "Key".bold(), "Value".bold());
+        crate::mprintln!("  {:<30} {}", "---".dimmed(), "-----".dimmed());
         let mut keys: Vec<_> = opts.keys().collect();
         keys.sort();
         for key in keys {
             if let Some(val) = opts.get(key) {
-                println!("  {:<30} {}", key.green(), val);
+                crate::mprintln!("  {:<30} {}", key.green(), val);
             }
         }
-        println!();
+        crate::mprintln!();
     }
 }
 

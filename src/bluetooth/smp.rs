@@ -14,7 +14,9 @@
 use anyhow::{Result, anyhow};
 
 use super::crypto_extra::aes_cmac;
+#[cfg(target_os = "linux")]
 use super::hci::L2capChannel;
+#[cfg(target_os = "linux")]
 use super::lmp::L2CAP_CID_SMP;
 
 pub mod opcode {
@@ -37,10 +39,10 @@ pub mod opcode {
 
 pub mod auth_req {
     pub const BONDING: u8 = 0x01;
-    pub const CT2: u8 = 0x04;
     pub const MITM: u8 = 0x04;
     pub const SC: u8 = 0x08;
     pub const KP: u8 = 0x10;
+    pub const CT2: u8 = 0x20;
 }
 
 pub mod io_cap {
@@ -183,6 +185,11 @@ pub enum SmpPdu {
         ediv: u16,
         rand: [u8; 8],
     },
+    IdentityInformation([u8; 16]),
+    IdentityAddressInformation {
+        addr_type: u8,
+        addr: [u8; 6],
+    },
     SigningInformation([u8; 16]),
     KeypressNotification(u8),
     Unknown {
@@ -254,6 +261,15 @@ pub fn parse_smp_pdu(data: &[u8]) -> Result<SmpPdu> {
             let mut rand = [0u8; 8];
             rand.copy_from_slice(&b[2..10]);
             SmpPdu::MasterIdentification { ediv, rand }
+        }),
+        opcode::IDENTITY_INFORMATION => {
+            require_len(op, p, 16).map(|b| SmpPdu::IdentityInformation(to_array(b)))
+        }
+        opcode::IDENTITY_ADDRESS_INFORMATION => require_len(op, p, 7).map(|b| {
+            let addr_type = b[0];
+            let mut addr = [0u8; 6];
+            addr.copy_from_slice(&b[1..7]);
+            SmpPdu::IdentityAddressInformation { addr_type, addr }
         }),
         opcode::SIGNING_INFORMATION => {
             require_len(op, p, 16).map(|b| SmpPdu::SigningInformation(to_array(b)))
@@ -361,6 +377,7 @@ pub fn h7(salt: &[u8; 16], mac: &[u8; 16]) -> [u8; 16] {
 /// range, which cannot succeed — so this path never connected on a stock
 /// kernel. The address type also matters: an LE peer is addressed as a
 /// public (1) or random (2) address, not as a BR/EDR address (0).
+#[cfg(target_os = "linux")]
 pub async fn connect_le_smp(bdaddr: &str, addr_type: u8) -> Result<L2capChannel> {
     let owned = bdaddr.to_string();
     tokio::task::spawn_blocking(move || -> Result<L2capChannel> {
@@ -450,8 +467,8 @@ mod tests {
         let preq = hex_arr::<7>("07071000000101");
         let ia = hex_arr::<6>("a1a2a3a4a5a6");
         let ra = hex_arr::<6>("b1b2b3b4b5b6");
-        let got = super::super::crypto_extra::smp_c1(&tk, &r, &pres, &preq, 1, &ia, 0, &ra)
-            .expect("c1"); // audit-allow: test
+        let got =
+            super::super::crypto_extra::smp_c1(&tk, &r, &pres, &preq, 1, &ia, 0, &ra).expect("c1"); // audit-allow: test
         assert_eq!(hex_str(&got), "1e1e3fef878988ead2a74dc5bef13b86"); // audit-allow: test
     }
 
@@ -466,10 +483,8 @@ mod tests {
         let a1 = hex_arr::<7>("0056123737bfce");
         let a2 = hex_arr::<7>("00a713702dcfc1");
         // f6 = AES-CMAC_MacKey(N1 || N2 || R || IOcap || A1 || A2) (65 octets).
-        assert_eq!( // audit-allow: test
-            hex_str(&f6(&mackey, &n1, &n2, &r, &io_cap, &a1, &a2)),
-            "e3c473989cd0e8c5d26c0b09da958f61"
-        );
+        let f6_hex = hex_str(&f6(&mackey, &n1, &n2, &r, &io_cap, &a1, &a2));
+        assert_eq!(f6_hex, "e3c473989cd0e8c5d26c0b09da958f61"); // audit-allow: test
         // g2 = AES-CMAC_X(U || V || Y) mod 2^32; compare value is that mod 10^6.
         let u = hex_arr::<32>("20b003d2f297be2c5e2c83a7e9f9a5b9eff49111acf4fddbcc0301480e359de6");
         let v = hex_arr::<32>("55188b3d32f6bb9a900afcfbeed4e72a59cb9ac2f19d7cfb6b4fdd49f47fc5fd");
@@ -478,10 +493,8 @@ mod tests {
         assert_eq!(raw % 1_000_000, 938_554); // audit-allow: test
         // h6 = AES-CMAC_W(keyID) — W is the key, keyID (4 octets) the message.
         let w = hex_arr::<16>("ec0234a357c8ad05341010a60a397d9b");
-        assert_eq!( // audit-allow: test
-            hex_str(&h6(&w, &hex_arr::<4>("6c656272"))),
-            "2d9ae102e76dc91ce8d3a9e280b16399"
-        );
+        let h6_hex = hex_str(&h6(&w, &hex_arr::<4>("6c656272")));
+        assert_eq!(h6_hex, "2d9ae102e76dc91ce8d3a9e280b16399"); // audit-allow: test
     }
 
     #[test]
@@ -501,6 +514,35 @@ mod tests {
         assert!(parse_smp_pdu(&[opcode::PAIRING_CONFIRM, 0x01, 0x02]).is_err()); // audit-allow: test
         // Exact-length forms still parse.
         assert!(parse_smp_pdu(&build_pairing_confirm(&[0x42u8; 16])).is_ok()); // audit-allow: test
+    }
+
+    #[test]
+    fn ct2_bit_and_identity_pdus_match_spec() {
+        assert_eq!(auth_req::MITM, 0x04); // audit-allow: test
+        assert_eq!(auth_req::CT2, 0x20); // audit-allow: test
+        assert_ne!(auth_req::CT2, auth_req::MITM); // audit-allow: test
+
+        let mut irk_pdu = vec![opcode::IDENTITY_INFORMATION];
+        irk_pdu.extend_from_slice(&[0x11u8; 16]);
+        let parsed_irk = parse_smp_pdu(&irk_pdu).expect("irk"); // audit-allow: test
+        assert_eq!(parsed_irk, SmpPdu::IdentityInformation([0x11u8; 16])); // audit-allow: test
+
+        let id_addr = [
+            opcode::IDENTITY_ADDRESS_INFORMATION,
+            0x01,
+            0xAA,
+            0xBB,
+            0xCC,
+            0xDD,
+            0xEE,
+            0xFF,
+        ];
+        let parsed_id = parse_smp_pdu(&id_addr).expect("id addr"); // audit-allow: test
+        let expected_id = SmpPdu::IdentityAddressInformation {
+            addr_type: 0x01,
+            addr: [0xAA, 0xBB, 0xCC, 0xDD, 0xEE, 0xFF],
+        };
+        assert_eq!(parsed_id, expected_id); // audit-allow: test
     }
 
     fn hex_arr<const N: usize>(s: &str) -> [u8; N] {

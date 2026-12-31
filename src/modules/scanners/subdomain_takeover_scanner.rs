@@ -153,6 +153,19 @@ pub(crate) fn info() -> ModuleInfo {
     }
 }
 
+fn matches_provider_suffix(terminal: &str, suffix: &str) -> bool {
+    let t = terminal.to_ascii_lowercase();
+    let s = suffix.to_ascii_lowercase();
+    if s == ".s3-website" {
+        // Regional S3 website endpoints look like:
+        // <bucket>.s3-website-us-east-1.amazonaws.com or
+        // <bucket>.s3-website.us-east-2.amazonaws.com
+        t.contains(".s3-website") && t.ends_with(".amazonaws.com")
+    } else {
+        t.ends_with(&s)
+    }
+}
+
 fn sanitize_host(target: &str) -> String {
     // Bracket-aware (the old split(':') truncated every IPv6 literal/host).
     crate::utils::sanitize::sanitize_host(target)
@@ -162,7 +175,12 @@ async fn dns_lookup(name: &str, rtype: RecordType, resolver: &str) -> Result<Vec
     let resolver_ip: IpAddr = resolver.parse()?;
     let socket = SocketAddr::new(resolver_ip, 53);
     let stream = UdpClientStream::builder(socket, TokioRuntimeProvider::new()).build();
-    let (mut client, bg) = Client::connect(stream).await?;
+    let (mut client, bg) = timeout(
+        Duration::from_secs(DNS_TIMEOUT_SECS),
+        Client::connect(stream),
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("DNS client connect to {} timed out: {}", resolver, e))??;
     let bg_handle = tokio::spawn(async {
         if let Err(e) = bg.await {
             tracing::error!("DNS background task failed: {}", e);
@@ -214,18 +232,28 @@ async fn dns_lookup(name: &str, rtype: RecordType, resolver: &str) -> Result<Vec
 
 /// Returns (chain, transport_error). A transport error mid-chain means the
 /// chain is INCOMPLETE — callers must not treat it as authoritative.
-async fn resolve_cname_chain(host: &str, resolver: &str) -> (Vec<String>, Option<String>) {
+async fn resolve_cname_chain(
+    host: &str,
+    resolver: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> (Vec<String>, Option<String>) {
     let mut chain: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut current = host.to_string();
+    seen.insert(current.to_ascii_lowercase());
     for _ in 0..10 {
+        if cancel.is_cancelled() || crate::context::is_cancelled() {
+            return (chain, Some("cancelled".to_string()));
+        }
         match dns_lookup(&current, RecordType::CNAME, resolver).await {
             Ok(answers) => {
                 let next = answers
                     .into_iter()
                     .map(|s| s.trim_end_matches('.').to_string())
-                    .find(|s| !s.is_empty() && s != &current);
+                    .find(|s| !s.is_empty() && !seen.contains(&s.to_ascii_lowercase()));
                 match next {
                     Some(n) => {
+                        seen.insert(n.to_ascii_lowercase());
                         chain.push(n.clone());
                         current = n;
                     }
@@ -273,11 +301,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         cfg_prompt_default("host", "Target host (no scheme)", &sanitize_host(target)).await?;
     let resolver = cfg_prompt_default("resolver", "DNS resolver", "1.1.1.1").await?;
 
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+
+    let host = sanitize_host(&host);
+    if host.is_empty() {
+        return Err(anyhow::anyhow!("Target host cannot be empty"));
+    }
+
     crate::mprintln!(
         "{}",
         format!("[*] Resolving CNAME chain for {} via {}...", host, resolver).cyan()
     );
-    let (chain, chain_error) = resolve_cname_chain(&host, &resolver).await;
+    ctx.rate_limit(&host).await;
+    let (chain, chain_error) = resolve_cname_chain(&host, &resolver, &ctx.cancel).await;
     if let Some(err) = &chain_error {
         crate::meprintln!(
             "[!] CNAME chain lookup for {} was inconclusive (transport error: {}) — chain may be incomplete",
@@ -289,19 +327,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         crate::mprintln!("{}", "[~] No CNAME records.".dimmed());
     } else {
         for (i, c) in chain.iter().enumerate() {
-            crate::mprintln!("    [{}] {}", i, c);
+            crate::mprintln!(
+                "    [{}] {}",
+                i,
+                crate::utils::sanitize::scrub_stored_text(c)
+            );
         }
     }
 
     let terminal = chain.last().cloned().unwrap_or_else(|| host.clone());
+    let terminal_safe = crate::utils::sanitize::scrub_stored_text(&terminal);
 
     let mut matched_provider: Option<&'static str> = None;
     let mut matched_fp: Option<&'static str> = None;
     for (label, suffix, fp) in FINGERPRINTS {
-        if terminal
-            .to_ascii_lowercase()
-            .ends_with(&suffix.to_ascii_lowercase())
-        {
+        if matches_provider_suffix(&terminal, suffix) {
             matched_provider = Some(label);
             matched_fp = Some(fp);
             break;
@@ -313,7 +353,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             "{}",
             format!(
                 "[!] Provider matched: {} (terminal CNAME = {})",
-                p, terminal
+                p, terminal_safe
             )
             .yellow()
         );
@@ -324,9 +364,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
     }
 
+    if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
+        return Ok(outcome);
+    }
+
     // Dangling verdict requires AUTHORITATIVE emptiness: transport errors in
     // either the chain walk or the address lookup are inconclusive (Note),
     // never Vulnerable. IPv6-only hosts (AAAA but no A) are not dangling.
+    ctx.rate_limit(&host).await;
     match (
         chain_error.as_ref(),
         resolves_to_address(&host, &resolver).await,
@@ -337,7 +382,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 target: host.clone(),
                 kind: FindingKind::Note,
                 message: format!("CNAME chain for {host} inconclusive (transport error: {err}) — dangling status unknown"),
-                data: Some(serde_json::json!({"terminal": terminal, "error": err})),
+                data: Some(serde_json::json!({"terminal": terminal_safe, "error": err})),
             });
         }
         (None, Err(e)) => {
@@ -347,19 +392,19 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 message: format!(
                     "Address lookup for {host} inconclusive ({e}) — dangling CNAME status unknown"
                 ),
-                data: Some(serde_json::json!({"terminal": terminal, "error": format!("{e}")})),
+                data: Some(serde_json::json!({"terminal": terminal_safe, "error": format!("{e}")})),
             });
         }
         (None, Ok(false)) if !chain.is_empty() => {
             crate::mprintln!("{}", format!(
                 "[!!] Host has CNAME but does not resolve to any address — DANGLING (potential takeover for {})",
-                terminal
+                terminal_safe
             ).red().bold());
             outcome.findings.push(Finding {
                 target: host.clone(),
                 kind: FindingKind::Vulnerable,
-                message: format!("Dangling CNAME: {host} -> {terminal} (no A/AAAA record)"),
-                data: Some(serde_json::json!({"terminal": terminal})),
+                message: format!("Dangling CNAME: {host} -> {terminal_safe} (no A/AAAA record)"),
+                data: Some(serde_json::json!({"terminal": terminal_safe})),
             });
         }
         _ => {}
@@ -375,7 +420,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         },
     )?;
     for scheme in ["https", "http"] {
-        let url = format!("{}://{}/", scheme, host);
+        if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&host).await;
+        let default_port = if scheme == "https" { 443 } else { 80 };
+        let url = format!(
+            "{}/",
+            crate::utils::sanitize::build_base_url(scheme, &host, default_port)
+        );
         match client.get(&url).send().await {
             Ok(r) => {
                 let status = r.status();
@@ -395,26 +448,34 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         continue;
                     }
                 };
-                let snippet: String = body.chars().take(200).collect();
+                let snippet = crate::utils::sanitize::scrub_stored_text(
+                    &body.chars().take(200).collect::<String>(),
+                );
                 crate::mprintln!(
                     "{}",
-                    format!("[*] {} status={} body[0..200]={:?}", url, status, snippet).cyan()
+                    format!("[*] {} status={} body_preview={:?}", url, status, snippet).cyan()
                 );
                 if let Some(fp) = matched_fp
                     && body.contains(fp)
                 {
+                    let provider = matched_provider.unwrap_or("?");
                     crate::mprintln!("{}", format!(
                             "[!!!] TAKEOVER FINGERPRINT MATCHED on {}: '{}' — register the resource on {} to claim",
-                            url, fp, matched_provider.unwrap_or("?")
+                            url, fp, provider
                         ).red().bold());
                     outcome.findings.push(Finding {
                         target: host.clone(),
                         kind: FindingKind::Vulnerable,
                         message: format!(
-                            "subdomain takeover candidate: {host} matches {} fingerprint at {url}",
-                            matched_provider.unwrap_or("?")
+                            "subdomain takeover candidate: {host} matches {provider} fingerprint at {url}"
                         ),
-                        data: None,
+                        data: Some(serde_json::json!({
+                            "provider": provider,
+                            "terminal": terminal_safe,
+                            "url": url,
+                            "fingerprint": fp,
+                            "status": status.as_u16(),
+                        })),
                     });
                 }
             }
@@ -432,3 +493,24 @@ crate::register_native_module!(
     "subdomain_takeover_scanner",
     native
 );
+
+#[cfg(test)]
+mod tests {
+    use super::matches_provider_suffix;
+
+    #[test]
+    fn matches_regional_s3_website_and_standard_suffixes() {
+        let s3_us =
+            matches_provider_suffix("assets.s3-website-us-east-1.amazonaws.com", ".s3-website");
+        let s3_eu =
+            matches_provider_suffix("assets.s3-website.eu-west-1.amazonaws.com", ".s3-website");
+        let s3_other = matches_provider_suffix("assets.s3-website.example.com", ".s3-website");
+        let cf = matches_provider_suffix("d123.cloudfront.net", ".cloudfront.net");
+        let plain = matches_provider_suffix("example.com", ".cloudfront.net");
+        assert!(s3_us); // audit-allow: test
+        assert!(s3_eu); // audit-allow: test
+        assert!(!s3_other); // audit-allow: test
+        assert!(cf); // audit-allow: test
+        assert!(!plain); // audit-allow: test
+    }
+}

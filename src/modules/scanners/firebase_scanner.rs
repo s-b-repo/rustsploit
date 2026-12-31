@@ -115,10 +115,14 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
+    let trimmed = t.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if let Some((host, path)) = trimmed.split_once('/') {
+        let base = crate::utils::sanitize::build_base_url("https", host, 443);
+        format!("{}/{}", base, path.trim_start_matches('/'))
     } else {
-        format!("https://{}", t.trim_end_matches('/'))
+        crate::utils::sanitize::build_base_url("https", trimmed, 443)
     }
 }
 
@@ -126,7 +130,7 @@ fn url_with_scheme(t: &str) -> String {
 fn is_firebase_config(body: &str) -> Option<&'static str> {
     let lower = body.to_ascii_lowercase();
     let mut hits = 0u32;
-    let mut is_sa = false;
+    let mut sa_hits = 0u32;
 
     for marker in CONFIG_MARKERS {
         if lower.contains(&marker.to_ascii_lowercase()) {
@@ -136,11 +140,16 @@ fn is_firebase_config(body: &str) -> Option<&'static str> {
 
     for marker in SA_MARKERS {
         if lower.contains(&marker.to_ascii_lowercase()) {
-            is_sa = true;
+            sa_hits += 1;
         }
     }
 
-    if is_sa {
+    // Require strong service-account evidence (private key material or the
+    // service_account type declaration plus corroborating fields) so generic
+    // OAuth pages mentioning `client_id` or `auth_uri` do not false-positive.
+    let has_sa_type = lower.contains("\"type\"") && lower.contains("\"service_account\"");
+    let has_private_key = lower.contains("\"private_key\"") && lower.contains("-----begin ");
+    if has_private_key || (has_sa_type && sa_hits >= 3) {
         return Some("Google Service Account credentials exposed");
     }
 
@@ -203,9 +212,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         true,
     )
     .await?;
-    let timeout_secs: u64 = ctx.options.get_or("timeout", 12u64);
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+    let timeout_secs: u64 = ctx.options.get_or("timeout", 12u64).clamp(1, 120);
+    let timeout_dur = Duration::from_secs(timeout_secs);
 
-    let client = build_http_client(Duration::from_secs(timeout_secs))?;
+    let client = build_http_client(timeout_dur)?;
 
     crate::mprintln!("{}", format!("[*] Target: {}", base).cyan());
     crate::mprintln!(
@@ -219,26 +232,35 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!();
 
     // Phase 1: Probe all Firebase paths concurrently
+    let cancel = ctx.cancel.clone();
     let work: Vec<BoxFut<ProbeResult>> = FIREBASE_PATHS
         .iter()
         .map(|(label, path)| {
             let full = format!("{}{}", base, path);
             let client = client.clone();
             let label = label.to_string();
+            let cancel = cancel.clone();
             Box::pin(async move {
-                let resp = client.get(&full).send().await;
+                if cancel.is_cancelled() {
+                    return (label, full, None);
+                }
+                let resp = match tokio::time::timeout(timeout_dur, client.get(&full).send()).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::debug!("Firebase probe timed out for {}: {e}", full);
+                        return (label, full, None);
+                    }
+                };
                 match resp {
                     Ok(r) => {
                         let status = r.status().as_u16();
                         if status >= 400 {
                             return (label, full, None);
                         }
-                        let ct = r
-                            .headers()
-                            .get("content-type")
-                            .and_then(|v| v.to_str().ok())
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
+                        let ct = crate::utils::sanitize::scrub_stored_text(
+                            &crate::utils::header_string(r.headers(), "content-type")
+                                .to_ascii_lowercase(),
+                        );
                         let body = match crate::utils::network::read_http_body_text_capped(
                             r,
                             crate::utils::safe_io::DEFAULT_BODY_CAP,
@@ -271,6 +293,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut hits: Vec<(String, String, String)> = Vec::new();
 
     for (label, full, fetched) in results {
+        if ctx.is_cancelled() {
+            break;
+        }
         let (status, ct, body) = match fetched {
             Some(v) => v,
             None => continue,
@@ -306,46 +331,50 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             classified = true;
         }
 
-        if let Some(msg) = is_firebase_rtdb(&body) {
-            let sev = if msg.contains("exposed data") {
-                "CRITICAL"
-            } else {
-                "HIGH"
-            };
-            let colored_sev = match sev {
-                "CRITICAL" => sev.red().bold().to_string(),
-                _ => sev.yellow().bold().to_string(),
-            };
-            if !classified {
-                crate::mprintln!(
-                    "[{}] {} -> {} status={} len={}",
-                    colored_sev,
-                    label,
-                    full,
-                    status,
-                    body.len()
-                );
+        if label == "realtime DB .json" && !ct.contains("text/html") {
+            if let Some(msg) = is_firebase_rtdb(&body) {
+                let sev = if msg.contains("exposed data") {
+                    "CRITICAL"
+                } else {
+                    "HIGH"
+                };
+                let colored_sev = match sev {
+                    "CRITICAL" => sev.red().bold().to_string(),
+                    _ => sev.yellow().bold().to_string(),
+                };
+                if !classified {
+                    crate::mprintln!(
+                        "[{}] {} -> {} status={} len={}",
+                        colored_sev,
+                        label,
+                        full,
+                        status,
+                        body.len()
+                    );
+                }
+                crate::mprintln!("{}", format!("      {}", msg).dimmed());
+                hits.push((full.clone(), sev.to_string(), msg.to_string()));
+                classified = true;
             }
-            crate::mprintln!("{}", format!("      {}", msg).dimmed());
-            hits.push((full.clone(), sev.to_string(), msg.to_string()));
-            classified = true;
         }
 
-        if let Some(msg) = is_storage_config(&body) {
-            let colored_sev = "HIGH".yellow().bold().to_string();
-            if !classified {
-                crate::mprintln!(
-                    "[{}] {} -> {} status={} len={}",
-                    colored_sev,
-                    label,
-                    full,
-                    status,
-                    body.len()
-                );
+        if !ct.contains("text/html") {
+            if let Some(msg) = is_storage_config(&body) {
+                let colored_sev = "HIGH".yellow().bold().to_string();
+                if !classified {
+                    crate::mprintln!(
+                        "[{}] {} -> {} status={} len={}",
+                        colored_sev,
+                        label,
+                        full,
+                        status,
+                        body.len()
+                    );
+                }
+                crate::mprintln!("{}", format!("      {}", msg).dimmed());
+                hits.push((full.clone(), "HIGH".to_string(), msg.to_string()));
+                classified = true;
             }
-            crate::mprintln!("{}", format!("      {}", msg).dimmed());
-            hits.push((full.clone(), "HIGH".to_string(), msg.to_string()));
-            classified = true;
         }
 
         if !classified && !ct.contains("text/html") && !ct.is_empty() {
@@ -370,9 +399,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // Phase 2: If target looks like a Firebase project, probe RTDB directly
-    if probe_rtdb {
+    if probe_rtdb && !ctx.is_cancelled() {
         // Check if we found any firebase config with a databaseURL or projectId
         for (_, _, msg) in &hits {
+            if ctx.is_cancelled() {
+                break;
+            }
             if msg.contains("Firebase configuration") || msg.contains("project") {
                 crate::mprintln!();
                 crate::mprintln!(
@@ -380,86 +412,122 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     "[*] Phase 2: Checking common Firebase project patterns...".bold()
                 );
 
-                // Extract possible project ID from target hostname
-                let host = base
-                    .strip_prefix("https://")
-                    .or_else(|| base.strip_prefix("http://"))
-                    .unwrap_or(&base);
-                let host = host.split('/').next().unwrap_or(host);
-                let host = host.split(':').next().unwrap_or(host);
+                // Extract possible project ID from target hostname (skip IP literals).
+                let parsed_host = url::Url::parse(&base).ok().and_then(|u| {
+                    u.host_str()
+                        .map(|h| h.trim_matches(&['[', ']'][..]).to_string())
+                });
+                let Some(host) = parsed_host else {
+                    break;
+                };
+                if host.is_empty() || host.parse::<std::net::IpAddr>().is_ok() {
+                    break;
+                }
 
                 // Try common Firebase project ID patterns
-                let candidates = vec![
-                    host.to_string(),
-                    host.replace('.', "-"),
-                    host.split('.').next().unwrap_or(host).to_string(),
-                ];
+                let mut candidates = vec![host.clone(), host.replace('.', "-")];
+                if let Some(first_label) = host.split('.').next().filter(|s| !s.is_empty()) {
+                    candidates.push(first_label.to_string());
+                }
+                candidates.sort();
+                candidates.dedup();
 
                 for project_id in &candidates {
-                    let rtdb_url =
-                        format!("https://{}-default-rtdb.firebaseio.com/.json", project_id);
+                    if ctx.is_cancelled() {
+                        break;
+                    }
+                    let rtdb_host = format!("{}-default-rtdb.firebaseio.com", project_id);
+                    let rtdb_url = format!(
+                        "{}/.json",
+                        crate::utils::sanitize::build_base_url("https", &rtdb_host, 443)
+                    );
                     let storage_url = format!(
                         "https://firebasestorage.googleapis.com/v0/b/{}.appspot.com",
-                        project_id
+                        crate::utils::url_encode(project_id)
                     );
 
                     ctx.rate_limit(target).await;
-                    if let Ok(resp) = client.get(&rtdb_url).send().await {
-                        let status = resp.status().as_u16();
-                        if status < 400 {
-                            let body = match crate::utils::network::read_http_body_text_capped(
-                                resp,
-                                crate::utils::safe_io::DEFAULT_BODY_CAP,
-                            )
-                            .await
-                            {
-                                Ok(b) => b,
-                                Err(e) => {
-                                    crate::meprintln!(
-                                        "[!] firebase RTDB body read failed for {}: {}",
+                    match tokio::time::timeout(timeout_dur, client.get(&rtdb_url).send()).await {
+                        Ok(Ok(resp)) => {
+                            let status = resp.status().as_u16();
+                            if status < 400 {
+                                let body = match crate::utils::network::read_http_body_text_capped(
+                                    resp,
+                                    crate::utils::safe_io::DEFAULT_BODY_CAP,
+                                )
+                                .await
+                                {
+                                    Ok(b) => b,
+                                    Err(e) => {
+                                        crate::meprintln!(
+                                            "[!] firebase RTDB body read failed for {}: {}",
+                                            rtdb_url,
+                                            e
+                                        );
+                                        continue;
+                                    }
+                                };
+                                if let Some(msg) = is_firebase_rtdb(&body) {
+                                    let colored_sev = "CRITICAL".red().bold().to_string();
+                                    crate::mprintln!(
+                                        "[{}] RTDB {} -> {} status={} len={}",
+                                        colored_sev,
+                                        project_id,
                                         rtdb_url,
-                                        e
+                                        status,
+                                        body.len()
                                     );
-                                    continue;
+                                    crate::mprintln!("{}", format!("      {}", msg).dimmed());
+                                    hits.push((
+                                        rtdb_url.clone(),
+                                        "CRITICAL".to_string(),
+                                        msg.to_string(),
+                                    ));
                                 }
-                            };
-                            if let Some(msg) = is_firebase_rtdb(&body) {
-                                let colored_sev = "CRITICAL".red().bold().to_string();
-                                crate::mprintln!(
-                                    "[{}] RTDB {} -> {} status={} len={}",
-                                    colored_sev,
-                                    project_id,
-                                    rtdb_url,
-                                    status,
-                                    body.len()
-                                );
-                                crate::mprintln!("{}", format!("      {}", msg).dimmed());
-                                hits.push((
-                                    rtdb_url.clone(),
-                                    "CRITICAL".to_string(),
-                                    msg.to_string(),
-                                ));
                             }
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!("Firebase RTDB probe failed for {}: {e}", rtdb_url);
+                        }
+                        Err(e) => {
+                            tracing::debug!("Firebase RTDB probe timed out for {}: {e}", rtdb_url);
                         }
                     }
 
+                    if ctx.is_cancelled() {
+                        break;
+                    }
                     ctx.rate_limit(target).await;
-                    if let Ok(resp) = client.get(&storage_url).send().await {
-                        let status = resp.status().as_u16();
-                        if status < 400 {
-                            crate::mprintln!(
-                                "{}",
-                                format!(
-                                    "  [+] Storage bucket accessible: {} (status={})",
-                                    storage_url, status
-                                )
-                                .yellow()
+                    match tokio::time::timeout(timeout_dur, client.get(&storage_url).send()).await {
+                        Ok(Ok(resp)) => {
+                            let status = resp.status().as_u16();
+                            if status < 400 {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!(
+                                        "  [+] Storage bucket accessible: {} (status={})",
+                                        storage_url, status
+                                    )
+                                    .yellow()
+                                );
+                                hits.push((
+                                    storage_url.clone(),
+                                    "HIGH".to_string(),
+                                    "Firebase Storage bucket publicly accessible".to_string(),
+                                ));
+                            }
+                        }
+                        Ok(Err(e)) => {
+                            tracing::debug!(
+                                "Firebase storage probe failed for {}: {e}",
+                                storage_url
                             );
-                            hits.push((
-                                storage_url.clone(),
-                                "HIGH".to_string(),
-                                "Firebase Storage bucket publicly accessible".to_string(),
-                            ));
+                        }
+                        Err(e) => {
+                            tracing::debug!(
+                                "Firebase storage probe timed out for {}: {e}",
+                                storage_url
+                            );
                         }
                     }
                 }
@@ -485,7 +553,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 hits.len(),
                 critical,
                 high,
-                hits.len() - critical - high
+                hits.len().saturating_sub(critical).saturating_sub(high)
             )
             .yellow()
         );
@@ -510,6 +578,24 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oauth_client_id_does_not_false_positive_as_service_account() {
+        let generic_oauth = r#"{"client_id":"12345","auth_uri":"https://example.com/auth"}"#;
+        assert!(is_firebase_config(generic_oauth).is_none()); // audit-allow: test
+    }
+
+    #[test]
+    fn real_service_account_json_is_detected() {
+        let sa = r#"{"type":"service_account","project_id":"demo","private_key_id":"abc","client_email":"sa@demo.iam.gserviceaccount.com"}"#;
+        let msg = is_firebase_config(sa);
+        assert_eq!(msg, Some("Google Service Account credentials exposed")); // audit-allow: test
+    }
 }
 
 crate::register_native_module!(

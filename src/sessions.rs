@@ -84,22 +84,29 @@ fn append_payload(existing: &mut String, chunk: &[u8], cap: usize) {
         if start >= existing.len() {
             existing.clear();
         } else {
-            *existing = existing[start..].to_string();
+            existing.drain(..start);
         }
     }
 }
 
-#[derive(Default)]
 pub struct SessionStore {
     sessions: HashMap<u32, Session>,
+    session_cancels: HashMap<u32, tokio_util::sync::CancellationToken>,
     next_id: u32,
-    listeners: HashMap<String, Arc<tokio::sync::Notify>>,
+    listeners: HashMap<String, tokio_util::sync::CancellationToken>,
+}
+
+impl Default for SessionStore {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl SessionStore {
     pub fn new() -> Self {
         Self {
             sessions: HashMap::new(),
+            session_cancels: HashMap::new(),
             next_id: 1,
             listeners: HashMap::new(),
         }
@@ -167,12 +174,22 @@ impl SessionStore {
     }
 
     pub fn remove(&mut self, id: u32) -> Option<Session> {
-        // The session's reader task exits on its own once the entry is gone
-        // (its `get_mut` returns `None`), so no per-session stop signal is
-        // needed here — and a listener is NOT stopped by removing one of its
-        // accepted sessions, which is why `stop_listener` takes an explicit
-        // bind address instead of inferring one from the peer.
+        if let Some(cancel) = self.session_cancels.remove(&id) {
+            cancel.cancel();
+        }
         self.sessions.remove(&id)
+    }
+
+    pub fn register_session_cancel(
+        &mut self,
+        id: u32,
+        cancel: tokio_util::sync::CancellationToken,
+    ) {
+        if self.sessions.contains_key(&id) {
+            self.session_cancels.insert(id, cancel);
+        } else {
+            cancel.cancel();
+        }
     }
 
     pub fn touch(&mut self, id: u32) -> bool {
@@ -192,7 +209,8 @@ impl SessionStore {
     pub fn note_activity(&mut self, id: u32, chunk: &[u8], touch_now: bool) -> bool {
         match self.sessions.get_mut(&id) {
             Some(s) => {
-                s.bytes_received = s.bytes_received.saturating_add(chunk.len() as u64);
+                let len = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+                s.bytes_received = s.bytes_received.saturating_add(len);
                 append_payload(&mut s.payload, chunk, MAX_PAYLOAD_BYTES);
                 if touch_now {
                     s.last_active = chrono::Utc::now();
@@ -208,7 +226,11 @@ impl SessionStore {
         self.sessions.get(&id).map(|s| s.payload())
     }
 
-    pub fn register_listener(&mut self, bind_addr: String, stop: Arc<tokio::sync::Notify>) {
+    pub fn register_listener(
+        &mut self,
+        bind_addr: String,
+        stop: tokio_util::sync::CancellationToken,
+    ) {
         self.listeners.insert(bind_addr, stop);
     }
 
@@ -220,39 +242,42 @@ impl SessionStore {
         self.listeners.len()
     }
 
-    /// Signal one listener's accept loop to stop. The loop wakes on its next
-    /// `accept()` poll and exits, unregistering itself. Returns false if no
-    /// listener was registered for that address.
+    /// Signal one listener's accept loop to stop. Uses a sticky
+    /// `CancellationToken` so signals delivered before the first poll or during
+    /// an accept/sleep step can never be lost. Returns false if no listener was
+    /// registered for that address.
     pub fn stop_listener(&mut self, bind_addr: &str) -> bool {
         match self.listeners.get(bind_addr) {
             Some(stop) => {
-                stop.notify_waiters();
+                stop.cancel();
                 true
             }
             None => false,
         }
     }
 
-    /// The `stop` notification registered for one listener, if any.
-    pub fn listener_stop(&self, bind_addr: &str) -> Option<Arc<tokio::sync::Notify>> {
+    /// The `stop` cancellation token registered for one listener, if any.
+    pub fn listener_stop(&self, bind_addr: &str) -> Option<tokio_util::sync::CancellationToken> {
         self.listeners.get(bind_addr).cloned()
     }
 }
 
-static SESSION_STORE: std::sync::LazyLock<Arc<Mutex<SessionStore>>> =
+pub(crate) static SESSION_STORE: std::sync::LazyLock<Arc<Mutex<SessionStore>>> =
     std::sync::LazyLock::new(|| Arc::new(Mutex::new(SessionStore::new())));
 
 pub fn store() -> Arc<Mutex<SessionStore>> {
-    SESSION_STORE.clone()
+    crate::tenant::resolve().session_store()
 }
 
 pub async fn list_sessions() -> Vec<Session> {
-    let guard = SESSION_STORE.lock().await;
+    let s = store();
+    let guard = s.lock().await;
     guard.list().into_iter().cloned().collect()
 }
 
 pub async fn get_session(id: u32) -> Option<Session> {
-    let guard = SESSION_STORE.lock().await;
+    let s = store();
+    let guard = s.lock().await;
     guard.get(id).cloned()
 }
 
@@ -260,47 +285,48 @@ pub async fn get_session(id: u32) -> Option<Session> {
 /// Returns false when the session is gone, which is the reader task's cue to
 /// stop reading a socket nobody can interact with.
 pub async fn note_session_activity(id: u32, chunk: &[u8], touch_now: bool) -> bool {
-    let mut guard = SESSION_STORE.lock().await;
+    let s = store();
+    let mut guard = s.lock().await;
     guard.note_activity(id, chunk, touch_now)
 }
 
 pub async fn create_session(session_type: &str, target: &str, port: u16, info: &str) -> u32 {
-    let mut guard = SESSION_STORE.lock().await;
+    let s = store();
+    let mut guard = s.lock().await;
     guard.create(session_type, target, port, info)
 }
 
 pub async fn touch_session(id: u32) -> bool {
-    let mut guard = SESSION_STORE.lock().await;
+    let s = store();
+    let mut guard = s.lock().await;
     guard.touch(id)
 }
 
 pub async fn remove_session(id: u32) -> Option<Session> {
-    let mut guard = SESSION_STORE.lock().await;
+    let s = store();
+    let mut guard = s.lock().await;
     guard.remove(id)
 }
 
 /// Read the payload a session's implant has sent so far.
-///
-/// The reverse-TCP session used to be a sink — bytes were read, counted, and
-/// dropped — so an operator holding a live session had no way to see or drive
-/// what the implant said. `get_session` (metadata + payload) and this function
-/// are the read half; the capture half is `handle_session_stream`. `None` when
-/// the session is gone.
 pub async fn session_payload_text(id: u32) -> Option<String> {
-    let guard = SESSION_STORE.lock().await;
+    let s = store();
+    let guard = s.lock().await;
     guard.payload_of(id).map(str::to_string)
 }
 
 /// Signal the listener bound to `bind_addr` to stop accepting. The accept
 /// loop unregisters itself on exit. Returns false when nothing is registered.
 pub async fn stop_listener(bind_addr: &str) -> bool {
-    let mut guard = SESSION_STORE.lock().await;
+    let s = store();
+    let mut guard = s.lock().await;
     guard.stop_listener(bind_addr)
 }
 
 /// Stop every registered listener; returns how many were signalled.
 pub async fn stop_all_listeners() -> usize {
-    let mut guard = SESSION_STORE.lock().await;
+    let s = store();
+    let mut guard = s.lock().await;
     let addrs: Vec<String> = guard.listeners.keys().cloned().collect();
     let mut stopped = 0usize;
     for addr in addrs {
@@ -317,13 +343,16 @@ pub async fn start_tcp_listener(bind_addr: &str) -> Result<u16> {
         .with_context(|| format!("Failed to bind TCP listener on {}", bind_addr))?;
     let local_addr = listener.local_addr()?.to_string();
     let port = listener.local_addr()?.port();
-    let stop = Arc::new(tokio::sync::Notify::new());
+    let stop = tokio_util::sync::CancellationToken::new();
+    let s = store();
     {
-        let mut guard = SESSION_STORE.lock().await;
+        let mut guard = s.lock().await;
         guard.register_listener(local_addr.clone(), stop.clone());
     }
 
-    tokio::spawn(accept_loop(listener, local_addr, stop));
+    let scope = crate::utils::spawn::TaskScope::capture();
+    let handle = tokio::spawn(scope.run(accept_loop(listener, local_addr, stop, s)));
+    tracing::trace!("spawned TCP listener accept loop task: {handle:?}");
 
     Ok(port)
 }
@@ -331,24 +360,35 @@ pub async fn start_tcp_listener(bind_addr: &str) -> Result<u16> {
 /// Accept loop for reverse-TCP sessions.
 ///
 /// `select!` with a poll interval (rather than a bare `accept()`) so the loop
-/// re-checks the session cap and the stop notification even while it is idle:
-/// without it, a listener that has hit `MAX_SESSIONS` keeps accepting (and
-/// discarding) connections at full speed, and `stop` only takes effect on the
-/// next inbound connection — which, on a quiescent listener, is never.
-async fn accept_loop(listener: TcpListener, local_addr: String, stop: Arc<tokio::sync::Notify>) {
+/// re-checks the session cap and the sticky cancellation token even while idle.
+async fn accept_loop(
+    listener: TcpListener,
+    local_addr: String,
+    stop: tokio_util::sync::CancellationToken,
+    session_store: Arc<Mutex<SessionStore>>,
+) {
+    let mut handlers: tokio::task::JoinSet<()> = tokio::task::JoinSet::new();
     loop {
+        // Reap finished session handler tasks so JoinSet does not grow unboundedly.
+        while handlers.try_join_next().is_some() {}
+        if stop.is_cancelled() {
+            tracing::info!("TCP listener {} stopped", local_addr);
+            break;
+        }
         tokio::select! {
-            _ = stop.notified() => {
+            biased;
+            _ = stop.cancelled() => {
                 tracing::info!("TCP listener {} stopped", local_addr);
                 break;
             }
             res = listener.accept() => match res {
                 Ok((stream, addr)) => {
                     // Cap concurrent accepted sessions. Past the cap the new
-                    // connection is closed immediately: accepting fd-less
-                    // tasks is what starves the runtime on a `0.0.0.0`
-                    // listener hit by a connection storm.
-                    let live = list_sessions().await.len();
+                    // connection is closed immediately.
+                    let live = {
+                        let guard = session_store.lock().await;
+                        guard.list().len()
+                    };
                     if live >= MAX_SESSIONS {
                         tracing::warn!(
                             "TCP listener {} hit the {} session cap — closing connection from {}",
@@ -359,16 +399,21 @@ async fn accept_loop(listener: TcpListener, local_addr: String, stop: Arc<tokio:
                         close_accepted(stream).await;
                         continue;
                     }
-                    let id = create_session(
-                        "reverse_tcp",
-                        &addr.ip().to_string(),
-                        addr.port(),
-                        "Reverse TCP shell",
-                    )
-                    .await;
+                    let session_cancel = tokio_util::sync::CancellationToken::new();
+                    let id = {
+                        let mut guard = session_store.lock().await;
+                        let id = guard.create(
+                            "reverse_tcp",
+                            &addr.ip().to_string(),
+                            addr.port(),
+                            "Reverse TCP shell",
+                        );
+                        if id != 0 {
+                            guard.register_session_cancel(id, session_cancel.clone());
+                        }
+                        id
+                    };
                     if id == 0 {
-                        // Session store is full (no usable id left). Close the
-                        // connection rather than leaking an untracked socket.
                         tracing::error!(
                             "TCP listener {} cannot allocate a session id — closing connection from {}",
                             local_addr,
@@ -378,37 +423,47 @@ async fn accept_loop(listener: TcpListener, local_addr: String, stop: Arc<tokio:
                         continue;
                     }
                     tracing::info!("New reverse TCP session {} from {}", id, addr);
-                    tokio::spawn(handle_session_stream(id, stream));
+                    let scope = crate::utils::spawn::TaskScope::capture();
+                    handlers.spawn(scope.run(handle_session_stream(
+                        id,
+                        stream,
+                        session_cancel,
+                        session_store.clone(),
+                    )));
                 }
                 Err(e) => {
                     // Transient accept errors (ECONNABORTED, EMFILE, ENOBUFS)
                     // must not permanently kill the listener.
                     tracing::warn!("TCP listener {} accept error (continuing): {}", local_addr, e);
-                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                    tokio::select! {
+                        _ = stop.cancelled() => break,
+                        _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                    }
                 }
             },
-            _ = tokio::time::sleep(ACCEPT_POLL_INTERVAL) => {
-                // Idle tick: nothing to do, the cap is re-checked on the next
-                // accept and `stop` is re-armed by the `select!` above.
-            }
+            _ = tokio::time::sleep(ACCEPT_POLL_INTERVAL) => {}
         }
     }
-    let mut guard = SESSION_STORE.lock().await;
+    let mut guard = session_store.lock().await;
     guard.unregister_listener(&local_addr);
 }
 
-async fn handle_session_stream(id: u32, mut stream: TcpStream) {
+async fn handle_session_stream(
+    id: u32,
+    mut stream: TcpStream,
+    cancel: tokio_util::sync::CancellationToken,
+    session_store: Arc<Mutex<SessionStore>>,
+) {
     use tokio::io::AsyncReadExt;
 
-    // Mirror the session's socket into the SOCKS proxy manager so it is
-    // discoverable (`socks` shell command) and — critically — *removable*.
-    // The proxy holds an fd-mirror of the same kernel socket, so registering
-    // never steals the stream from the reader and `remove()` on exit still
-    // closes it. Previously nothing ever called `register`/`remove`, so a
-    // session's socket was only ever released if `list()` happened to run.
     let peer = stream.peer_addr().ok();
-    if let Err(e) = crate::socks::global_proxy()
-        .register_dup(id, "reverse_tcp", &stream)
+    let target_label = peer
+        .map(|p| p.to_string())
+        .unwrap_or_else(|| "reverse_tcp".to_string());
+    let tenant_stores = crate::tenant::resolve();
+    if let Err(e) = tenant_stores
+        .socks_proxy()
+        .register_dup(id, &target_label, &stream)
         .await
     {
         // Losing the mirror only costs visibility; the session itself still
@@ -426,10 +481,20 @@ async fn handle_session_stream(id: u32, mut stream: TcpStream) {
     let mut last_touch = std::time::Instant::now();
     let mut last_payload_log: u64 = 0;
     loop {
-        // Idle timeout: close a session whose operator (or implant) went away
-        // so its fd, its socks mirror and this task are reclaimed. Without it
-        // an idle reverse shell pins an fd forever.
-        let read = tokio::time::timeout(SESSION_IDLE_TIMEOUT, reader.read(&mut buf)).await;
+        if cancel.is_cancelled() {
+            tracing::info!("session {} cancelled after {} bytes", id, total);
+            break;
+        }
+        // Race idle-bounded read against per-session cancellation (triggered
+        // immediately by `remove()`).
+        let read = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                tracing::info!("session {} removed/cancelled after {} bytes", id, total);
+                break;
+            }
+            res = tokio::time::timeout(SESSION_IDLE_TIMEOUT, reader.read(&mut buf)) => res,
+        };
         let n = match read {
             Ok(Ok(0)) => {
                 tracing::info!("session {} closed after {} bytes", id, total);
@@ -451,39 +516,40 @@ async fn handle_session_stream(id: u32, mut stream: TcpStream) {
             }
         };
 
-        total = total.saturating_add(n as u64);
-        // Capture the payload (the session is no longer a sink) and touch the
-        // session's liveness, throttled so a chatty implant does not make the
-        // store lock the hottest lock in the process.
+        let n_u64 = u64::try_from(n).unwrap_or(u64::MAX);
+        total = total.saturating_add(n_u64);
         let touch_now = last_touch.elapsed() >= TOUCH_THROTTLE;
-        if !note_session_activity(id, &buf[..n], touch_now).await {
-            // The session vanished from the store mid-read: a socket nobody can
-            // interact with is worth nothing, so surface the miss rather than
-            // silently dropping the bool.
+        let slice = buf.get(..n).unwrap_or(&[]);
+        let still_present = {
+            let mut guard = session_store.lock().await;
+            guard.note_activity(id, slice, touch_now)
+        };
+        if !still_present {
             tracing::debug!("session {} vanished from the store; stopping reader", id);
             break;
         }
         if touch_now {
             last_touch = std::time::Instant::now();
         }
-        // Report a new payload to the operator at a coarse grain, so a live
-        // session is visibly a live session without turning every read into a
-        // console line.
         if total >= last_payload_log.saturating_add(64 * 1024) {
             last_payload_log = total;
+            let retained = MAX_PAYLOAD_BYTES.min(usize::try_from(total).unwrap_or(usize::MAX));
             crate::meprintln!(
                 "[*] Session {}: {} bytes received ({} retained). Use `sessions` to inspect it.",
                 id,
                 total,
-                MAX_PAYLOAD_BYTES.min(total as usize)
+                retained
             );
         }
     }
     // Drop the mirror (and its fd) whichever loop exit was taken.
-    if !crate::socks::global_proxy().remove(id).await {
+    if !tenant_stores.socks_proxy().remove(id).await {
         tracing::debug!("no SOCKS proxy entry registered for session {}", id);
     }
-    remove_session(id).await;
+    {
+        let mut guard = session_store.lock().await;
+        guard.remove(id);
+    }
     if let Some(peer) = peer {
         tracing::debug!("session {} peer {} released", id, peer);
     }
@@ -560,8 +626,9 @@ mod tests {
     fn stop_listener_reports_registration() {
         let mut store = SessionStore::new();
         assert!(!store.stop_listener("0.0.0.0:4444")); // audit-allow: test
-        let notify = Arc::new(tokio::sync::Notify::new());
-        store.register_listener("0.0.0.0:4444".to_string(), notify.clone());
+        let stop = tokio_util::sync::CancellationToken::new();
+        store.register_listener("0.0.0.0:4444".to_string(), stop.clone());
         assert!(store.stop_listener("0.0.0.0:4444")); // audit-allow: test
+        assert!(stop.is_cancelled()); // audit-allow: test
     }
 }

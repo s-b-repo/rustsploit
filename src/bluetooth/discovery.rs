@@ -42,7 +42,7 @@ pub const MICROSOFT_COMPANY_ID: u16 = 0x0006;
 /// Canonical 128-bit UUID for a Bluetooth SIG 16-bit service UUID.
 pub fn svc_uuid(short: u16) -> uuid::Uuid {
     let base: u128 = 0x0000_1000_8000_0080_5f9b_34fb;
-    uuid::Uuid::from_u128(((short as u128) << 96) | base)
+    uuid::Uuid::from_u128((u128::from(short) << 96) | base)
 }
 
 /// Scan the selected adapter for `scan_secs` (setg) and classify every
@@ -61,7 +61,7 @@ pub async fn ble_scan(ctx: &crate::module::ModuleCtx) -> Result<Vec<BtDevice>> {
     if adapters.is_empty() {
         anyhow::bail!("no BLE adapters found — power a controller with 'bluetoothctl power on'");
     }
-    let idx = adapter::adapter_index();
+    let idx = adapter::adapter_index_async().await;
     let central = adapters
         .into_iter()
         .nth(idx)
@@ -70,10 +70,20 @@ pub async fn ble_scan(ctx: &crate::module::ModuleCtx) -> Result<Vec<BtDevice>> {
     let scan_secs = adapter::scan_duration().await;
     let target = super::resolve_target_mac(ctx);
 
-    central
-        .start_scan(ScanFilter::default())
-        .await
-        .map_err(|e| anyhow::anyhow!("starting BLE scan failed: {e}"))?;
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        central.start_scan(ScanFilter::default()),
+    )
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(anyhow::anyhow!("starting BLE scan failed: {e}")),
+        Err(e) => {
+            return Err(anyhow::anyhow!(
+                "starting BLE scan timed out after 10s: {e}"
+            ));
+        }
+    }
     match &target {
         Some(m) => {
             crate::mprintln!("[*] Scanning {scan_secs}s for Bluetooth devices (target {m}) ...")
@@ -95,24 +105,20 @@ pub async fn ble_scan(ctx: &crate::module::ModuleCtx) -> Result<Vec<BtDevice>> {
             }
         }
 
-        let peripherals = match tokio::time::timeout(
-            Duration::from_secs(10),
-            central.peripherals(),
-        )
-        .await
-        {
-            Ok(Ok(p)) => p,
-            Ok(Err(e)) => {
-                return Err(anyhow::anyhow!(
-                    "listing discovered peripherals failed: {e}"
-                ));
-            }
-            Err(e) => {
-                return Err(anyhow::anyhow!(
-                    "listing discovered peripherals timed out after 10s: {e}"
-                ));
-            }
-        };
+        let peripherals =
+            match tokio::time::timeout(Duration::from_secs(10), central.peripherals()).await {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    return Err(anyhow::anyhow!(
+                        "listing discovered peripherals failed: {e}"
+                    ));
+                }
+                Err(e) => {
+                    return Err(anyhow::anyhow!(
+                        "listing discovered peripherals timed out after 10s: {e}"
+                    ));
+                }
+            };
 
         // Read every peripheral's properties **while the scan is still running**.
         // BlueZ only publishes `org.bluez.Device1.RSSI` for devices it is
@@ -258,7 +264,7 @@ pub(crate) fn classify_advert(mac: &str, props: &btleplug::api::PeripheralProper
             APPLE_COMPANY_ID => {
                 if let Some(first) = data.first() {
                     match first {
-                        0x10 => dev.uuids.push("apple-findmy".to_string()),
+                        0x10 | 0x12 => dev.uuids.push("apple-findmy".to_string()),
                         0x02 => dev.uuids.push("ibeacon".to_string()),
                         _ => dev.uuids.push("apple-continuity".to_string()),
                     }

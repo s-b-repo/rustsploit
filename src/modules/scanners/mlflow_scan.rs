@@ -84,27 +84,29 @@ fn is_healthy(status: u16, body: &str) -> bool {
 
 /// `(experiment_id, name)` pairs from an experiments-list body:
 /// `{"experiments":[{"experiment_id":"0","name":"Default",...}]}`.
-fn parse_experiments(body: &str) -> Vec<(String, String)> {
+/// Returns `None` when the body is not a valid MLflow experiments JSON payload
+/// so a generic HTTP 200 page from an unrelated server is not misclassified.
+fn parse_experiments(body: &str) -> Option<Vec<(String, String)>> {
     let parsed = match serde_json::from_str::<serde_json::Value>(body) {
         Ok(v) => v,
         Err(e) => {
             tracing::debug!("mlflow_scan: experiments body was not JSON: {}", e);
-            return Vec::new();
+            return None;
         }
     };
     let items = match parsed.get("experiments") {
         Some(serde_json::Value::Array(items)) => items,
-        _ => return Vec::new(),
+        _ => return None,
     };
     let mut out = Vec::new();
     for item in items {
         let id = match item.get("experiment_id") {
-            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(serde_json::Value::String(s)) => crate::utils::sanitize::scrub_stored_text(s),
             _ => String::new(),
         };
         match item.get("name") {
             Some(serde_json::Value::String(name)) if !name.is_empty() => {
-                out.push((id, name.clone()));
+                out.push((id, crate::utils::sanitize::scrub_stored_text(name)));
             }
             other => {
                 tracing::debug!(
@@ -114,7 +116,7 @@ fn parse_experiments(body: &str) -> Vec<(String, String)> {
             }
         }
     }
-    out
+    Some(out)
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
@@ -136,8 +138,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     if ctx.prompt_only {
         return Ok(outcome);
     }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
-    let base = format!("{}://{}", scheme, format_host_port(target, port));
+    let host_port = format_host_port(target, port);
+    let base = crate::utils::sanitize::build_base_url(&scheme, target, port);
     crate::mprintln!(
         "{}",
         format!("[*] Target: {} (timeout {}s)", base, timeout_secs).cyan()
@@ -168,47 +174,76 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     };
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     // --- Experiment registry probe ---
     ctx.rate_limit(target).await;
     let list_url = format!("{}/api/2.0/mlflow/experiments/list", base);
-    let (list_status, experiments) = match http_get_status_body(&client, &list_url).await {
-        Ok((status, body)) => {
-            if status == 200 {
-                let experiments = parse_experiments(&body);
-                if experiments.is_empty() {
-                    crate::mprintln!(
-                        "{}",
-                        "[*] experiments/list reachable but listed zero experiments".dimmed()
-                    );
+    let (list_status, list_valid, experiments) =
+        match http_get_status_body(&client, &list_url).await {
+            Ok((status, body)) => {
+                if status == 200 {
+                    match parse_experiments(&body) {
+                        Some(experiments) => {
+                            if experiments.is_empty() {
+                                crate::mprintln!(
+                                    "{}",
+                                    "[*] experiments/list reachable but listed zero experiments"
+                                        .dimmed()
+                                );
+                            } else {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[+] {} experiment(s) registered:", experiments.len())
+                                        .green()
+                                );
+                                for (id, name) in experiments.iter().take(MAX_LISTED_EXPERIMENTS) {
+                                    crate::mprintln!("    [{}] {}", id, name);
+                                }
+                                if experiments.len() > MAX_LISTED_EXPERIMENTS {
+                                    crate::mprintln!(
+                                        "    ... and {} more",
+                                        experiments.len() - MAX_LISTED_EXPERIMENTS
+                                    );
+                                }
+                            }
+                            (Some(status), true, experiments)
+                        }
+                        None if healthy && body.trim() == "{}" => {
+                            crate::mprintln!(
+                                "{}",
+                                "[*] experiments/list reachable (empty JSON object, 0 experiments)"
+                                    .dimmed()
+                            );
+                            (Some(status), true, Vec::new())
+                        }
+                        None => {
+                            crate::mprintln!(
+                            "{}",
+                            format!(
+                                "[-] GET {} -> 200 but body is not an MLflow experiments listing",
+                                list_url
+                            )
+                            .yellow()
+                        );
+                            (Some(status), false, Vec::new())
+                        }
+                    }
                 } else {
                     crate::mprintln!(
                         "{}",
-                        format!("[+] {} experiment(s) registered:", experiments.len()).green()
+                        format!("[-] GET {} -> HTTP {}", list_url, status).yellow()
                     );
-                    for (id, name) in experiments.iter().take(MAX_LISTED_EXPERIMENTS) {
-                        crate::mprintln!("    [{}] {}", id, name);
-                    }
-                    if experiments.len() > MAX_LISTED_EXPERIMENTS {
-                        crate::mprintln!(
-                            "    ... and {} more",
-                            experiments.len() - MAX_LISTED_EXPERIMENTS
-                        );
-                    }
+                    (Some(status), false, Vec::new())
                 }
-                (Some(status), experiments)
-            } else {
-                crate::mprintln!(
-                    "{}",
-                    format!("[-] GET {} -> HTTP {}", list_url, status).yellow()
-                );
-                (Some(status), Vec::new())
             }
-        }
-        Err(e) => {
-            crate::meprintln!("[!] GET {} failed: {:#}", list_url, e);
-            (None, Vec::new())
-        }
-    };
+            Err(e) => {
+                crate::meprintln!("[!] GET {} failed: {:#}", list_url, e);
+                (None, false, Vec::new())
+            }
+        };
 
     if !healthy && list_status.is_none() {
         return Err(anyhow!(
@@ -223,11 +258,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .map(|(id, name)| format!("{}:{}", id, name))
         .collect();
 
-    if healthy || list_status == Some(200) {
+    if healthy || list_valid {
         outcome.findings.push(Finding {
-            target: format_host_port(target, port),
+            target: host_port.clone(),
             kind: FindingKind::Banner,
-            message: format!("MLflow tracking server at {}:{}", target, port),
+            message: format!("MLflow tracking server at {}", host_port),
             data: Some(serde_json::json!({
                 "host": target,
                 "port": port,
@@ -245,14 +280,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         });
     }
 
-    if list_status == Some(200) {
+    if list_valid {
         outcome.findings.push(Finding {
-            target: format_host_port(target, port),
+            target: host_port.clone(),
             kind: FindingKind::Vulnerable,
             message: format!(
-                "MLflow tracking server at {}:{} allows unauthenticated experiment registry access ({} experiment(s) via GET /api/2.0/mlflow/experiments/list)",
-                target,
-                port,
+                "MLflow tracking server at {} allows unauthenticated experiment registry access ({} experiment(s) via GET /api/2.0/mlflow/experiments/list)",
+                host_port,
                 experiments.len()
             ),
             data: Some(serde_json::json!({
@@ -264,21 +298,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 "experiment_count": experiments.len(),
             })),
         });
-    } else if list_status == Some(401) || list_status == Some(403) {
-        let status = match list_status {
-            Some(s) => s,
-            None => 0,
-        };
+    } else if let Some(status @ (401 | 403)) = list_status {
         crate::mprintln!(
             "{}",
             "[*] experiments/list requires authentication (401/403)".dimmed()
         );
         outcome.findings.push(Finding {
-            target: format_host_port(target, port),
+            target: host_port.clone(),
             kind: FindingKind::Note,
             message: format!(
-                "MLflow at {}:{} requires authentication for the experiment registry (HTTP {})",
-                target, port, status
+                "MLflow at {} requires authentication for the experiment registry (HTTP {})",
+                host_port, status
             ),
             data: Some(serde_json::json!({
                 "host": target,
@@ -311,10 +341,14 @@ mod tests {
     fn parse_experiments_happy_and_shapes() {
         let body = r#"{"experiments":[{"experiment_id":"0","name":"Default"},{"experiment_id":"42","name":"fraud-model"}]}"#;
         let parsed = parse_experiments(body);
-        assert_eq!(parsed.len(), 2); // audit-allow: test
-        assert_eq!(parsed.first().map(|p| p.1.as_str()), Some("Default")); // audit-allow: test
-        assert_eq!(parsed.get(1).map(|p| p.0.as_str()), Some("42")); // audit-allow: test
-        assert!(parse_experiments("{}").is_empty()); // audit-allow: test
-        assert!(parse_experiments("garbage").is_empty()); // audit-allow: test
+        assert!(parsed.is_some()); // audit-allow: test
+        if let Some(list) = parsed {
+            assert_eq!(list.len(), 2); // audit-allow: test
+            assert_eq!(list.first().map(|p| p.1.as_str()), Some("Default")); // audit-allow: test
+            assert_eq!(list.get(1).map(|p| p.0.as_str()), Some("42")); // audit-allow: test
+        }
+        assert_eq!(parse_experiments(r#"{"experiments":[]}"#), Some(Vec::new())); // audit-allow: test
+        assert_eq!(parse_experiments("{}"), None); // audit-allow: test
+        assert_eq!(parse_experiments("garbage"), None); // audit-allow: test
     }
 }

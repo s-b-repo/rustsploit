@@ -124,7 +124,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target_str = ctx
         .target
         .as_single()
-        .map(|s| s.to_string())
+        .map(str::to_string)
         .unwrap_or_else(|| ctx.target.as_legacy_str());
 
     crate::mprintln!(
@@ -235,7 +235,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Attempt to probe a local API server if an api_port option is provided
     let api_port: u16 = ctx.options.get_or("api_port", 0u16);
     if api_port > 0 {
-        let api_url = format!("http://127.0.0.1:{}/api/health", api_port);
+        let api_url = format!(
+            "{}/api/health",
+            crate::utils::sanitize::build_base_url("http", "127.0.0.1", api_port)
+        );
         crate::mprintln!();
         crate::mprintln!("{} Probing API server at {}...", "[*]".cyan(), api_url);
 

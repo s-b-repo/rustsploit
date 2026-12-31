@@ -1,4 +1,3 @@
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::sync::Arc;
 
 use tokio::net::TcpStream;
@@ -96,22 +95,22 @@ impl SocksProxy {
         // holding the global registry lock across per-stream awaits let one
         // slow/taken stream stall every register/remove behind it.
         let snapshot = self.sessions.lock().await.clone();
-        let mut live_ids: Vec<u32> = Vec::with_capacity(snapshot.len());
-        for s in &snapshot {
+        let mut dead_ids: Vec<u32> = Vec::new();
+        let mut live: Vec<SocksSession> = Vec::with_capacity(snapshot.len());
+        for s in snapshot {
             if s.stream.lock().await.is_some() {
-                live_ids.push(s.id);
+                live.push(s);
+            } else {
+                dead_ids.push(s.id);
             }
         }
-        // Prune the dead ones from the registry (ids only — sessions added
-        // concurrently since the snapshot are untouched).
-        {
+        // Prune ONLY the dead entries observed in `snapshot`, so sessions
+        // registered concurrently while we were probing are left untouched.
+        if !dead_ids.is_empty() {
             let mut sessions = self.sessions.lock().await;
-            sessions.retain(|s| live_ids.contains(&s.id));
+            sessions.retain(|s| !dead_ids.contains(&s.id));
         }
-        snapshot
-            .into_iter()
-            .filter(|s| live_ids.contains(&s.id))
-            .collect()
+        live
     }
 
     pub async fn remove(&self, id: u32) -> bool {
@@ -123,23 +122,10 @@ impl SocksProxy {
 }
 
 /// Duplicate a connected tokio `TcpStream`'s fd into a new, independent
-/// `TcpStream`. `F_DUPFD_CLOEXEC` is the same primitive `uring_connect` uses,
-/// so a forked child process (masscan, ping) can never inherit the socket.
+/// `TcpStream`. Delegates the Unix `F_DUPFD_CLOEXEC` syscall to
+/// `crate::native::io::dup_tcp_stream_cloexec` so non-Unix targets still build.
 async fn duplicate_socket(source: &TcpStream) -> std::io::Result<TcpStream> {
-    let raw_fd = source.as_raw_fd();
-    // SAFETY: F_DUPFD_CLOEXEC creates a new, close-on-exec fd referring to the
-    // same kernel socket. `raw_fd` belongs to `source`, which the caller keeps
-    // alive across this call, so the reference cannot dangle. The original fd
-    // is closed when `source` drops; the dup outlives it.
-    let dup_fd = unsafe { libc::fcntl(raw_fd, libc::F_DUPFD_CLOEXEC, 0) };
-    if dup_fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: dup_fd is a valid, connected TCP socket fd we exclusively own.
-    let std_sock = unsafe { std::net::TcpStream::from_raw_fd(dup_fd) };
-    // A tokio socket must be non-blocking to register with the reactor.
-    std_sock.set_nonblocking(true)?;
-    TcpStream::from_std(std_sock).map_err(std::io::Error::other)
+    crate::native::io::dup_tcp_stream_cloexec(source)
 }
 
 static GLOBAL_PROXY: std::sync::LazyLock<SocksProxy> = std::sync::LazyLock::new(SocksProxy::new);
@@ -249,7 +235,10 @@ mod mirror_tests {
     #[test]
     fn insert_session_rejects_duplicates_and_enforces_cap() -> Result<()> {
         let mut sessions: Vec<SocksSession> = Vec::new();
-        check(insert_session(&mut sessions, stub_session(1)), "first insert")?;
+        check(
+            insert_session(&mut sessions, stub_session(1)),
+            "first insert",
+        )?;
         check(
             !insert_session(&mut sessions, stub_session(1)),
             "duplicate id must be rejected",
@@ -275,7 +264,9 @@ mod mirror_tests {
             .context("bind loopback")?;
         let addr = listener.local_addr().context("local_addr")?;
         let server = tokio::spawn(async move { listener.accept().await.map(|(s, _)| s) });
-        let source = tokio::net::TcpStream::connect(addr).await.context("connect")?;
+        let source = tokio::net::TcpStream::connect(addr)
+            .await
+            .context("connect")?;
         let _accepted = server.await.context("server join")?.context("accept")?; // audit-allow: test
 
         let proxy = SocksProxy::new();

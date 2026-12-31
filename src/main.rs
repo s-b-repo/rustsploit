@@ -147,11 +147,19 @@ fn split_bind_address(addr: &str) -> Result<(String, u16)> {
         // Bracketed IPv6 with a mandatory port: `[::1]:8080`, `[::1]`.
         match rest.split_once(']') {
             Some((inner, after)) => {
-                let port = match after.trim_start_matches(':') {
-                    "" => DEFAULT_API_PORT,
-                    p => p
-                        .parse::<u16>()
-                        .with_context(|| format!("Invalid port in bind address '{}'", addr))?,
+                let port = if after.is_empty() {
+                    DEFAULT_API_PORT
+                } else if let Some(p) = after.strip_prefix(':') {
+                    if p.is_empty() {
+                        return Err(anyhow!("Empty port after ':' in bind address '{}'", addr));
+                    }
+                    p.parse::<u16>()
+                        .with_context(|| format!("Invalid port in bind address '{}'", addr))?
+                } else {
+                    return Err(anyhow!(
+                        "Expected ':port' after ']' in bind address '{}'",
+                        addr
+                    ));
                 };
                 (inner.to_string(), port)
             }
@@ -234,22 +242,32 @@ fn validate_template_category(category: &str) -> Result<()> {
 /// An absolute URL inside the template is authoritative; otherwise fall back to
 /// the conventional port map.
 fn template_scheme(template: &crate::frameworks::Template, source: &str, port: u16) -> String {
-    // 1. An absolute URL in the template (or its source) names its own scheme,
-    //    and that is what the matcher/extractor ran against.
-    for probe in [
-        source,
-        template.name.as_str(),
-        template.description.as_str(),
-    ] {
-        if let Some(scheme) = url_scheme_of(probe) {
+    // 1. Inspect non-advisory lines of the template source (skipping reference /
+    //    advisory URLs like `https://nvd.nist.gov/...` which are always HTTPS
+    //    even for plaintext HTTP templates) for an explicit target URL scheme.
+    for line in source.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if lower.contains("reference")
+            || lower.contains("nvd.nist.gov")
+            || lower.contains("github.com")
+            || lower.contains("cve.org")
+            || lower.contains("cve.mitre.org")
+        {
+            continue;
+        }
+        if let Some(scheme) = url_scheme_of(trimmed) {
             return scheme;
         }
     }
-    for reference in &template.references {
-        if let Some(scheme) = url_scheme_of(reference) {
-            return scheme;
-        }
-    }
+    tracing::trace!(
+        "inferring URL scheme for template '{}' on port {}",
+        template.name,
+        port
+    );
     // 2. Conventional HTTPS ports, including the ones `port == 443` missed.
     for https_port in [443u16, 8443, 9443] {
         if port == https_port {
@@ -260,17 +278,28 @@ fn template_scheme(template: &crate::frameworks::Template, source: &str, port: u
     "http".to_string()
 }
 
-/// The `http`/`https` scheme an absolute URL in `text` names, if any.
+/// The `http`/`https` scheme an absolute URL embedded anywhere in `text` names.
 fn url_scheme_of(text: &str) -> Option<String> {
-    let idx = text.find("://")?;
-    let scheme = &text[..idx];
-    if scheme.eq_ignore_ascii_case("https") {
-        Some("https".to_string())
-    } else if scheme.eq_ignore_ascii_case("http") {
-        Some("http".to_string())
-    } else {
-        None
+    let mut rest = text;
+    while let Some(idx) = rest.find("://") {
+        let prefix = rest.get(..idx).unwrap_or("");
+        // Take the contiguous ASCII-alphabetic scheme token immediately
+        // preceding `://` instead of slicing from byte 0.
+        let scheme_rev: String = prefix
+            .chars()
+            .rev()
+            .take_while(|c| c.is_ascii_alphabetic())
+            .collect();
+        let scheme: String = scheme_rev.chars().rev().collect();
+        if scheme.eq_ignore_ascii_case("https") {
+            return Some("https".to_string());
+        }
+        if scheme.eq_ignore_ascii_case("http") {
+            return Some("http".to_string());
+        }
+        rest = rest.get(idx + 3..).unwrap_or("");
     }
+    None
 }
 
 /// Returns the path to the PQ host key file. Fails closed when `$HOME` is
@@ -400,8 +429,9 @@ async fn run() -> Result<()> {
         let source = tokio::fs::read_to_string(tpl_path)
             .await
             .with_context(|| format!("reading template {tpl_path}"))?;
-        let template = frameworks::Template::from_source(&source)
-            .with_context(|| format!("parsing template {tpl_path}"))?;
+        let template =
+            frameworks::Template::from_source_with_path(&source, std::path::Path::new(tpl_path))
+                .with_context(|| format!("parsing template {tpl_path}"))?;
         // Fall back to the category the template itself suggests (and finally
         // "exploits") when --import-category was not given. Both sources are
         // validated identically: the category becomes a path component under
@@ -452,8 +482,9 @@ async fn run() -> Result<()> {
         let source = tokio::fs::read_to_string(tpl_path)
             .await
             .with_context(|| format!("reading template {tpl_path}"))?;
-        let template = frameworks::Template::from_source(&source)
-            .with_context(|| format!("parsing template {tpl_path}"))?;
+        let template =
+            frameworks::Template::from_source_with_path(&source, std::path::Path::new(tpl_path))
+                .with_context(|| format!("parsing template {tpl_path}"))?;
         let target = cli_args
             .target
             .as_deref()
@@ -636,6 +667,28 @@ async fn run() -> Result<()> {
             .and_then(|(_, contents, _)| contents.module.clone())
     });
 
+    // Apply `--plan` and `--resume` BEFORE branching on `cli_args.command` vs
+    // `effective_module` so positional subcommands (`rustsploit exploit -m ... --plan`)
+    // and `--config profile.toml --plan` both honor dry-run and resume flags.
+    if cli_args.plan || cli_args.resume.is_some() {
+        if effective_module.is_none() {
+            return Err(anyhow!(
+                "--plan and --resume require a module (pass -m <module> or --config with __module)"
+            ));
+        }
+        if cli_args.plan {
+            crate::config::GLOBAL_CONFIG.set_plan_mode(true);
+        }
+        if let Some(ref scan_id) = cli_args.resume {
+            if scan_id.trim().is_empty() {
+                return Err(anyhow!("--resume needs a scan id (see --list-checkpoints)"));
+            }
+            if !crate::checkpoint::request_resume(scan_id.trim()) {
+                return Err(anyhow!("--resume was already requested for this run"));
+            }
+        }
+    }
+
     // Handle subcommands from CLI
     if let Some(cmd) = &cli_args.command {
         tracing::debug!("Executing subcommand: {}", cmd);
@@ -643,8 +696,8 @@ async fn run() -> Result<()> {
             let target_hint = cli_args
                 .target
                 .clone()
-                .or_else(|| config::GLOBAL_CONFIG.get_target())
-                .or(contents.target);
+                .or(contents.target)
+                .or_else(|| config::GLOBAL_CONFIG.get_target());
             let run_target = target_hint.clone().unwrap_or_else(String::new);
             let cancel = tokio_util::sync::CancellationToken::new();
             let (res, _ctx) = crate::context::run_with_context_target_and_cancel(
@@ -655,16 +708,16 @@ async fn run() -> Result<()> {
                     if cli_args.module.is_some() {
                         commands::handle_command(cmd, &cli_args).await
                     } else if let Some(ref profile_module) = contents.module {
-                        let stripped = match cmd.as_str() {
-                            "exploit" => profile_module.trim_start_matches("exploits/"),
-                            "scanner" => profile_module.trim_start_matches("scanners/"),
-                            "creds" => profile_module.trim_start_matches("creds/"),
-                            "plugins" => profile_module.trim_start_matches("plugins/"),
-                            "osint" => profile_module.trim_start_matches("osint/"),
-                            _ => profile_module.as_str(),
+                        let resolved = commands::resolve_subcommand_module(cmd, profile_module)?;
+                        let targetless_ok = crate::module::find(&resolved)
+                            .map(|m| m.capabilities().effective_target_kind())
+                            .is_some_and(|kind| !kind.is_network());
+                        let target = if targetless_ok && cli_args.target.is_none() {
+                            String::new()
+                        } else {
+                            target_hint.unwrap_or_else(String::new)
                         };
-                        let target = target_hint.unwrap_or_else(String::new);
-                        commands::run_module(stripped, &target, cli_args.verbose).await
+                        commands::run_module(&resolved, &target, cli_args.verbose).await
                     } else {
                         commands::handle_command(cmd, &cli_args).await
                     }
@@ -678,33 +731,30 @@ async fn run() -> Result<()> {
     }
     // Run module directly if `-m` (or profile `__module`) is provided
     else if let Some(ref module) = effective_module {
-        // `--plan` dry-run: the scheduler prints the resolved scan plan and
-        // dispatches nothing.
-        if cli_args.plan {
-            crate::config::GLOBAL_CONFIG.set_plan_mode(true);
-        }
-        // `--resume <SCAN_ID>` is honoured for this run: the scheduler prefers
-        // the requested id over the derived `(module, target)` one.
-        if let Some(ref scan_id) = cli_args.resume {
-            if scan_id.trim().is_empty() {
-                return Err(anyhow!("--resume needs a scan id (see --list-checkpoints)"));
-            }
-            if !crate::checkpoint::request_resume(scan_id.trim()) {
-                return Err(anyhow!("--resume was already requested for this run"));
-            }
-        }
-        let target_opt = cli_args
-            .target
-            .clone()
-            .or_else(|| config::GLOBAL_CONFIG.get_target())
-            .or_else(|| {
-                loaded_config
-                    .as_ref()
-                    .and_then(|(_, contents, _)| contents.target.clone())
-            });
         let targetless_ok = crate::module::find(module)
             .map(|m| m.capabilities().effective_target_kind())
             .is_some_and(|kind| !kind.is_network());
+        // For targetless radio/local modules with no explicit `-t` and no
+        // profile `__target`, do NOT inherit a leftover network `GLOBAL_CONFIG`
+        // target (which could be a CIDR/mass target and cause a radio module to
+        // error out).
+        let target_opt = if targetless_ok {
+            cli_args.target.clone().or_else(|| {
+                loaded_config
+                    .as_ref()
+                    .and_then(|(_, contents, _)| contents.target.clone())
+            })
+        } else {
+            cli_args
+                .target
+                .clone()
+                .or_else(|| config::GLOBAL_CONFIG.get_target())
+                .or_else(|| {
+                    loaded_config
+                        .as_ref()
+                        .and_then(|(_, contents, _)| contents.target.clone())
+                })
+        };
         if let Some(target) = target_opt {
             tracing::debug!("Running module '{}' against '{}'", module, target);
             if let Some((_cfg_path, _contents, mod_cfg)) = loaded_config {
@@ -720,7 +770,9 @@ async fn run() -> Result<()> {
             } else {
                 commands::run_module(module, &target, cli_args.verbose).await?;
             }
-        } else if targetless_ok && loaded_config.is_some() {
+        } else if targetless_ok {
+            // Radio and local-state modules legitimately run without `-t`
+            // whether or not `--config` was provided.
             if let Some((_cfg_path, _contents, mod_cfg)) = loaded_config {
                 let cancel = tokio_util::sync::CancellationToken::new();
                 let (res, _ctx) = crate::context::run_with_context_target_and_cancel(
@@ -731,6 +783,8 @@ async fn run() -> Result<()> {
                 )
                 .await;
                 res?;
+            } else {
+                commands::run_module(module, "", cli_args.verbose).await?;
             }
         } else {
             // `-m` without a target: the module could not run, so it must not be
@@ -788,25 +842,26 @@ async fn launch_shell_with_module_selected(
     resource: Option<&str>,
     config_file: Option<&str>,
 ) -> Result<()> {
-    // Validate up front rather than letting the shell's `use` handler discover a
-    // typo: `-m exploits/typo` used to launch a shell that printed nothing about
-    // the module at all.
-    if !crate::api::validate_module_name(module) {
+    // Resolve canonical path first so short/singular/mixed-case spellings
+    // accepted by `module::find` work here too, while typos still fail up front.
+    let canonical = crate::commands::resolve_full_path(module).ok_or_else(|| {
+        anyhow!(
+            "--module '{}' not found in the module registry (see --list-modules)",
+            module
+        )
+    })?;
+    if !crate::api::validate_module_name(&canonical)
+        || !crate::commands::is_known_module_path(&canonical)
+    {
         return Err(anyhow!(
             "--module '{}' is not a valid module path (expected category/name)",
-            module
-        ));
-    }
-    if !crate::commands::is_known_module_path(module) {
-        return Err(anyhow!(
-            "--module '{}' not found in the module registry (see --list-modules)",
             module
         ));
     }
 
     // `use` is the shell's own module-selection command, echoed by the resource
     // runner, so the operator sees the selection being applied.
-    let mut script = format!("use {}\n", module);
+    let mut script = format!("use {}\n", canonical);
     if let Some(rc) = resource {
         let extra = tokio::fs::read_to_string(rc)
             .await
@@ -817,18 +872,34 @@ async fn launch_shell_with_module_selected(
         }
     }
 
-    let dir = std::env::temp_dir().join(format!("rustsploit-preselect-{}", std::process::id()));
-    tokio::fs::create_dir_all(&dir)
-        .await
+    // Create an unpredictable, owner-only temp directory (no predictable
+    // `/tmp/rustsploit-preselect-<pid>` symlink race) and open the bootstrap
+    // script with `create_new(true)` + `O_NOFOLLOW` + `0o600`.
+    let nonce: u64 = rand::RngExt::random(&mut rand::rng());
+    let dir = std::env::temp_dir().join(format!(
+        "rustsploit-preselect-{}-{:016x}",
+        std::process::id(),
+        nonce
+    ));
+    let mut dir_builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        dir_builder.mode(0o700);
+    }
+    dir_builder
+        .create(&dir)
         .context("creating temporary directory for the preselected module")?;
     let script_path = dir.join("bootstrap.rc");
-    // Owner-only permissions: the script mirrors the operator's own resource
-    // file, which can carry answers to credential prompts.
-    let mut file = tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .mode(0o600)
+    let mut open_opts = tokio::fs::OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        open_opts
+            .mode(0o600)
+            .custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let mut file = open_opts
         .open(&script_path)
         .await
         .with_context(|| format!("creating {}", script_path.display()))?;
@@ -950,13 +1021,15 @@ mod tests {
     /// plaintext HTTP.
     #[test]
     fn run_template_scheme_from_template_url() {
-        let source = "http:\n  - raw:\n      - |\n          GET /latest/meta-data/ HTTP/1.1";
-        // An HTTPS URL anywhere in the template (or its source) wins.
+        let source = "http:\n  - method: GET\n    path:\n      - \"{{BaseURL}}/latest/meta-data/\"";
+        // An HTTPS URL in the template's non-advisory lines wins over the port.
+        let p = std::path::Path::new("template");
         let tpl =
-            crate::frameworks::Template::from_source(source).unwrap_or_else(|e| panic!("{e}")); // audit-allow: test
-        let https_src = "info:\n  name: Demo\n  reference:\n    - https://example.com/advisory\nhttp:\n  - raw:\n      - |\n          GET / HTTP/1.1";
-        let tpl_https =
-            crate::frameworks::Template::from_source(https_src).unwrap_or_else(|e| panic!("{e}")); // audit-allow: test
+            crate::frameworks::Template::from_source_with_path(source, p).expect("parse template"); // audit-allow: test
+        let https_src = "info:\n  name: Demo\nhttp:\n  - method: GET\n    path:\n      - \"https://example.com/status\"";
+        let tpl_https = crate::frameworks::Template::from_source_with_path(https_src, p)
+            .expect("parse https template"); // audit-allow: test
+        assert_eq!(template_scheme(&tpl_https, https_src, 80), "https"); // audit-allow: test
         assert_eq!(template_scheme(&tpl_https, https_src, 8443), "https"); // audit-allow: test
         // Conventional HTTPS ports, including the ones `port == 443` missed.
         for port in [443u16, 8443, 9443] {

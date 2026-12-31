@@ -215,7 +215,12 @@ def run(
     print(_c("90", f"$ {rendered}{cwd_str}"))
     if dry_run:
         return 0
-    proc = subprocess.run(cmd_list, cwd=cwd, env=env, shell=shell)
+    try:
+        proc = subprocess.run(cmd_list, cwd=cwd, env=env, shell=shell)
+    except FileNotFoundError:
+        exe = cmd_list if isinstance(cmd_list, str) else cmd_list[0]
+        err(f"Command not found: {exe} (run 'setup_stack.py doctor' to check prerequisites)")
+        sys.exit(127)
     if check and proc.returncode != 0:
         err(f"Command failed (exit {proc.returncode}): {rendered}")
         sys.exit(proc.returncode)
@@ -335,7 +340,20 @@ def gen_env(repo: Repo, *, overwrite: bool = False, dry_run: bool = False) -> No
         return
 
     repo.env_file.parent.mkdir(parents=True, exist_ok=True)
-    repo.env_file.write_text(body)
+    # Create with 0600 permissions from the start so secrets are never briefly world-readable.
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    fd = os.open(repo.env_file, flags, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(body)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
     try:
         os.chmod(repo.env_file, 0o600)
     except OSError:
@@ -414,6 +432,30 @@ def rust_build(repo: Repo, *, release: bool = False, dry_run: bool = False) -> N
     run(cmd, cwd=repo.root, dry_run=dry_run)
 
 
+def _parse_bind_host_port(bind: str, default_port: int = 8080) -> tuple[str, int]:
+    """Parse `host:port`, `[ipv6]:port`, or bare `host` into `(host, port)`."""
+    s = bind.strip()
+    if s.startswith("["):
+        end = s.find("]")
+        if end == -1:
+            raise ValueError(f"Malformed IPv6 bind address: {bind!r}")
+        host = s[1:end]
+        rest = s[end + 1 :]
+        if not rest:
+            return host, default_port
+        if not rest.startswith(":"):
+            raise ValueError(f"Malformed IPv6 bind address: {bind!r}")
+        port = int(rest[1:])
+    elif s.count(":") == 1:
+        host, port_str = s.rsplit(":", 1)
+        port = int(port_str)
+    else:
+        return s, default_port
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Bind port out of range (1..65535): {port}")
+    return host or "127.0.0.1", port
+
+
 def rust_run(
     repo: Repo,
     *,
@@ -425,7 +467,12 @@ def rust_run(
     if not repo.has_rust:
         err("Cargo.toml not found")
         sys.exit(1)
-    check_ports([("127.0.0.1", int(bind.split(":")[-1]), "Rust API")])
+    try:
+        probe_host, probe_port = _parse_bind_host_port(bind)
+    except ValueError as exc:
+        err(str(exc))
+        sys.exit(2)
+    check_ports([(probe_host, probe_port, "Rust API")])
     cmd = ["cargo", "run"]
     if release:
         cmd.append("--release")
@@ -454,7 +501,7 @@ def arctic_migrate(repo: Repo, *, dry_run: bool = False) -> None:
 
 def arctic_dev(repo: Repo, *, dry_run: bool = False) -> None:
     head("Start ArcticAlopex dev server (pnpm dev)")
-    check_ports([("127.0.0.1", 3000, "ArcticAlopex dev"), ("::1", 3000, "ArcticAlopex dev")])
+    check_ports([("127.0.0.1", 3000, "ArcticAlopex dev")])
     run(["pnpm", "dev"], cwd=repo.arctic, dry_run=dry_run)
 
 

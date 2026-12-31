@@ -50,6 +50,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target = crate::bluetooth::resolve_target_mac(ctx).ok_or_else(|| {
         anyhow::anyhow!("no target — 'setg target_mac <MAC>' (run classic_scan first)")
     })?;
+    const MAX_WORDLIST_BYTES: usize = 64 * 1024 * 1024;
     let pins: Vec<String> = match crate::tenant::resolve()
         .global_options()
         .get("pin_wordlist")
@@ -57,18 +58,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
     {
-        Some(path) => tokio::task::spawn_blocking(move || -> Result<Vec<String>> {
-            let raw = std::fs::read_to_string(&path)
+        Some(path) => {
+            let mut file = tokio::fs::File::open(&path)
+                .await
+                .map_err(|e| anyhow::anyhow!("opening wordlist {path}: {e}"))?;
+            let bytes = crate::utils::safe_io::read_async_capped(&mut file, MAX_WORDLIST_BYTES)
+                .await
                 .map_err(|e| anyhow::anyhow!("reading wordlist {path}: {e}"))?;
-            Ok(raw
-                .lines()
+            let raw = String::from_utf8(bytes)
+                .map_err(|e| anyhow::anyhow!("wordlist {path} is not valid UTF-8: {e}"))?;
+            raw.lines()
                 .map(str::trim)
                 .filter(|l| !l.is_empty() && l.len() <= 16)
                 .map(str::to_string)
-                .collect())
-        })
-        .await
-        .map_err(|e| anyhow::anyhow!("classic PIN wordlist loader: {e}"))??,
+                .collect()
+        }
         None => DEFAULT_PINS.iter().map(|s| s.to_string()).collect(),
     };
 
@@ -76,18 +80,34 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // operator can pre-seed it via `setg pin_candidate <hex>` to test it first.
     let mut pins = pins;
     let mut seeded_pin = false;
-    if let Some(candidate) = crate::tenant::resolve()
+    let preseed_candidate = match crate::tenant::resolve()
         .global_options()
         .get("pin_candidate")
         .await
         .map(|v| v.trim().to_string())
         .filter(|v| !v.is_empty())
-        .or_else(|| {
-            crate::bluetooth::inventory::lookup_account_key(&target)
-                .ok()
-                .flatten()
-        })
     {
+        Some(c) => Some(c),
+        None => {
+            let target_mac = target.clone();
+            match tokio::task::spawn_blocking(move || {
+                crate::bluetooth::inventory::lookup_account_key(&target_mac)
+            })
+            .await
+            {
+                Ok(Ok(opt)) => opt,
+                Ok(Err(e)) => {
+                    tracing::debug!("account key lookup failed for {target}: {e:#}");
+                    None
+                }
+                Err(e) => {
+                    tracing::debug!("account key lookup task failed for {target}: {e}");
+                    None
+                }
+            }
+        }
+    };
+    if let Some(candidate) = preseed_candidate {
         // Never print the pre-seeded key material.
         crate::mprintln!("[*] Pre-seeding pin_candidate from inventory/options (value redacted).");
         seeded_pin = true;
@@ -142,6 +162,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let mut key_arrived = false;
         let mut exchange_error: Option<String> = None;
         while status.is_none() && !key_arrived {
+            if ctx.is_cancelled() {
+                break;
+            }
             let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
                 Some(r) => r,
                 None => {
@@ -169,13 +192,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     break;
                 }
             } else if ev.code == 0x18 {
-                let (addr, key, _kt) = HciSocket::parse_link_key_notification(&ev)?;
-                if addr == wire {
-                    crate::mprintln!(
-                        "[+] Link key accepted: {} …",
-                        &crate::bluetooth::hex(&key)[..16]
-                    );
-                    key_arrived = true;
+                match HciSocket::parse_link_key_notification(&ev) {
+                    Ok((addr, key, _kt)) => {
+                        if addr == wire {
+                            let prefix: String =
+                                crate::bluetooth::hex(&key).chars().take(16).collect();
+                            crate::mprintln!("[+] Link key accepted: {prefix} …");
+                            key_arrived = true;
+                        }
+                    }
+                    Err(e) => {
+                        tracing::debug!("ignoring malformed Link_Key_Notification event: {e:#}");
+                    }
                 }
             } else if let Some(s) = HciSocket::is_auth_complete(&ev) {
                 status = Some(s);

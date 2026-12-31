@@ -8,7 +8,6 @@ use std::time::Duration;
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::LoginResult;
 use crate::utils::creds_helper::{self, CredsRun};
-use crate::utils::network::{HttpClientOpts, build_http_client_with};
 
 const DEFAULT_PORT: u16 = 443;
 
@@ -38,6 +37,10 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+    let cancel = ctx.cancel.clone();
     creds_helper::run(
         ctx,
         CredsRun {
@@ -48,14 +51,59 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             password_only: false,
             skip_precheck: false,
         },
-        |host, port, user, pass, timeout| async move { probe(&host, port, &user, &pass, timeout).await },
+        move |host, port, user, pass, timeout| {
+            let cancel = cancel.clone();
+            async move {
+                if cancel.is_cancelled() {
+                    return LoginResult::Error {
+                        message: "cancelled".to_string(),
+                        retryable: false,
+                    };
+                }
+                probe(&host, port, &user, &pass, timeout).await
+            }
+        },
     )
     .await
 }
 
+fn classify_response(status: u16, txt: &str) -> LoginResult {
+    let trimmed = txt.trim_start();
+    let is_ret_one = trimmed
+        .strip_prefix("ret=1")
+        .is_some_and(|rest| rest.is_empty() || !rest.starts_with(|c: char| c.is_ascii_digit()));
+    let is_ret_zero = trimmed
+        .strip_prefix("ret=0")
+        .is_some_and(|rest| rest.is_empty() || !rest.starts_with(|c: char| c.is_ascii_digit()));
+
+    // FortiOS replies with `200` and `ret=1,...` only on an accepted login. A
+    // `redir=` without `ret=1` (SAML/2FA challenge, or a rejection path on some
+    // firmware lines) means the password alone did NOT establish a session —
+    // never report that as a valid credential.
+    if (200..300).contains(&status) && is_ret_one {
+        LoginResult::Success
+    } else if txt.contains("redir=") {
+        tracing::debug!("fortinet: auth intermediate (redir=) — 2FA/challenge, not a login");
+        LoginResult::AuthFailed
+    } else if is_ret_zero || status == 401 || status == 403 {
+        LoginResult::AuthFailed
+    } else if status == 429 || (500..=599).contains(&status) {
+        LoginResult::Error {
+            message: format!("transient status {status}"),
+            retryable: true,
+        }
+    } else {
+        let preview =
+            crate::utils::sanitize::scrub_stored_text(&txt.chars().take(80).collect::<String>());
+        LoginResult::Error {
+            message: format!("unexpected response status={status} body={preview}"),
+            retryable: false,
+        }
+    }
+}
+
 async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration) -> LoginResult {
-    let opts = HttpClientOpts::permissive();
-    let client = match build_http_client_with(timeout, opts) {
+    let client = match crate::utils::build_http_client(timeout) {
         Ok(c) => c,
         Err(e) => {
             return LoginResult::Error {
@@ -90,16 +138,9 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     };
     let status = resp.status().as_u16();
     // Cap the body we buffer: the logincheck response is tiny, but a hostile
-    // or misbehaving endpoint on :443 could stream an unbounded body. Reading
-    // the raw bytes with a sane cap avoids an OOM, and we only ever inspect a
-    // short prefix below.
+    // or misbehaving endpoint on :443 could stream an unbounded body.
     const MAX_BODY: usize = 64 * 1024;
-    let bytes = match crate::utils::safe_io::read_http_body_capped(
-        resp,
-        crate::utils::safe_io::DEFAULT_BODY_CAP,
-    )
-    .await
-    {
+    let txt = match crate::utils::network::read_http_body_text_capped(resp, MAX_BODY).await {
         Ok(b) => b,
         Err(e) => {
             return LoginResult::Error {
@@ -108,28 +149,7 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             };
         }
     };
-    let capped = &bytes[..bytes.len().min(MAX_BODY)];
-    let txt = String::from_utf8_lossy(capped).into_owned();
-    // FortiOS replies with `ret=1,...` only on an accepted login. A `redir=`
-    // (SAML/2FA challenge, or a rejection path on some firmware lines) means
-    // the password alone did NOT establish a session — never report that as a
-    // valid credential.
-    if txt.starts_with("ret=1") {
-        LoginResult::Success
-    } else if txt.contains("redir=") {
-        tracing::debug!("fortinet: auth intermediate (redir=) — 2FA/challenge, not a login");
-        LoginResult::AuthFailed
-    } else if txt.starts_with("ret=0") || status == 401 || status == 403 {
-        LoginResult::AuthFailed
-    } else {
-        LoginResult::Error {
-            message: format!(
-                "unexpected response status={status} body={}",
-                txt.chars().take(80).collect::<String>()
-            ),
-            retryable: false,
-        }
-    }
+    classify_response(status, &txt)
 }
 
 crate::register_native_module!(
@@ -137,3 +157,47 @@ crate::register_native_module!(
     "generic/fortinet_bruteforce",
     native
 );
+
+#[cfg(test)]
+mod tests {
+    use super::classify_response;
+    use crate::utils::LoginResult;
+
+    #[test]
+    fn fortinet_logincheck_verdicts() {
+        let ok = matches!(
+            classify_response(200, "ret=1,redir=/remote/index"),
+            LoginResult::Success
+        );
+        let saml = matches!(
+            classify_response(200, "redir=/remote/saml/start"),
+            LoginResult::AuthFailed
+        );
+        let denied = matches!(
+            classify_response(200, "ret=0,msg=Permission denied"),
+            LoginResult::AuthFailed
+        );
+        let unauth = matches!(classify_response(401, ""), LoginResult::AuthFailed);
+        let transient = matches!(
+            classify_response(503, "unavailable"),
+            LoginResult::Error {
+                retryable: true,
+                ..
+            }
+        );
+        let ret10 = matches!(
+            classify_response(200, "ret=10,weird"),
+            LoginResult::Error {
+                retryable: false,
+                ..
+            }
+        );
+
+        assert!(ok); // audit-allow: test
+        assert!(saml); // audit-allow: test
+        assert!(denied); // audit-allow: test
+        assert!(unauth); // audit-allow: test
+        assert!(transient); // audit-allow: test
+        assert!(ret10); // audit-allow: test
+    }
+}

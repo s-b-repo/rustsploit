@@ -67,9 +67,10 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 async fn probe_tenant(client: &reqwest::Client, tenant_label: &str) -> Result<bool> {
+    let encoded_label = crate::utils::url_encode(tenant_label);
     let url = format!(
         "https://login.microsoftonline.com/{}/.well-known/openid-configuration",
-        tenant_label
+        encoded_label
     );
     let r = client
         .get(&url)
@@ -89,7 +90,17 @@ async fn probe_tenant(client: &reqwest::Client, tenant_label: &str) -> Result<bo
             String::new()
         }
     };
-    if s.is_success() && body.contains("token_endpoint") {
+    let has_token_endpoint = match serde_json::from_str::<serde_json::Value>(&body) {
+        Ok(v) => v
+            .get("token_endpoint")
+            .and_then(|x| x.as_str())
+            .is_some_and(|s| !s.is_empty()),
+        Err(e) => {
+            tracing::debug!("OIDC config for '{}' was not valid JSON: {e}", tenant_label);
+            false
+        }
+    };
+    if s.is_success() && has_token_endpoint {
         crate::mprintln!(
             "{}",
             format!(
@@ -181,7 +192,7 @@ fn label_result(code: i64) -> &'static str {
     match code {
         0 => "EXISTS",
         1 => "missing",
-        2 => "throttled (treat as exists)",
+        2 => "throttled",
         3 => "EXISTS (Microsoft account)",
         4 => "error",
         5 => "EXISTS (federated)",
@@ -203,6 +214,29 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         target,
     )
     .await?;
+    let want_users =
+        cfg_prompt_yes_no("enumerate", "Enumerate users via GetCredentialType?", true).await?;
+    let user_list_path = if want_users {
+        Some(
+            cfg_prompt_existing_file("user_list", "Path to newline-separated user@domain list")
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
+    let tenant = tenant.trim().to_string();
+    if tenant.is_empty() {
+        anyhow::bail!("Tenant label must not be empty");
+    }
     let tenant_label = if tenant.contains('.') {
         tenant.clone()
     } else {
@@ -210,7 +244,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     };
 
     let client = build_http_client(Duration::from_secs(10))?;
-    let mut outcome = ModuleOutcome::ok();
     ctx.rate_limit(&tenant_label).await;
     let exists = probe_tenant(&client, &tenant_label).await?;
     if !exists {
@@ -223,14 +256,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         data: None,
     });
 
-    let want_users =
-        cfg_prompt_yes_no("enumerate", "Enumerate users via GetCredentialType?", true).await?;
-    if !want_users {
+    let Some(path) = user_list_path else {
         return Ok(outcome);
-    }
+    };
 
-    let path =
-        cfg_prompt_existing_file("user_list", "Path to newline-separated user@domain list").await?;
     let users = tokio::fs::read_to_string(&path)
         .await
         .context("Failed to read user list")?;
@@ -251,7 +280,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut hits: Vec<(String, i64)> = Vec::new();
     let mut probes = 0usize;
     let mut probe_failures = 0usize;
-    for u in candidates {
+    let total_candidates = candidates.len();
+    for (idx, u) in candidates.into_iter().enumerate() {
         if ctx.is_cancelled() {
             break;
         }
@@ -264,18 +294,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 if matches!(code, 0 | 3 | 5 | 6) {
                     crate::mprintln!("{}", line.green().bold());
                     hits.push((u.to_string(), code));
+                    let safe_user = crate::utils::sanitize::scrub_stored_text(u);
                     outcome.findings.push(Finding {
                         target: tenant_label.clone(),
                         kind: FindingKind::Credential,
-                        message: format!("M365 user {u} exists ({label})"),
+                        message: format!("M365 user {safe_user} exists ({label})"),
                         data: Some(serde_json::json!({
                             "tenant": tenant_label,
-                            "username": u,
+                            "username": safe_user,
                             "if_exists_result": code,
                             "label": label,
                         })),
                     });
                 } else {
+                    if code == 2 {
+                        probe_failures += 1;
+                    }
                     crate::mprintln!("{}", line.dimmed());
                 }
             }
@@ -285,7 +319,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             }
         }
         // Light baseline pacing — actual 429 handling is in `with_backoff`.
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        if idx + 1 < total_candidates && !ctx.is_cancelled() {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
     }
 
     // If a large fraction of probes failed (non-JSON bodies / missing fields,

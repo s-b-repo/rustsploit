@@ -34,6 +34,10 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+    let cancel = ctx.cancel.clone();
     creds_helper::run(
         ctx,
         CredsRun {
@@ -44,9 +48,27 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             password_only: false,
             skip_precheck: false,
         },
-        |host, port, user, pass, timeout| async move { probe(&host, port, &user, &pass, timeout).await },
+        move |host, port, user, pass, timeout| {
+            let cancel = cancel.clone();
+            async move {
+                if cancel.is_cancelled() {
+                    return LoginResult::Error {
+                        message: "cancelled".to_string(),
+                        retryable: false,
+                    };
+                }
+                probe(&host, port, &user, &pass, timeout).await
+            }
+        },
     )
     .await
+}
+
+fn is_valid_session_body(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body).is_ok_and(|v| {
+        v.get("ok").and_then(serde_json::Value::as_bool) == Some(true)
+            && !matches!(v.get("name"), Some(serde_json::Value::Null))
+    })
 }
 
 async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration) -> LoginResult {
@@ -59,9 +81,10 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
             };
         }
     };
+    let scheme = crate::utils::exploit_helper::scheme_for(port);
     let url = format!(
         "{}/_session",
-        crate::utils::sanitize::build_base_url("http", host, port)
+        crate::utils::sanitize::build_base_url(scheme, host, port)
     );
     let body = format!(
         "name={}&password={}",
@@ -87,10 +110,10 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     match status {
         200 => {
             // CouchDB POST /_session returns 200 + {"ok":true,...} on a real login.
-            // Require the body to confirm it, so a non-CouchDB service (or an HTML
-            // page) that answers 200 isn't recorded as a valid credential.
+            // Require the JSON body to confirm it, so a non-CouchDB service (or an
+            // HTML page) that answers 200 isn't recorded as a valid credential.
             match crate::utils::network::read_http_body_text_capped(resp, 64 * 1024).await {
-                Ok(body) if body.contains("\"ok\":true") => LoginResult::Success,
+                Ok(body) if is_valid_session_body(&body) => LoginResult::Success,
                 Ok(_) => LoginResult::AuthFailed,
                 Err(e) => LoginResult::Error {
                     message: format!("body: {e}"),
@@ -115,3 +138,23 @@ crate::register_native_module!(
     "generic/couchdb_bruteforce",
     native
 );
+
+#[cfg(test)]
+mod tests {
+    use super::is_valid_session_body;
+
+    #[test]
+    fn valid_session_body_requires_ok_true_json() {
+        let ok_compact = is_valid_session_body(r#"{"ok":true,"name":"admin","roles":["_admin"]}"#);
+        let ok_spaced = is_valid_session_body(r#"{"ok": true, "name": "admin"}"#);
+        let admin_party = is_valid_session_body(r#"{"ok":true,"name":null,"roles":["_admin"]}"#);
+        let ok_false = is_valid_session_body(r#"{"ok":false}"#);
+        let html = is_valid_session_body(r#"<html>"ok":true</html>"#);
+
+        assert!(ok_compact); // audit-allow: test
+        assert!(ok_spaced); // audit-allow: test
+        assert!(!admin_party); // audit-allow: test
+        assert!(!ok_false); // audit-allow: test
+        assert!(!html); // audit-allow: test
+    }
+}

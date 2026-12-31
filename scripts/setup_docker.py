@@ -10,8 +10,8 @@ This variant includes runtime fixes to avoid permission-denied on /app/data
 and ensures the container starts as root briefly to fix ownership, then
 executes the rustsploit binary as the less-privileged `rustsploit` user.
 """
-import secrets
 import os
+import re
 import stat
 import socket
 import ipaddress
@@ -72,11 +72,11 @@ def validate_host(host):
     try:
         ipaddress.ip_address(host)
     except ValueError:
-        # Not a valid IP, check if it's a valid hostname
+        # Not a valid IP, check if it's a valid RFC 1123 hostname
         if len(host) > 253:
             raise ValueError("Hostname too long (max 253 chars)")
-        if any(c.isspace() for c in host):
-            raise ValueError("Hostname cannot contain whitespace")
+        if not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9.-]{0,251}[A-Za-z0-9])?", host):
+            raise ValueError("Invalid hostname characters")
 
 
 def validate_port(port_str):
@@ -132,22 +132,11 @@ else:
 port_str = ask("Host port to expose", "9000", validator=validate_port)
 port = int(port_str)
 
-# API Key
-print("\n[+] API Key Configuration")
-generate_key = ask_yes_no("Generate random API key?", True)
-if generate_key:
-    api_key = secrets.token_urlsafe(32)
-    print(f"[+] Generated API key: {api_key}")
-else:
-    api_key = ask("Enter API key (ASCII, max 128 chars)", validator=lambda k: None if (len(k) <= 128 and all(32 <= ord(c) <= 126 for c in k)) else ValueError("API key must be printable ASCII, max 128 chars"))
-
-# Hardening
-print("\n[+] Security Hardening")
-harden = ask_yes_no("Enable API hardening (auto-rotate key on suspicious activity)?", False)
-ip_limit = 10
-if harden:
-    ip_limit_str = ask("Max unique IPs before rotation", "10", validator=lambda v: validate_port(v) if v else None)
-    ip_limit = int(ip_limit_str)
+# TLS / Proxy options for PQ-encrypted API mode
+print("\n[+] API Security Options (PQ-encrypted transport)")
+print("    RustSploit API uses post-quantum key authentication (prints a one-time enrollment token on first run).")
+strict_tls = ask_yes_no("Enable --strict-tls for outbound module connections?", False)
+trust_proxy = ask_yes_no("Trust X-Forwarded-For (--trust-proxy, only behind a trusted reverse proxy)?", False)
 
 # ---------- File generation ----------
 env_file = ".env.rustsploit-docker"
@@ -173,12 +162,23 @@ if compose_path.exists():
 # ---- .env ----
 container_interface = f"0.0.0.0:{port}"
 env_content = f"""RUSTSPLOIT_INTERFACE={container_interface}
-RUSTSPLOIT_API_KEY={api_key}
-RUSTSPLOIT_HARDEN={"true" if harden else "false"}
-RUSTSPLOIT_IP_LIMIT={ip_limit}
+RUSTSPLOIT_STRICT_TLS={"true" if strict_tls else "false"}
+RUSTSPLOIT_TRUST_PROXY={"true" if trust_proxy else "false"}
 """
-env_path.write_text(env_content)
-# Set permissions: owner read/write only (0600) to keep API key private while still readable by docker-compose
+# Create with 0600 permissions atomically to avoid a world-readable window.
+env_flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+if hasattr(os, "O_NOFOLLOW"):
+    env_flags |= os.O_NOFOLLOW
+fd = os.open(env_path, env_flags, stat.S_IRUSR | stat.S_IWUSR)
+try:
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(env_content)
+except BaseException:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+    raise
 os.chmod(env_path, stat.S_IRUSR | stat.S_IWUSR)
 print(f"\n[+] Generated: {env_path}")
 
@@ -209,13 +209,14 @@ if env_path.stat().st_uid == 0:
 # /app/data at container startup, then it drops privileges and executes the
 # rustsploit binary as the less-privileged `rustsploit` user via runuser.
 
-dockerfile_content = """FROM rust:1.83-slim AS builder
+dockerfile_content = f"""FROM rust:1-slim AS builder
 WORKDIR /workspace
 ENV CARGO_TERM_COLOR=always
 
 RUN apt-get update \\
     && apt-get install -y --no-install-recommends \\
         build-essential \\
+        cmake \\
         pkg-config \\
         libssl-dev \\
         libclang-dev \\
@@ -227,7 +228,7 @@ COPY Cargo.toml ./
 COPY Cargo.lock* ./
 
 COPY . .
-RUN cargo build --release --bin rustsploit
+RUN cargo build --release --locked --no-default-features --bin rustsploit
 
 FROM debian:bookworm-slim AS serve
 RUN apt-get update \\
@@ -244,31 +245,27 @@ RUN mkdir -p /app/data && chown rustsploit:rustsploit /app/data
 COPY --from=builder /workspace/target/release/rustsploit /usr/local/bin/rustsploit
 
 # entrypoint runs as root (default) so it can fix ownership of mounted volumes
-RUN echo '#!/bin/sh' > /entrypoint.sh && \\
-    echo 'set -e' >> /entrypoint.sh && \\
-    echo 'ARGS="--api --api-key \"${RUSTSPLOIT_API_KEY}\" --interface \"${RUSTSPLOIT_INTERFACE}\""' >> /entrypoint.sh && \\
-    echo 'if [ "\"$RUSTSPLOIT_HARDEN\"" = "\"true\"" ]; then' >> /entrypoint.sh && \\
-    echo '  ARGS="$ARGS --harden"' >> /entrypoint.sh && \\
-    echo '  if [ -n "\"$RUSTSPLOIT_IP_LIMIT\"" ]; then' >> /entrypoint.sh && \\
-    echo '    ARGS="$ARGS --ip-limit $RUSTSPLOIT_IP_LIMIT"' >> /entrypoint.sh && \\
-    echo '  fi' >> /entrypoint.sh && \\
-    echo 'fi' >> /entrypoint.sh && \\
-    # ensure data dir exists and is owned by rustsploit so that non-root process can write
-    echo 'mkdir -p /app/data' >> /entrypoint.sh && \\
-    echo 'mkdir -p /app/data/logs || true' >> /entrypoint.sh && \\
-    echo 'chown -R rustsploit:rustsploit /app/data || true' >> /entrypoint.sh && \\
-    echo 'LOG_FILE=/app/data/logs/rustsploit_api.log' >> /entrypoint.sh && \\
-    echo 'touch "$LOG_FILE" || true' >> /entrypoint.sh && \\
-    echo 'chown rustsploit:rustsploit "$LOG_FILE" || true' >> /entrypoint.sh && \\
-    echo 'ln -sf "$LOG_FILE" /app/rustsploit_api.log || true' >> /entrypoint.sh && \\
-    # finally, execute rustsploit as the rustsploit user using runuser
-    echo 'exec runuser -u rustsploit -- /usr/local/bin/rustsploit $ARGS' >> /entrypoint.sh && \\
+RUN cat <<'EOF' > /entrypoint.sh && \\
     chmod +x /entrypoint.sh && \\
     chown root:root /entrypoint.sh && \\
     chown root:root /usr/local/bin/rustsploit
+#!/bin/sh
+set -eu
+mkdir -p /app/data /app/data/logs
+chown -R rustsploit:rustsploit /app/data || true
+export HOME=/app/data
+set -- --api --interface "${{RUSTSPLOIT_INTERFACE:-0.0.0.0:{port}}}"
+if [ "${{RUSTSPLOIT_STRICT_TLS:-false}}" = "true" ]; then
+    set -- "$@" --strict-tls
+fi
+if [ "${{RUSTSPLOIT_TRUST_PROXY:-false}}" = "true" ]; then
+    set -- "$@" --trust-proxy
+fi
+exec runuser -u rustsploit -- /usr/local/bin/rustsploit "$@"
+EOF
 
 # keep default user root so entrypoint can perform ownership fixes; runtime drops to rustsploit
-EXPOSE 8080
+EXPOSE {port}
 ENTRYPOINT ["/entrypoint.sh"]
 """
 

@@ -12,8 +12,6 @@ use data_encoding::{BASE32, BASE32HEX, BASE64, BASE64URL};
 use rand::{RngExt, prelude::IndexedRandom, rng, seq::SliceRandom};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as FmtWrite;
-use std::fs::File;
-use std::io::Write;
 use std::path::Path;
 
 // ============================================================================
@@ -96,7 +94,9 @@ pub(crate) fn apply_encodings(input: &[u8], encodings: &[EncodingType]) -> Resul
             EncodingType::Base32Hex => BASE32HEX.encode(&data),
             EncodingType::Base64 => BASE64.encode(&data),
             EncodingType::Base64Url => BASE64URL.encode(&data),
-            EncodingType::UrlEncode => encode_url(&String::from_utf8_lossy(&data)),
+            EncodingType::UrlEncode => {
+                crate::native::url_encoding::encode_binary(&data).into_owned()
+            }
             EncodingType::ShellEscape => encode_shell_escape(&String::from_utf8_lossy(&data)),
             EncodingType::HtmlEncode => encode_html(&String::from_utf8_lossy(&data)),
             EncodingType::ZeroWidth => encode_zero_width(&data),
@@ -110,11 +110,6 @@ pub(crate) fn apply_encodings(input: &[u8], encodings: &[EncodingType]) -> Resul
 pub(crate) fn encode_base16(data: &[u8]) -> String {
     // Use native hex encoder (uppercase for base16 convention)
     crate::native::hex::encode(data).to_uppercase()
-}
-
-pub(crate) fn encode_url(text: &str) -> String {
-    // Delegate to native URL encoder, convert Cow to owned String
-    crate::native::url_encoding::encode(text).into_owned()
 }
 
 pub(crate) fn encode_shell_escape(text: &str) -> String {
@@ -163,8 +158,10 @@ pub(crate) fn encode_zero_width(data: &[u8]) -> String {
     let total_bits = u64::try_from(data.len())
         .unwrap_or(u64::MAX)
         .saturating_mul(8);
-    let estimated_chars = usize::try_from(total_bits.div_ceil(3)).unwrap_or(usize::MAX);
-    let mut result = String::with_capacity(estimated_chars);
+    let estimated_bytes = usize::try_from(total_bits.div_ceil(3))
+        .unwrap_or(usize::MAX)
+        .saturating_mul(3);
+    let mut result = String::with_capacity(estimated_bytes);
 
     let mut buffer: u32 = 0;
     let mut bits_in_buffer = 0;
@@ -175,13 +172,17 @@ pub(crate) fn encode_zero_width(data: &[u8]) -> String {
         while bits_in_buffer >= 3 {
             bits_in_buffer -= 3;
             let bit_value = usize::try_from((buffer >> bits_in_buffer) & 0x07).unwrap_or(0);
-            result.push(ZERO_WIDTH_CHARS[bit_value]);
+            if let Some(&ch) = ZERO_WIDTH_CHARS.get(bit_value) {
+                result.push(ch);
+            }
         }
     }
 
     if bits_in_buffer > 0 {
         let padded_bits = (buffer << (3 - bits_in_buffer)) & 0x07;
-        result.push(ZERO_WIDTH_CHARS[usize::try_from(padded_bits).unwrap_or(0)]);
+        if let Some(&ch) = ZERO_WIDTH_CHARS.get(usize::try_from(padded_bits).unwrap_or(0)) {
+            result.push(ch);
+        }
     }
 
     result
@@ -194,7 +195,7 @@ pub(crate) fn encode_zero_width(data: &[u8]) -> String {
 /// on the last symbol; those are dropped by the `floor(3*symbols / 8)` byte
 /// count and never become part of the output.
 pub(crate) fn decode_zero_width(text: &str) -> Vec<u8> {
-    let cap = text.chars().count() * 3 / 8;
+    let cap = text.chars().count().saturating_mul(3) / 8;
     let mut result = Vec::with_capacity(cap);
     let mut buffer: u32 = 0;
     let mut bits_in_buffer: u32 = 0;
@@ -385,12 +386,11 @@ exit
 "#
     );
 
-    std::fs::write(stage1_path, &stage1_contents)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(stage1_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    crate::utils::persistence::atomic_write_private(
+        Path::new(stage1_path),
+        stage1_contents.as_bytes(),
+    )
+    .with_context(|| format!("Failed to write BAT payload chain to {}", stage1_path))?;
     Ok(())
 }
 
@@ -475,11 +475,8 @@ fn build_lnk_bytes(target_path: &str, icon_location: &str) -> Result<Vec<u8>> {
 
 fn create_lnk_binary(output_path: &Path, target_path: &str, icon_location: &str) -> Result<()> {
     let lnk_data = build_lnk_bytes(target_path, icon_location)?;
-    let mut file = File::create(output_path)
-        .with_context(|| format!("Failed to create LNK file at {}", output_path.display()))?;
-    file.write_all(&lnk_data)
-        .context("Failed to write LNK data")?;
-
+    crate::utils::persistence::atomic_write_private(output_path, &lnk_data)
+        .with_context(|| format!("Failed to write LNK file at {}", output_path.display()))?;
     Ok(())
 }
 
@@ -1234,12 +1231,13 @@ fn mutator_encode_url(payload: &str) -> Vec<String> {
 }
 
 fn mutator_encode_double_url(payload: &str) -> Vec<String> {
-    let mut double = String::with_capacity(payload.len() * 5);
+    let mut double = String::with_capacity(payload.len().saturating_mul(5));
+    let mut utf8 = [0u8; 4];
     for c in payload.chars() {
         if c.is_ascii_alphanumeric() {
             double.push(c);
         } else {
-            for b in c.to_string().as_bytes() {
+            for b in c.encode_utf8(&mut utf8).as_bytes() {
                 let [hi, lo] = crate::native::hex::byte_to_upper(*b);
                 double.push_str("%25");
                 double.push(char::from(hi));
@@ -1436,19 +1434,19 @@ fn sql_comment_inject(payload: &str) -> Vec<String> {
     let mut results = Vec::new();
     let chars: Vec<char> = payload.chars().collect();
     if chars.len() > 2 {
-        for i in 1..chars.len() {
-            if chars[i - 1].is_alphabetic() && chars[i].is_alphabetic() {
-                let mut new = String::new();
-                match chars.get(..i) {
-                    Some(prefix) => new.extend(prefix),
-                    None => {}
+        for (idx, pair) in chars.windows(2).enumerate() {
+            if let [prev, curr] = *pair
+                && prev.is_alphabetic()
+                && curr.is_alphabetic()
+            {
+                let split = idx + 1;
+                if let Some((prefix, rest)) = chars.split_at_checked(split) {
+                    let mut new = String::with_capacity(payload.len().saturating_add(4));
+                    new.extend(prefix);
+                    new.push_str("/**/");
+                    new.extend(rest);
+                    results.push(new);
                 }
-                new.push_str("/**/");
-                match chars.get(i..) {
-                    Some(rest) => new.extend(rest),
-                    None => {}
-                }
-                results.push(new);
             }
         }
     }
@@ -1747,12 +1745,16 @@ fn cmd_quoting_tricks(payload: &str) -> Vec<String> {
     let mut results = Vec::new();
     let chars: Vec<char> = payload.chars().collect();
     if chars.len() > 2 {
-        for i in 1..chars.len().saturating_sub(1) {
-            if chars[i].is_alphabetic() && chars[i + 1].is_alphabetic() {
-                let mut new = String::new();
-                new.extend(&chars[..i + 1]);
+        for (i, pair) in chars.windows(2).enumerate().skip(1) {
+            if let [curr, next] = *pair
+                && curr.is_alphabetic()
+                && next.is_alphabetic()
+                && let Some((prefix, rest)) = chars.split_at_checked(i + 1)
+            {
+                let mut new = String::with_capacity(payload.len().saturating_add(2));
+                new.extend(prefix);
                 new.push_str("''");
-                new.extend(&chars[i + 1..]);
+                new.extend(rest);
                 results.push(new);
                 if results.len() >= 5 {
                     break;
@@ -1953,14 +1955,14 @@ fn replace_case_insensitive(text: &str, from: &str, to: &str) -> String {
 
 fn extract_traversal_prefix(payload: &str) -> String {
     let mut prefix = String::new();
-    let mut chars = payload.chars().peekable();
-    while chars.peek().is_some() {
-        if payload[prefix.len()..].starts_with("../") {
+    let mut rest = payload;
+    loop {
+        if let Some(after) = rest.strip_prefix("../") {
             prefix.push_str("../");
-            chars.nth(2);
-        } else if payload[prefix.len()..].starts_with("..\\") {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix("..\\") {
             prefix.push_str("..\\");
-            chars.nth(2);
+            rest = after;
         } else {
             break;
         }
@@ -1977,13 +1979,12 @@ fn extract_traversal_target(payload: &str) -> Option<String> {
         .replace("..\\", "../")
         .replace("..%2f", "../")
         .replace("..%5c", "../");
-    if let Some(last_idx) = cleaned.rfind("../") {
-        let target = &cleaned[last_idx + 3..];
-        if !target.is_empty() {
-            return Some(target.to_string());
-        }
+    let (_, target) = cleaned.rsplit_once("../")?;
+    if target.is_empty() {
+        None
+    } else {
+        Some(target.to_string())
     }
-    None
 }
 
 #[cfg(test)]
@@ -2076,5 +2077,22 @@ mod tests {
         for s in seeds.iter().take(3) {
             assert!(out.contains(s)); // audit-allow: test
         }
+    }
+
+    #[test]
+    fn url_encoding_preserves_binary_bytes_without_lossy_replacement() {
+        let out = apply_encodings(&[0xff, b'A'], &[EncodingType::UrlEncode]).expect("url encode"); // audit-allow: test
+        assert_eq!(out, "%FFA"); // audit-allow: test
+    }
+
+    #[test]
+    fn traversal_prefix_and_target_helpers_handle_mixed_separators() {
+        assert_eq!(extract_traversal_prefix("../../etc/passwd"), "../../"); // audit-allow: test
+        let win_prefix = extract_traversal_prefix("../..\\windows\\win.ini");
+        assert_eq!(win_prefix, "../..\\"); // audit-allow: test
+        assert_eq!(extract_traversal_prefix("plain.txt"), "../../../"); // audit-allow: test
+        let t1 = extract_traversal_target("..\\..%2fetc/passwd");
+        assert_eq!(t1.as_deref(), Some("etc/passwd")); // audit-allow: test
+        assert_eq!(extract_traversal_target("../../"), None); // audit-allow: test
     }
 }

@@ -359,8 +359,11 @@ async fn handle_ws(
         }
     }
 
+    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
+
     let writer_sub = sub.clone();
     let writer_aad: Vec<u8> = format!("ws|s2c|{}", session_id_b64).into_bytes();
+    let writer_close_tx = close_tx.clone();
     let writer_handle = tokio::spawn(async move {
         while let Some(plaintext) = outbound_rx.recv().await {
             let frame = {
@@ -373,10 +376,6 @@ async fn handle_ws(
                     }
                 }
             };
-            // A bounded send: a client that stops reading eventually blocks the
-            // TCP write, and an unbounded `send()` await held this task (and the
-            // connection slot) open forever. On timeout the peer is declared
-            // dead and the writer exits, which tears the connection down.
             match tokio::time::timeout(
                 std::time::Duration::from_secs(WS_SEND_TIMEOUT_SECS),
                 ws_tx.send(Message::Binary(frame.into())),
@@ -398,6 +397,12 @@ async fn handle_ws(
                     break;
                 }
             }
+        }
+        // Signal the reader loop to terminate immediately whenever the writer
+        // exits (slow-reader timeout, send error, or encrypt error) so the
+        // connection and its slot guard are reclaimed right away.
+        if let Err(e) = writer_close_tx.send(true) {
+            tracing::trace!("WS writer close signal receiver dropped: {e}");
         }
     });
 
@@ -464,10 +469,9 @@ async fn handle_ws(
         }
     });
 
-    // Subscribe to the structured module-event bus and fan it out alongside
-    // job events. Modules opt into emitting; subscribers see whatever the
-    // current run produces. Lagged events are skipped (broadcast semantics).
-    let mut module_rx = crate::events::subscribe();
+    // Subscribe to THIS tenant's isolated module-event channel so high-volume
+    // mass scans by other tenants cannot overflow this connection's ring buffer.
+    let mut module_rx = crate::events::subscribe_for(&client_name);
     let module_event_tx = outbound_tx.clone();
     let my_tenant = client_name.clone();
     let module_event_handle = tokio::spawn(async move {
@@ -475,14 +479,6 @@ async fn handle_ws(
             match module_rx.recv().await {
                 Ok(te) => {
                     match te.tenant_id {
-                        // Deliver only events tagged for THIS tenant. PQ
-                        // lifecycle events are now tagged to their owning client
-                        // via `events::emit_for` (pq_middleware), so they arrive
-                        // here as `Some(my_tenant)`. Untagged (`None`) events are
-                        // dropped per the bus's tenant-filtering contract —
-                        // broadcasting them to every subscriber would leak one
-                        // tenant's client name / peer IP / revocation details to
-                        // all others.
                         Some(ref tid) if tid == &my_tenant => { /* deliver */ }
                         _ => continue,
                     }
@@ -507,7 +503,6 @@ async fn handle_ws(
         }
     });
 
-    let (close_tx, mut close_rx) = tokio::sync::watch::channel(false);
     let heartbeat_tx = outbound_tx.clone();
     let heartbeat_pq = pq.clone();
     let heartbeat_session = parent_session_id;
@@ -534,6 +529,9 @@ async fn handle_ws(
             };
             if let Err(e) = heartbeat_tx.send(pong).await {
                 tracing::trace!("Heartbeat channel closed: {e}");
+                if let Err(ce) = close_tx.send(true) {
+                    tracing::trace!("WS close signal send failed: {ce}");
+                }
                 break;
             }
         }
@@ -544,20 +542,21 @@ async fn handle_ws(
     let reader_aad: Vec<u8> = format!("ws|c2s|{}", session_id_b64).into_bytes();
     let reader_jobs = subscribed_jobs.clone();
 
-    // An idle connection that never sends another frame still holds a slot and a
-    // subscriber on the event bus, and nothing in the old loop noticed: a client
-    // that connected and stopped talking was served forever. The read is bounded
-    // so a dead/abandoned reader is evicted. Resolved once, not per frame.
     let idle = ws_idle_timeout();
+    let mut unauth_control_frames: u32 = 0;
 
     loop {
         let msg = tokio::select! {
-            _ = close_rx.changed() => {
-                if *close_rx.borrow() {
+            changed = close_rx.changed() => match changed {
+                Ok(()) if *close_rx.borrow() => break,
+                Ok(()) => continue,
+                Err(e) => {
+                    // All close senders dropped (writer + heartbeat exited):
+                    // exit immediately instead of busy-looping on a closed watch.
+                    tracing::debug!("WS close watch closed for {}: {e}", addr);
                     break;
                 }
-                continue;
-            }
+            },
             next = async {
                 match idle {
                     Some(timeout) => match tokio::time::timeout(timeout, ws_rx.next()).await {
@@ -584,53 +583,31 @@ async fn handle_ws(
             }
         };
 
-        // Ensure the parent PQ session is still valid (not revoked/evicted) and
-        // refresh its last_activity timestamp on active WebSocket traffic.
-        {
-            let parent_arc = {
-                let store = pq.sessions.read().await;
-                store.get(&parent_session_id).cloned()
-            };
-            match parent_arc {
-                Some(sess_arc) => match sess_arc.try_lock() {
-                    Ok(mut s) => {
-                        s.last_activity = std::time::Instant::now();
-                    }
-                    // A busy lock means another task is mid-write on this
-                    // session; skipping the refresh is fine, but say so —
-                    // silently skipping could mask a deadlock.
-                    Err(e) => {
-                        tracing::trace!(
-                            "WS parent session lock busy; last_activity not refreshed: {e}"
-                        );
-                    }
-                },
-                None => {
-                    tracing::info!(
-                        "WS parent PQ session no longer active for {}, closing",
+        let frame_bytes = match msg {
+            Message::Binary(b) => b.to_vec(),
+            Message::Close(_) => break,
+            Message::Ping(_) | Message::Pong(_) => {
+                // Bound consecutive control frames without a valid encrypted
+                // binary frame so an unauthenticated peer holding a sniffed
+                // session ID cannot pin a slot forever via Ping floods.
+                unauth_control_frames = unauth_control_frames.saturating_add(1);
+                if unauth_control_frames > 16 {
+                    tracing::warn!(
+                        "WS excessive unauthenticated control frames from {}; closing",
                         addr
                     );
                     break;
                 }
+                continue;
             }
-        }
-
-        let frame_bytes = match msg {
-            Message::Binary(b) => b.to_vec(),
-            Message::Close(_) => break,
-            Message::Ping(_) | Message::Pong(_) => continue,
-            _ => continue,
+            Message::Text(_) => {
+                // PQ WebSocket speaks encrypted binary frames exclusively.
+                tracing::warn!("WS unexpected cleartext Text frame from {}; closing", addr);
+                break;
+            }
         };
 
         if frame_bytes.len() > MAX_WS_FRAME_SIZE {
-            // Close the connection on an oversize frame. The AEAD ratchet's
-            // nonce embeds the receive counter and only advances on a SUCCESSFUL
-            // decrypt, so skipping a frame (the old `continue`) permanently
-            // desynced the channel and bricked every subsequent frame anyway —
-            // "keep the connection alive" was unachievable. axum's
-            // `max_frame_size` already rejects oversize at the framing layer, so
-            // reaching here means a misbehaving peer; close cleanly (matching the
-            // decrypt-failure path below) instead of silently wedging.
             tracing::warn!(
                 "WS frame too large from {}: {} bytes (cap {}); closing connection",
                 addr,
@@ -639,6 +616,21 @@ async fn handle_ws(
             );
             break;
         }
+
+        // Verify the parent PQ session is still registered BEFORE decrypting,
+        // and only refresh `last_activity` AFTER AEAD decryption succeeds so
+        // unauthenticated frames cannot keep a parent session alive.
+        let parent_arc = {
+            let store = pq.sessions.read().await;
+            store.get(&parent_session_id).cloned()
+        };
+        let Some(parent_arc) = parent_arc else {
+            tracing::info!(
+                "WS parent PQ session no longer active for {}, closing",
+                addr
+            );
+            break;
+        };
 
         let plaintext = {
             let mut s = reader_sub.lock().await;
@@ -650,6 +642,15 @@ async fn handle_ws(
                 }
             }
         };
+        unauth_control_frames = 0;
+        match parent_arc.try_lock() {
+            Ok(mut s) => {
+                s.last_activity = std::time::Instant::now();
+            }
+            Err(e) => {
+                tracing::trace!("WS parent session lock busy; last_activity not refreshed: {e}");
+            }
+        }
 
         let request: Value = match serde_json::from_slice(&plaintext) {
             Ok(v) => v,
@@ -693,11 +694,21 @@ async fn handle_ws(
                         continue;
                     }
                 };
-                let at_cap = {
-                    let jobs = reader_jobs.lock().await;
-                    jobs.len() >= 100 && !jobs.contains(&job_id)
+                let inserted = {
+                    let mut jobs = reader_jobs.lock().await;
+                    if jobs.contains(&job_id) {
+                        true
+                    } else if jobs.len() >= 100 {
+                        false
+                    } else {
+                        // Insert BEFORE sending the ack (and drop the mutex
+                        // before `.await`) so terminal job events emitted while
+                        // the ack is in flight are never dropped.
+                        jobs.insert(job_id);
+                        true
+                    }
                 };
-                if at_cap {
+                if !inserted {
                     let resp = json!({"id": req_id, "error": {"code": "SUB_LIMIT", "message": "Max 100 job subscriptions per connection"}});
                     match serde_json::to_vec(&resp) {
                         Ok(bytes) => {
@@ -709,8 +720,6 @@ async fn handle_ws(
                         Err(e) => tracing::warn!("failed to serialize SUB_LIMIT response: {e}"),
                     }
                 } else {
-                    // Send the ack without holding `reader_jobs` across `.await`
-                    // so a full outbound buffer cannot stall `event_handle`.
                     let resp = json!({"id": req_id, "result": {"subscribed": job_id}});
                     let bytes = match serde_json::to_vec(&resp) {
                         Ok(b) => b,
@@ -722,10 +731,6 @@ async fn handle_ws(
                     if let Err(e) = reader_tx.send(bytes).await {
                         tracing::trace!("RPC response channel closed: {e}");
                         break;
-                    }
-                    let mut jobs = reader_jobs.lock().await;
-                    if jobs.len() < 100 {
-                        jobs.insert(job_id);
                     }
                 }
             } else {
@@ -1154,15 +1159,19 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
         std::collections::HashMap::new();
     if let Some(prompts) = params.get("prompts").and_then(|v| v.as_object()) {
         for (k, v) in prompts {
-            // A prompt named `target` (or `__target`) would override the
-            // request's own target, because `custom_prompts` has the highest
-            // precedence — so the request's target becomes advisory and the SSRF
-            // gate above can be walked straight past.
-            if crate::api::is_target_like_key(k) {
+            let canonical = crate::options::canonical_key(k);
+            // Strip target-like keys AFTER alias canonicalization (`rhost` ->
+            // `target`, `rhosts` -> `subnet`, `target`, `__target`) so aliases
+            // cannot override the SSRF-checked request target.
+            if canonical.is_empty()
+                || canonical.starts_with("__")
+                || crate::api::is_target_like_key(&canonical)
+                || canonical == "subnet"
+            {
                 continue;
             }
             if let Some(val) = v.as_str() {
-                custom_prompts.insert(k.clone(), val.to_string());
+                custom_prompts.insert(canonical, val.to_string());
             }
         }
     }
@@ -1232,20 +1241,22 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
             "Path traversal or dotfile in output_file",
         ));
     }
-    if let Some(p) = custom_prompts.get("port")
-        && let Ok(port) = p.parse::<u32>()
-        && !(1..=65535).contains(&port)
-    {
-        return Err(rpc_err("INVALID_PORT", "port must be 1..=65535"));
+    if let Some(p) = custom_prompts.get("port") {
+        match p.trim().parse::<u64>() {
+            Ok(port) if (1..=65535).contains(&port) => {}
+            _ => return Err(rpc_err("INVALID_PORT", "port must be 1..=65535")),
+        }
     }
-    if let Some(c) = custom_prompts.get("concurrency")
-        && let Ok(conc) = c.parse::<u32>()
-        && (conc == 0 || conc > 4096)
-    {
-        return Err(rpc_err(
-            "INVALID_CONCURRENCY",
-            "concurrency must be 1..=4096",
-        ));
+    if let Some(c) = custom_prompts.get("concurrency") {
+        match c.trim().parse::<u64>() {
+            Ok(conc) if (1..=4096).contains(&conc) => {}
+            _ => {
+                return Err(rpc_err(
+                    "INVALID_CONCURRENCY",
+                    "concurrency must be 1..=4096",
+                ));
+            }
+        }
     }
     // SSRF guard for prompt-supplied destinations. Many modules read their
     // real connection target from a prompt key other than `target`
@@ -1316,9 +1327,19 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
         let output_buf = crate::output::OutputBuffer::new();
         let buf_clone = output_buf.clone();
 
-        let run = crate::context::run_with_context_target(
+        struct CancelOnDrop(tokio_util::sync::CancellationToken);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.cancel();
+            }
+        }
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let cancel_guard = CancelOnDrop(cancel.clone());
+
+        let run = crate::context::run_with_context_target_and_cancel(
             module_config,
             target_owned.clone(),
+            cancel.clone(),
             || async move {
                 crate::output::OUTPUT_BUFFER
                     .scope(buf_clone, async move {
@@ -1332,6 +1353,7 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
             Some(timeout) => match tokio::time::timeout(timeout, run).await {
                 Ok(pair) => pair,
                 Err(elapsed) => {
+                    cancel.cancel();
                     tracing::warn!(
                         "foreground run_module '{}' against '{}' exceeded the {}s deadline ({})",
                         module,
@@ -1339,16 +1361,13 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
                         timeout.as_secs(),
                         elapsed
                     );
-                    // Surface whatever the module produced before it was cut off:
-                    // a partial scan is still evidence, and dropping it silently
-                    // made a timed-out run indistinguishable from one that
-                    // produced nothing.
                     let mut partial = output_buf.drain_stdout();
                     let stderr_partial = output_buf.drain_stderr();
                     if !stderr_partial.is_empty() {
                         partial.push_str("\n--- stderr ---\n");
                         partial.push_str(&stderr_partial);
                     }
+                    drop(cancel_guard);
                     return Err(rpc_err(
                         crate::rate_limit::FOREGROUND_TIMEOUT,
                         format!(
@@ -1365,6 +1384,7 @@ async fn rpc_run_module(params: &Value) -> RpcResult {
             },
             None => run.await,
         };
+        drop(cancel_guard);
 
         // Release the foreground-run slot as soon as the run itself is done
         // (before response serialization); early returns above drop it too.
@@ -1455,9 +1475,19 @@ async fn rpc_check_module(params: &Value) -> RpcResult {
         timeout_secs: None,
     };
 
-    let run = crate::context::run_with_context_target(
+    struct CheckCancelOnDrop(tokio_util::sync::CancellationToken);
+    impl Drop for CheckCancelOnDrop {
+        fn drop(&mut self) {
+            self.0.cancel();
+        }
+    }
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_guard = CheckCancelOnDrop(cancel.clone());
+
+    let run = crate::context::run_with_context_target_and_cancel(
         module_config,
         target_owned.clone(),
+        cancel.clone(),
         || async move {
             crate::output::OUTPUT_BUFFER
                 .scope(buf_clone, async move {
@@ -1471,6 +1501,7 @@ async fn rpc_check_module(params: &Value) -> RpcResult {
         Some(timeout) => match tokio::time::timeout(timeout, run).await {
             Ok(pair) => pair,
             Err(elapsed) => {
+                cancel.cancel();
                 tracing::warn!(
                     "foreground check_module '{}' against '{}' exceeded the {}s deadline ({})",
                     module,
@@ -1484,6 +1515,7 @@ async fn rpc_check_module(params: &Value) -> RpcResult {
                     partial.push_str("\n--- stderr ---\n");
                     partial.push_str(&stderr_partial);
                 }
+                drop(cancel_guard);
                 return Err(rpc_err(
                     crate::rate_limit::FOREGROUND_TIMEOUT,
                     format!(
@@ -1500,6 +1532,7 @@ async fn rpc_check_module(params: &Value) -> RpcResult {
         },
         None => run.await,
     };
+    drop(cancel_guard);
 
     drop(permit);
     let stdout = output_buf.drain_stdout();
@@ -1565,17 +1598,21 @@ async fn rpc_list_options() -> RpcResult {
 /// entire request before any write (below), and so the rules are unit-testable.
 /// It intentionally performs NO I/O: the destination check lives in
 /// `api::validate_option_destination` because it resolves DNS.
-fn validate_option_entry(key: &str, value: &str) -> anyhow::Result<()> {
-    if key.is_empty() || key.len() > 256 {
+fn validate_option_entry(key: &str, value: &str) -> anyhow::Result<String> {
+    let canonical = crate::options::canonical_key(key);
+    if canonical.is_empty() || key.len() > 256 || canonical.len() > 256 {
         return Err(anyhow::anyhow!(
             "Option key '{}' invalid (1-256 chars)",
             key
         ));
     }
-    // Reserved keys (e.g. `__target`) must only be written through their
-    // dedicated validated RPC (set_target runs SSRF/format checks); allowing them
-    // here would let a caller set the target bypassing those checks.
-    if key.starts_with("__") {
+    // Check reserved/target keys AFTER trimming and alias canonicalization so
+    // `" __target"`, `"target"`, `"RHOST"`, and `"RHOSTS"` cannot bypass the
+    // dedicated SSRF-validated `set_target` RPC.
+    if canonical.starts_with("__")
+        || crate::api::is_target_like_key(&canonical)
+        || canonical == "subnet"
+    {
         return Err(anyhow::anyhow!(
             "Option key '{}' is reserved; use the dedicated RPC",
             key
@@ -1584,7 +1621,16 @@ fn validate_option_entry(key: &str, value: &str) -> anyhow::Result<()> {
     if value.len() > 4096 {
         return Err(anyhow::anyhow!("Value for '{}' too long (max 4096)", key));
     }
-    Ok(())
+    if canonical == "output_file" && crate::api::is_unsafe_output_file(value) {
+        return Err(anyhow::anyhow!(
+            "Invalid 'output_file': path traversal or dotfile not permitted"
+        ));
+    }
+    crate::api::validate_prompt_key_and_value(&canonical, value)?;
+    if let Some(spec) = crate::options::find(&canonical) {
+        crate::options::validate(spec, value)?;
+    }
+    Ok(canonical)
 }
 
 async fn rpc_set_option(params: &Value) -> RpcResult {
@@ -1594,13 +1640,10 @@ async fn rpc_set_option(params: &Value) -> RpcResult {
         .ok_or_else(|| rpc_err("INVALID_INPUT", "params must be an object"))?;
     const MAX_OPTIONS: usize = 256;
 
-    // ── Validate the WHOLE request before writing anything ──────────────
-    //
-    // The loop below used to `set_checked` as it walked the map, so a request
-    // whose 5th entry was malformed left the first four already persisted: the
-    // caller got INVALID_INPUT while the store reported the earlier keys as set,
-    // and a retry re-applied them. Validate everything up front, then write.
-    let mut validated: Vec<(&String, &str)> = Vec::with_capacity(obj.len());
+    // Validate the WHOLE request up front (including canonical key checks,
+    // framework option type validation, shell metacharacters, output_file,
+    // and destination SSRF) so a multi-key call never partially persists.
+    let mut validated: Vec<(String, &str)> = Vec::with_capacity(obj.len());
     for (key, val) in obj {
         let value = match val.as_str() {
             Some(v) => v,
@@ -1611,30 +1654,21 @@ async fn rpc_set_option(params: &Value) -> RpcResult {
                 ));
             }
         };
-        if let Err(msg) = validate_option_entry(key, value) {
-            return Err(rpc_err("INVALID_INPUT", msg.to_string()));
-        }
-        // Persisted options feed `cfg_prompt_*` with a precedence ABOVE the
-        // request target, so a stored destination is a stored SSRF vector: it
-        // survives every per-request prompt check and fires on all later runs.
-        // Run the same destination validation request prompts get (shared with
-        // the MCP `set_option` tool so the two transports cannot diverge).
-        if let Err((code, msg)) = crate::api::validate_option_destination(key, value).await {
+        let canonical = match validate_option_entry(key, value) {
+            Ok(c) => c,
+            Err(msg) => return Err(rpc_err("INVALID_INPUT", msg.to_string())),
+        };
+        if let Err((code, msg)) = crate::api::validate_option_destination(&canonical, value).await {
             return Err(rpc_err(&code, msg));
         }
-        validated.push((key, value));
+        validated.push((canonical, value));
     }
 
-    // Only NEW keys count against the cap: re-setting an existing key used to be
-    // counted as growth, so an operator topping up `timeout` on a store that was
-    // near the cap was refused with "cap exceeded" although nothing new was
-    // being added. Keys are compared in their CANONICAL spelling, because that is
-    // what the store keeps — otherwise `PORT` vs `port` looked like two keys.
     let existing_keys: std::collections::HashSet<String> =
         s.global_options().all().await.into_keys().collect();
     let new_keys = validated
         .iter()
-        .filter(|(k, _)| !existing_keys.contains(&crate::options::canonical_key(k)))
+        .filter(|(k, _)| !existing_keys.contains(k))
         .count();
     if existing_keys.len() + new_keys > MAX_OPTIONS {
         return Err(rpc_err(
@@ -1649,14 +1683,11 @@ async fn rpc_set_option(params: &Value) -> RpcResult {
     }
 
     let mut set_count = 0usize;
-    for (key, value) in validated {
-        // Route through the typed registry: framework keys are validated and
-        // canonicalised here too (the shell and this RPC used to disagree,
-        // which is how a file ended up holding both "PORT" and "port").
-        if let Err(e) = s.global_options().set_checked(key, value).await {
+    for (canonical, value) in validated {
+        if let Err(e) = s.global_options().set_checked(&canonical, value).await {
             return Err(rpc_err(
                 "OPTION_ERROR",
-                format!("Failed to set '{}': {}", key, e),
+                format!("Failed to set '{}': {}", canonical, e),
             ));
         }
         set_count += 1;
@@ -1667,14 +1698,15 @@ async fn rpc_set_option(params: &Value) -> RpcResult {
 async fn rpc_delete_option(params: &Value) -> RpcResult {
     let s = crate::tenant::resolve();
     let key = require_str(params, "key")?;
-    if key.starts_with("__") {
+    let canonical = crate::options::canonical_key(key);
+    if canonical.is_empty() || canonical.starts_with("__") {
         return Err(rpc_err(
             "INVALID_INPUT",
             format!("Option key '{}' is reserved; use the dedicated RPC", key),
         ));
     }
-    if s.global_options().unset(key).await {
-        Ok(json!({"deleted": key}))
+    if s.global_options().unset(&canonical).await {
+        Ok(json!({"deleted": canonical}))
     } else {
         Err(rpc_err("NOT_FOUND", format!("Option '{}' not found", key)))
     }
@@ -1730,8 +1762,12 @@ async fn rpc_list_creds(params: &Value) -> RpcResult {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(50)
-        .min(1000) as usize;
-    let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        .min(1000);
+    let limit = usize::try_from(limit).unwrap_or(1000);
+    let offset = params
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
 
     let creds_json = if reveal {
@@ -2093,8 +2129,12 @@ async fn rpc_list_hosts(params: &Value) -> RpcResult {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(50)
-        .min(1000) as usize;
-    let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        .min(1000);
+    let limit = usize::try_from(limit).unwrap_or(1000);
+    let offset = params
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
 
     let hosts_json =
@@ -2222,8 +2262,12 @@ async fn rpc_list_services(params: &Value) -> RpcResult {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(50)
-        .min(1000) as usize;
-    let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        .min(1000);
+    let limit = usize::try_from(limit).unwrap_or(1000);
+    let offset = params
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
 
     let services_json =
@@ -2351,8 +2395,12 @@ async fn rpc_list_loot(params: &Value) -> RpcResult {
         .get("limit")
         .and_then(|v| v.as_u64())
         .unwrap_or(50)
-        .min(1000) as usize;
-    let offset = params.get("offset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        .min(1000);
+    let limit = usize::try_from(limit).unwrap_or(1000);
+    let offset = params
+        .get("offset")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
     let page: Vec<_> = filtered.into_iter().skip(offset).take(limit).collect();
 
     let loot_json =
@@ -2511,7 +2559,10 @@ async fn rpc_get_job(params: &Value) -> RpcResult {
         .ok_or_else(|| rpc_err("INVALID_INPUT", "Missing required parameter: id"))?;
     let id = u32::try_from(id_u64)
         .map_err(|e| rpc_err("INVALID_INPUT", format!("id exceeds u32 range: {e}")))?;
-    let from = params.get("from").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let from = params
+        .get("from")
+        .and_then(|v| v.as_u64())
+        .map_or(0, |n| usize::try_from(n).unwrap_or(usize::MAX));
 
     let s = crate::tenant::resolve();
     match s.job_manager().get_detail(id) {
@@ -2573,15 +2624,8 @@ async fn rpc_set_job_limit(params: &Value) -> RpcResult {
 
 async fn rpc_spool_status() -> RpcResult {
     let tenant_id = crate::context::current_tenant_id_or_empty();
-    // Only report active if the spool is owned by the requesting tenant
-    // (exact owner match, not a filename prefix that '_' could collide on).
-    let is_mine = crate::spool::SPOOL.owner().as_deref() == Some(tenant_id.as_str());
-    let filename = if is_mine {
-        crate::spool::SPOOL.current_file()
-    } else {
-        None
-    };
-    Ok(json!({"active": crate::spool::SPOOL.is_active() && is_mine, "filename": filename}))
+    let (active, filename) = crate::spool::SPOOL.status_for(&tenant_id);
+    Ok(json!({"active": active, "filename": filename}))
 }
 
 async fn rpc_spool_start(params: &Value) -> RpcResult {
@@ -2613,12 +2657,15 @@ async fn rpc_spool_start(params: &Value) -> RpcResult {
         ));
     }
     let tenant_id = crate::context::current_tenant_id_or_empty();
-    // Keep the tenant prefix in the on-disk filename so different tenants' spool
-    // files never collide; ownership itself is checked and claimed atomically
-    // inside `SPOOL.start_if_unowned_or_same` under the write lock.
     let scoped_filename = format!("{}_{}", tenant_id, filename);
-    match crate::spool::SPOOL.start_if_unowned_or_same(&scoped_filename, &tenant_id) {
-        Ok(true) => Ok(json!({"started": filename})),
+    let filename_owned = filename.to_string();
+    let start_res = tokio::task::spawn_blocking(move || {
+        crate::spool::SPOOL.start_if_unowned_or_same(&scoped_filename, &tenant_id)
+    })
+    .await
+    .map_err(|e| rpc_err("SPOOL_ERROR", format!("spool task failed: {e}")))?;
+    match start_res {
+        Ok(true) => Ok(json!({"started": filename_owned})),
         Ok(false) => Err(rpc_err(
             "SPOOL_BUSY",
             "Another session is currently spooling; try again later",
@@ -2629,19 +2676,13 @@ async fn rpc_spool_start(params: &Value) -> RpcResult {
 
 async fn rpc_spool_stop() -> RpcResult {
     let tenant_id = crate::context::current_tenant_id_or_empty();
-    if !crate::spool::SPOOL.is_active() {
-        return Err(rpc_err("SPOOL_ERROR", "Spool is not active"));
-    }
-    // Exact owner match: a tenant may only stop its own spool.
-    if crate::spool::SPOOL.owner().as_deref() != Some(tenant_id.as_str()) {
-        return Err(rpc_err(
-            "SPOOL_ERROR",
-            "Spool is not active for this tenant",
-        ));
-    }
-    match crate::spool::SPOOL.stop() {
-        Some(name) => Ok(json!({"stopped": name})),
-        None => Err(rpc_err("SPOOL_ERROR", "Spool is not active")),
+    let stop_res =
+        tokio::task::spawn_blocking(move || crate::spool::SPOOL.stop_if_owner(&tenant_id))
+            .await
+            .map_err(|e| rpc_err("SPOOL_ERROR", format!("spool task failed: {e}")))?;
+    match stop_res {
+        Ok(name) => Ok(json!({"stopped": name})),
+        Err(msg) => Err(rpc_err("SPOOL_ERROR", msg)),
     }
 }
 
@@ -2730,7 +2771,10 @@ async fn rpc_get_result(params: &Value) -> RpcResult {
         .await
         .map_err(|e| rpc_err("IO_ERROR", e.to_string()))?;
     if !file_meta.is_file() {
-        return Err(rpc_err("INVALID_INPUT", "Result path is not a regular file"));
+        return Err(rpc_err(
+            "INVALID_INPUT",
+            "Result path is not a regular file",
+        ));
     }
     // Match the 10 MiB response envelope cap in `pq_middleware` (leave room for
     // JSON escaping) so an enormous result file cannot OOM the API server.

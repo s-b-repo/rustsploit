@@ -53,7 +53,6 @@ const FEDERATION_BRANDS: &[(&str, &str)] = &[
     ("Shibboleth", "Shibboleth"),
     ("OneLogin", "OneLogin"),
     ("Auth0", "Auth0"),
-    ("AzureAD", "Azure AD"),
 ];
 
 fn banner() {
@@ -116,9 +115,10 @@ async fn probe_oidc(
     client: &reqwest::Client,
     tenant_label: &str,
 ) -> Result<(u16, serde_json::Value)> {
+    let encoded_label = crate::utils::url_encode(tenant_label);
     let url = format!(
         "https://login.microsoftonline.com/{}/.well-known/openid-configuration",
-        tenant_label
+        encoded_label
     );
 
     let resp = client
@@ -130,7 +130,7 @@ async fn probe_oidc(
         )
         .send()
         .await
-        .context(format!("OIDC request failed for {tenant_label}"))?;
+        .with_context(|| format!("OIDC request failed for {tenant_label}"))?;
 
     let status = resp.status().as_u16();
     let body = match crate::utils::network::read_http_body_text_capped(
@@ -150,28 +150,47 @@ async fn probe_oidc(
     Ok((status, json))
 }
 
-/// Check if a domain has MX records pointing to M365 (*.mail.protection.outlook.com).
-async fn check_m365_mx(domain: &str) -> Result<bool> {
-    // Use tokio's DNS resolver (simplified — full MX check would need a DNS library)
-    // For now, we just probe the autodiscover endpoint which is the most reliable indicator.
+/// Probe the Exchange Autodiscover endpoint for M365 presence.
+async fn check_m365_mx(client: &reqwest::Client, domain: &str) -> Result<bool> {
     let url = format!(
         "https://autodiscover.{}/autodiscover/autodiscover.xml",
         domain
     );
-    let client = build_http_client(Duration::from_secs(5))?;
     match client
         .get(&url)
         .header(
             "User-Agent",
             "Microsoft Office/16.0 (Windows NT 10.0; Microsoft Outlook 16.0.12026)",
         )
+        .timeout(Duration::from_secs(5))
         .send()
         .await
     {
         Ok(resp) => {
             let status = resp.status().as_u16();
-            // 401 is expected from autodiscover (requires auth), which confirms existence
-            Ok(status == 401 || status == 200)
+            if status == 401 {
+                let www_auth =
+                    crate::utils::network::header_string(resp.headers(), "www-authenticate");
+                return Ok(!www_auth.is_empty());
+            }
+            if status == 200 {
+                let body = match crate::utils::network::read_http_body_text_capped(
+                    resp,
+                    crate::utils::safe_io::DEFAULT_BODY_CAP,
+                )
+                .await
+                {
+                    Ok(t) => t,
+                    Err(e) => {
+                        tracing::debug!("autodiscover body read failed: {e:#}");
+                        return Ok(false);
+                    }
+                };
+                let lower = body.to_ascii_lowercase();
+                return Ok(lower.contains("autodiscover")
+                    || lower.contains("schemas.microsoft.com/exchange"));
+            }
+            Ok(false)
         }
         Err(e) => {
             tracing::debug!("autodiscover check: {e:#}");
@@ -197,31 +216,49 @@ fn extract_tenant_metadata(tenant: &str, json: &serde_json::Value) -> Vec<(Strin
     let mut info = Vec::new();
 
     if let Some(v) = json.get("token_endpoint").and_then(|v| v.as_str()) {
-        info.push(("token_endpoint".to_string(), v.to_string()));
+        info.push((
+            "token_endpoint".to_string(),
+            crate::utils::sanitize::scrub_stored_text(v),
+        ));
     }
     if let Some(v) = json.get("authorization_endpoint").and_then(|v| v.as_str()) {
-        info.push(("authorization_endpoint".to_string(), v.to_string()));
+        info.push((
+            "authorization_endpoint".to_string(),
+            crate::utils::sanitize::scrub_stored_text(v),
+        ));
     }
     if let Some(v) = json.get("issuer").and_then(|v| v.as_str()) {
-        info.push(("issuer".to_string(), v.to_string()));
+        let scrubbed = crate::utils::sanitize::scrub_stored_text(v);
+        info.push(("issuer".to_string(), scrubbed.clone()));
         // Extract tenant_id from issuer URL
-        if let Some(tid) = v.trim_end_matches('/').rsplit('/').next() {
-            if tid.len() > 20 && tid.chars().all(|c| c.is_alphanumeric() || c == '-') {
-                info.push(("tenant_id".to_string(), tid.to_string()));
-            }
+        if let Some(tid) = scrubbed.trim_end_matches('/').rsplit('/').next()
+            && tid.len() > 20
+            && tid.chars().all(|c| c.is_alphanumeric() || c == '-')
+        {
+            info.push(("tenant_id".to_string(), tid.to_string()));
         }
     }
     if let Some(v) = json.get("tenant_region_scope").and_then(|v| v.as_str()) {
-        info.push(("tenant_region".to_string(), v.to_string()));
+        info.push((
+            "tenant_region".to_string(),
+            crate::utils::sanitize::scrub_stored_text(v),
+        ));
     }
     if let Some(v) = json.get("cloud_instance_name").and_then(|v| v.as_str()) {
-        info.push(("cloud_instance".to_string(), v.to_string()));
+        info.push((
+            "cloud_instance".to_string(),
+            crate::utils::sanitize::scrub_stored_text(v),
+        ));
     }
 
     // If it's a federated tenant, the metadata may reference the federation URL
     if let Some(v) = json.get("userinfo_endpoint").and_then(|v| v.as_str()) {
-        if v.contains("adfs") || v.contains("federation") || v.contains("saml") {
-            info.push(("federation_hint".to_string(), v.to_string()));
+        let lower = v.to_ascii_lowercase();
+        if lower.contains("adfs") || lower.contains("federation") || lower.contains("saml") {
+            info.push((
+                "federation_hint".to_string(),
+                crate::utils::sanitize::scrub_stored_text(v),
+            ));
         }
     }
 
@@ -243,24 +280,37 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let domain = cfg_prompt_default(
         "domain",
         "Domain to check for M365 tenant (e.g., example.com)",
-        &target,
+        target,
     )
     .await?;
-    let domain = domain.trim().to_lowercase();
+    let check_autodiscover = cfg_prompt_yes_no(
+        "check_autodiscover",
+        "Check Exchange Autodiscover endpoint for M365 presence?",
+        true,
+    )
+    .await?;
 
-    let base_domain = if domain.starts_with("http") {
-        // Strip scheme if user pasted a URL
-        domain
-            .trim_start_matches("https://")
-            .trim_start_matches("http://")
-            .trim_start_matches("www.")
-            .split('/')
-            .next()
-            .unwrap_or(&domain)
-            .to_string()
+    let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+
+    let domain = domain.trim().to_lowercase();
+    let stripped = domain
+        .strip_prefix("https://")
+        .or_else(|| domain.strip_prefix("http://"))
+        .unwrap_or(&domain);
+    let stripped = stripped.strip_prefix("www.").unwrap_or(stripped);
+    let host_part = stripped.split('/').next().unwrap_or(stripped);
+    let host_part = if host_part.matches(':').count() == 1 {
+        host_part.split(':').next().unwrap_or(host_part)
     } else {
-        domain.clone()
+        host_part
     };
+    let base_domain = host_part.trim_end_matches('.').to_string();
+    if base_domain.is_empty() {
+        anyhow::bail!("Domain must not be empty");
+    }
 
     crate::mprintln!(
         "{}",
@@ -270,7 +320,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let client = build_http_client(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
         .context("Failed to build HTTP client")?;
 
-    let mut outcome = ModuleOutcome::ok();
     let mut tenant_found = false;
     let mut findings_report: Vec<String> = Vec::new();
 
@@ -283,10 +332,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Also try onmicrosoft.com variant
     let clean_domain = base_domain
-        .trim_end_matches(".onmicrosoft.com")
-        .trim_end_matches(".com")
-        .trim_end_matches(".org")
-        .trim_end_matches(".net")
+        .strip_suffix(".onmicrosoft.com")
+        .or_else(|| base_domain.strip_suffix(".com"))
+        .or_else(|| base_domain.strip_suffix(".org"))
+        .or_else(|| base_domain.strip_suffix(".net"))
+        .unwrap_or(&base_domain)
         .split('.')
         .next()
         .unwrap_or(&base_domain)
@@ -306,6 +356,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut confirmed_tenants: Vec<(String, serde_json::Value)> = Vec::new();
 
     for label in &tenant_labels {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&base_domain).await;
         let (status, json) = match probe_oidc(&client, label).await {
             Ok(r) => r,
             Err(e) => {
@@ -354,15 +408,30 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 );
             }
         } else if status == 400 {
-            // 400 with "AADSTS" in body often means tenant exists but is misconfigured
-            crate::mprintln!(
-                "{}",
-                format!(
-                    "[~] '{}' returned HTTP 400 (may indicate misconfigured tenant)",
-                    label
-                )
-                .dimmed()
-            );
+            let err_desc = json
+                .get("error_description")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            if err_desc.contains("AADSTS90002") {
+                crate::mprintln!(
+                    "{}",
+                    format!("[-] '{}' tenant not found (HTTP 400 AADSTS90002)", label).dimmed()
+                );
+            } else if err_desc.contains("AADSTS") {
+                crate::mprintln!(
+                    "{}",
+                    format!(
+                        "[~] '{}' returned HTTP 400 with AADSTS error (may indicate misconfigured/disabled tenant)",
+                        label
+                    )
+                    .dimmed()
+                );
+            } else {
+                crate::mprintln!(
+                    "{}",
+                    format!("[-] '{}' returned HTTP 400 (no AADSTS indicator)", label).dimmed()
+                );
+            }
         } else if status == 404 {
             crate::mprintln!(
                 "{}",
@@ -382,6 +451,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", "\n[*] Phase 2: M365 service subdomain probe".cyan());
 
     for (subdomain, service_name) in M365_SERVICE_SUBDOMAINS {
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&base_domain).await;
         let url = format!("https://{subdomain}.{base_domain}");
         match client
             .get(&url)
@@ -428,15 +501,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // -------------------------------------------------------------------
     // Phase 3: Optional autodiscover check
     // -------------------------------------------------------------------
-    let check_autodiscover = cfg_prompt_yes_no(
-        "check_autodiscover",
-        "Check Exchange Autodiscover endpoint for M365 presence?",
-        true,
-    )
-    .await?;
-
-    if check_autodiscover {
-        match check_m365_mx(&base_domain).await {
+    if check_autodiscover && !ctx.is_cancelled() {
+        ctx.rate_limit(&base_domain).await;
+        match check_m365_mx(&client, &base_domain).await {
             Ok(true) => {
                 crate::mprintln!(
                     "{}",
@@ -492,6 +559,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 "domain": base_domain,
                 "tenant_label": label,
                 "metadata": serde_json::json!({}),
+                "services_found": findings_report,
             });
 
             if let Some(obj) = data.as_object_mut() {

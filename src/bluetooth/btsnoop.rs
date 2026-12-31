@@ -98,14 +98,36 @@ pub fn parse_capture(data: &[u8]) -> Result<ParsedCapture> {
     if version != 1 {
         return Err(anyhow!("unsupported btsnoop version {version}"));
     }
+    let datalink_bytes: [u8; 4] = data
+        .get(12..16)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| anyhow!("btsnoop header too short for datalink"))?;
+    let datalink = u32::from_be_bytes(datalink_bytes);
+    if datalink != DATALINK_H4 && datalink != DATALINK_ANDROID {
+        return Err(anyhow!(
+            "unsupported btsnoop datalink {datalink} (expected H4={DATALINK_H4} or Android={DATALINK_ANDROID})"
+        ));
+    }
     let mut records = Vec::new();
     let mut dropped_records = 0usize;
     let mut truncated = false;
-    let mut pending: std::collections::HashMap<u16, PendingFragment> = std::collections::HashMap::new();
+    // Key pending ACL reassembly by `(handle, sent_by_host)` so concurrent
+    // Host→Controller and Controller→Host fragments on the same handle never mix.
+    let mut pending: std::collections::HashMap<(u16, bool), PendingFragment> =
+        std::collections::HashMap::new();
     let mut off = 16usize;
-    while off + 24 <= data.len() {
+    while let Some(hdr_end) = off.checked_add(24)
+        && hdr_end <= data.len()
+    {
         let included = match data.get(off + 4..off + 8).and_then(|s| s.try_into().ok()) {
-            Some(b) => u32::from_be_bytes(b) as usize,
+            Some(b) => match usize::try_from(u32::from_be_bytes(b)) {
+                Ok(n) => n,
+                Err(e) => {
+                    tracing::debug!("btsnoop included_len overflows usize: {e}");
+                    truncated = true;
+                    break;
+                }
+            },
             None => {
                 truncated = true;
                 break;
@@ -125,19 +147,23 @@ pub fn parse_capture(data: &[u8]) -> Result<ParsedCapture> {
                 break;
             }
         };
-        off += 24;
-        if included == 0 || off + included > data.len() {
+        off = hdr_end;
+        let Some(pkt_end) = off.checked_add(included) else {
+            truncated = true;
+            break;
+        };
+        if included == 0 || pkt_end > data.len() {
             truncated = true;
             break;
         }
-        let pkt = match data.get(off..off + included) {
+        let pkt = match data.get(off..pkt_end) {
             Some(p) => p,
             None => {
                 truncated = true;
                 break;
             }
         };
-        off += included;
+        off = pkt_end;
         let sent_by_host = flags & 0x01 == 0;
         match pkt.first() {
             Some(&HCI_EVENT_PKT) => {
@@ -170,22 +196,33 @@ pub fn parse_capture(data: &[u8]) -> Result<ParsedCapture> {
                 };
                 let handle_flags = u16::from_le_bytes(handle_bytes);
                 let handle = handle_flags & 0x0FFF;
-                // PB flag (bits 12–13): 00/11 = first fragment (non-last),
-                // 01 = continuation, 10 = first and last (complete).
+                // Bluetooth Core Spec Vol 4 Part E §5.4.2:
+                // PB = 0b00 (first non-auto-flushable) or 0b10 (first auto-flushable,
+                // used by ALL Controller→Host first fragments) starts an L2CAP SDU
+                // whose total length is `4 + l2cap_length`.
+                // PB = 0b01 is a continuing fragment.
+                // `declared` (Data_Total_Length) is ALWAYS this single HCI fragment's length.
                 let pb = (handle_flags >> 12) & 0x03;
-                let declared = u16::from_le_bytes(len_bytes) as usize;
-                let fragment = pkt.get(5..).unwrap_or(&[]);
+                let declared = usize::from(u16::from_le_bytes(len_bytes));
+                let raw_frag = pkt.get(5..).unwrap_or(&[]);
+                let Some(fragment) = raw_frag.get(..declared) else {
+                    dropped_records += 1;
+                    continue;
+                };
+                if declared == 0 {
+                    dropped_records += 1;
+                    continue;
+                }
+                let key = (handle, sent_by_host);
                 if pb == 0x01 {
-                    // Continuation: raw SDU bytes, no L2CAP header of its own.
-                    match pending.remove(&handle) {
+                    // Continuation fragment: raw SDU bytes, no L2CAP header.
+                    match pending.remove(&key) {
                         None => {
                             dropped_records += 1;
                         }
                         Some(mut partial) => {
                             let space = partial.expected.saturating_sub(partial.buf.len());
                             if fragment.len() > space {
-                                // Fragment overruns the SDU the first fragment
-                                // declared — a mismatched record, dropped.
                                 dropped_records += 1;
                             } else {
                                 partial.buf.extend_from_slice(fragment);
@@ -198,33 +235,26 @@ pub fn parse_capture(data: &[u8]) -> Result<ParsedCapture> {
                                         payload: partial.buf,
                                     });
                                 } else {
-                                    pending.insert(handle, partial);
+                                    pending.insert(key, partial);
                                 }
                             }
                         }
                     }
-                } else {
-                    if pending.remove(&handle).is_some() {
-                        // A new first fragment abandons the previous partial.
+                } else if pb == 0x00 || pb == 0x02 {
+                    if pending.remove(&key).is_some() {
                         dropped_records += 1;
                     }
-                    if pb == 0x02 {
-                        // First and last: the whole SDU is in this record.
-                        match fragment.get(..declared) {
-                            Some(sdu) => records.push(BtsnoopRecord {
-                                sent_by_host,
-                                timestamp_us: timestamp,
-                                packet_type: HCI_ACL_PKT,
-                                conn_handle: handle,
-                                payload: sdu.to_vec(),
-                            }),
-                            // Declared longer than captured: drop and count
-                            // rather than fabricating a short payload.
-                            None => dropped_records += 1,
-                        }
-                    } else if declared == 0 || fragment.len() > declared {
+                    // First fragment must contain at least the 4-byte L2CAP header
+                    // (`length: u16 LE | cid: u16 LE`) to know the full SDU length.
+                    let (Some(&l0), Some(&l1)) = (fragment.first(), fragment.get(1)) else {
                         dropped_records += 1;
-                    } else if fragment.len() == declared {
+                        continue;
+                    };
+                    let l2cap_expected =
+                        4usize.saturating_add(usize::from(u16::from_le_bytes([l0, l1])));
+                    if fragment.len() > l2cap_expected {
+                        dropped_records += 1;
+                    } else if fragment.len() == l2cap_expected {
                         records.push(BtsnoopRecord {
                             sent_by_host,
                             timestamp_us: timestamp,
@@ -234,15 +264,17 @@ pub fn parse_capture(data: &[u8]) -> Result<ParsedCapture> {
                         });
                     } else {
                         pending.insert(
-                            handle,
+                            key,
                             PendingFragment {
-                                expected: declared,
+                                expected: l2cap_expected,
                                 buf: fragment.to_vec(),
                                 sent_by_host,
                                 timestamp_us: timestamp,
                             },
                         );
                     }
+                } else {
+                    dropped_records += 1;
                 }
             }
             _ => {
@@ -277,42 +309,63 @@ pub struct SignalingPdu {
     pub timestamp_us: u64,
 }
 
-/// Extract L2CAP signalling PDUs from parsed records.
+/// Extract L2CAP signalling PDUs from parsed records (including multiple
+/// concatenated commands per CID 0x0001 frame per Core Spec Vol 3 Part A §4).
 pub fn extract_signaling(records: &[BtsnoopRecord]) -> Vec<SignalingPdu> {
     let mut out = Vec::new();
     for r in records {
         if r.packet_type != HCI_ACL_PKT || r.payload.len() < 4 {
             continue;
         }
-        let len = u16::from_le_bytes([r.payload[0], r.payload[1]]) as usize;
-        let cid = u16::from_le_bytes([r.payload[2], r.payload[3]]);
+        let (Some(&l0), Some(&l1), Some(&c0), Some(&c1)) = (
+            r.payload.first(),
+            r.payload.get(1),
+            r.payload.get(2),
+            r.payload.get(3),
+        ) else {
+            continue;
+        };
+        let len = usize::from(u16::from_le_bytes([l0, l1]));
+        let cid = u16::from_le_bytes([c0, c1]);
         if cid != 0x0001 {
             continue;
         }
-        let sig = match r.payload.get(4..4 + len) {
+        let Some(sig_end) = 4usize.checked_add(len) else {
+            continue;
+        };
+        let sig = match r.payload.get(4..sig_end) {
             Some(s) => s,
             None => continue,
         };
-        if sig.len() < 4 {
-            continue;
+        let mut off = 0usize;
+        while let Some(cmd_hdr_end) = off.checked_add(4)
+            && cmd_hdr_end <= sig.len()
+        {
+            let (Some(&code), Some(&id), Some(&dl0), Some(&dl1)) = (
+                sig.get(off),
+                sig.get(off + 1),
+                sig.get(off + 2),
+                sig.get(off + 3),
+            ) else {
+                break;
+            };
+            let dlen = usize::from(u16::from_le_bytes([dl0, dl1]));
+            let Some(cmd_end) = cmd_hdr_end.checked_add(dlen) else {
+                break;
+            };
+            let Some(data_slice) = sig.get(cmd_hdr_end..cmd_end) else {
+                break;
+            };
+            out.push(SignalingPdu {
+                sent_by_host: r.sent_by_host,
+                handle: r.conn_handle,
+                code,
+                id,
+                data: data_slice.to_vec(),
+                timestamp_us: r.timestamp_us,
+            });
+            off = cmd_end;
         }
-        let code = sig[0];
-        let id = sig[1];
-        let dlen = u16::from_le_bytes([sig[2], sig[3]]) as usize;
-        // A signalling header claiming more data than the PDU carries is a
-        // malformed record: skip the PDU instead of silently truncating it.
-        let Some(data_slice) = sig.get(4..4 + dlen) else {
-            continue;
-        };
-        let data = data_slice.to_vec();
-        out.push(SignalingPdu {
-            sent_by_host: r.sent_by_host,
-            handle: r.conn_handle,
-            code,
-            id,
-            data,
-            timestamp_us: r.timestamp_us,
-        });
     }
     out
 }
@@ -446,16 +499,18 @@ pub fn extract_smp_addresses(records: &[BtsnoopRecord]) -> Result<SmpAddresses> 
         if r.packet_type != HCI_EVENT_PKT || r.payload.len() < 4 {
             continue;
         }
-        // `payload` is `[event_code][param_length][params...]` — H4 drops the
-        // packet-type byte but KEEPS the opcode and the parameter-length byte.
-        // So the opcode is the FIRST byte and the params begin two
-        // octets later; payload 1 is the length, not the sub-event code.
-        let is_conn_complete = r.payload.first() == Some(&0x3E) && r.payload.get(2) == Some(&0x01);
-        if !is_conn_complete {
+        // `payload` is `[event_code][param_length][params...]`.
+        // Handle both `LE_Connection_Complete` (0x01, Core Spec Vol 4 Part E
+        // §7.7.65.1 — NO RPA fields; bytes 11..17 are timing parameters!) and
+        // `LE_Enhanced_Connection_Complete` (0x0A, §7.7.65.10 — carries
+        // `Local_RPA` at p[11..17] and `Peer_RPA` at p[17..23]).
+        if r.payload.first() != Some(&0x3E) {
             continue;
         }
-        // params = Subevent(1)|Status(1)|Handle(2)|Role(1)|AddrType(1)|Addr(6)
-        //          |Local_RPA(6)|Peer_RPA(6)
+        let subevent = match r.payload.get(2).copied() {
+            Some(s @ (0x01 | 0x0A)) => s,
+            _ => continue,
+        };
         let Some(p) = r.payload.get(3..) else {
             continue;
         };
@@ -471,20 +526,21 @@ pub fn extract_smp_addresses(records: &[BtsnoopRecord]) -> Result<SmpAddresses> 
         let (Some(&role), Some(&peer_addr_type)) = (p.get(3), p.get(4)) else {
             continue;
         };
-        // HCI carries BD_ADDR least-significant octet first; reverse the six
-        // on-air octets into display order (most-significant first), which is
-        // what this struct's contract — and the SMP c1 `p2` layout — expect.
         let Some(peer_on_air) = p.get(5..11) else {
             continue;
         };
         let peer_addr = on_air_to_display(peer_on_air);
-        // The event also carries the resolvable private addresses actually
-        // used on the link. SMP c1 is computed over the RPA pair when the
-        // link used RPAs, so a non-zero RPA field wins over the identity
-        // address; the fields are all-zero only when the capture predates
-        // them or the link used identity addresses throughout.
-        let peer_rpa = p.get(17..23).filter(|s| is_nonzero_addr(s));
-        let local_rpa = p.get(11..17).filter(|s| is_nonzero_addr(s));
+        // Only subevent 0x0A (`LE_Enhanced_Connection_Complete`) carries RPA
+        // fields at offsets 11..17 and 17..23. On subevent 0x01 those bytes
+        // are Connection_Interval / Peripheral_Latency / Supervision_Timeout.
+        let (local_rpa, peer_rpa) = if subevent == 0x0A {
+            (
+                p.get(11..17).filter(|s| is_nonzero_addr(s)),
+                p.get(17..23).filter(|s| is_nonzero_addr(s)),
+            )
+        } else {
+            (None, None)
+        };
         // btsnoop v1 has no local-bdaddr in the header — recover it from a
         // `Read_BD_ADDR` command-complete elsewhere in the same capture when
         // one was logged, rather than always leaving the local half of the
@@ -506,20 +562,10 @@ pub fn extract_smp_addresses(records: &[BtsnoopRecord]) -> Result<SmpAddresses> 
             // Local device is the master. In LE the initiator (the Central that
             // sends Pairing Request) becomes the master, so ia/iat are the LOCAL
             // address and ra/rat are the peer's.
-            (
-                local_eff_type,
-                local_eff_addr,
-                peer_eff_type,
-                peer_eff_addr,
-            )
+            (local_eff_type, local_eff_addr, peer_eff_type, peer_eff_addr)
         } else {
             // Local device is the slave/responder: the peer is the initiator.
-            (
-                peer_eff_type,
-                peer_eff_addr,
-                local_eff_type,
-                local_eff_addr,
-            )
+            (peer_eff_type, peer_eff_addr, local_eff_type, local_eff_addr)
         };
         return Ok(SmpAddresses { iat, ia, rat, ra });
     }
@@ -543,10 +589,12 @@ pub fn extract_encryption_changes(records: &[BtsnoopRecord]) -> Vec<(u16, bool, 
             continue;
         };
         if p.len() >= 4
+            && p.first() == Some(&0)
             && let (Some(&lo), Some(&hi), Some(&enabled)) = (p.get(1), p.get(2), p.get(3))
         {
             let handle = u16::from_le_bytes([lo, hi]);
-            out.push((handle, enabled == 0x01, 0));
+            // 0x01 = E0 (BR/EDR) or AES-CCM (LE), 0x02 = AES-CCM (BR/EDR SC).
+            out.push((handle, enabled != 0, 0));
         }
     }
     out
@@ -748,20 +796,23 @@ mod tests {
     }
 
     /// PB fragments must be reassembled: a continuation is SDU bytes, not a
-    /// fresh L2CAP header, and the completed SDU decodes as one record.
+    /// fresh L2CAP header, and the completed SDU decodes as one record (for
+    /// both PB=0x00 Host→Controller and PB=0x02 Controller→Host first packets).
     #[test]
     fn pb_fragments_are_reassembled() {
         let sdu: [u8; 12] = [8, 0, 0x01, 0x00, 0x02, 0x07, 4, 0, 0x03, 0x00, 0x11, 0x00];
-        let mut data = capture_header();
-        push_record(&mut data, &acl_pkt(0x000B, 0x00, 12, &sdu[..8]), false);
-        push_record(&mut data, &acl_pkt(0x000B, 0x01, 4, &sdu[8..]), false);
-        let parsed = parse_capture(&data).expect("parse_capture"); // audit-allow: test
-        assert!(!parsed.truncated); // audit-allow: test
-        assert_eq!(parsed.dropped_records, 0); // audit-allow: test
-        assert_eq!(parsed.records.len(), 1); // audit-allow: test
-        assert_eq!(parsed.records[0].payload, sdu.to_vec()); // audit-allow: test
-        let sig = extract_signaling(&parsed.records);
-        assert_eq!(sig.len(), 1); // audit-allow: test
+        for first_pb in [0x00u8, 0x02u8] {
+            let mut data = capture_header();
+            push_record(&mut data, &acl_pkt(0x000B, first_pb, 8, &sdu[..8]), false);
+            push_record(&mut data, &acl_pkt(0x000B, 0x01, 4, &sdu[8..]), false);
+            let parsed = parse_capture(&data).expect("parse_capture"); // audit-allow: test
+            assert!(!parsed.truncated); // audit-allow: test
+            assert_eq!(parsed.dropped_records, 0); // audit-allow: test
+            assert_eq!(parsed.records.len(), 1); // audit-allow: test
+            assert_eq!(parsed.records[0].payload, sdu.to_vec()); // audit-allow: test
+            let sig = extract_signaling(&parsed.records);
+            assert_eq!(sig.len(), 1); // audit-allow: test
+        }
     }
 
     /// An ACL record declaring more bytes than were captured is dropped and
@@ -778,21 +829,21 @@ mod tests {
 
         let mut data2 = capture_header();
         let sdu: [u8; 12] = [8, 0, 0x01, 0x00, 0x02, 0x07, 4, 0, 0x03, 0x00, 0x11, 0x00];
-        push_record(&mut data2, &acl_pkt(0x000B, 0x00, 12, &sdu[..8]), false);
+        push_record(&mut data2, &acl_pkt(0x000B, 0x02, 8, &sdu[..8]), false);
         let parsed2 = parse_capture(&data2).expect("parse_capture"); // audit-allow: test
         assert!(parsed2.records.is_empty()); // audit-allow: test
         assert!(parsed2.truncated); // audit-allow: test
         assert_eq!(parsed2.dropped_records, 1); // audit-allow: test
     }
 
-    /// Non-zero Local/Peer RPA fields on the link win over the identity
-    /// addresses in the SMP c1 quadruple.
+    /// Non-zero Local/Peer RPA fields on `LE_Enhanced_Connection_Complete`
+    /// (subevent 0x0A) win over the identity addresses in the SMP c1 quadruple.
     #[test]
     fn smp_addresses_prefer_on_link_rpas() {
         let mut data = capture_header();
         let mut ev = vec![HCI_EVENT_PKT, 0x3E];
         let mut p: Vec<u8> = Vec::new();
-        p.push(0x01); // Subevent LE Connection Complete
+        p.push(0x0A); // Subevent LE Enhanced Connection Complete
         p.push(0); // Status
         p.extend_from_slice(&0x0040u16.to_le_bytes());
         p.push(0); // master: local is initiator

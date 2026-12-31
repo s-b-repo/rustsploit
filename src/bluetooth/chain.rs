@@ -303,8 +303,9 @@ pub struct PlannedStep {
 /// produced nothing, which the planner treats as "unrestricted" rather than
 /// "nothing is possible".
 async fn probe_radio_caps() -> RadioCaps {
-    let outcome = crate::commands::run_module_collecting("scanners/bluetooth/controller_info", "", false)
-        .await;
+    let outcome =
+        crate::commands::run_module_collecting("scanners/bluetooth/controller_info", "", false)
+            .await;
     let Ok(outcome) = outcome else {
         return RadioCaps::default();
     };
@@ -368,9 +369,7 @@ fn transport_for(module: &str, dev: &BtDevice) -> Option<Transport> {
     // A module the matrix does mention is reachable when the device carries
     // at least one of the class tags that selected it.
     let classes = dev.classes();
-    let any = tags
-        .iter()
-        .any(|t| classes.iter().any(|c| *c == *t));
+    let any = tags.iter().any(|t| classes.iter().any(|c| *c == *t));
     if !any {
         return None;
     }
@@ -668,8 +667,8 @@ impl ChainOutcome {
 /// re-attack every device already worked, and — worse — the next save in
 /// the loop would overwrite the unreadable file with that empty map,
 /// destroying the history outright. The chain refuses to run instead.
-fn load_inventory() -> Result<std::collections::HashMap<String, crate::bluetooth::inventory::InventoryEntry>>
-{
+fn load_inventory()
+-> Result<std::collections::HashMap<String, crate::bluetooth::inventory::InventoryEntry>> {
     load_inventory_from(&crate::bluetooth::inventory::inventory_path()?)
 }
 
@@ -753,14 +752,8 @@ fn apply_device_facts(dev: &mut BtDevice, findings: &[Finding], mac: &str) {
         }
         for (key, slot) in [
             ("fastpair_service", &mut dev.fastpair_service),
-            (
-                "fastpair_pairing_mode",
-                &mut dev.fastpair_pairing_mode,
-            ),
-            (
-                "fastpair_steady_state",
-                &mut dev.fastpair_steady_state,
-            ),
+            ("fastpair_pairing_mode", &mut dev.fastpair_pairing_mode),
+            ("fastpair_steady_state", &mut dev.fastpair_steady_state),
         ] {
             if let Some(v) = data.get(key).and_then(|v| v.as_bool()) {
                 *slot |= v;
@@ -795,11 +788,7 @@ async fn run_classic_scan_with_sdp(
     let ran = crate::context::RUN_CONTEXT
         .scope(
             std::sync::Arc::new(rc),
-            crate::commands::run_module_collecting(
-                "scanners/bluetooth/classic_scan",
-                mac,
-                false,
-            ),
+            crate::commands::run_module_collecting("scanners/bluetooth/classic_scan", mac, false),
         )
         .await;
     let store = crate::tenant::resolve();
@@ -884,7 +873,10 @@ pub async fn run_chain(
         crate::meprintln!(
             "[!] chain[{mac}] has no transport facts in inventory — probing with ble_scan + classic_scan first."
         );
-        for probe_module in ["scanners/bluetooth/ble_scan", "scanners/bluetooth/classic_scan"] {
+        for probe_module in [
+            "scanners/bluetooth/ble_scan",
+            "scanners/bluetooth/classic_scan",
+        ] {
             let ran = if probe_module == "scanners/bluetooth/classic_scan" {
                 run_classic_scan_with_sdp(ctx, &mac).await
             } else {
@@ -944,8 +936,7 @@ pub async fn run_chain(
         outcome.steps.iter().map(|s| s.module.clone()).collect();
     let mut inventory_save_blocked = false;
     let mut idx = 0usize;
-    while idx < planned.len() {
-        let step = planned[idx].clone();
+    while let Some(step) = planned.get(idx).cloned() {
         idx += 1;
         if executed.contains(&step.module) {
             continue;
@@ -1124,9 +1115,13 @@ pub async fn run_chain(
         "[*] chain[{mac}] complete — {} step(s) run, {} hit(s), {} skipped.",
         outcome.steps.len(),
         hits,
-        planned
-            .len()
-            .saturating_sub(outcome.steps.iter().filter(|s| s.skipped_reason.is_none()).count())
+        planned.len().saturating_sub(
+            outcome
+                .steps
+                .iter()
+                .filter(|s| s.skipped_reason.is_none())
+                .count()
+        )
     );
     Ok(outcome)
 }
@@ -1190,49 +1185,42 @@ mod tests {
     /// LE-only device. A matrix-module gate keyed on the device's class tags
     /// cannot make that mistake — `classic-bnep-reachable` is only ever
     /// emitted for a Classic device.
-#[test]
-fn classic_only_modules_are_not_handed_to_a_le_only_device() {
-    let le_only = BtDevice {
-        mac: "AA:BB:CC:DD:EE:FF".into(),
-        le: true,
-        ..Default::default()
-    };
-    // The matrix does select `blueborne_full` for the bnep row, but only via
-    // a class tag a LE-only device never carries.
-    assert!(  // audit-allow: test
-        !crate::bluetooth::matrix::selecting_classes("exploits/bluetooth/blueborne_full")
-            .is_empty(),
-        "sanity: blueborne_full is a matrix module"
-    ); // audit-allow: test
-    let plan_out = build_plan(&le_only, &RadioCaps::default(), &["bnep-open".to_string()]);
-    assert!(  // audit-allow: test
-        !plan_out
+    #[test]
+    fn classic_only_modules_are_not_handed_to_a_le_only_device() {
+        let le_only = BtDevice {
+            mac: "AA:BB:CC:DD:EE:FF".into(),
+            le: true,
+            ..Default::default()
+        };
+        // The matrix does select `blueborne_full` for the bnep row, but only via
+        // a class tag a LE-only device never carries.
+        let bb_classes =
+            crate::bluetooth::matrix::selecting_classes("exploits/bluetooth/blueborne_full");
+        assert!(!bb_classes.is_empty(), "blueborne_full is a matrix module"); // audit-allow: test
+        let plan_out = build_plan(&le_only, &RadioCaps::default(), &["bnep-open".to_string()]);
+        let has_bb = plan_out
             .iter()
-            .any(|s| s.module == "exploits/bluetooth/blueborne_full"),
-        "plan: {:?}",
-        plan_out.iter().map(|s| &s.module).collect::<Vec<_>>()
-    ); // audit-allow: test
-    assert!(  // audit-allow: test
-        !plan_out
+            .any(|s| s.module == "exploits/bluetooth/blueborne_full");
+        assert!(!has_bb, "LE plan must not contain blueborne_full"); // audit-allow: test
+        let has_hidp = plan_out
             .iter()
-            .any(|s| s.module == "exploits/bluetooth/hidp_classic"),
-        "a Classic HID module must not reach a LE device"
-    ); // audit-allow: test
-}
+            .any(|s| s.module == "exploits/bluetooth/hidp_classic");
+        assert!(!has_hidp, "Classic HID module must not reach a LE device"); // audit-allow: test
+    }
 
-/// `selecting_classes` is the transport oracle: a module recommended only
-/// through a Classic row can never be selected by a LE-only tag set.
-#[test]
-fn selecting_classes_tells_the_two_transports_apart() {
-    let bnep = crate::bluetooth::matrix::selecting_classes("exploits/bluetooth/blueborne_full");
-    assert_eq!(bnep, vec!["classic-bnep-reachable"]); // audit-allow: test
-    let smp = crate::bluetooth::matrix::selecting_classes("exploits/bluetooth/smp_invalid_curve");
-    assert_eq!(smp, vec!["le-pairing-mode-observed"]); // audit-allow: test
-    // A module the matrix never mentions has no selecting classes at all.
-    assert!(  // audit-allow: test
-        crate::bluetooth::matrix::selecting_classes("creds/bluetooth/classic_pin").is_empty()
-    ); // audit-allow: test
-}
+    /// `selecting_classes` is the transport oracle: a module recommended only
+    /// through a Classic row can never be selected by a LE-only tag set.
+    #[test]
+    fn selecting_classes_tells_the_two_transports_apart() {
+        let bnep = crate::bluetooth::matrix::selecting_classes("exploits/bluetooth/blueborne_full");
+        assert_eq!(bnep, vec!["classic-bnep-reachable"]); // audit-allow: test
+        let smp =
+            crate::bluetooth::matrix::selecting_classes("exploits/bluetooth/smp_invalid_curve");
+        assert_eq!(smp, vec!["le-pairing-mode-observed"]); // audit-allow: test
+        // A module the matrix never mentions has no selecting classes at all.
+        let pin = crate::bluetooth::matrix::selecting_classes("creds/bluetooth/classic_pin");
+        assert!(pin.is_empty()); // audit-allow: test
+    }
 
     fn finding(kind: FindingKind, message: &str, data: serde_json::Value) -> Finding {
         Finding {
@@ -1380,11 +1368,12 @@ fn selecting_classes_tells_the_two_transports_apart() {
         };
         assert!(outcome_plan(&dev, &[]).is_empty()); // audit-allow: test
         let rows = outcome_plan(&dev, &["bnep-open".to_string()]);
-        assert!(  // audit-allow: test
-            rows.iter().any(|r| r.module == "exploits/bluetooth/blueborne_full"),
-            "rows: {rows:?}"
-        ); // audit-allow: test
-        assert!(rows.iter().all(|r| r.because.contains("observed")), "rows: {rows:?}"); // audit-allow: test
+        let has_bb = rows
+            .iter()
+            .any(|r| r.module == "exploits/bluetooth/blueborne_full");
+        assert!(has_bb, "rows: {rows:?}"); // audit-allow: test
+        let all_obs = rows.iter().all(|r| r.because.contains("observed"));
+        assert!(all_obs, "rows: {rows:?}"); // audit-allow: test
     }
 
     /// A LE-only device must never be handed a BR/EDR-only exploit, even when
@@ -1415,7 +1404,8 @@ fn selecting_classes_tells_the_two_transports_apart() {
             .iter()
             .find(|s| s.module == "exploits/bluetooth/wpair")
             .expect("fastpair chain recommends wpair"); // audit-allow: test
-        assert!(step.interactive, "wpair owns stdin and must not be dispatched"); // audit-allow: test
+        let interactive = step.interactive;
+        assert!(interactive, "wpair owns stdin and must not be dispatched"); // audit-allow: test
     }
 
     /// Classic devices are re-enumerated with SDP on — the fix for the
@@ -1428,14 +1418,18 @@ fn selecting_classes_tells_the_two_transports_apart() {
             ..Default::default()
         };
         let plan_out = build_plan(&dev, &RadioCaps::default(), &[]);
-        assert!(  // audit-allow: test
-            plan_out
-                .iter()
-                .any(|s| s.module == "scanners/bluetooth/classic_scan" && s.phase == Phase::Recon)
-        );
-        // audit-allow: test
-        assert!(!plan_out.iter().any(|s| s.module == "scanners/bluetooth/ble_scan")); // audit-allow: test
-        assert!(plan_out.iter().any(|s| s.module == "creds/bluetooth/classic_pin")); // audit-allow: test
+        let has_classic_recon = plan_out
+            .iter()
+            .any(|s| s.module == "scanners/bluetooth/classic_scan" && s.phase == Phase::Recon);
+        assert!(has_classic_recon); // audit-allow: test
+        let has_ble = plan_out
+            .iter()
+            .any(|s| s.module == "scanners/bluetooth/ble_scan");
+        assert!(!has_ble); // audit-allow: test
+        let has_pin = plan_out
+            .iter()
+            .any(|s| s.module == "creds/bluetooth/classic_pin");
+        assert!(has_pin); // audit-allow: test
     }
 
     /// The exploit half of a Classic chain is gated on ACL capability: a radio
@@ -1458,13 +1452,10 @@ fn selecting_classes_tells_the_two_transports_apart() {
             },
             &[],
         );
-        assert!(  // audit-allow: test
-            !restricted
-                .iter()
-                .any(|s| s.module == "exploits/bluetooth/lmp_injector"),
-            "restricted plan: {:?}",
-            restricted.iter().map(|s| &s.module).collect::<Vec<_>>()
-        ); // audit-allow: test
+        let has_lmp = restricted
+            .iter()
+            .any(|s| s.module == "exploits/bluetooth/lmp_injector");
+        assert!(!has_lmp, "restricted plan must omit lmp_injector"); // audit-allow: test
         // `known: false` must NOT gate: a headless box is still allowed the
         // BLE/BlueZ half of a chain.
         let headless = build_plan(
@@ -1476,17 +1467,15 @@ fn selecting_classes_tells_the_two_transports_apart() {
             },
             &[],
         );
-        assert_eq!(  // audit-allow: test
-            headless
-                .iter()
-                .filter(|s| s.module == "exploits/bluetooth/lmp_injector")
-                .count(),
-            unrestricted
-                .iter()
-                .filter(|s| s.module == "exploits/bluetooth/lmp_injector")
-                .count(),
-            "an unknown capability must not gate anything"
-        ); // audit-allow: test
+        let h_cnt = headless
+            .iter()
+            .filter(|s| s.module == "exploits/bluetooth/lmp_injector")
+            .count();
+        let u_cnt = unrestricted
+            .iter()
+            .filter(|s| s.module == "exploits/bluetooth/lmp_injector")
+            .count();
+        assert_eq!(h_cnt, u_cnt, "unknown capability must not gate anything"); // audit-allow: test
     }
 
     /// Destructive payloads are flagged so the executor can require the
@@ -1518,12 +1507,9 @@ fn selecting_classes_tells_the_two_transports_apart() {
         };
         let plan_out = static_plan(&dev);
         for s in &plan_out {
-            assert_ne!(  // audit-allow: test
-                transport_of(&s.module),
-                Some(crate::module::TargetKind::Network),
-                "{} is a Network module and cannot target a radio device",
-                s.module
-            );
+            let kind = transport_of(&s.module);
+            let net = Some(crate::module::TargetKind::Network);
+            assert_ne!(kind, net, "{} is a Network module", s.module); // audit-allow: test
         }
     }
 
@@ -1567,7 +1553,8 @@ fn selecting_classes_tells_the_two_transports_apart() {
         };
         let mut last = 0;
         for s in &plan_out {
-            assert!(rank(s.phase) >= last, "{} ({}) is out of phase order", s.module, s.phase.label()); // audit-allow: test
+            let ok = rank(s.phase) >= last;
+            assert!(ok, "{} ({}) out of phase order", s.module, s.phase.label()); // audit-allow: test
             last = rank(s.phase);
         }
     }
@@ -1600,7 +1587,10 @@ fn selecting_classes_tells_the_two_transports_apart() {
         assert_eq!(dev.class_of_device, Some(0x240404)); // audit-allow: test
         // And the populated device now selects the OBEX matrix row.
         let plan_out = build_plan(&dev, &RadioCaps::default(), &[]);
-        assert!(plan_out.iter().any(|s| s.module == "exploits/bluetooth/bluebug_obex")); // audit-allow: test
+        let has_obex = plan_out
+            .iter()
+            .any(|s| s.module == "exploits/bluetooth/bluebug_obex");
+        assert!(has_obex); // audit-allow: test
     }
 
     /// A probe-derived tag must select its outcome exploit when the chain
@@ -1622,7 +1612,10 @@ fn selecting_classes_tells_the_two_transports_apart() {
         apply_device_facts(&mut dev, &probe_findings, "AA:BB:CC:DD:EE:FF");
         let tags = tags_from_findings(&probe_findings);
         let rows = outcome_plan(&dev, &tags);
-        assert!(rows.iter().any(|r| r.module == "exploits/bluetooth/blueborne_full")); // audit-allow: test
+        let has_bb = rows
+            .iter()
+            .any(|r| r.module == "exploits/bluetooth/blueborne_full");
+        assert!(has_bb); // audit-allow: test
     }
 
     /// 8.50: an unreadable inventory must error (so the chain refuses to
@@ -1642,7 +1635,7 @@ fn selecting_classes_tells_the_two_transports_apart() {
             panic!("create_dir_all failed: {e}"); // audit-allow: test
         }
         let corrupt = "{corrupt!!";
-        if let Err(e) = std::fs::write(&path, corrupt) {
+        if let Err(e) = crate::utils::persistence::atomic_write_private(&path, corrupt.as_bytes()) {
             panic!("write failed: {e}"); // audit-allow: test
         }
         assert!(load_inventory_from(&path).is_err()); // audit-allow: test

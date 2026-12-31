@@ -47,19 +47,19 @@ fn device_map() -> &'static HashMap<u32, KnownDevice> {
                 continue;
             }
             let cols = parse_csv_line(line);
-            if cols.len() < 6 {
+            let [c0, c1, c2, c3, _, c5, ..] = cols.as_slice() else {
                 continue;
-            }
-            let Ok(model_id) = cols[0].trim().parse::<u32>() else {
+            };
+            let Ok(model_id) = c0.trim().parse::<u32>() else {
                 continue;
             };
             map.insert(
                 model_id,
                 KnownDevice {
-                    name: cols[1].trim().to_string(),
-                    manufacturer: cols[2].trim().to_string(),
-                    device_type: cols[3].trim().to_string(),
-                    supports_tracking: cols[5].trim().eq_ignore_ascii_case("true"),
+                    name: c1.trim().to_string(),
+                    manufacturer: c2.trim().to_string(),
+                    device_type: c3.trim().to_string(),
+                    supports_tracking: c5.trim().eq_ignore_ascii_case("true"),
                 },
             );
         }
@@ -197,23 +197,23 @@ pub fn parse_service_data(data: &[u8]) -> Option<FastPairServiceData> {
     // advertising `10 60 08 42 42 54 43 fe 21 fd a3` (version 1, a 6-byte
     // account-key filter and a 2-byte salt). That is the steady-state shape
     // and the prime WhisperPair target, so the operator never saw it.
-    if data.len() < 2 {
+    let Some((&ver_flags, mut cursor)) = data.split_first() else {
+        return None;
+    };
+    if cursor.is_empty() {
         return None;
     }
-    let version = data[0] >> 4;
+    let version = ver_flags >> 4;
     if version > 1 {
         return None;
     }
 
     let mut out = FastPairServiceData::default();
-    let mut i = 1usize;
-    while i < data.len() {
-        let header = data[i];
+    while let Some((&header, after)) = cursor.split_first() {
         let len = usize::from(header >> 4);
         let ftype = header & 0x0F;
-        i += 1;
-        let body = data.get(i..i + len)?;
-        i += len;
+        let (body, rest) = after.split_at_checked(len)?;
+        cursor = rest;
         match ftype {
             field_type::MODEL_ID => {
                 if body.len() == 3 {
@@ -241,9 +241,9 @@ pub fn parse_service_data(data: &[u8]) -> Option<FastPairServiceData> {
 
 /// Pack three bytes into the 24-bit Fast Pair model ID.
 fn model_id_from_bytes(bytes: &[u8]) -> u32 {
-    let b0 = bytes.first().copied().unwrap_or(0) as u32;
-    let b1 = bytes.get(1).copied().unwrap_or(0) as u32;
-    let b2 = bytes.get(2).copied().unwrap_or(0) as u32;
+    let b0 = u32::from(bytes.first().copied().unwrap_or(0));
+    let b1 = u32::from(bytes.get(1).copied().unwrap_or(0));
+    let b2 = u32::from(bytes.get(2).copied().unwrap_or(0));
     (b0 << 16) | (b1 << 8) | b2
 }
 
@@ -364,10 +364,12 @@ pub async fn fetch_from_metadata_api(model_id: u32) -> Result<Option<String>> {
             resp.status()
         ));
     }
-    let body = resp
-        .text()
+    const MAX_METADATA_BODY: usize = 256 * 1024;
+    let raw = crate::utils::safe_io::read_http_body_capped(resp, MAX_METADATA_BODY)
         .await
         .map_err(|e| anyhow!("reading metadata API response: {e}"))?;
+    let body = String::from_utf8(raw)
+        .map_err(|e| anyhow!("metadata API response is not valid UTF-8: {e}"))?;
 
     Ok(extract_antispoofing_key_from_response(&body))
 }
@@ -485,14 +487,21 @@ fn cache_key(model_id: u32, key: &str) {
         for (id, k) in guard.iter() {
             content.push_str(&format!("{:06X} {}\n", id, k));
         }
-        if let Err(e) = std::fs::write(&path, content) {
-            tracing::debug!("wpair: failed to write key cache: {}", e);
+        if let Err(e) = crate::utils::persistence::atomic_write_private(&path, content.as_bytes()) {
+            tracing::debug!("wpair: failed to write key cache: {e:#}");
         }
     }
 }
 
 fn cached_key(model_id: u32) -> Option<String> {
-    key_cache().lock().ok()?.get(&model_id).cloned()
+    let guard = match key_cache().lock() {
+        Ok(g) => g,
+        Err(poisoned) => {
+            tracing::warn!("wpair: key cache mutex poisoned — recovering its contents");
+            poisoned.into_inner()
+        }
+    };
+    guard.get(&model_id).cloned()
 }
 
 #[cfg(test)]
@@ -503,19 +512,14 @@ mod tests {
     #[test]
     fn bare_model_id_is_pairing_mode() {
         let parsed = parse_service_data(&[0x05, 0x82, 0xFD]);
-        assert_eq!( // audit-allow: test
-            // audit-allow: test
-            parsed,
-            Some(FastPairServiceData {
-                model_id: Some(0x0582FD),
-                pairing_mode: true,
-                ..Default::default()
-            })
-        );
-        assert_eq!( // audit-allow: test
-            model_id_from_service_data(&[0x05, 0x82, 0xFD]),
-            Some(0x0582FD)
-        ); // audit-allow: test
+        let expected = Some(FastPairServiceData {
+            model_id: Some(0x0582FD),
+            pairing_mode: true,
+            ..Default::default()
+        });
+        assert_eq!(parsed, expected); // audit-allow: test
+        let mid = model_id_from_service_data(&[0x05, 0x82, 0xFD]);
+        assert_eq!(mid, Some(0x0582FD)); // audit-allow: test
         assert!(!is_account_key_filter(&[0x05, 0x82, 0xFD])); // audit-allow: test
     }
 

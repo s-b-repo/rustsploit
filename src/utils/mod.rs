@@ -35,7 +35,9 @@ pub(crate) mod wordlist;
 
 use colored::Colorize;
 
-pub(crate) use privilege::{is_root, require_root, set_secure_permissions};
+pub(crate) use privilege::{
+    is_root, require_root, set_secure_permissions, set_secure_permissions_async,
+};
 
 // ============================================================
 // URL ENCODING HELPER (replaces unmaintained `urlencoding` crate)
@@ -102,7 +104,6 @@ pub(crate) use safe_io::read_http_body_capped;
 // --- network.rs ---
 pub(crate) use http_ua::USER_AGENTS;
 pub(crate) use network::blocking_tcp_connect;
-pub(crate) use network::blocking_udp_bind;
 pub(crate) use network::build_http_client;
 pub(crate) use network::get_global_source_port;
 pub(crate) use network::header_string;

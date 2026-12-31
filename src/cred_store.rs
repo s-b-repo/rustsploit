@@ -3,7 +3,7 @@ use std::path::PathBuf;
 use colored::Colorize;
 use once_cell::sync::Lazy;
 use serde::{Deserialize, Serialize};
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 
 /// Type of credential stored.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -26,8 +26,9 @@ impl std::fmt::Display for CredType {
     }
 }
 
-/// A single credential entry.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A single credential entry. Manual `Debug` redacts `secret` so `{:?}`
+/// logging or error formatting never leaks plaintext passwords/keys/tokens.
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CredEntry {
     pub id: String,
     pub host: String,
@@ -39,6 +40,23 @@ pub struct CredEntry {
     pub source_module: String,
     pub timestamp: String,
     pub valid: bool,
+}
+
+impl std::fmt::Debug for CredEntry {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CredEntry")
+            .field("id", &self.id)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("service", &self.service)
+            .field("username", &self.username)
+            .field("secret", &"[REDACTED]")
+            .field("cred_type", &self.cred_type)
+            .field("source_module", &self.source_module)
+            .field("timestamp", &self.timestamp)
+            .field("valid", &self.valid)
+            .finish()
+    }
 }
 
 /// Parameters for adding a new credential.
@@ -56,6 +74,10 @@ pub struct NewCred<'a> {
 /// Argon2id + ChaCha20-Poly1305 when `RUSTSPLOIT_CRED_PASSPHRASE` is set).
 pub struct CredStore {
     entries: RwLock<Vec<CredEntry>>,
+    /// Serializes mutate+save transactions so concurrent writers land on disk
+    /// in order while readers (`list`/`search`) are NOT blocked across CPU-heavy
+    /// Argon2id encryption and disk I/O.
+    save_lock: Mutex<()>,
     file_path: PathBuf,
     passphrase: Option<zeroize::Zeroizing<String>>,
     /// When `Some`, persistence is refused (e.g. `$HOME` unset, or an encrypted
@@ -122,9 +144,7 @@ fn decrypt_creds_envelope(
         aead::{Aead, KeyInit, Payload},
     };
     let pass = passphrase.ok_or_else(|| {
-        anyhow::anyhow!(
-            "creds.json is encrypted; set RUSTSPLOIT_CRED_PASSPHRASE to unlock it"
-        )
+        anyhow::anyhow!("creds.json is encrypted; set RUSTSPLOIT_CRED_PASSPHRASE to unlock it")
     })?;
     let version = envelope
         .get("version")
@@ -179,6 +199,26 @@ fn decrypt_creds_envelope(
     Ok(serde_json::from_slice(plaintext.as_slice())?)
 }
 
+fn write_cred_backup_0600_sync(backup: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let mut f = opts.open(backup)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    f.write_all(contents)?;
+    f.sync_all()?;
+    Ok(())
+}
+
 impl CredStore {
     fn new() -> Self {
         match crate::config::rustsploit_home_dir() {
@@ -189,6 +229,7 @@ impl CredStore {
                 );
                 Self {
                     entries: RwLock::new(Vec::new()),
+                    save_lock: Mutex::new(()),
                     file_path: PathBuf::new(),
                     passphrase: env_store_passphrase(),
                     persist_disabled_reason: Some(e.to_string()),
@@ -211,117 +252,103 @@ impl CredStore {
         let mut persist_disabled_reason: Option<String> = None;
 
         // Synchronous load at init time (refusing symlinks via O_NOFOLLOW).
-        let entries = if file_path.exists() {
-            let mut opts = std::fs::OpenOptions::new();
-            opts.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                opts.custom_flags(crate::native::io::O_NOFOLLOW);
-            }
-            let read_res = opts.open(&file_path).and_then(|mut f| {
-                let mut s = String::new();
-                std::io::Read::read_to_string(&mut f, &mut s)?;
-                Ok(s)
-            });
-            match read_res {
-                Ok(contents) => match serde_json::from_str::<serde_json::Value>(&contents) {
-                    Ok(value)
-                        if value
-                            .get("encrypted")
-                            .and_then(|v| v.as_bool())
-                            .unwrap_or(false) =>
-                    {
-                        match decrypt_creds_envelope(
-                            &value,
-                            passphrase.as_ref().map(|p| p.as_str()),
-                        ) {
-                            Ok(data) => data,
-                            Err(e) => {
-                                eprintln!(
-                                    "[!] Error: {e}. Refusing to overwrite encrypted creds.json."
-                                );
-                                persist_disabled_reason = Some(e.to_string());
-                                Vec::new()
-                            }
-                        }
-                    }
-                    Ok(value) => match serde_json::from_value::<Vec<CredEntry>>(value) {
-                        Ok(data) => {
-                            if passphrase.is_some() && !data.is_empty() {
-                                eprintln!(
-                                    "[*] Loaded legacy plaintext creds.json; next save will encrypt it."
-                                );
-                            }
-                            data
-                        }
+        let mut opts = std::fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(crate::native::io::O_NOFOLLOW);
+        }
+        let read_res = opts.open(&file_path).and_then(|mut f| {
+            let mut s = String::new();
+            std::io::Read::read_to_string(&mut f, &mut s)?;
+            Ok(s)
+        });
+        let entries = match read_res {
+            Ok(contents) => match serde_json::from_str::<serde_json::Value>(&contents) {
+                Ok(value)
+                    if value
+                        .get("encrypted")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false) =>
+                {
+                    match decrypt_creds_envelope(&value, passphrase.as_ref().map(|p| p.as_str())) {
+                        Ok(data) => data,
                         Err(e) => {
                             eprintln!(
-                                "[!] Warning: creds.json is corrupted ({}). Starting fresh.",
-                                e
+                                "[!] Error: {e}. Refusing to overwrite encrypted creds.json."
                             );
-                            let backup = file_path.with_extension("json.bak");
-                            if let Err(e) = std::fs::copy(&file_path, &backup) {
-                                eprintln!("[!] Failed to backup corrupted creds.json: {}", e);
-                            } else {
-                                #[cfg(unix)]
-                                {
-                                    use std::os::unix::fs::PermissionsExt;
-                                    if let Err(e) = std::fs::set_permissions(
-                                        &backup,
-                                        std::fs::Permissions::from_mode(0o600),
-                                    ) {
-                                        eprintln!(
-                                            "[!] Failed to tighten creds.json.bak perms: {}",
-                                            e
-                                        );
-                                    }
-                                }
-                            }
+                            persist_disabled_reason = Some(e.to_string());
                             Vec::new()
                         }
-                    },
+                    }
+                }
+                Ok(value) => match serde_json::from_value::<Vec<CredEntry>>(value) {
+                    Ok(data) => {
+                        if passphrase.is_some() && !data.is_empty() {
+                            eprintln!(
+                                "[*] Loaded legacy plaintext creds.json; next save will encrypt it."
+                            );
+                        }
+                        data
+                    }
                     Err(e) => {
                         eprintln!(
                             "[!] Warning: creds.json is corrupted ({}). Starting fresh.",
                             e
                         );
                         let backup = file_path.with_extension("json.bak");
-                        if let Err(e) = std::fs::copy(&file_path, &backup) {
-                            eprintln!("[!] Failed to backup corrupted creds.json: {}", e);
-                        } else {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                if let Err(e) = std::fs::set_permissions(
-                                    &backup,
-                                    std::fs::Permissions::from_mode(0o600),
-                                ) {
-                                    eprintln!("[!] Failed to tighten creds.json.bak perms: {}", e);
-                                }
-                            }
+                        if let Err(be) = write_cred_backup_0600_sync(&backup, contents.as_bytes()) {
+                            eprintln!("[!] Failed to backup corrupted creds.json: {}", be);
                         }
                         Vec::new()
                     }
                 },
                 Err(e) => {
-                    // Read errors here are typically EACCES/EIO — back up the
-                    // unreadable file so we don't silently overwrite a user's
-                    // creds with an empty store.
-                    eprintln!("[!] Failed to read creds.json: {}. Preserving original.", e);
-                    let backup = file_path.with_extension("json.unreadable");
-                    if let Err(e) = std::fs::rename(&file_path, &backup) {
-                        eprintln!("[!] Rename failed: {}", e);
+                    eprintln!(
+                        "[!] Warning: creds.json is corrupted ({}). Starting fresh.",
+                        e
+                    );
+                    let backup = file_path.with_extension("json.bak");
+                    if let Err(be) = write_cred_backup_0600_sync(&backup, contents.as_bytes()) {
+                        eprintln!("[!] Failed to backup corrupted creds.json: {}", be);
                     }
                     Vec::new()
                 }
+            },
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                #[cfg(unix)]
+                let is_symlink = e.raw_os_error() == Some(crate::native::io::ELOOP);
+                #[cfg(not(unix))]
+                let is_symlink = false;
+                if is_symlink {
+                    eprintln!(
+                        "[!] Refusing to open symlinked creds.json: {}. Persistence disabled.",
+                        e
+                    );
+                    persist_disabled_reason = Some(format!("creds.json is a symlink: {e}"));
+                } else {
+                    // Read errors here are typically EACCES/EIO — back up the
+                    // unreadable file so we don't silently overwrite a user's
+                    // creds with an empty store. If rename fails, disable
+                    // persistence so the next add() never clobbers the original.
+                    eprintln!("[!] Failed to read creds.json: {}. Preserving original.", e);
+                    let backup = file_path.with_extension("json.unreadable");
+                    if let Err(re) = std::fs::rename(&file_path, &backup) {
+                        eprintln!("[!] Rename failed ({}); disabling persistence.", re);
+                        persist_disabled_reason = Some(format!(
+                            "unreadable creds.json could not be moved aside: {re}"
+                        ));
+                    }
+                }
+                Vec::new()
             }
-        } else {
-            Vec::new()
         };
 
         Self {
             entries: RwLock::new(entries),
+            save_lock: Mutex::new(()),
             file_path,
             passphrase,
             persist_disabled_reason,
@@ -357,21 +384,33 @@ impl CredStore {
         // workspace. `username`/`secret` are kept verbatim so the stored
         // credential stays an exact match for the real one.
         let host = crate::utils::scrub_stored_text(cred.host);
+        if host.trim().is_empty() {
+            return None;
+        }
         let service = crate::utils::scrub_stored_text(cred.service);
         let source_module = crate::utils::scrub_stored_text(cred.source_module);
         let username = cred.username.to_string();
         let secret = cred.secret.to_string();
         let now = chrono::Local::now().format("%Y-%m-%d %H:%M:%S").to_string();
-        // P1-1: hold the write lock across the disk save. Previous code
-        // released the lock before calling `save_locked`, letting two
-        // concurrent writers land disk writes in the wrong order — disk
-        // and in-memory state could diverge after restart.
-        {
+
+        let save_guard = self.save_lock.lock().await;
+        // Take the write lock only for the in-memory update, release it before
+        // running Argon2id / disk I/O (serialized by `save_lock`), and roll
+        // back under `save_lock` if persistence fails.
+        enum Action {
+            Updated {
+                id: String,
+                prev_ts: String,
+                prev_valid: bool,
+                snapshot: Vec<CredEntry>,
+            },
+            Inserted {
+                id: String,
+                snapshot: Vec<CredEntry>,
+            },
+        }
+        let action = {
             let mut entries = self.entries.write().await;
-            // Dedup: re-running a brute against the same target shouldn't append
-            // an identical row each time. If the exact same credential tuple
-            // already exists, refresh its timestamp + valid flag and return its
-            // id instead of pushing a duplicate.
             if let Some(existing) = entries.iter_mut().find(|e| {
                 e.host == host
                     && e.port == cred.port
@@ -384,44 +423,72 @@ impl CredStore {
                 let id = existing.id.clone();
                 existing.timestamp = now;
                 existing.valid = true;
-                let snapshot = entries.clone();
-                if !self.save_locked(&snapshot).await {
+                Action::Updated {
+                    id,
+                    prev_ts,
+                    prev_valid,
+                    snapshot: entries.clone(),
+                }
+            } else {
+                if entries.len() >= Self::MAX_CRED_ENTRIES {
+                    crate::meprintln!(
+                        "[!] Credential store full ({} entries) — clear creds before adding more",
+                        Self::MAX_CRED_ENTRIES
+                    );
+                    drop(save_guard);
+                    return None;
+                }
+                let raw_uuid = uuid::Uuid::new_v4().simple().to_string();
+                let id = raw_uuid.get(..16).unwrap_or(&raw_uuid).to_string();
+                entries.push(CredEntry {
+                    id: id.clone(),
+                    host,
+                    port: cred.port,
+                    service,
+                    username,
+                    secret,
+                    cred_type: cred.cred_type,
+                    source_module,
+                    timestamp: now,
+                    valid: true,
+                });
+                Action::Inserted {
+                    id,
+                    snapshot: entries.clone(),
+                }
+            }
+        };
+
+        let result = match action {
+            Action::Updated {
+                id,
+                prev_ts,
+                prev_valid,
+                snapshot,
+            } => {
+                if !self.save_locked(snapshot).await {
+                    let mut entries = self.entries.write().await;
                     if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
                         e.timestamp = prev_ts;
                         e.valid = prev_valid;
                     }
-                    return None;
+                    None
+                } else {
+                    Some(id)
                 }
-                return Some(id);
             }
-            // Runaway-entry cap, re-checked under the write lock.
-            if entries.len() >= Self::MAX_CRED_ENTRIES {
-                eprintln!(
-                    "[!] Credential store full ({} entries) — clear creds before adding more",
-                    Self::MAX_CRED_ENTRIES
-                );
-                return None;
+            Action::Inserted { id, snapshot } => {
+                if !self.save_locked(snapshot).await {
+                    let mut entries = self.entries.write().await;
+                    entries.retain(|e| e.id != id);
+                    None
+                } else {
+                    Some(id)
+                }
             }
-            let id = uuid::Uuid::new_v4().simple().to_string()[..16].to_string();
-            entries.push(CredEntry {
-                id: id.clone(),
-                host,
-                port: cred.port,
-                service,
-                username,
-                secret,
-                cred_type: cred.cred_type,
-                source_module,
-                timestamp: now,
-                valid: true,
-            });
-            let snapshot = entries.clone();
-            if !self.save_locked(&snapshot).await {
-                entries.pop();
-                return None;
-            }
-            Some(id)
-        }
+        };
+        drop(save_guard);
+        result
     }
 
     /// List all credentials.
@@ -445,68 +512,105 @@ impl CredStore {
 
     /// Delete a credential by ID.
     pub async fn delete(&self, id: &str) -> bool {
-        // P1-1: same lock-during-save fix as `add()`. Holding the write
-        // lock through the disk write keeps in-memory and on-disk state in
-        // agreement under concurrent ops.
-        let mut entries = self.entries.write().await;
-        let prev = entries.clone();
-        entries.retain(|e| e.id != id);
-        if entries.len() < prev.len() {
-            let snapshot = entries.clone();
-            if !self.save_locked(&snapshot).await {
-                *entries = prev;
+        let save_guard = self.save_lock.lock().await;
+        let (prev, snapshot) = {
+            let mut entries = self.entries.write().await;
+            let prev = entries.clone();
+            entries.retain(|e| e.id != id);
+            if entries.len() == prev.len() {
+                drop(entries);
+                drop(save_guard);
                 return false;
             }
-            return true;
-        }
-        false
+            (prev, entries.clone())
+        };
+        let ok = if !self.save_locked(snapshot).await {
+            let mut entries = self.entries.write().await;
+            *entries = prev;
+            false
+        } else {
+            true
+        };
+        drop(save_guard);
+        ok
     }
 
     /// Mark a credential valid/invalid by id (e.g. after a re-test shows the
-    /// password was rotated). Returns true if the id was found. This is what
-    /// makes the valid/invalid column shown by `display`/CSV actually settable.
+    /// password was rotated). Returns true if the id was found and persisted.
     pub async fn set_valid(&self, id: &str, valid: bool) -> bool {
-        let mut entries = self.entries.write().await;
-        if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
-            let prev = e.valid;
-            e.valid = valid;
-            let snapshot = entries.clone();
-            if !self.save_locked(&snapshot).await {
-                if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
-                    e.valid = prev;
-                }
+        let save_guard = self.save_lock.lock().await;
+        let (prev, snapshot) = {
+            let mut entries = self.entries.write().await;
+            if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
+                let prev = e.valid;
+                e.valid = valid;
+                (prev, entries.clone())
+            } else {
+                drop(entries);
+                drop(save_guard);
                 return false;
             }
-            true
-        } else {
+        };
+        let ok = if !self.save_locked(snapshot).await {
+            let mut entries = self.entries.write().await;
+            if let Some(e) = entries.iter_mut().find(|e| e.id == id) {
+                e.valid = prev;
+            }
             false
-        }
+        } else {
+            true
+        };
+        drop(save_guard);
+        ok
     }
 
-    /// Clear all credentials.
-    pub async fn clear(&self) {
-        let mut entries = self.entries.write().await;
-        let prev = entries.clone();
-        entries.clear();
-        if !self.save_locked(&entries).await {
+    /// Clear all credentials. Returns `true` if cleared and persisted, `false`
+    /// if persistence failed (in-memory state is rolled back on failure).
+    pub async fn clear(&self) -> bool {
+        let save_guard = self.save_lock.lock().await;
+        let prev = {
+            let mut entries = self.entries.write().await;
+            let prev = entries.clone();
+            entries.clear();
+            prev
+        };
+        let ok = if !self.save_locked(Vec::new()).await {
+            let mut entries = self.entries.write().await;
             *entries = prev;
-        }
+            false
+        } else {
+            true
+        };
+        drop(save_guard);
+        ok
     }
 
-    async fn save_locked(&self, entries: &[CredEntry]) -> bool {
+    async fn save_locked(&self, entries: Vec<CredEntry>) -> bool {
         if let Some(ref reason) = self.persist_disabled_reason {
-            eprintln!("[!] Refusing to persist credentials: {reason}");
+            crate::meprintln!("[!] Refusing to persist credentials: {reason}");
             return false;
         }
         let write_res = match self.passphrase.as_ref() {
-            Some(pass) => match encrypt_creds_envelope(entries, pass.as_str()) {
-                Ok(bytes) => crate::utils::persistence::atomic_write(&self.file_path, &bytes).await,
-                Err(e) => Err(e),
-            },
+            Some(pass) => {
+                // Run CPU-intensive Argon2id KDF + AEAD encryption off the Tokio
+                // worker pool so credential saves never stall concurrent tasks.
+                let pass_clone = pass.clone();
+                let enc_res = tokio::task::spawn_blocking(move || {
+                    encrypt_creds_envelope(&entries, pass_clone.as_str())
+                })
+                .await;
+                match enc_res {
+                    Ok(Ok(bytes)) => {
+                        crate::utils::persistence::atomic_write(&self.file_path, &bytes).await
+                    }
+                    Ok(Err(e)) => Err(e),
+                    Err(e) => Err(anyhow::anyhow!("credential encryption task panicked: {e}")),
+                }
+            }
             None => crate::utils::persistence::atomic_write_json(&self.file_path, &entries).await,
         };
         if let Err(e) = write_res {
-            eprintln!("[!] Failed to persist credentials: {e:#}");
+            crate::meprintln!("[!] Failed to persist credentials: {e:#}");
             return false;
         }
         true
@@ -516,21 +620,21 @@ impl CredStore {
     pub async fn display(&self) {
         let entries = self.list().await;
         if entries.is_empty() {
-            println!(
+            crate::mprintln!(
                 "{}",
                 "No credentials stored. Use 'creds add' to add one.".dimmed()
             );
             return;
         }
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "{}",
             format!("Credentials ({} total):", entries.len())
                 .bold()
                 .underline()
         );
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "  {:<10} {:<18} {:<6} {:<10} {:<16} {:<20} {:<10} {}",
             "ID".bold(),
             "Host".bold(),
@@ -541,14 +645,14 @@ impl CredStore {
             "Type".bold(),
             "Valid".bold()
         );
-        println!("  {}", "-".repeat(100).dimmed());
+        crate::mprintln!("  {}", "-".repeat(100).dimmed());
         for e in &entries {
             let valid_str = if e.valid { "yes".green() } else { "no".red() };
             // Scrub control/ANSI sequences only on display so the stored
             // credential stays an exact byte-for-byte match.
             let safe_user = crate::utils::scrub_stored_text(&e.username);
             let safe_secret = crate::utils::scrub_stored_text(&e.secret);
-            println!(
+            crate::mprintln!(
                 "  {:<10} {:<18} {:<6} {:<10} {:<16} {:<20} {:<10} {}",
                 e.id,
                 e.host,
@@ -564,23 +668,23 @@ impl CredStore {
                 valid_str
             );
         }
-        println!();
+        crate::mprintln!();
     }
 
     /// Display search results.
     pub fn display_results(&self, results: &[CredEntry]) {
         if results.is_empty() {
-            println!("{}", "No matching credentials found.".dimmed());
+            crate::mprintln!("{}", "No matching credentials found.".dimmed());
             return;
         }
-        println!();
-        println!(
+        crate::mprintln!();
+        crate::mprintln!(
             "{}",
             format!("Found {} credential(s):", results.len()).bold()
         );
-        println!();
+        crate::mprintln!();
         for e in results {
-            println!(
+            crate::mprintln!(
                 "  [{}] {}@{}:{} ({}) - {} [{}]",
                 e.id.yellow(),
                 crate::utils::scrub_stored_text(&e.username).green(),
@@ -595,7 +699,7 @@ impl CredStore {
                 }
             );
         }
-        println!();
+        crate::mprintln!();
     }
 }
 

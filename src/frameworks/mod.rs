@@ -166,13 +166,9 @@ pub(crate) struct Template {
 }
 
 impl Template {
-    /// Parse a template from its source, detecting the framework.
-    ///
-    /// This is what a generated module calls at run time: it re-parses the
-    /// template it embeds, so the module inherits every improvement to the
-    /// bridge engine instead of carrying a frozen copy of its logic.
-    pub(crate) fn from_source(source: &str) -> Result<Self> {
-        let path = Path::new("template");
+    /// Parse a template from its source and original filesystem path so
+    /// extension-based detection and filename-stem fallbacks work accurately.
+    pub(crate) fn from_source_with_path(source: &str, path: &Path) -> Result<Self> {
         let adapter = detect(source, path).ok_or_else(|| {
             anyhow::anyhow!(
                 "could not detect the template format — supported: {}",
@@ -224,19 +220,47 @@ pub(crate) struct ExecutionCtx<'a> {
 impl<'a> ExecutionCtx<'a> {
     /// The base URL an HTTP template is executed against.
     pub(crate) fn base_url(&self) -> String {
-        let port = self.port;
-        let scheme = self.scheme;
-        // Bracket bare IPv6 literals; a `::1` host would otherwise produce
-        // the invalid `https://::1` authority.
-        let host = if self.host.contains(':') && !self.host.starts_with('[') {
-            format!("[{}]", self.host)
+        let scheme = self.scheme.trim().to_ascii_lowercase();
+        let raw_host = self.host.trim();
+        let (host_only, effective_port) = if let Some(rest) = raw_host.strip_prefix('[') {
+            if let Some((inside, after)) = rest.split_once(']') {
+                if let Some(port_str) = after.strip_prefix(':') {
+                    match port_str.parse::<u16>() {
+                        Ok(p) if p != 0 => (inside, p),
+                        _ => (inside, self.port),
+                    }
+                } else {
+                    (inside, self.port)
+                }
+            } else {
+                (raw_host, self.port)
+            }
+        } else if raw_host.parse::<std::net::Ipv6Addr>().is_ok() {
+            (raw_host, self.port)
+        } else if let Some((h, port_str)) = raw_host.rsplit_once(':') {
+            if !h.contains(':') {
+                match port_str.parse::<u16>() {
+                    Ok(p) if p != 0 => (h, p),
+                    _ => (raw_host, self.port),
+                }
+            } else {
+                (raw_host, self.port)
+            }
         } else {
-            self.host.to_string()
+            (raw_host, self.port)
         };
-        if (scheme == "http" && port == 80) || (scheme == "https" && port == 443) {
-            format!("{scheme}://{host}")
+
+        let authority_host = if host_only.contains(':') {
+            format!("[{host_only}]")
         } else {
-            format!("{scheme}://{host}:{port}")
+            host_only.to_string()
+        };
+        if (scheme == "http" && effective_port == 80)
+            || (scheme == "https" && effective_port == 443)
+        {
+            format!("{scheme}://{authority_host}")
+        } else {
+            format!("{scheme}://{authority_host}:{effective_port}")
         }
     }
 }

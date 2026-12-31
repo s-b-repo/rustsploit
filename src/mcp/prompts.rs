@@ -162,6 +162,7 @@ pub fn get_prompt(
         match arguments {
             Some(map) => match map.get(key) {
                 Some(serde_json::Value::String(s)) => s.trim().to_string(),
+                Some(serde_json::Value::Null) => String::new(),
                 Some(other) => other.to_string(),
                 None => String::new(),
             },

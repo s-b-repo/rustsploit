@@ -25,7 +25,7 @@ use crate::utils::{
     build_http_client, cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_yes_no,
 };
 
-const HTTP_TIMEOUT_SECS: u64 = 8;
+const HTTP_TIMEOUT_SECS: u32 = 8;
 
 /// Known default access_id encoded as Basic auth (base64).
 const DEFAULT_BASIC_AUTH: &str =
@@ -157,15 +157,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // ── Configuration prompts ──────────────────────────────────────────
     let scheme = cfg_prompt_default("scheme", "Scheme (http/https/auto)", "auto").await?;
-    let port = cfg_prompt_int_range("port", "Target port", 443, 1, 65535).await? as u16;
-    let timeout_secs = cfg_prompt_int_range(
+    let port_raw = cfg_prompt_int_range("port", "Target port", 443, 1, 65535).await?;
+    let port = u16::try_from(port_raw).context("Target port out of range")?;
+    let timeout_secs_raw = cfg_prompt_int_range(
         "timeout",
         "HTTP timeout (seconds)",
-        HTTP_TIMEOUT_SECS as i64,
+        i64::from(HTTP_TIMEOUT_SECS),
         1,
         60,
     )
-    .await? as u64;
+    .await?;
+    let timeout_secs = u64::try_from(timeout_secs_raw).unwrap_or(u64::from(HTTP_TIMEOUT_SECS));
     let tenant_id =
         cfg_prompt_default("tenant_id", "Tenant ID for compute endpoints", "default").await?;
     let os_type = cfg_prompt_default("os_type", "OS type for image endpoints", "Linux").await?;
@@ -186,12 +188,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     .await?;
     let verbose = cfg_prompt_yes_no("verbose", "Verbose (show 401/403 too)", false).await?;
 
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
     let host = sanitize_host(target);
-    let host_with_port = if port == 443 || port == 80 {
-        host.clone()
-    } else {
-        crate::utils::network::format_host_port(&host, port)
-    };
+    let tenant_id_enc = crate::utils::url_encode(&tenant_id);
+    let azone_id_enc = crate::utils::url_encode(&azone_id);
+    let service_uuid_enc = crate::utils::url_encode(&service_uuid);
+    let os_type_enc = crate::utils::url_encode(&os_type);
 
     let client = build_http_client(Duration::from_secs(timeout_secs))
         .context("Failed to build HTTP client")?;
@@ -205,7 +210,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let mut working_scheme: Option<&str> = None;
     for s in schemes {
-        let probe_url = format!("{}://{}/", s, host_with_port);
+        if ctx.is_cancelled() {
+            return Ok(outcome);
+        }
+        let probe_url = format!(
+            "{}/",
+            crate::utils::sanitize::build_base_url(s, &host, port)
+        );
         ctx.rate_limit(&host).await;
         match client.get(&probe_url).send().await {
             Ok(r) => {
@@ -229,7 +240,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         return Ok(outcome);
     };
 
-    let base = format!("{}://{}", scheme, host_with_port);
+    let base = crate::utils::sanitize::build_base_url(scheme, &host, port);
     let mut hits = 0usize;
     // Track endpoints that already returned 2xx WITHOUT any auth, so the
     // default-credentials phase can tell whether the credential materially
@@ -240,11 +251,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // ── CloudOS endpoints ──────────────────────────────────────────────
     crate::mprintln!("\n{}", "── CloudOS API endpoints ──".bold());
     for (path_template, label) in CLOUDOS_ENDPOINTS {
+        if ctx.is_cancelled() {
+            break;
+        }
         let path = path_template
-            .replace("{tenant_id}", &tenant_id)
-            .replace("{azone_id}", &azone_id)
-            .replace("{serviceUuid}", &service_uuid)
-            .replace("{os_type}", &os_type);
+            .replace("{tenant_id}", &tenant_id_enc)
+            .replace("{azone_id}", &azone_id_enc)
+            .replace("{serviceUuid}", &service_uuid_enc)
+            .replace("{os_type}", &os_type_enc);
         let url = format!("{}{}", base, path);
 
         ctx.rate_limit(&host).await;
@@ -345,9 +359,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // ── Discovery / management endpoints ───────────────────────────────
-    if probe_discovery {
+    if probe_discovery && !ctx.is_cancelled() {
         crate::mprintln!("\n{}", "── API discovery / management endpoints ──".bold());
         for (path, label) in DISCOVERY_ENDPOINTS {
+            if ctx.is_cancelled() {
+                break;
+            }
             let url = format!("{}{}", base, path);
             ctx.rate_limit(&host).await;
             match client.get(&url).send().await {
@@ -443,18 +460,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // ── Default credentials probe ──────────────────────────────────────
-    if try_default_creds {
+    if try_default_creds && !ctx.is_cancelled() {
         crate::mprintln!("\n{}", "── Default credentials probe ──".bold());
         // Re-probe CloudOS endpoints with the known default Basic auth header
         // to see if default credentials grant additional access beyond what
         // was already found unauthenticated.
         let mut default_cred_hits = 0usize;
         for (path_template, label) in CLOUDOS_ENDPOINTS {
+            if ctx.is_cancelled() {
+                break;
+            }
             let path = path_template
-                .replace("{tenant_id}", &tenant_id)
-                .replace("{azone_id}", &azone_id)
-                .replace("{serviceUuid}", &service_uuid)
-                .replace("{os_type}", &os_type);
+                .replace("{tenant_id}", &tenant_id_enc)
+                .replace("{azone_id}", &azone_id_enc)
+                .replace("{serviceUuid}", &service_uuid_enc)
+                .replace("{os_type}", &os_type_enc);
             let url = format!("{}{}", base, path);
 
             // Skip endpoints already accessible WITHOUT auth: a 2xx here only
@@ -561,6 +581,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
         // Also probe discovery endpoints with default creds
         for (path, label) in DISCOVERY_ENDPOINTS {
+            if ctx.is_cancelled() {
+                break;
+            }
             let url = format!("{}{}", base, path);
             // Skip endpoints already accessible WITHOUT auth (see above).
             if unauth_success.contains(&url) {
@@ -727,15 +750,24 @@ fn display_json_summary(body: &str) {
                 if !keys.is_empty() {
                     let key_names: Vec<String> = keys
                         .iter()
-                        .map(|k| match map.get(*k) {
-                            Some(serde_json::Value::Array(arr)) => format!("{}[{}]", k, arr.len()),
-                            Some(serde_json::Value::String(s)) => {
-                                let preview: String = s.chars().take(40).collect();
-                                format!("{}=\"{}\"", k, preview)
+                        .map(|k| {
+                            let safe_k = crate::utils::sanitize::scrub_stored_text(k);
+                            match map.get(*k) {
+                                Some(serde_json::Value::Array(arr)) => {
+                                    format!("{}[{}]", safe_k, arr.len())
+                                }
+                                Some(serde_json::Value::String(s)) => {
+                                    let preview: String =
+                                        crate::utils::sanitize::scrub_stored_text(s)
+                                            .chars()
+                                            .take(40)
+                                            .collect();
+                                    format!("{}=\"{}\"", safe_k, preview)
+                                }
+                                Some(serde_json::Value::Number(n)) => format!("{}={}", safe_k, n),
+                                Some(serde_json::Value::Bool(b)) => format!("{}={}", safe_k, b),
+                                _ => safe_k,
                             }
-                            Some(serde_json::Value::Number(n)) => format!("{}={}", k, n),
-                            Some(serde_json::Value::Bool(b)) => format!("{}={}", k, b),
-                            _ => k.to_string(),
                         })
                         .collect();
                     crate::mprintln!("    {}", format!("keys: {}", key_names.join(", ")).dimmed());
@@ -758,28 +790,22 @@ fn display_json_summary(body: &str) {
     }
 }
 
-/// Strip scheme and trailing path so the host can be re-formatted with the
-/// chosen scheme. Accepts "1.2.3.4", "1.2.3.4:443", "https://1.2.3.4/...",
-/// etc.
+/// Strip scheme, trailing path, and optional port so the host can be
+/// re-formatted with the chosen scheme and port. IPv6-safe.
 fn sanitize_host(target: &str) -> String {
-    let mut t = target.trim().to_string();
-    for prefix in &["https://", "http://"] {
-        if let Some(stripped) = t.strip_prefix(prefix) {
-            t = stripped.to_string();
-            break;
+    let trimmed = target.trim();
+    let candidate = if trimmed.contains("://") {
+        trimmed
+    } else {
+        trimmed.split('/').next().unwrap_or(trimmed)
+    };
+    match crate::utils::creds_helper::parse_host_port(candidate, 443) {
+        Ok((host, _)) => host,
+        Err(e) => {
+            tracing::debug!("sanitize_host fallback for '{}': {}", target, e);
+            candidate.to_string()
         }
     }
-    if let Some(slash) = t.find('/') {
-        t.truncate(slash);
-    }
-    // Strip port if present — we handle it separately via the port prompt
-    if let Some(colon) = t.rfind(':') {
-        let after_colon = &t[colon + 1..];
-        if after_colon.chars().all(|c| c.is_ascii_digit()) {
-            t.truncate(colon);
-        }
-    }
-    t
 }
 
 crate::register_native_module!(

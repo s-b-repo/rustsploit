@@ -188,12 +188,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     display_banner();
 
     let mut outcome = ModuleOutcome::ok();
-    let normalized = normalize_target(target)?;
-    let host_input = if normalized.is_empty() {
-        return Err(anyhow!("target is required"));
-    } else {
-        normalized
-    };
 
     let port: u16 = match u16::try_from(
         cfg_prompt_int_range("port", "Target port", i64::from(DEFAULT_PORT), 1, 65535).await?,
@@ -251,13 +245,27 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         cfg_prompt_yes_no("stop_on_hit", "Stop on first valid credential?", true).await?;
     let verbose = cfg_prompt_yes_no("verbose", "Verbose (log each attempt)", false).await?;
 
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
+    let normalized = normalize_target(target)?;
+    let host_input = if normalized.is_empty() {
+        return Err(anyhow!("target is required"));
+    } else {
+        normalized
+    };
+
     // Resolve the candidate dimensions. Usernames are materialized (bounded by
     // MAX_USERS); passwords are STREAMED from disk in batches via
     // BatchedReader, so a rockyou-class list crossed with a username list can
     // never materialize the full cartesian product in memory (the old
     // read_to_string + nested-clone approach OOM'd on exactly that).
     let users: Vec<String> = if let Some(ufile) = user_path.as_ref() {
-        let loaded = load_lines(ufile)?;
+        let ufile_owned = ufile.clone();
+        let loaded = tokio::task::spawn_blocking(move || load_lines(&ufile_owned))
+            .await
+            .context("username wordlist reader task failed")??;
         if loaded.is_empty() {
             return Err(anyhow!("username wordlist '{}' is empty", ufile));
         }
@@ -306,7 +314,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         vec![Encoding::Plain]
     };
 
-    let host = format!("{}:{}", strip_scheme(&host_input), port);
+    let bare_host = strip_scheme(&host_input);
+    let host = crate::utils::network::format_host_port(&bare_host, port);
+    let base_url = crate::utils::sanitize::build_base_url("https", &bare_host, port);
+    let normalized_path = if path.starts_with('/') {
+        path.clone()
+    } else {
+        format!("/{path}")
+    };
+    let target_url = format!("{base_url}{normalized_path}");
+
     let client = build_http_client_with(
         Duration::from_secs(timeout_secs),
         HttpClientOpts::permissive_unconditional(),
@@ -331,8 +348,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     crate::mprintln!(
         "{}",
-        format!("[*] Target: https://{}{}  ({})", host, path, plan_desc).cyan()
+        format!("[*] Target: {}  ({})", target_url, plan_desc).cyan()
     );
+
+    let attempt_cfg = AttemptConfig {
+        ctx,
+        target,
+        client: &client,
+        bare_host: &bare_host,
+        host_display: &host,
+        url: &target_url,
+        port,
+        encodings: &encodings,
+        verbose,
+        stop_on_hit,
+    };
 
     let mut found: Vec<(String, String, Encoding, String)> = Vec::new();
     let mut tried = 0u64;
@@ -352,17 +382,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
         attempted_pairs += 1;
         if attempt_pair(
-            ctx,
-            target,
-            &client,
-            &host,
-            &path,
-            port,
-            &encodings,
+            &attempt_cfg,
             user,
             pass,
-            verbose,
-            stop_on_hit,
             &mut found,
             &mut outcome,
             &mut tried,
@@ -390,17 +412,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     }
                     attempted_pairs += 1;
                     if attempt_pair(
-                        ctx,
-                        target,
-                        &client,
-                        &host,
-                        &path,
-                        port,
-                        &encodings,
+                        &attempt_cfg,
                         user,
                         pass,
-                        verbose,
-                        stop_on_hit,
                         &mut found,
                         &mut outcome,
                         &mut tried,
@@ -455,29 +469,34 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     Ok(outcome)
 }
 
+struct AttemptConfig<'a> {
+    ctx: &'a ModuleCtx,
+    target: &'a str,
+    client: &'a reqwest::Client,
+    bare_host: &'a str,
+    host_display: &'a str,
+    url: &'a str,
+    port: u16,
+    encodings: &'a [Encoding],
+    verbose: bool,
+    stop_on_hit: bool,
+}
+
 /// Attempt one (user, pass) pair across every configured encoding, retrying
 /// transient transport errors with exponential backoff. Pushes a
 /// `FindingKind::Credential` finding on a hit and a `FindingKind::Note`
 /// finding when a pair could not be tested. Returns `true` when the caller
 /// should stop (a valid hit while `stop_on_hit` is set).
 async fn attempt_pair(
-    ctx: &ModuleCtx,
-    target: &str,
-    client: &reqwest::Client,
-    host: &str,
-    api_path: &str,
-    port: u16,
-    encodings: &[Encoding],
+    cfg: &AttemptConfig<'_>,
     user: &str,
     pass: &str,
-    verbose: bool,
-    stop_on_hit: bool,
     found: &mut Vec<(String, String, Encoding, String)>,
     outcome: &mut ModuleOutcome,
     tried: &mut u64,
 ) -> bool {
-    for enc in encodings {
-        if ctx.is_cancelled() {
+    for enc in cfg.encodings {
+        if cfg.ctx.is_cancelled() {
             return false;
         }
         *tried += 1;
@@ -486,14 +505,14 @@ async fn attempt_pair(
         // network blip never masquerades as a denied credential.
         let mut attempt = 0u32;
         let result = loop {
-            if ctx.is_cancelled() {
+            if cfg.ctx.is_cancelled() {
                 return false;
             }
-            ctx.rate_limit(target).await;
-            match try_login(client, host, api_path, user, pass, *enc).await {
+            cfg.ctx.rate_limit(cfg.target).await;
+            match try_login(cfg.client, cfg.url, user, pass, *enc).await {
                 AttemptResult::Transient(msg) if attempt < MAX_TRANSIENT_RETRIES => {
                     attempt += 1;
-                    if verbose {
+                    if cfg.verbose {
                         crate::mprintln!(
                             "{}",
                             format!(
@@ -510,11 +529,7 @@ async fn attempt_pair(
                     }
                     // Exponential backoff with jitter, via the shared helper so a larger
                     // MAX_TRANSIENT_RETRIES can never overflow the shift.
-                    let backoff = crate::utils::backoff_delay(
-                        250,
-                        u32::try_from(attempt - 1).unwrap_or(u32::MAX),
-                        16,
-                    );
+                    let backoff = crate::utils::backoff_delay(250, attempt.saturating_sub(1), 16);
                     tokio::time::sleep(backoff).await;
                     continue;
                 }
@@ -524,6 +539,7 @@ async fn attempt_pair(
 
         match result {
             AttemptResult::Hit(token) => {
+                let clean_token = crate::utils::sanitize::scrub_stored_text(&token);
                 crate::mprintln!(
                     "{}",
                     format!(
@@ -531,14 +547,14 @@ async fn attempt_pair(
                         user,
                         pass,
                         enc.label(),
-                        token
+                        clean_token
                     )
                     .green()
                     .bold()
                 );
                 if crate::cred_store::store_credential(crate::cred_store::NewCred {
-                    host,
-                    port,
+                    host: cfg.bare_host,
+                    port: cfg.port,
                     service: "https",
                     username: user,
                     secret: pass,
@@ -551,31 +567,31 @@ async fn attempt_pair(
                     crate::meprintln!("[!] Failed to store credential");
                 }
                 outcome.findings.push(Finding {
-                    target: target.to_string(),
+                    target: cfg.target.to_string(),
                     kind: FindingKind::Credential,
                     message: format!(
                         "H3C iBMC OEM KVM credentials valid {}:{} ({}) on {}",
                         user,
                         pass,
                         enc.label(),
-                        host
+                        cfg.host_display
                     ),
                     data: Some(serde_json::json!({
                         "service": "https",
-                        "port": port,
+                        "port": cfg.port,
                         "username": user,
                         "password": pass,
                         "encoding": enc.label(),
-                        "token": token,
+                        "token": clean_token,
                     })),
                 });
-                found.push((user.to_string(), pass.to_string(), *enc, token));
-                if stop_on_hit {
+                found.push((user.to_string(), pass.to_string(), *enc, clean_token));
+                if cfg.stop_on_hit {
                     return true;
                 }
             }
             AttemptResult::Denied => {
-                if verbose {
+                if cfg.verbose {
                     crate::mprintln!(
                         "{}",
                         format!("[-] {}:{} ({}) — denied", user, pass, enc.label()).dimmed()
@@ -583,6 +599,7 @@ async fn attempt_pair(
                 }
             }
             AttemptResult::Transient(msg) => {
+                let clean_msg = crate::utils::sanitize::scrub_stored_text(&msg);
                 // Exhausted retries: surface as a Note so the operator
                 // knows this pair was NOT actually tested (vs. denied),
                 // and never treat it as a clean negative.
@@ -594,23 +611,23 @@ async fn attempt_pair(
                         pass,
                         enc.label(),
                         MAX_TRANSIENT_RETRIES,
-                        msg
+                        clean_msg
                     )
                     .yellow()
                 );
                 outcome.findings.push(Finding {
-                    target: target.to_string(),
+                    target: cfg.target.to_string(),
                     kind: FindingKind::Note,
                     message: format!(
                         "H3C iBMC OEM KVM attempt {}:{} ({}) on {} could not be completed (transient error: {}); credential status unknown",
-                        user, pass, enc.label(), host, msg
+                        user, pass, enc.label(), cfg.host_display, clean_msg
                     ),
                     data: Some(serde_json::json!({
                         "service": "https",
                         "username": user,
                         "password": pass,
                         "encoding": enc.label(),
-                        "error": msg,
+                        "error": clean_msg,
                         "tested": false,
                     })),
                 });
@@ -626,13 +643,11 @@ async fn attempt_pair(
 /// retried rather than silently recorded as "credential not valid".
 async fn try_login(
     client: &reqwest::Client,
-    host: &str,
-    path: &str,
+    url: &str,
     user: &str,
     pass: &str,
     enc: Encoding,
 ) -> AttemptResult {
-    let url = format!("https://{}{}", host, path);
     let form = [
         ("username", enc.encode(user)),
         ("password", enc.encode(pass)),
@@ -640,7 +655,7 @@ async fn try_login(
         ("log_type", "1".to_string()),
     ];
 
-    let resp = match client.post(&url).form(&form).send().await {
+    let resp = match client.post(url).form(&form).send().await {
         Ok(r) => r,
         // Transport-level failures (timeout, connect refused, TLS, reset) are
         // transient: they say nothing about whether the credential is valid.
@@ -712,22 +727,27 @@ async fn try_login(
 }
 
 fn extract_token(body: &str) -> Option<String> {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(serde_json::Value::Object(map)) => {
+            if let Some(serde_json::Value::String(tok)) = map.get("X-Auth-Token")
+                && !tok.is_empty()
+            {
+                return Some(tok.clone());
+            }
+        }
+        Ok(_) => {}
+        Err(e) => {
+            tracing::debug!("extract_token JSON parse fallback: {e}");
+        }
+    }
     let needle = "X-Auth-Token";
     let pos = body.find(needle)?;
-    let after = &body[pos + needle.len()..];
-    let colon = after.find(':')?;
-    let mut value_start = colon + 1;
-    let bytes = after.as_bytes();
-    while value_start < bytes.len() && bytes[value_start].is_ascii_whitespace() {
-        value_start += 1;
-    }
-    if value_start >= bytes.len() {
+    let after = body.get(pos.saturating_add(needle.len())..)?;
+    let (_, after_colon) = after.split_once(':')?;
+    let rest = after_colon.trim_start();
+    if rest.is_empty() {
         return None;
     }
-    let rest: &str = match after.get(value_start..) {
-        Some(s) => s,
-        None => return None,
-    };
     if let Some(stripped) = rest.strip_prefix('"') {
         let val: String = stripped.chars().take_while(|c| *c != '"').collect();
         if val.is_empty() { None } else { Some(val) }
@@ -740,19 +760,31 @@ fn extract_token(body: &str) -> Option<String> {
     }
 }
 
+/// Strip scheme/path/userinfo/port from a target, IPv6-aware.
 fn strip_scheme(host: &str) -> String {
-    let mut t = host.trim().to_string();
-    for prefix in &["https://", "http://"] {
-        if let Some(stripped) = t.strip_prefix(prefix) {
-            t = stripped.to_string();
-            break;
-        }
+    let trimmed = host.trim();
+    let lowered = trimmed.to_ascii_lowercase();
+    let mut t = lowered
+        .strip_prefix("https://")
+        .or_else(|| lowered.strip_prefix("http://"))
+        .unwrap_or(&lowered)
+        .to_string();
+    if let Some((before_slash, _)) = t.split_once('/') {
+        t = before_slash.to_string();
     }
-    if let Some(slash) = t.find('/') {
-        t.truncate(slash);
+    if let Some((_, after_at)) = t.rsplit_once('@') {
+        t = after_at.to_string();
     }
-    if let Some(colon) = t.find(':') {
-        t.truncate(colon);
+    if let Some(bracketed) = t.strip_prefix('[') {
+        return bracketed
+            .split_once(']')
+            .map_or_else(|| bracketed.to_string(), |(h, _)| h.to_string());
+    }
+    if t.parse::<std::net::Ipv6Addr>().is_ok() {
+        return t;
+    }
+    if let Some((before_colon, _)) = t.split_once(':') {
+        return before_colon.to_string();
     }
     t
 }

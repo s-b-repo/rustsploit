@@ -149,7 +149,7 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
             doc(&meta.authors.join(", "))
         ));
     }
-    out.push_str("\n");
+    out.push('\n');
 
     // Imports
     out.push_str("use anyhow::{Context, Result};\n");
@@ -157,12 +157,20 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     out.push_str("use std::time::Duration;\n\n");
     out.push_str("use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};\n");
     out.push_str("use crate::module_info::{ModuleInfo, ModuleRank};\n");
-    out.push_str("use crate::utils::{\n");
-    out.push_str(
-        "    build_http_client, cfg_prompt_default, cfg_prompt_port, cfg_prompt_required,\n",
-    );
-    out.push_str("    cfg_prompt_yes_no, normalize_target,\n");
-    out.push_str("};\n\n");
+    let has_required_opt = meta.options.iter().any(|o| o.required);
+    let has_default_opt = meta.options.iter().any(|o| !o.required);
+    let mut util_imports = vec!["build_http_client", "cfg_prompt_port"];
+    if has_default_opt {
+        util_imports.push("cfg_prompt_default");
+    }
+    if has_required_opt {
+        util_imports.push("cfg_prompt_required");
+    }
+    util_imports.push("normalize_target");
+    out.push_str(&format!(
+        "use crate::utils::{{{}}};\n\n",
+        util_imports.join(", ")
+    ));
 
     // Default port constant if available
     if let Some(port) = meta.default_port {
@@ -171,7 +179,7 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     out.push_str("const DEFAULT_TIMEOUT: u64 = 10;\n\n");
 
     // info() function
-    out.push_str("pub fn info() -> ModuleInfo {\n");
+    out.push_str("pub(crate) fn info() -> ModuleInfo {\n");
     out.push_str("    ModuleInfo {\n");
     out.push_str(&format!("        name: {}.to_string(),\n", lit(&meta.name)));
     out.push_str(&format!(
@@ -219,7 +227,7 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     out.push_str("}\n\n");
 
     // run() function
-    out.push_str("pub async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {\n");
+    out.push_str("pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {\n");
     out.push_str("    let target = ctx.target.as_single()\n");
     out.push_str(&format!(
         "        .context({})?;\n",
@@ -237,26 +245,14 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
     ));
     out.push_str("    }\n\n");
 
-    out.push_str("    // Prompt-harvest dry run\n");
-    out.push_str("    if ctx.prompt_only {\n");
-    out.push_str("        drop(cfg_prompt_port(\"port\", \"Target port\", ");
-    if let Some(port) = meta.default_port {
-        out.push_str(&format!("{}).await?);\n", port));
-    } else {
-        out.push_str("443).await?);\n");
-    }
-    out.push_str("        return Ok(ModuleOutcome::ok());\n");
-    out.push_str("    }\n\n");
-
-    // Port + client setup
+    // Port + option prompts (before prompt_only early return so prompt-harvest
+    // discovers every prompt key without network side effects).
     out.push_str("    let port = cfg_prompt_port(\"port\", \"Target port\", ");
-    if let Some(port) = meta.default_port {
-        out.push_str(&format!("{}).await?;\n", port));
+    if meta.default_port.is_some() {
+        out.push_str("DEFAULT_PORT).await?;\n");
     } else {
         out.push_str("443).await?;\n");
     }
-    out.push_str("    let client = build_http_client(Duration::from_secs(DEFAULT_TIMEOUT))\n");
-    out.push_str("        .context(\"HTTP client\")?;\n\n");
 
     // Generate prompt calls for each extracted MSF option (using the fields from MsfOption)
     for opt in &meta.options {
@@ -297,13 +293,24 @@ fn generate_rustsploit_module(meta: &MsfMeta, category: &str, module_name: &str)
             ));
         }
     }
-    if !meta.options.is_empty() {
-        out.push('\n');
-    }
+
+    out.push_str("\n    // Prompt-harvest dry run\n");
+    out.push_str("    if ctx.prompt_only {\n");
+    out.push_str("        return Ok(ModuleOutcome::ok());\n");
+    out.push_str("    }\n");
+    out.push_str("    if ctx.is_cancelled() {\n");
+    out.push_str("        return Ok(ModuleOutcome::ok());\n");
+    out.push_str("    }\n\n");
+
+    out.push_str("    let client = build_http_client(Duration::from_secs(DEFAULT_TIMEOUT))\n");
+    out.push_str("        .context(\"HTTP client\")?;\n\n");
 
     // Probe stub
     out.push_str("    // ── EXPLOIT PROBE (implement your exploit logic here) ──\n");
-    out.push_str("    let url = format!(\"https://{}:{}\", normalized, port);\n");
+    out.push_str("    let scheme = crate::utils::exploit_helper::scheme_for(port);\n");
+    out.push_str(
+        "    let url = crate::utils::sanitize::build_base_url(scheme, &normalized, port);\n",
+    );
     out.push_str("    let resp = client.get(&url).send().await\n");
     out.push_str("        .context(\"HTTP request failed\")?;\n");
     out.push_str("    let body = crate::utils::network::read_http_body_text_capped(resp, crate::utils::network::DEFAULT_BODY_CAP).await\n");
@@ -364,8 +371,10 @@ struct GenericManifest {
     category: String,
 }
 
-fn load_generic_manifest(path: &str) -> Result<MsfMeta> {
-    let content = std::fs::read_to_string(path).context("read manifest file")?;
+async fn load_generic_manifest(path: &str) -> Result<MsfMeta> {
+    let content = tokio::fs::read_to_string(path)
+        .await
+        .context("read manifest file")?;
     let manifest: GenericManifest =
         serde_json::from_str(&content).context("parse manifest JSON")?;
     Ok(MsfMeta {
@@ -434,16 +443,28 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     )
     .await?;
 
-    if !Path::new(target).exists() {
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    if !tokio::fs::try_exists(target)
+        .await
+        .with_context(|| format!("check source file '{}'", target))?
+    {
         anyhow::bail!("Source file '{}' not found", target);
     }
 
     let meta = match framework.as_str() {
         "msf" => {
-            let source = std::fs::read_to_string(target).context("read MSF module file")?;
+            let source = tokio::fs::read_to_string(target)
+                .await
+                .context("read MSF module file")?;
             extract_msf_meta(&source, target)
         }
-        "generic" => load_generic_manifest(target)?,
+        "generic" => load_generic_manifest(target).await?,
         "empire" => {
             crate::mprintln!(
                 "{}",
@@ -452,18 +473,24 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             );
             // Empire modules are Python with a specific class structure.
             // Extract class name, description, options similarly.
-            let source = std::fs::read_to_string(target).context("read Empire module file")?;
+            let source = tokio::fs::read_to_string(target)
+                .await
+                .context("read Empire module file")?;
             extract_empire_meta(&source, target)
         }
         "cobaltstrike" => {
             crate::mprintln!("{}", "[*] Cobalt Strike .cna translation: metadata-only (Aggressor Script body needs manual port)".yellow());
-            extract_cs_meta(target)?
+            extract_cs_meta(target).await?
         }
         other => anyhow::bail!(
             "Unknown framework '{}'. Supported: msf, empire, cobaltstrike, generic",
             other
         ),
     };
+
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
 
     // Derive a safe module name from the filename (shared sanitizer).
     let module_name = crate::frameworks::generate::module_name_from(Path::new(target));
@@ -495,7 +522,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let code = generate_rustsploit_module(&meta, &cat_str, &qualified);
 
     // Create output directory and write the module.
-    std::fs::create_dir_all(&output_dir_buf)
+    tokio::fs::create_dir_all(&output_dir_buf)
+        .await
         .with_context(|| format!("create {}", output_dir_buf.display()))?;
     let output_path = output_path_buf.to_string_lossy().to_string();
     tokio::fs::write(&output_path_buf, &code)
@@ -506,7 +534,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // (`<output_dir>/mod.rs`, creating it, plus `pub mod translated;` in the
     // category root for the translated subdir) — otherwise the generated
     // module compiles away and can never be run.
-    let registered = crate::frameworks::generate::declare_in_parent(&output_dir_buf, &module_name);
+    let mod_dir = output_dir_buf.clone();
+    let mod_name = module_name.clone();
+    let registered = tokio::task::spawn_blocking(move || {
+        crate::frameworks::generate::declare_in_parent(&mod_dir, &mod_name)
+    })
+    .await
+    .context("declare generated module in parent mod.rs")?;
     if registered {
         crate::mprintln!(
             "[i] declared in {}",
@@ -532,11 +566,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         crate::mprintln!("[i] default port: {}", port);
     }
 
+    let safe_name = crate::utils::sanitize::scrub_stored_text(&meta.name);
     let mut outcome = ModuleOutcome::ok();
     outcome.findings.push(crate::module::Finding {
         target: target.to_string(),
         kind: crate::module::FindingKind::Note,
-        message: format!("Translated MSF module '{}' → {}", meta.name, output_path),
+        message: format!("Translated MSF module '{}' → {}", safe_name, output_path),
         data: Some(serde_json::json!({
             "source": target,
             "output": output_path,
@@ -580,10 +615,12 @@ fn extract_empire_meta(source: &str, module_path: &str) -> MsfMeta {
     meta
 }
 
-fn extract_cs_meta(module_path: &str) -> Result<MsfMeta> {
+async fn extract_cs_meta(module_path: &str) -> Result<MsfMeta> {
     // Cobalt Strike .cna files are Aggressor Script (Sleep language).
     // Extract subroutine names and comments as metadata.
-    let source = std::fs::read_to_string(module_path).context("read Cobalt Strike .cna file")?;
+    let source = tokio::fs::read_to_string(module_path)
+        .await
+        .context("read Cobalt Strike .cna file")?;
     let mut meta = MsfMeta::default();
     for line in source.lines() {
         let t = line.trim();

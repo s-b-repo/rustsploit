@@ -32,13 +32,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .as_single()
         .context("module requires a single-host target")?;
 
-    let domain = target
-        .strip_prefix("https://")
-        .or_else(|| target.strip_prefix("http://"))
-        .unwrap_or(target)
-        .split('/')
-        .next()
-        .unwrap_or(target);
+    let port = cfg_prompt_port("port", "HTTP port", 443).await?;
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    let domain = crate::utils::sanitize::sanitize_host(target);
+    let mut outcome = ModuleOutcome::ok();
+    if domain.is_empty() || domain.parse::<std::net::IpAddr>().is_ok() {
+        crate::mprintln!(
+            "{}",
+            "[-] CDN origin subdomain discovery requires a domain name target.".yellow()
+        );
+        return Ok(outcome);
+    }
 
     crate::mprintln!(
         "{}",
@@ -47,25 +54,26 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .bold()
     );
 
-    let port = cfg_prompt_port("port", "HTTP port", 443).await?;
     let timeout = Duration::from_secs(10);
     let client = build_http_client(timeout).context("Failed to build HTTP client")?;
-    let mut outcome = ModuleOutcome::ok();
     let mut found_origins: Vec<String> = Vec::new();
 
     for sub in ORIGIN_SUBDOMAINS {
         if ctx.is_cancelled() {
             break;
         }
-        ctx.rate_limit(domain).await;
+        ctx.rate_limit(&domain).await;
 
         let subdomain = format!("{}.{}", sub, domain);
         crate::mprintln!("{}", format!("[*] Probing: {}", subdomain).dimmed());
 
-        let scheme = if port == 443 { "https" } else { "http" };
-        let url = format!("{}://{}:{}/", scheme, subdomain, port);
+        let scheme = crate::utils::exploit_helper::scheme_for(port);
+        let url = format!(
+            "{}/",
+            crate::utils::sanitize::build_base_url(scheme, &subdomain, port)
+        );
 
-        match tokio::time::timeout(timeout, client.get(&url).header("Host", domain).send()).await {
+        match tokio::time::timeout(timeout, client.get(&url).header("Host", &domain).send()).await {
             Ok(Ok(resp)) => {
                 let status = resp.status().as_u16();
                 let headers = resp.headers().clone();
@@ -81,7 +89,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     );
                     found_origins.push(subdomain.clone());
                     outcome.findings.push(Finding {
-                        target: domain.to_string(),
+                        target: domain.clone(),
                         kind: FindingKind::OpenPort,
                         message: format!(
                             "CDN origin IP candidate: {} (HTTP {}, non-CDN)",

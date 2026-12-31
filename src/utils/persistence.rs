@@ -103,6 +103,77 @@ pub(crate) async fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
     write_res
 }
 
+/// Synchronous counterpart to [`atomic_write`] for sync helpers (payload
+/// writers, local key caches, tests) that cannot `.await`.
+///
+/// Creates parent directories (`0o700` on Unix), writes to a unique sibling
+/// temp file opened with `O_EXCL` + `O_NOFOLLOW` + mode `0o600`, syncs to
+/// disk, and atomically renames over `path`. Cleans up the temp file on error.
+pub(crate) fn atomic_write_private(path: &Path, data: &[u8]) -> Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            builder.mode(0o700);
+        }
+        builder
+            .create(parent)
+            .context("creating parent directory")?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+    }
+    let mut unique;
+    let mut file;
+    let mut attempts = 0u32;
+    loop {
+        unique = tmp_path_for(path);
+        attempts = attempts.saturating_add(1);
+        match opts.open(&unique) {
+            Ok(f) => {
+                file = f;
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempts < 8 => continue,
+            Err(e) => {
+                return Err(anyhow::Error::new(e)
+                    .context(format!("creating temp file '{}'", unique.display())));
+            }
+        }
+    }
+    let write_res: Result<()> = (|| {
+        file.write_all(data)
+            .with_context(|| format!("writing temp file '{}'", unique.display()))?;
+        file.sync_all()
+            .with_context(|| format!("syncing temp file '{}'", unique.display()))?;
+        drop(file);
+        std::fs::rename(&unique, path)
+            .with_context(|| format!("renaming '{}' into place", unique.display()))?;
+        Ok(())
+    })();
+    if write_res.is_err()
+        && let Err(rm_err) = std::fs::remove_file(&unique)
+        && rm_err.kind() != std::io::ErrorKind::NotFound
+    {
+        tracing::debug!(
+            "failed to remove temp file '{}' after failed write: {}",
+            unique.display(),
+            rm_err
+        );
+    }
+    write_res
+}
+
 /// A per-call unique temp path for `path`, so two concurrent writers never
 /// open the same file (which `O_EXCL` — correctly — rejects).
 fn tmp_path_for(path: &Path) -> PathBuf {

@@ -29,22 +29,30 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     use crate::bluetooth::inventory;
     use crate::module::{Finding, FindingKind};
 
-    crate::bluetooth::warn_no_fanout_once("ble_scan");
     let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+    crate::bluetooth::warn_no_fanout_once("ble_scan");
     let devices = crate::bluetooth::discovery::ble_scan(ctx).await?;
     if devices.is_empty() {
         crate::mprintln!("[-] No BLE devices visible. Increase scan_secs or move closer.");
         return Ok(outcome);
     }
 
-    let mut inv = match inventory::load() {
-        Ok(inv) => inv,
-        Err(e) => {
+    let mut inv = match tokio::task::spawn_blocking(inventory::load).await {
+        Ok(Ok(inv)) => inv,
+        Ok(Err(e)) => {
             crate::meprintln!("[!] Could not load inventory (starting fresh): {e:#}");
+            std::collections::HashMap::new()
+        }
+        Err(e) => {
+            crate::meprintln!("[!] Inventory load task failed (starting fresh): {e:#}");
             std::collections::HashMap::new()
         }
     };
     for d in &devices {
+        let safe_name = crate::utils::scrub_stored_text(&d.name);
         let model = match d.fastpair_model_id {
             Some(m) => format!("0x{m:06X}"),
             None => "-".into(),
@@ -53,7 +61,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         crate::mprintln!(
             "[+] BLE {} ({}) RSSI {} [{}] classes={}",
             d.mac,
-            d.name,
+            safe_name,
             rssi,
             d.transport(),
             d.classes().join(",")
@@ -102,12 +110,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             message: format!(
                 "BLE device {} ({}) classes={}",
                 d.mac,
-                d.name,
+                safe_name,
                 d.classes().join(",")
             ),
             data: Some(serde_json::json!({
                 "mac": d.mac,
-                "name": d.name,
+                "name": safe_name,
                 "rssi": d.rssi,
                 "transport": d.transport(),
                 "classes": d.classes(),
@@ -125,9 +133,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     for d in &devices {
         inventory::upsert(&mut inv, d);
     }
-    match inventory::save(&inv) {
-        Ok(()) => crate::mprintln!("[*] Inventory saved ({} devices).", inv.len()),
-        Err(e) => crate::meprintln!("[!] Could not persist inventory: {e:#}"),
+    let inv_len = inv.len();
+    match tokio::task::spawn_blocking(move || inventory::save(&inv)).await {
+        Ok(Ok(())) => crate::mprintln!("[*] Inventory saved ({inv_len} devices)."),
+        Ok(Err(e)) => crate::meprintln!("[!] Could not persist inventory: {e:#}"),
+        Err(e) => crate::meprintln!("[!] Inventory save task failed: {e:#}"),
     }
     Ok(outcome)
 }

@@ -111,20 +111,29 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     let try_tls = cfg_prompt_yes_no("try_tls", "Also try TLS-wrapped handshake?", true).await?;
-    let timeout_ms = cfg_prompt_int_range(
+    let timeout_ms_raw = cfg_prompt_int_range(
         "timeout_ms",
         "Per-port timeout (ms)",
-        PROBE_TIMEOUT_MS as i64,
+        i64::try_from(PROBE_TIMEOUT_MS).unwrap_or(5_000),
         500,
         30_000,
     )
-    .await? as u64;
+    .await?;
+    let timeout_ms = u64::try_from(timeout_ms_raw).unwrap_or(PROBE_TIMEOUT_MS);
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
 
     let host = sanitize_host(target);
     let mut hits = 0usize;
 
     for port in ports {
-        crate::mprint!("{}", format!("[*] {}:{} ", host, port).cyan());
+        if ctx.is_cancelled() {
+            break;
+        }
+        let endpoint = crate::utils::network::format_host_port(&host, port);
+        crate::mprint!("{}", format!("[*] {} ", endpoint).cyan());
         ctx.rate_limit(&host).await;
         match probe_one_with_timeout(&host, port, false, timeout_ms).await {
             Ok(true) => {
@@ -133,10 +142,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 outcome.findings.push(Finding {
                     target: host.clone(),
                     kind: FindingKind::Vulnerable,
-                    message: format!(
-                        "IUSB virtual-media reachable at {}:{} (plaintext)",
-                        host, port
-                    ),
+                    message: format!("IUSB virtual-media reachable at {} (plaintext)", endpoint),
                     data: Some(
                         serde_json::json!({"host": host, "port": port, "transport": "plaintext"}),
                     ),
@@ -153,7 +159,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             outcome.findings.push(Finding {
                                 target: host.clone(),
                                 kind: FindingKind::Vulnerable,
-                                message: format!("IUSB virtual-media reachable at {}:{} (TLS)", host, port),
+                                message: format!("IUSB virtual-media reachable at {} (TLS)", endpoint),
                                 data: Some(serde_json::json!({"host": host, "port": port, "transport": "tls"})),
                             });
                         }
@@ -217,70 +223,79 @@ async fn probe_one_with_timeout(host: &str, port: u16, tls: bool, timeout_ms: u6
                 Ok(Err(e)) => return Err(anyhow!(e)),
                 Err(e) => return Err(anyhow!("TLS handshake timed out: {e}")),
             };
-        match tokio::time::timeout(timeout, tls_stream.write_all(HANDSHAKE)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(anyhow!(e)),
-            Err(e) => return Err(anyhow!("write timed out: {e}")),
-        }
-        let mut buf = [0u8; 64];
-        match tokio::time::timeout(timeout, tls_stream.read(&mut buf)).await {
-            Ok(Ok(n)) if n > 0 => Ok(buf[..n].windows(4).any(|w| w == b"IUSB")),
-            Ok(Ok(n)) => {
-                tracing::trace!("TLS read returned {n} bytes (no IUSB match)");
-                Ok(false)
-            }
-            Ok(Err(e)) => {
-                tracing::debug!("TLS read error: {e}");
-                Ok(false)
-            }
-            Err(e) => {
-                tracing::debug!("timeout: {e}");
-                Ok(false)
-            }
-        }
+        probe_stream(&mut tls_stream, timeout, "TLS").await
     } else {
         let mut sock = crate::utils::network::tcp_connect_str(&addr, timeout)
             .await
             .map_err(|e| anyhow!(e))?;
-        match tokio::time::timeout(timeout, sock.write_all(HANDSHAKE)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(anyhow!(e)),
-            Err(e) => return Err(anyhow!("write timed out: {e}")),
+        probe_stream(&mut sock, timeout, "TCP").await
+    }
+}
+
+async fn probe_stream<S: AsyncReadExt + AsyncWriteExt + Unpin>(
+    stream: &mut S,
+    timeout: Duration,
+    label: &str,
+) -> Result<bool> {
+    match tokio::time::timeout(timeout, stream.write_all(HANDSHAKE)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return Err(anyhow!(e)),
+        Err(e) => return Err(anyhow!("write timed out: {e}")),
+    }
+    let mut buf = [0u8; 64];
+    match tokio::time::timeout(timeout, stream.read(&mut buf)).await {
+        Ok(Ok(n)) if n > 0 => Ok(buf
+            .get(..n)
+            .is_some_and(|s| s.windows(4).any(|w| w == b"IUSB"))),
+        Ok(Ok(n)) => {
+            tracing::trace!("{label} read returned {n} bytes (no IUSB match)");
+            Ok(false)
         }
-        let mut buf = [0u8; 64];
-        match tokio::time::timeout(timeout, sock.read(&mut buf)).await {
-            Ok(Ok(n)) if n > 0 => Ok(buf[..n].windows(4).any(|w| w == b"IUSB")),
-            Ok(Ok(n)) => {
-                tracing::trace!("TCP read returned {n} bytes (no IUSB match)");
-                Ok(false)
-            }
-            Ok(Err(e)) => {
-                tracing::debug!("TCP read error: {e}");
-                Ok(false)
-            }
-            Err(e) => {
-                tracing::debug!("timeout: {e}");
-                Ok(false)
-            }
+        Ok(Err(e)) => {
+            tracing::debug!("{label} read error: {e}");
+            Ok(false)
+        }
+        Err(e) => {
+            tracing::debug!("{label} timeout: {e}");
+            Ok(false)
         }
     }
 }
 
 fn sanitize_host(target: &str) -> String {
-    let mut t = target.trim().to_string();
+    let mut t = target.trim();
     for prefix in &["https://", "http://"] {
-        if let Some(stripped) = t.strip_prefix(prefix) {
-            t = stripped.to_string();
+        if t.len() >= prefix.len()
+            && t.get(..prefix.len())
+                .is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+        {
+            if let Some(rest) = t.get(prefix.len()..) {
+                t = rest;
+            }
             break;
         }
     }
-    if let Some(slash) = t.find('/') {
-        t.truncate(slash);
+    if let Some((before_slash, _)) = t.split_once('/') {
+        t = before_slash;
     }
-    if let Some(colon) = t.find(':') {
-        t.truncate(colon);
+    if let Some(inside) = t
+        .strip_prefix('[')
+        .and_then(|rest| rest.split_once(']').map(|(inside, _)| inside))
+    {
+        return inside.to_string();
     }
-    t
+    if t.parse::<std::net::Ipv6Addr>().is_ok()
+        || t.split_once('%')
+            .is_some_and(|(addr, _)| addr.parse::<std::net::Ipv6Addr>().is_ok())
+    {
+        return t.to_string();
+    }
+    if let Some((host_part, port_part)) = t.rsplit_once(':') {
+        if port_part.parse::<u16>().is_ok() {
+            return host_part.to_string();
+        }
+    }
+    t.to_string()
 }
 
 crate::register_native_module!(

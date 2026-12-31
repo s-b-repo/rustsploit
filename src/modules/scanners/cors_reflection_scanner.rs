@@ -65,44 +65,99 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
-    } else {
-        format!("https://{}", t.trim_end_matches('/'))
+    let trimmed = t.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return trimmed.to_string();
     }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return crate::utils::sanitize::build_base_url("https", trimmed, 443);
+    }
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, after)) = rest.split_once(']')
+    {
+        if let Some(port_str) = after.strip_prefix(':') {
+            match port_str.parse::<u16>() {
+                Ok(port) => {
+                    let scheme = crate::utils::exploit_helper::scheme_for(port);
+                    return crate::utils::sanitize::build_base_url(scheme, host, port);
+                }
+                Err(e) => {
+                    tracing::trace!("ignoring non-numeric bracketed port '{}': {}", port_str, e);
+                }
+            }
+        }
+        return crate::utils::sanitize::build_base_url("https", host, 443);
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':')
+        && !host.contains(':')
+    {
+        match port_str.parse::<u16>() {
+            Ok(port) => {
+                let scheme = crate::utils::exploit_helper::scheme_for(port);
+                return crate::utils::sanitize::build_base_url(scheme, host, port);
+            }
+            Err(e) => {
+                tracing::trace!("ignoring non-numeric port '{}': {}", port_str, e);
+            }
+        }
+    }
+    crate::utils::sanitize::build_base_url("https", trimmed, 443)
 }
 
 fn host_of(url: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()
-        .and_then(|u| u.host_str().map(|s| s.to_string()))
+    match url::Url::parse(url) {
+        Ok(u) => u.host_str().map(str::to_string),
+        Err(e) => {
+            tracing::debug!("CORS URL parse failed for '{}': {}", url, e);
+            None
+        }
+    }
 }
 
 fn origin_payloads(target_host: &str) -> Vec<(&'static str, String)> {
-    vec![
+    let bare = target_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(target_host);
+    let is_ip = bare.parse::<std::net::IpAddr>().is_ok();
+
+    let mut payloads = vec![
         ("attacker", "https://attacker.evil".to_string()),
         ("null", "null".to_string()),
         ("file", "file://".to_string()),
         ("data", "data://attacker.evil".to_string()),
-        ("scheme-downgrade", format!("http://{}", target_host)),
         (
-            "suffix-confusion",
-            format!("https://{}.attacker.evil", target_host),
-        ),
-        (
-            "prefix-confusion",
-            format!("https://attacker{}", target_host),
-        ),
-        (
-            "subdomain-wildcard",
-            format!("https://evil.{}", target_host),
-        ),
-        (
-            "trailing-dot",
-            format!("https://{}..attacker.evil", target_host),
+            "scheme-downgrade",
+            crate::utils::sanitize::build_base_url("http", target_host, 80),
         ),
         ("https-wild", "https://*".to_string()),
-    ]
+    ];
+
+    if !is_ip {
+        let suffix_host = format!("{}.attacker.evil", target_host);
+        let prefix_host = format!("attacker{}", target_host);
+        let sub_host = format!("evil.{}", target_host);
+        let dot_host = format!("{}..attacker.evil", target_host);
+        payloads.push((
+            "suffix-confusion",
+            crate::utils::sanitize::build_base_url("https", &suffix_host, 443),
+        ));
+        payloads.push((
+            "prefix-confusion",
+            crate::utils::sanitize::build_base_url("https", &prefix_host, 443),
+        ));
+        payloads.push((
+            "subdomain-wildcard",
+            crate::utils::sanitize::build_base_url("https", &sub_host, 443),
+        ));
+        payloads.push((
+            "trailing-dot",
+            crate::utils::sanitize::build_base_url("https", &dot_host, 443),
+        ));
+    }
+
+    payloads
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
@@ -110,7 +165,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("cors_reflection_scanner requires a single-host target")?;
-    banner();
 
     let url = cfg_prompt_default(
         "url",
@@ -118,11 +172,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         &url_with_scheme(target),
     )
     .await?;
-    let host = host_of(&url).ok_or_else(|| anyhow!("Could not parse host from URL: {}", url))?;
-
     let test_preflight =
         cfg_prompt_yes_no("preflight", "Run OPTIONS preflight tests?", true).await?;
-    let timeout_secs = 10u64;
+    let timeout_secs = ctx.options.get_or("timeout", 10u64).clamp(1, 120);
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    banner();
+
+    let host = host_of(&url).ok_or_else(|| anyhow!("Could not parse host from URL: {}", url))?;
 
     let client = build_http_client(Duration::from_secs(timeout_secs))?;
     let mut outcome = ModuleOutcome::ok();
@@ -136,22 +199,49 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Probe each Origin payload concurrently (up to CORS_CONCURRENCY in
     // flight). Output preserves payload order so the operator reads a
     // stable per-payload table.
-    ctx.rate_limit(target).await;
-    let work: Vec<BoxFut<(&'static str, String, reqwest::Result<reqwest::Response>)>> =
-        origin_payloads(&host)
-            .into_iter()
-            .map(|(label, origin)| {
-                let client = client.clone();
-                let url = url.clone();
-                Box::pin(async move {
-                    let resp = client.get(&url).header("Origin", &origin).send().await;
-                    (label, origin, resp)
-                }) as _
-            })
-            .collect();
+    let work: Vec<
+        BoxFut<(
+            &'static str,
+            String,
+            Option<reqwest::Result<reqwest::Response>>,
+        )>,
+    > = origin_payloads(&host)
+        .into_iter()
+        .map(|(label, origin)| {
+            let client = client.clone();
+            let url = url.clone();
+            let cancel = ctx.cancel.clone();
+            let limiter = ctx.limiter.clone();
+            let module_path = ctx.module_path.clone();
+            let rate_target = target.to_string();
+            let fut: BoxFut<(
+                &'static str,
+                String,
+                Option<reqwest::Result<reqwest::Response>>,
+            )> = Box::pin(async move {
+                if cancel.is_cancelled() || crate::context::is_cancelled() {
+                    return (label, origin, None);
+                }
+                limiter.acquire(&module_path, &rate_target).await;
+                if cancel.is_cancelled() || crate::context::is_cancelled() {
+                    return (label, origin, None);
+                }
+                let resp = client.get(&url).header("Origin", &origin).send().await;
+                (label, origin, Some(resp))
+            });
+            fut
+        })
+        .collect();
     let results = run_buffered(work, CORS_CONCURRENCY).await;
 
-    for (label, origin, result) in results {
+    for (label, origin, maybe_result) in results {
+        if ctx.is_cancelled() {
+            break;
+        }
+        let result = match maybe_result {
+            Some(r) => r,
+            None => continue,
+        };
         let resp = match result {
             Ok(r) => r,
             Err(e) => {
@@ -164,30 +254,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         };
 
         let status = resp.status();
-        let acao = resp
-            .headers()
-            .get("access-control-allow-origin")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let acac = resp
-            .headers()
-            .get("access-control-allow-credentials")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let acam = resp
-            .headers()
-            .get("access-control-allow-methods")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
-        let vary = resp
-            .headers()
-            .get("vary")
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_string();
+        let acao = crate::utils::header_string(resp.headers(), "access-control-allow-origin");
+        let acac = crate::utils::header_string(resp.headers(), "access-control-allow-credentials");
+        let acam = crate::utils::header_string(resp.headers(), "access-control-allow-methods");
+        let vary = crate::utils::header_string(resp.headers(), "vary");
+
+        let safe_acao = crate::utils::sanitize::scrub_stored_text(&acao);
+        let safe_acac = crate::utils::sanitize::scrub_stored_text(&acac);
+        let safe_acam = crate::utils::sanitize::scrub_stored_text(&acam);
+        let safe_vary = crate::utils::sanitize::scrub_stored_text(&vary);
 
         let credentials = acac.eq_ignore_ascii_case("true");
         let reflected = !acao.is_empty() && acao.eq_ignore_ascii_case(&origin);
@@ -229,16 +304,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 data: None,
             });
             "CRIT".red().bold().to_string()
-        } else if matches!(label, "null" | "file" | "data") && acao == origin {
-            let msg = format!("HIGH: opaque origin '{}' trusted (label={})", origin, label);
-            findings.push(msg.clone());
-            outcome.findings.push(Finding {
-                target: target.to_string(),
-                kind: FindingKind::Vulnerable,
-                message: msg,
-                data: None,
-            });
-            "HIGH".yellow().bold().to_string()
         } else if !acao.is_empty() {
             "ok ".dimmed().to_string()
         } else {
@@ -250,18 +315,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             severity,
             label,
             status.as_u16(),
-            acao,
-            acac,
-            acam,
-            vary
+            safe_acao,
+            safe_acac,
+            safe_acam,
+            safe_vary
         );
     }
 
-    if test_preflight {
+    if test_preflight && !ctx.is_cancelled() {
         crate::mprintln!();
         crate::mprintln!("{}", "[*] Preflight (OPTIONS) tests".cyan());
-        let preflight_origins = vec![("attacker", "https://attacker.evil"), ("null", "null")];
+        let preflight_origins = [("attacker", "https://attacker.evil"), ("null", "null")];
         for (label, origin) in preflight_origins {
+            if ctx.is_cancelled() || crate::context::is_cancelled() {
+                break;
+            }
             ctx.rate_limit(target).await;
             let resp = client
                 .request(reqwest::Method::OPTIONS, &url)
@@ -276,26 +344,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             match resp {
                 Ok(r) => {
                     let status = r.status();
-                    let acao = r
-                        .headers()
-                        .get("access-control-allow-origin")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let acac = r
-                        .headers()
-                        .get("access-control-allow-credentials")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    let acah = r
-                        .headers()
-                        .get("access-control-allow-headers")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
-                    if !acao.is_empty() && (acao == origin || acao == "*") {
-                        let creds = acac.eq_ignore_ascii_case("true");
+                    let acao =
+                        crate::utils::header_string(r.headers(), "access-control-allow-origin");
+                    let acac = crate::utils::header_string(
+                        r.headers(),
+                        "access-control-allow-credentials",
+                    );
+                    let acah =
+                        crate::utils::header_string(r.headers(), "access-control-allow-headers");
+                    let safe_acao = crate::utils::sanitize::scrub_stored_text(&acao);
+                    let safe_acac = crate::utils::sanitize::scrub_stored_text(&acac);
+                    let safe_acah = crate::utils::sanitize::scrub_stored_text(&acah);
+
+                    let creds = acac.eq_ignore_ascii_case("true");
+                    let reflected = !acao.is_empty() && acao.eq_ignore_ascii_case(origin);
+                    let wildcard = acao == "*";
+                    if reflected || (wildcard && creds) {
                         let tag = if creds {
                             "CRIT".red().bold().to_string()
                         } else {
@@ -317,17 +381,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             tag,
                             label,
                             status.as_u16(),
-                            acao,
-                            acac,
-                            acah
+                            safe_acao,
+                            safe_acac,
+                            safe_acah
                         );
                     } else {
                         crate::mprintln!(
                             "[ ok ] preflight {:<8} status={} acao='{}' creds='{}'",
                             label,
                             status.as_u16(),
-                            acao,
-                            acac
+                            safe_acao,
+                            safe_acac
                         );
                     }
                 }

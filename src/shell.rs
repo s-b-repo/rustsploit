@@ -148,9 +148,10 @@ fn module_completion_context(line_up_to_cursor: &str) -> Option<(usize, String)>
     let lower = segment.to_ascii_lowercase();
     for trigger in ["use ", "u ", "info ", "run ", "find ", "modules "] {
         if lower.starts_with(trigger) {
-            let start = seg_start + leading_ws + trigger.len();
-            // `start` is a byte offset into the original line; it lands
-            // just past an ASCII trigger, so it is always a char boundary.
+            let after_trigger = seg_start + leading_ws + trigger.len();
+            let rest_after = line_up_to_cursor.get(after_trigger..)?;
+            let extra_ws = rest_after.len() - rest_after.trim_start().len();
+            let start = after_trigger + extra_ws;
             let prefix = line_up_to_cursor.get(start..)?.to_string();
             return Some((start, prefix));
         }
@@ -211,10 +212,12 @@ impl Completer for RsfCompleter {
         // line. Replacing the whole line meant an accidental Tab at the
         // start of an existing command destroyed it.
         let token_start = line_up_to_cursor
-            .rfind(char::is_whitespace)
-            .map(|i| i + 1)
+            .char_indices()
+            .rev()
+            .find(|(_, c)| c.is_whitespace())
+            .map(|(i, c)| i + c.len_utf8())
             .unwrap_or(0);
-        let token = &line_up_to_cursor[token_start..];
+        let token = line_up_to_cursor.get(token_start..).unwrap_or("");
         let matches: Vec<Pair> = SHELL_COMMANDS
             .iter()
             .filter(|cmd| cmd.starts_with(token))
@@ -268,24 +271,32 @@ impl Highlighter for RsfCompleter {}
 impl Validator for RsfCompleter {}
 impl Helper for RsfCompleter {}
 
-/// Path to persistent command history file.
-fn history_path() -> std::path::PathBuf {
-    let dir = home::home_dir()
+/// Path to persistent command history file (does not perform blocking I/O).
+fn history_file_path() -> std::path::PathBuf {
+    home::home_dir()
         .unwrap_or_else(|| std::path::PathBuf::from("."))
-        .join(".rustsploit");
-    use std::os::unix::fs::DirBuilderExt;
-    if let Err(e) = std::fs::DirBuilder::new()
-        .mode(0o700)
-        .recursive(true)
-        .create(&dir)
-    {
-        crate::meprintln!(
-            "[!] Failed to create rustsploit config directory {}: {}",
-            dir.display(),
-            e
-        );
+        .join(".rustsploit")
+        .join("history.txt")
+}
+
+/// Ensure the config directory exists asynchronously (mode 0700 on Unix) and
+/// return the command history path.
+async fn ensure_history_path_async() -> std::path::PathBuf {
+    let path = history_file_path();
+    if let Some(dir) = path.parent() {
+        let mut builder = tokio::fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        builder.mode(0o700);
+        if let Err(e) = builder.create(dir).await {
+            crate::meprintln!(
+                "[!] Failed to create rustsploit config directory {}: {}",
+                dir.display(),
+                e
+            );
+        }
     }
-    dir.join("history.txt")
+    path
 }
 
 /// Simple interactive shell context
@@ -343,13 +354,14 @@ impl ShellContext {
     }
 
     /// Every known command, newest first: today's session followed by the
-    /// previously persisted history file.
+    /// previously persisted history file (with rustyline's `#V2` header stripped).
     async fn full_history(&self) -> Vec<String> {
-        let file_lines: Vec<String> = match tokio::fs::read_to_string(history_path()).await {
+        let hist_path = history_file_path();
+        let file_lines: Vec<String> = match tokio::fs::read_to_string(&hist_path).await {
             Ok(contents) => contents
                 .lines()
-                .map(|l| l.to_string())
-                .filter(|l| !l.trim().is_empty())
+                .filter(|l| !l.trim().is_empty() && l.trim() != "#V2")
+                .map(str::to_string)
                 .collect(),
             Err(e) => {
                 tracing::debug!("no readable history file yet: {e}");
@@ -496,7 +508,7 @@ async fn interactive_shell_inner(
     }
 
     // Show global options count if any are set
-    let gopts = crate::global_options::GLOBAL_OPTIONS.all().await;
+    let gopts = crate::tenant::resolve().global_options().all().await;
     if !gopts.is_empty() {
         crate::mprintln!(
             "{}",
@@ -552,20 +564,18 @@ async fn interactive_shell_inner(
     if let Some(editor) = rl.as_mut() {
         editor.set_helper(Some(RsfCompleter::new()));
     }
-    let hist = history_path();
+    let hist = ensure_history_path_async().await;
     // Pre-create the history file with restrictive permissions: rustyline
     // creates it with the process umask (normally 0644), and the file records
     // every command ever typed — including any password or token passed as an
     // argument (`set wordlist`, loot descriptions, notes). Opening it once
-    // here with mode 0600 fixes the permissions for the whole session.
+    // here with mode 0600 + O_NOFOLLOW fixes the permissions for the whole session.
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        if let Err(e) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .mode(0o600)
-            .open(&hist)
-        {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+        if let Err(e) = opts.open(&hist).await {
             crate::meprintln!(
                 "[!] Failed to prepare history file {} (mode 0600): {}",
                 hist.display(),
@@ -592,7 +602,7 @@ async fn interactive_shell_inner(
         .unwrap_or_else(|| std::path::PathBuf::from("."))
         .join(".rustsploit")
         .join("startup.rc");
-    if startup_rc.exists() {
+    if tokio::fs::try_exists(&startup_rc).await.unwrap_or(false) {
         crate::mprintln!(
             "{}",
             format!("[*] Loading startup script: {}", startup_rc.display()).cyan()
@@ -1045,13 +1055,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         crate::mprintln!("{}", "No target set.".dimmed());
                     }
                     // Show port settings if set
-                    if let Some(port) = crate::global_options::GLOBAL_OPTIONS.get("port").await {
+                    let gopts = crate::tenant::resolve();
+                    if let Some(port) = gopts.global_options().get("port").await {
                         crate::mprintln!("{}", format!("Port:        {}", port).green());
                     }
-                    if let Some(sport) = crate::global_options::GLOBAL_OPTIONS
-                        .get("source_port")
-                        .await
-                    {
+                    if let Some(sport) = gopts.global_options().get("source_port").await {
                         crate::mprintln!("{}", format!("Source Port: {}", sport).green());
                     }
                 }
@@ -1066,11 +1074,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         render_help_topic(&rest);
                     }
                 }
-                "tommy" => {
-                    if let Err(e) = crate::tommy::run_guide() {
-                        crate::mprintln!("{} {}", "tommy:".red(), e);
-                    }
-                }
+                "tommy" => match tokio::task::spawn_blocking(crate::tommy::run_guide).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => crate::mprintln!("{} {}", "tommy:".red(), e),
+                    Err(e) => crate::mprintln!("{} guide task failed: {}", "tommy:".red(), e),
+                },
                 "modules" => {
                     // `modules` lists everything; `modules <category>` narrows
                     // it down. With ~700 modules an unfiltered dump is not
@@ -1480,13 +1488,9 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     };
                     if key.is_empty() {
                         crate::mprintln!("{}", "Usage: unsetg <key>".yellow());
-                    } else if crate::global_options::GLOBAL_OPTIONS.unset(key).await {
+                    } else if crate::tenant::resolve().global_options().unset(key).await {
                         crate::mprintln!("{}", format!("Unset global option '{}'", key).green());
-                        // Removing `verbose` changes the effective verbosity too:
-                        // the live flag used to stay on (or off) from whatever
-                        // the last `set verbose` said, so the shell kept printing
-                        // verbose output for an option that no longer existed.
-                        if key == "verbose" {
+                        if key.eq_ignore_ascii_case("verbose") {
                             sync_verbose_from_global(ctx).await;
                         }
                     } else {
@@ -1504,8 +1508,8 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     // detected, and let the operator send a test
                     // notification to confirm the daemon is reachable.
                     let arg = rest.trim();
-                    if arg == "notify" {
-                        let message = rest
+                    if arg == "notify" || arg.starts_with("notify ") {
+                        let message = arg
                             .strip_prefix("notify")
                             .map(str::trim)
                             .filter(|m| !m.is_empty())
@@ -1692,8 +1696,10 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                 // CREDENTIALS (Feature 3)
                 // ═══════════════════════════════════════════════
                 "creds" => {
+                    let scope = crate::tenant::resolve();
+                    let cred_store = scope.cred_store();
                     if rest.is_empty() {
-                        crate::cred_store::CRED_STORE.display().await;
+                        cred_store.display().await;
                     } else if rest == "add" {
                         // Interactive cred add
                         let host = match utils::prompt_required("Host").await {
@@ -1799,7 +1805,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             "token" => crate::cred_store::CredType::Token,
                             _ => crate::cred_store::CredType::Password,
                         };
-                        match crate::cred_store::CRED_STORE
+                        match cred_store
                             .add(crate::cred_store::NewCred {
                                 host: &host,
                                 port,
@@ -1821,10 +1827,10 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             ),
                         }
                     } else if let Some(query) = rest.strip_prefix("search ") {
-                        let results = crate::cred_store::CRED_STORE.search(query.trim()).await;
-                        crate::cred_store::CRED_STORE.display_results(&results);
+                        let results = cred_store.search(query.trim()).await;
+                        cred_store.display_results(&results);
                     } else if let Some(id) = rest.strip_prefix("delete ") {
-                        if crate::cred_store::CRED_STORE.delete(id.trim()).await {
+                        if cred_store.delete(id.trim()).await {
                             crate::mprintln!(
                                 "{}",
                                 format!("[+] Credential '{}' deleted.", id.trim()).green()
@@ -1836,10 +1842,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             );
                         }
                     } else if let Some(id) = rest.strip_prefix("invalidate ") {
-                        if crate::cred_store::CRED_STORE
-                            .set_valid(id.trim(), false)
-                            .await
-                        {
+                        if cred_store.set_valid(id.trim(), false).await {
                             crate::mprintln!(
                                 "{}",
                                 format!("[+] Credential '{}' marked invalid.", id.trim()).green()
@@ -1851,10 +1854,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             );
                         }
                     } else if let Some(id) = rest.strip_prefix("validate ") {
-                        if crate::cred_store::CRED_STORE
-                            .set_valid(id.trim(), true)
-                            .await
-                        {
+                        if cred_store.set_valid(id.trim(), true).await {
                             crate::mprintln!(
                                 "{}",
                                 format!("[+] Credential '{}' marked valid.", id.trim()).green()
@@ -1866,8 +1866,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             );
                         }
                     } else if rest == "clear" {
-                        crate::cred_store::CRED_STORE.clear().await;
-                        crate::mprintln!("{}", "[+] All credentials cleared.".green());
+                        if cred_store.clear().await {
+                            crate::mprintln!("{}", "[+] All credentials cleared.".green());
+                        } else {
+                            crate::mprintln!(
+                                "{}",
+                                "[!] Failed to clear credentials (rolled back).".red()
+                            );
+                        }
                     } else {
                         crate::mprintln!("{}", "Usage: creds [add|search <query>|delete <id>|invalidate <id>|validate <id>|clear]".yellow());
                     }
@@ -1988,7 +1994,10 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 // history it writes). Exclude the command being run
                                 // now and every `makerc` line.
                                 let this_command = cmd_input.trim();
-                                for cmd in ctx.full_history().await {
+                                // Iterate oldest-first (`full_history` returns newest-first)
+                                // so replaying the generated `.rc` executes `use`/`set`
+                                // BEFORE `run`.
+                                for cmd in ctx.full_history().await.into_iter().rev() {
                                     let cmd = cmd.trim();
                                     if cmd.is_empty() || cmd == this_command {
                                         continue;
@@ -2009,7 +2018,12 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 if count == 0 {
                                     crate::mprintln!("{}", "[!] No history to write.".yellow());
                                 } else {
-                                    match tokio::fs::write(&safe_path, script.as_bytes()).await {
+                                    match crate::utils::persistence::atomic_write(
+                                        std::path::Path::new(&safe_path),
+                                        script.as_bytes(),
+                                    )
+                                    .await
+                                    {
                                         Ok(_) => crate::mprintln!(
                                             "{}",
                                             format!(
@@ -2192,7 +2206,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         if let Err(e) = crate::tenant::resolve().workspace().clear_hosts().await {
                             crate::mprintln!(
                                 "{}",
-                                format!("[!] Hosts cleared in memory but not saved: {}", e).red()
+                                format!("[!] Failed to clear hosts (rolled back): {}", e).red()
                             );
                         } else {
                             crate::mprintln!("{}", "[+] All hosts and services cleared.".green());
@@ -2231,20 +2245,13 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         // instead of blocking on prompts, so a scripted
                         // `services add h p s` never stalls waiting on stdin.
                         let one_shot = !pre.is_empty();
-                        let (host_pre, port_pre, proto_pre, svc_pre) = match pre.len() {
-                            0 => (None, None, None, None),
-                            1 => (Some(pre[0]), None, None, None),
-                            2 => (Some(pre[0]), Some(pre[1]), None, None),
-                            3 => (Some(pre[0]), Some(pre[1]), None, Some(pre[2])),
-                            _ => (Some(pre[0]), Some(pre[1]), Some(pre[2]), Some(pre[3])),
+                        let (host_pre, port_pre, proto_pre, svc_pre) = match pre.as_slice() {
+                            [] => (None, None, None, None),
+                            [h] => (Some(*h), None, None, None),
+                            [h, p] => (Some(*h), Some(*p), None, None),
+                            [h, p, s] => (Some(*h), Some(*p), None, Some(*s)),
+                            [h, p, proto, s, ..] => (Some(*h), Some(*p), Some(*proto), Some(*s)),
                         };
-                        // A one-shot form that omits a REQUIRED positional used
-                        // to fall through to an interactive prompt for it, so a
-                        // scripted `services add 10.0.0.1 80` (no service name)
-                        // hung on stdin instead of failing — the exact stall
-                        // the one-shot form exists to avoid. Only the bare
-                        // `services add` (no positionals) may prompt; once any
-                        // argument is supplied, list what is missing and stop.
                         if one_shot
                             && (host_pre.is_none() || port_pre.is_none() || svc_pre.is_none())
                         {
@@ -2264,7 +2271,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             );
                             crate::mprintln!(
                                 "{}",
-                                "Usage: services add <host> <port> <service> [protocol]".yellow()
+                                "Usage: services add <host> <port> [protocol] <service>".yellow()
                             );
                             return false;
                         }
@@ -2367,27 +2374,22 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         {
                             crate::mprintln!(
                                 "{}",
-                                format!("[!] Services cleared in memory but not saved: {}", e)
-                                    .red()
+                                format!("[!] Failed to clear services (rolled back): {}", e).red()
                             );
                         } else {
                             crate::mprintln!("{}", "[+] All tracked services cleared.".green());
                         }
                     } else if let Some(args) = rest.strip_prefix("delete ") {
                         let parts: Vec<&str> = args.split_whitespace().collect();
-                        if parts.len() < 2 {
-                            crate::mprintln!(
-                                "{}",
-                                "Usage: services delete <host> <port> [protocol]".yellow()
-                            );
-                        } else {
-                            let host = parts[0].trim();
+                        if let (Some(&raw_host), Some(&raw_port)) = (parts.first(), parts.get(1)) {
+                            let host = raw_host.trim();
                             // Optional protocol scopes the delete to e.g. just tcp/80;
                             // omit it to remove every protocol on the port.
                             let protocol = parts.get(2).map(|s| s.trim());
-                            match parts[1].trim().parse::<u16>() {
+                            match raw_port.trim().parse::<u16>() {
                                 Ok(port) if port > 0 => {
-                                    if crate::workspace::WORKSPACE
+                                    if crate::tenant::resolve()
+                                        .workspace()
                                         .delete_service(host, port, protocol)
                                         .await
                                     {
@@ -2406,6 +2408,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 }
                                 _ => crate::mprintln!("{}", "Invalid port number.".yellow()),
                             }
+                        } else {
+                            crate::mprintln!(
+                                "{}",
+                                "Usage: services delete <host> <port> [protocol]".yellow()
+                            );
                         }
                     } else {
                         crate::mprintln!(
@@ -2444,10 +2451,15 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     }
                 }
                 "sessions" => {
-                    // Require a word boundary: a bare `starts_with("start")`
-                    // matched `sessions startup` and `sessions starting`, then
-                    // silently bound the default port anyway.
-                    if let Some(port_str) = rest.strip_prefix("start") {
+                    // Require a true word boundary: `sessions start` or
+                    // `sessions start <port>` only (`sessions start8080` and
+                    // `sessions startup` are rejected).
+                    let start_arg = if rest == "start" {
+                        Some("")
+                    } else {
+                        rest.strip_prefix("start ")
+                    };
+                    if let Some(port_str) = start_arg {
                         let port_str = port_str.trim();
                         let port: u16 = match port_str.parse::<u16>() {
                             Ok(p) if p > 0 => p,
@@ -2512,7 +2524,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     }
                 }
                 "socks" => {
-                    let sessions = crate::socks::global_proxy().list().await;
+                    let sessions = crate::tenant::resolve().socks_proxy().list().await;
                     if sessions.is_empty() {
                         crate::mprintln!(
                             "{}",
@@ -2530,9 +2542,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                     }
                 }
                 "workspace" => {
+                    let ws_scope = crate::tenant::resolve();
+                    let workspace = ws_scope.workspace();
                     if rest.is_empty() {
-                        let current = crate::workspace::WORKSPACE.current_name().await;
-                        let workspaces = crate::workspace::WORKSPACE.list_workspaces().await;
+                        let current = workspace.current_name().await;
+                        let workspaces = workspace.list_workspaces().await;
                         crate::mprintln!();
                         crate::mprintln!("{}", "Workspaces:".bold().underline());
                         for ws in &workspaces {
@@ -2549,31 +2563,29 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             crate::mprintln!("{}", "Workspace name must be 1-64 characters.".red());
                         } else if name
                             .chars()
-                            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
+                            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
                         {
-                            if let Err(e) = crate::workspace::WORKSPACE.switch(name).await {
+                            if let Err(e) = workspace.switch(name).await {
                                 crate::mprintln!(
                                     "{}",
-                                    format!(
-                                        "[!] Switched to '{}' but the previous workspace \
-                                         could not be saved: {}",
-                                        name, e
-                                    )
-                                    .red()
+                                    format!("[!] Failed to switch to workspace '{}': {}", name, e)
+                                        .red()
                                 );
                             } else {
                                 crate::mprintln!(
                                     "{}",
                                     format!("[+] Switched to workspace '{}'", name).green()
                                 );
-                            }
-                            if ctx.current_module.is_some() || config::GLOBAL_CONFIG.has_target() {
-                                crate::mprintln!("{}", "[*] Note: current module and target are preserved from previous workspace".yellow());
+                                if ctx.current_module.is_some()
+                                    || config::GLOBAL_CONFIG.has_target()
+                                {
+                                    crate::mprintln!("{}", "[*] Note: current module and target are preserved from previous workspace".yellow());
+                                }
                             }
                         } else {
                             crate::mprintln!(
                                 "{}",
-                                "Workspace name must be alphanumeric (with _ and -).".red()
+                                "Workspace name must be ASCII alphanumeric (with _ and -).".red()
                             );
                         }
                     }
@@ -2628,15 +2640,21 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 return false;
                             }
                         }
-                        // The one-shot form is scriptable, so the optional
-                        // fields take their defaults rather than blocking on
-                        // prompts the operator never asked for. `Description`
-                        // defaults to the file name, which is what a report
-                        // needs anyway.
-                        // The command arm returns `bool`, so each prompt's
-                        // failure is surfaced here rather than with `?`.
-                        let host = match utils::prompt_default("Host (optional)", "").await {
-                            Ok(v) => v,
+                        // Prompt for host (defaulting to active target or "local",
+                        // because `LootStore::add` requires a non-empty host),
+                        // type, and description.
+                        let default_host = config::GLOBAL_CONFIG
+                            .get_target()
+                            .filter(|t| !t.trim().is_empty())
+                            .unwrap_or_else(|| "local".to_string());
+                        let host = match utils::prompt_default("Host", &default_host).await {
+                            Ok(v) => {
+                                if v.trim().is_empty() {
+                                    default_host
+                                } else {
+                                    v
+                                }
+                            }
                             Err(e) => {
                                 crate::mprintln!(
                                     "{}",
@@ -2800,8 +2818,14 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                             crate::mprintln!("{}", format!("[-] Loot '{}' not found.", id).red());
                         }
                     } else if rest == "clear" {
-                        crate::tenant::resolve().loot_store().clear().await;
-                        crate::mprintln!("{}", "[+] All loot cleared.".green());
+                        if crate::tenant::resolve().loot_store().clear().await {
+                            crate::mprintln!("{}", "[+] All loot cleared.".green());
+                        } else {
+                            crate::mprintln!(
+                                "{}",
+                                "[!] Failed to clear all loot (see errors above).".red()
+                            );
+                        }
                     } else {
                         crate::mprintln!(
                             "{}",
@@ -2957,7 +2981,7 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         match crate::tenant::resolve().base_dir() {
                             Ok(base) => {
                                 let path = base.join("sweeps.log");
-                                match std::fs::remove_file(&path) {
+                                match tokio::fs::remove_file(&path).await {
                                     Ok(()) => crate::mprintln!(
                                         "{}",
                                         format!("[+] Sweep log cleared ({}).", path.display())
@@ -3110,10 +3134,41 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                         }
                     } else if let Some(ref selected) = ctx.current_module {
                         Some(selected.clone())
+                    } else if let Some(raw_mod) = loaded_run_cfg
+                        .as_ref()
+                        .and_then(|(_, contents, _)| contents.module.as_deref())
+                    {
+                        match sanitize_module_path(raw_mod) {
+                            Some(safe) => {
+                                if utils::module_exists(&safe) {
+                                    Some(safe)
+                                } else if let Some(canonical) =
+                                    crate::commands::resolve_full_path(&safe)
+                                {
+                                    Some(canonical)
+                                } else {
+                                    crate::meprintln!(
+                                        "{}",
+                                        format!("[!] Profile module '{}' does not exist.", safe)
+                                            .red()
+                                    );
+                                    return false;
+                                }
+                            }
+                            None => {
+                                crate::meprintln!(
+                                    "{}",
+                                    format!(
+                                        "[!] Profile module '{}' contains invalid characters.",
+                                        raw_mod
+                                    )
+                                    .red()
+                                );
+                                return false;
+                            }
+                        }
                     } else {
-                        loaded_run_cfg
-                            .as_ref()
-                            .and_then(|(_, contents, _)| contents.module.clone())
+                        None
                     };
 
                     if let Some(ref module_path) = resolved_module {
@@ -3127,10 +3182,23 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
 
                         // Resolve the target for this run. If no explicit/global
                         // target is set and the config profile supplied `__target`,
-                        // use it for this run without mutating GLOBAL_CONFIG.
-                        let profile_target = loaded_run_cfg
+                        // validate and use it for this run without mutating GLOBAL_CONFIG.
+                        let profile_target = match loaded_run_cfg
                             .as_ref()
-                            .and_then(|(_, contents, _)| contents.target.clone());
+                            .and_then(|(_, contents, _)| contents.target.as_deref())
+                        {
+                            Some(raw_t) => match sanitize_target(raw_t) {
+                                Ok(valid) => Some(valid),
+                                Err(reason) => {
+                                    crate::meprintln!(
+                                        "{}",
+                                        format!("[!] Invalid profile __target: {}", reason).red()
+                                    );
+                                    return false;
+                                }
+                            },
+                            None => None,
+                        };
                         let target = if target_kind.is_network()
                             && !config::GLOBAL_CONFIG.has_target()
                             && profile_target.is_some()
@@ -3220,11 +3288,18 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                 // Only meaningful for a network host: probing a
                                 // Bluetooth device address (or the local radio)
                                 // with a TCP port scan is nonsense.
-                                let honeypot_on = crate::global_options::GLOBAL_OPTIONS
-                                    .try_get("honeypot_detection")
+                                let honeypot_on = run_mod_cfg
+                                    .custom_prompts
+                                    .get("honeypot_detection")
+                                    .cloned()
+                                    .or_else(|| {
+                                        crate::tenant::resolve()
+                                            .global_options()
+                                            .try_get("honeypot_detection")
+                                    })
                                     .map(|v| {
                                         !matches!(
-                                            v.to_lowercase().as_str(),
+                                            v.trim().to_ascii_lowercase().as_str(),
                                             "n" | "no" | "false" | "0" | "off" | "disabled"
                                         )
                                     })
@@ -3355,7 +3430,11 @@ async fn execute_single_command(ctx: &mut ShellContext, cmd_input: &str) -> bool
                                         // below, so they cannot be moved into the `move` closure.
                                         let module_for_run = module_path.clone();
                                         let target_for_run = t.clone();
-                                        let verbose_for_run = ctx.verbose;
+                                        let verbose_for_run = run_mod_cfg
+                                            .custom_prompts
+                                            .get("verbose")
+                                            .map(|v| crate::options::OptionSpec::parse_bool(v))
+                                            .unwrap_or(ctx.verbose);
                                         let run =
                                             crate::context::run_with_context_target_and_cancel(
                                                 run_mod_cfg.clone(),
@@ -3631,7 +3710,7 @@ async fn display_all_options(ctx: &ShellContext) {
     }
 
     // Global options with human-readable descriptions
-    let opts = crate::global_options::GLOBAL_OPTIONS.all().await;
+    let opts = crate::tenant::resolve().global_options().all().await;
     let known_keys: &[(&str, &str, &str)] = &[
         ("port", "Target port for all modules", "RPORT"),
         ("source_port", "Outgoing source port binding", "LPORT"),
@@ -3783,67 +3862,38 @@ async fn display_all_options(ctx: &ShellContext) {
     crate::mprintln!();
 }
 
-/// Normalize Metasploit-style aliases to rustsploit option keys.
-/// `set RPORT 8080` → `set port 8080`, `set THREADS 50` → `set concurrency 50`, etc.
+/// Normalize Metasploit-style aliases to rustsploit option keys using the
+/// single canonical table in `crate::options::canonical_key` (preserving
+/// `module_timeout` as a distinct key from `timeout`).
 fn normalize_option_alias(input: &str) -> String {
     if let Some((key, val)) = input.split_once(char::is_whitespace) {
-        let canonical = match key.to_uppercase().as_str() {
-            "RHOST" | "RHOSTS" => "target",
-            "RPORT" => "port",
-            "LPORT" => "source_port",
-            "LHOST" => "source_ip",
-            "THREADS" => "concurrency",
-            "MODULE_TIMEOUT" => "timeout",
-            _ => return input.to_string(),
-        };
+        let canonical = fold_option_key(key);
         format!("{} {}", canonical, val)
     } else {
-        match input.trim().to_uppercase().as_str() {
-            "RHOST" | "RHOSTS" => "target".to_string(),
-            "RPORT" => "port".to_string(),
-            "LPORT" => "source_port".to_string(),
-            "LHOST" => "source_ip".to_string(),
-            "THREADS" => "concurrency".to_string(),
-            "MODULE_TIMEOUT" => "timeout".to_string(),
-            _ => input.to_string(),
-        }
+        fold_option_key(input)
     }
 }
 
 /// Fold a Metasploit-style alias to its canonical option key and lower-case
-/// it. `set RPORT 8080` → `port`, `set PORT 8080` → `port`.
-///
-/// The fold happens BEFORE any reserved-key or port check so both spellings
-/// behave identically, and it is shared by `set`/`setg` so a key rejected by
-/// one cannot be silently accepted by the other.
+/// it. Delegates to `crate::options::canonical_key` (while also folding
+/// `RHOSTS` → `target` for interactive `set RHOSTS` ergonomics).
 fn fold_option_key(raw_key: &str) -> String {
-    match raw_key.trim().to_uppercase().as_str() {
-        "RHOST" | "RHOSTS" => "target".to_string(),
-        "RPORT" => "port".to_string(),
-        "LPORT" => "source_port".to_string(),
-        "LHOST" => "source_ip".to_string(),
-        "THREADS" => "concurrency".to_string(),
-        "MODULE_TIMEOUT" => "timeout".to_string(),
-        _ => raw_key.trim().to_ascii_lowercase(),
+    let trimmed = raw_key.trim();
+    if trimmed.eq_ignore_ascii_case("rhosts") {
+        return "target".to_string();
     }
+    crate::options::canonical_key(trimmed)
 }
 
 /// Keep the live shell verbose flag in sync with the `verbose` global option.
-///
-/// The flag used to be re-synced from a hand-written `matches!` list inside
-/// `set` only, so `set verbose Y` (upper case), `unsetg verbose`, and a
-/// profile that set `verbose` all left the shell running with the previous
-/// verbosity while the option said otherwise. `parse_bool` is case-insensitive
-/// and is the same predicate every other consumer uses.
 fn sync_verbose(ctx: &mut ShellContext, value: &str) {
     ctx.verbose = crate::options::OptionSpec::parse_bool(value);
 }
 
-/// Same as [`sync_verbose`] but reads the option back from the global store —
-/// used after an `unsetg`/`load_profile`, where there is no value in hand.
-/// An unset option means "not verbose".
+/// Same as [`sync_verbose`] but reads the option back from the tenant global store.
 async fn sync_verbose_from_global(ctx: &mut ShellContext) {
-    let verbose = crate::global_options::GLOBAL_OPTIONS
+    let verbose = crate::tenant::resolve()
+        .global_options()
         .get("verbose")
         .await
         .as_deref()
@@ -3925,32 +3975,36 @@ async fn apply_global_option(ctx: &mut ShellContext, raw_key: &str, raw_value: &
                     .yellow()
                 );
             }
+            let scope = crate::tenant::resolve();
+            let gopts = scope.global_options();
             if skey == "port" || skey == "source_port" {
                 match sval.parse::<u16>() {
-                    Ok(p) if p > 0 => {
-                        if crate::global_options::GLOBAL_OPTIONS
-                            .set(&skey, &sval)
-                            .await
-                        {
+                    Ok(p) if p > 0 => match gopts.set_checked(&skey, &sval).await {
+                        Ok(()) => {
                             crate::mprintln!("{} => {}", skey.green(), sval);
-                            if skey == "verbose" {
-                                sync_verbose(ctx, &sval);
-                            }
                             true
-                        } else {
-                            crate::mprintln!("{}", format!("[!] Failed to set '{}': value too long or option limit reached", skey).red());
+                        }
+                        Err(e) => {
+                            crate::mprintln!(
+                                "{}",
+                                format!("[!] Failed to set '{}': {}", skey, e).red()
+                            );
                             false
                         }
-                    }
+                    },
                     // `source_port 0` (or empty) clears the outbound bind.
                     _ if skey == "source_port" && (sval == "0" || sval.is_empty()) => {
-                        crate::global_options::GLOBAL_OPTIONS
-                            .unset("source_port")
-                            .await;
-                        crate::mprintln!(
-                            "{}",
-                            "Source port cleared (will use OS-assigned).".green()
-                        );
+                        if gopts.unset("source_port").await {
+                            crate::mprintln!(
+                                "{}",
+                                "Source port cleared (will use OS-assigned).".green()
+                            );
+                        } else {
+                            crate::mprintln!(
+                                "{}",
+                                "Source port was not set (OS-assigned).".dimmed()
+                            );
+                        }
                         true
                     }
                     _ => {
@@ -3962,10 +4016,7 @@ async fn apply_global_option(ctx: &mut ShellContext, raw_key: &str, raw_value: &
                     }
                 }
             } else {
-                match crate::global_options::GLOBAL_OPTIONS
-                    .set_checked(&skey, &sval)
-                    .await
-                {
+                match gopts.set_checked(&skey, &sval).await {
                     Ok(()) => {
                         crate::mprintln!("{} => {}", skey.green(), sval);
                         if skey == "verbose" {
@@ -4135,33 +4186,53 @@ async fn handle_set_target(raw_value: &str) {
     match sanitize_target(raw_value) {
         Ok(valid_target) => {
             let final_target = if !valid_target.contains(',') && utils::is_domain(&valid_target) {
-                // An answer that already carries a port or a path is not a bare
-                // domain: the interactive protocol prompt would reduce it to
-                // the host and re-ask for a protocol/port, silently discarding
-                // both. Preserve what the answer states instead.
-                match split_host_port_path(&valid_target) {
-                    Some((host, Some(port), path)) => {
-                        let kept = format!("{}:{}", host, port);
-                        note_kept_target_path(&kept, path.as_deref());
-                        kept
-                    }
-                    Some((host, None, path)) => {
-                        note_kept_target_path(&host, path.as_deref());
-                        host
-                    }
-                    // A bare domain (or a scheme'd URL, which is kept verbatim
-                    // above) still goes through the interactive prompt.
-                    _ => match utils::prompt_domain_target(&valid_target).await {
-                        Ok((resolved, _url)) => resolved,
-                        Err(e) => {
-                            crate::mprintln!(
-                                "{}",
-                                format!("[!] Domain targeting failed: {}", e).red()
-                            );
-                            crate::mprintln!("{}", "[*] Falling back to raw target".yellow());
-                            valid_target.clone()
+                // Handle scheme'd URLs (e.g. `https://example.com:8443/admin`)
+                // via `url::Url::parse` so explicit port and path notice are
+                // preserved instead of discarded by `prompt_domain_target`.
+                if valid_target.contains("://") {
+                    match url::Url::parse(&valid_target) {
+                        Ok(parsed) if parsed.host_str().is_some() => {
+                            let host = parsed.host_str().unwrap_or("");
+                            let path_opt = match parsed.path() {
+                                "" | "/" => None,
+                                p => Some(p),
+                            };
+                            let kept = match parsed.port_or_known_default() {
+                                Some(port) => format!("{}:{}", host, port),
+                                None => host.to_string(),
+                            };
+                            note_kept_target_path(&kept, path_opt);
+                            kept
                         }
-                    },
+                        _ => valid_target.clone(),
+                    }
+                } else {
+                    // An answer that already carries a port or a path is not a
+                    // bare domain: preserve what it states. A bare domain
+                    // (`Some((_, None, None))`) falls through to the interactive
+                    // protocol/port prompt.
+                    match split_host_port_path(&valid_target) {
+                        Some((host, Some(port), path)) => {
+                            let kept = format!("{}:{}", host, port);
+                            note_kept_target_path(&kept, path.as_deref());
+                            kept
+                        }
+                        Some((host, None, Some(path))) => {
+                            note_kept_target_path(&host, Some(&path));
+                            host
+                        }
+                        _ => match utils::prompt_domain_target(&valid_target).await {
+                            Ok((resolved, _url)) => resolved,
+                            Err(e) => {
+                                crate::mprintln!(
+                                    "{}",
+                                    format!("[!] Domain targeting failed: {}", e).red()
+                                );
+                                crate::mprintln!("{}", "[*] Falling back to raw target".yellow());
+                                valid_target.clone()
+                            }
+                        },
+                    }
                 }
             } else {
                 valid_target.clone()
@@ -4229,16 +4300,11 @@ async fn handle_set_target(raw_value: &str) {
                         .yellow()
                 );
 
-                if crate::global_options::GLOBAL_OPTIONS
-                    .get("max_random_hosts")
-                    .await
-                    .is_none()
-                {
+                let scope = crate::tenant::resolve();
+                let gopts = scope.global_options();
+                if gopts.get("max_random_hosts").await.is_none() {
                     let total = crate::utils::cyclic::total_public_ipv4_count();
-                    if crate::global_options::GLOBAL_OPTIONS
-                        .set("max_random_hosts", &total.to_string())
-                        .await
-                    {
+                    if gopts.set("max_random_hosts", &total.to_string()).await {
                         crate::mprintln!(
                             "{}",
                             format!(
@@ -4435,6 +4501,10 @@ async fn resolve_run_target(kind: crate::module::TargetKind, allow_picker: bool)
             // used to require copy-pasting a MAC out of a scan dump (or
             // setting `setg target_mac` blind). Esc falls through to the
             // manual prompt below; scripts/non-tty never reach the picker.
+            #[cfg(not(feature = "bluetooth"))]
+            tracing::trace!(
+                "bluetooth device picker unavailable without `bluetooth` feature (allow_picker={allow_picker})"
+            );
             #[cfg(feature = "bluetooth")]
             {
                 if allow_picker && utils::picker::picker_available() {

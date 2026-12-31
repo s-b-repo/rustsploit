@@ -23,63 +23,75 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("requires single-host target")?;
-    let timeout = Duration::from_secs(
-        cfg_prompt_int_range("timeout", "Timeout (seconds)", 15, 5, 60).await? as u64,
-    );
-    let client = build_http_client(timeout).context("build http client")?;
-    let mut outcome = ModuleOutcome::ok();
+    let timeout_secs =
+        u64::try_from(cfg_prompt_int_range("timeout", "Timeout (seconds)", 15, 5, 60).await?)
+            .context("timeout out of range")?;
 
-    let base_url = if target.starts_with("http") {
-        target.to_string()
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    let mut outcome = ModuleOutcome::ok();
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
+    let timeout = Duration::from_secs(timeout_secs);
+    let client = build_http_client(timeout).context("build http client")?;
+
+    let (host, port) = crate::utils::creds_helper::parse_host_port(target, 443)?;
+    let scheme = if target.trim().to_ascii_lowercase().starts_with("http://") {
+        "http"
     } else {
-        format!("https://{}", target)
+        "https"
     };
-    let host = base_url
-        .strip_prefix("https://")
-        .or_else(|| base_url.strip_prefix("http://"))
-        .unwrap_or(&target);
-    let port = base_url
-        .split(':')
-        .nth(2)
-        .and_then(|p| p.split('/').next())
-        .and_then(|p| p.parse::<u16>().ok())
-        .unwrap_or(443);
+    let base_url = crate::utils::sanitize::build_base_url(scheme, &host, port);
+    let display_addr = crate::utils::network::format_host_port(&host, port);
 
     crate::mprintln!(
         "{}",
-        format!("[*] SSL/TLS Scan: {}:{}", host, port).cyan().bold()
+        format!("[*] SSL/TLS Scan: {}", display_addr).cyan().bold()
     );
 
-    ctx.rate_limit(host).await;
+    ctx.rate_limit(&host).await;
     match tokio::time::timeout(timeout, client.get(&base_url).send()).await {
         Ok(Ok(resp)) => {
-            let server = resp
-                .headers()
-                .get("server")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("unknown");
+            let raw_server = crate::utils::header_string(resp.headers(), "server");
+            let clean_server = crate::utils::sanitize::scrub_stored_text(&raw_server);
+            let server = if clean_server.is_empty() {
+                "unknown"
+            } else {
+                clean_server.as_str()
+            };
             crate::mprintln!("{}", format!("[+] Server: {}", server).green());
             outcome.findings.push(Finding {
                 target: target.to_string(),
                 kind: FindingKind::Banner,
-                message: format!("TLS server: {} on {}:{}", server, host, port),
+                message: format!("TLS server: {} on {}", server, display_addr),
                 data: Some(serde_json::json!({"host": host, "port": port, "server": server})),
             });
         }
-        _ => {
-            crate::meprintln!("[-] HTTPS probe failed");
+        Ok(Err(e)) => {
+            crate::meprintln!("[-] HTTPS probe failed: {:#}", e);
+        }
+        Err(elapsed) => {
+            crate::meprintln!("[-] HTTPS probe timed out: {}", elapsed);
         }
     }
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     // JARM fingerprint
-    ctx.rate_limit(host).await;
-    match crate::utils::tls_fingerprint::jarm_fingerprint(host, port, timeout).await {
+    ctx.rate_limit(&host).await;
+    match crate::utils::tls_fingerprint::jarm_fingerprint(&host, port, timeout).await {
         Ok(jarm) => {
             crate::mprintln!("{}", format!("[+] JARM: {}", jarm.jarm).green());
             outcome.findings.push(Finding {
                 target: target.to_string(),
                 kind: FindingKind::Banner,
-                message: format!("JARM: {} on {}:{}", jarm.jarm, host, port),
+                message: format!("JARM: {} on {}", jarm.jarm, display_addr),
                 data: Some(serde_json::json!({"host": host, "port": port, "jarm": jarm.jarm})),
             });
         }

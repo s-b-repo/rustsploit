@@ -45,10 +45,9 @@ pub mod avdtp;
 pub mod bnep;
 #[cfg(feature = "bluetooth")]
 pub mod btsnoop;
+pub mod chain;
 #[cfg(feature = "bluetooth")]
 pub mod classic;
-#[cfg(feature = "bluetooth")]
-pub mod chain;
 #[cfg(feature = "bluetooth")]
 pub mod crypto_extra;
 #[cfg(feature = "bluetooth")]
@@ -130,9 +129,11 @@ pub struct BtDevice {
 
 /// The 96-bit tail every Bluetooth SIG 16-bit UUID expands into:
 /// `0000xxxx-0000-1000-8000-00805f9b34fb`.
+#[cfg(feature = "bluetooth")]
 const BT_BASE_UUID_LOW96: u128 = 0x0000_1000_8000_0080_5f9b_34fb;
 
 /// Mask that keeps the low 96 bits of a 128-bit UUID.
+#[cfg(feature = "bluetooth")]
 const UUID_LOW96_MASK: u128 = 0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF;
 
 /// Normalise a service UUID to its 16-bit Bluetooth SIG short form.
@@ -426,14 +427,10 @@ mod tests {
     #[test]
     fn uuid_short_normalises_both_forms() {
         assert_eq!(uuid_short("1812"), Some(0x1812)); // audit-allow: test
-        assert_eq!( // audit-allow: test
-            uuid_short("00001812-0000-1000-8000-00805f9b34fb"),
-            Some(0x1812)
-        );
-        assert_eq!( // audit-allow: test
-            uuid_short("0000fe2c-0000-1000-8000-00805f9b34fb"),
-            Some(0xFE2C)
-        ); // audit-allow: test
+        let hid_uuid = uuid_short("00001812-0000-1000-8000-00805f9b34fb");
+        assert_eq!(hid_uuid, Some(0x1812)); // audit-allow: test
+        let fp_uuid = uuid_short("0000fe2c-0000-1000-8000-00805f9b34fb");
+        assert_eq!(fp_uuid, Some(0xFE2C)); // audit-allow: test
         // A vendor UUID outside the Bluetooth base range has no short form.
         assert_eq!(uuid_short("005eb7ca-4252-0301-0100-2cf875b73dbf"), None); // audit-allow: test
         assert_eq!(uuid_short("not-a-uuid"), None); // audit-allow: test
@@ -539,9 +536,7 @@ mod tests {
         };
         let classes = dev.classes();
         assert!(classes.contains(&"fastpair"), "classes: {classes:?}"); // audit-allow: test
-        assert!( // audit-allow: test
-            classes.contains(&"le-pairing-mode-observed"),
-            "classes: {classes:?}"
-        ); // audit-allow: test
+        let has_pairing_tag = classes.contains(&"le-pairing-mode-observed");
+        assert!(has_pairing_tag, "classes: {classes:?}"); // audit-allow: test
     }
 }

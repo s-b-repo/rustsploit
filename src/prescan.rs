@@ -119,7 +119,67 @@ fn which_path(bin: &str) -> Option<PathBuf> {
 ///     gigabytes of JSON; the cap keeps memory bounded.
 ///   - Hard wall-clock timeout: 4× (host_count / rate) seconds, plus 30 s
 ///     of slack — so a misconfigured tool can't hang forever.
-pub async fn discover_live(cidr: &IpNetwork, tool: Prescan) -> Result<CaptureResult> {
+/// RAII guard that removes a temporary exclusion file on drop (even on timeout
+/// or task cancellation).
+struct TempExcludeFile {
+    path: PathBuf,
+}
+
+impl Drop for TempExcludeFile {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_file(&self.path)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(
+                "prescan: failed to remove temp exclude file {}: {e}",
+                self.path.display()
+            );
+        }
+    }
+}
+
+/// Write `exclusions` to a private `0600` temp file (`O_EXCL` + `O_NOFOLLOW`)
+/// for masscan (`--excludefile`) or zmap (`-b`) so excluded ranges are never
+/// SYN-probed on the wire.
+async fn write_exclude_file(
+    exclusions: &crate::exclusions::ExclusionSet,
+) -> Result<Option<TempExcludeFile>> {
+    let nets = exclusions.networks();
+    if nets.is_empty() {
+        return Ok(None);
+    }
+    let mut body = String::new();
+    for net in nets {
+        body.push_str(&net.to_string());
+        body.push('\n');
+    }
+    let path = std::env::temp_dir().join(format!(
+        "rustsploit-prescan-excl-{}-{}.txt",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+    let mut file = opts
+        .open(&path)
+        .await
+        .with_context(|| format!("create prescan exclude file {}", path.display()))?;
+    tokio::io::AsyncWriteExt::write_all(&mut file, body.as_bytes())
+        .await
+        .with_context(|| format!("write prescan exclude file {}", path.display()))?;
+    file.sync_all()
+        .await
+        .with_context(|| format!("sync prescan exclude file {}", path.display()))?;
+    Ok(Some(TempExcludeFile { path }))
+}
+
+pub async fn discover_live(
+    cidr: &IpNetwork,
+    tool: Prescan,
+    exclusions: &crate::exclusions::ExclusionSet,
+) -> Result<CaptureResult> {
     if !tool.is_enabled() {
         return Ok(CaptureResult::Completed(Vec::new()));
     }
@@ -128,33 +188,56 @@ pub async fn discover_live(cidr: &IpNetwork, tool: Prescan) -> Result<CaptureRes
     let max_output = 100 * 1024 * 1024usize;
 
     let host_count = crate::utils::subnet_host_count(cidr);
-    let est_secs = host_count
+    let est_secs_u128 = host_count
         .saturating_div(u128::from(rate.max(1)))
         .saturating_add(30)
-        .min(u64::MAX as u128) as u64;
+        .min(u128::from(u64::MAX));
+    let est_secs = u64::try_from(est_secs_u128).unwrap_or(u64::MAX);
     let wall_timeout = Duration::from_secs(est_secs.saturating_mul(4).min(3600));
 
+    let exclude_file = write_exclude_file(exclusions).await?;
+    let excl_path = exclude_file.as_ref().map(|f| f.path.as_path());
+
+    let effective_ports = match tool {
+        Prescan::Zmap => {
+            let mut parts = ports.split(',');
+            let first = parts.next().unwrap_or("80");
+            if parts.next().is_some() {
+                crate::meprintln!(
+                    "[!] prescan: zmap only accepts a single port with -p; probing port {} (set `prescan masscan` for multi-port {}).",
+                    first,
+                    ports
+                );
+            }
+            first.to_string()
+        }
+        _ => ports.clone(),
+    };
+
     crate::mprintln!(
-        "[*] prescan: {:?} → {} ports={} rate={}pps wall_timeout={}s",
+        "[*] prescan: {:?} → {} ports={} rate={} wall_timeout={}s",
         tool,
         cidr,
-        ports,
-        rate,
+        effective_ports,
+        if rate == 0 {
+            "unlimited".to_string()
+        } else {
+            format!("{rate}pps")
+        },
         wall_timeout.as_secs()
     );
 
     let cmd = match tool {
-        Prescan::Masscan => masscan_cmd(cidr, &ports, rate),
-        Prescan::Zmap => zmap_cmd(cidr, &ports, rate),
+        Prescan::Masscan => masscan_cmd(cidr, &effective_ports, rate, excl_path),
+        Prescan::Zmap => zmap_cmd(cidr, &effective_ports, rate, excl_path),
         Prescan::None => anyhow::bail!("internal error: Prescan::None reached dispatch"),
     };
 
     // The wall-clock timeout is enforced *inside* run_capture_lines so it can
-    // explicitly kill the (root-privileged) child before returning. Wrapping
-    // the future in tokio::time::timeout here would merely drop the future on
-    // timeout; even with kill_on_drop that races the orphan-cleanup against
-    // network traffic, so we kill explicitly instead.
+    // explicitly kill the (root-privileged) child before returning. Keep
+    // `exclude_file` alive until the subprocess finishes.
     let result = run_capture_lines(cmd, tool, max_output, wall_timeout).await;
+    drop(exclude_file);
     match result {
         Ok(capture) => Ok(capture),
         Err(e) => Err(e.context("prescan tool exited with error")),
@@ -194,10 +277,10 @@ fn port_spec_from_options() -> String {
                 .split(',')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .partition(|s| s.parse::<u16>().is_ok());
+                .partition(|s| s.parse::<u16>().is_ok_and(|port| port > 0));
             if !invalid.is_empty() {
                 crate::meprintln!(
-                    "[!] setg prescan_port: ignoring invalid port{} '{}'. Valid form: '80,443'.",
+                    "[!] setg prescan_port: ignoring invalid port{} '{}' (must be 1-65535). Valid form: '80,443'.",
                     if invalid.len() == 1 { "" } else { "s" },
                     invalid.join(", ")
                 );
@@ -207,12 +290,17 @@ fn port_spec_from_options() -> String {
             }
         }
     }
-    // Fall back to the module's own `port`, but say so when it is not a
-    // single usable port instead of silently switching to the defaults.
+    // Fall back to the module's own `port`, rejecting port 0.
     if let Some(p) = opts.try_get("port") {
         let trimmed = p.trim();
         match trimmed.parse::<u16>() {
-            Ok(port) => return port.to_string(),
+            Ok(port) if port > 0 => return port.to_string(),
+            Ok(_) => {
+                crate::meprintln!(
+                    "[!] setg port '0' is invalid — using default prescan ports {}.",
+                    DEFAULT_PRESCAN_PORTS
+                );
+            }
             Err(e) => {
                 crate::meprintln!(
                     "[!] setg port '{}' is not a valid port ({}) — using default prescan ports {}.",
@@ -252,38 +340,49 @@ fn rate_from_options() -> u32 {
     }
 }
 
-fn masscan_cmd(cidr: &IpNetwork, ports: &str, rate: u32) -> Command {
-    // `--open-only` skips closed/filtered host reports, `-oG -` writes
-    // grepable output to stdout (one finding per line), `--wait 0` ends
-    // immediately after the last packet's window closes.
+fn masscan_cmd(
+    cidr: &IpNetwork,
+    ports: &str,
+    rate: u32,
+    exclude_file: Option<&std::path::Path>,
+) -> Command {
     let mut cmd = Command::new("masscan");
     cmd.arg(cidr.to_string())
         .args(["-p", ports])
-        .args(["--rate", &rate.to_string()])
         .arg("--open-only")
         .args(["-oG", "-"])
         .args(["--wait", "0"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Without this, dropping the future on the wall-clock timeout path
-        // leaves a root-privileged SYN flooder running orphaned at `--rate`
-        // pps. kill_on_drop ensures the child dies with the future.
         .kill_on_drop(true);
+    if rate > 0 {
+        cmd.args(["--rate", &rate.to_string()]);
+    }
+    if let Some(path) = exclude_file {
+        cmd.arg("--excludefile").arg(path);
+    }
     cmd
 }
 
-fn zmap_cmd(cidr: &IpNetwork, ports: &str, rate: u32) -> Command {
-    // zmap's port flag is comma-separated `-p`; output IPs to stdout.
+fn zmap_cmd(
+    cidr: &IpNetwork,
+    port: &str,
+    rate: u32,
+    exclude_file: Option<&std::path::Path>,
+) -> Command {
     let mut cmd = Command::new("zmap");
     cmd.arg(cidr.to_string())
-        .args(["-p", ports])
-        .args(["-r", &rate.to_string()])
+        .args(["-p", port])
         .args(["-o", "-"])
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // See masscan_cmd: kill the orphaned root scanner when the capturing
-        // future is dropped (e.g. wall-clock timeout).
         .kill_on_drop(true);
+    if rate > 0 {
+        cmd.args(["-r", &rate.to_string()]);
+    }
+    if let Some(path) = exclude_file {
+        cmd.arg("-b").arg(path);
+    }
     cmd
 }
 
@@ -320,7 +419,7 @@ async fn run_capture_lines(
     // This task keeps draining until EOF, but stops ACCUMULATING past the cap
     // so a chatty tool cannot OOM us.
     const MAX_STDERR_CAPTURE: usize = 64 * 1024;
-    let stderr_task = child.stderr.take().map(|mut stderr| {
+    let mut stderr_task = child.stderr.take().map(|mut stderr| {
         tokio::spawn(async move {
             use tokio::io::AsyncReadExt;
             let mut buf: Vec<u8> = Vec::new();
@@ -331,7 +430,9 @@ async fn run_capture_lines(
                     Ok(n) => {
                         if buf.len() < MAX_STDERR_CAPTURE {
                             let take = std::cmp::min(n, MAX_STDERR_CAPTURE - buf.len());
-                            buf.extend_from_slice(&chunk[..take]);
+                            if let Some(slice) = chunk.get(..take) {
+                                buf.extend_from_slice(slice);
+                            }
                         }
                     }
                     Err(e) => {
@@ -345,12 +446,6 @@ async fn run_capture_lines(
     });
 
     let mut ips: Vec<String> = Vec::new();
-    // Host tokens the tool emitted that are not IP addresses. masscan's
-    // grepable output is `Host: <addr> (...)`, and a misconfigured range, a
-    // resolved name, or a tool build that echoes something else puts a
-    // non-address token in that field — which then flowed into the scheduler's
-    // fan-out. zmap's lines were already validated; masscan's were not
-    // (bug 2.66). Collected here and reported once, dropped from the result.
     let mut malformed: Vec<String> = Vec::new();
     let mut bytes_seen = 0usize;
     let mut truncated = false;
@@ -377,7 +472,19 @@ async fn run_capture_lines(
     };
 
     match tokio::time::timeout(wall_timeout, read_loop).await {
-        Ok(res) => res?,
+        Ok(Ok(())) => {}
+        Ok(Err(read_err)) => {
+            if let Some(task) = stderr_task.take() {
+                task.abort();
+            }
+            if let Err(e) = child.start_kill() {
+                tracing::debug!("prescan: start_kill after read error failed: {e}");
+            }
+            if let Err(e) = child.wait().await {
+                tracing::debug!("prescan: reaping child after read error failed: {e}");
+            }
+            return Err(read_err);
+        }
         Err(elapsed) => {
             tracing::trace!("prescan read loop hit wall_timeout: {elapsed}");
             timed_out = true;
@@ -386,29 +493,20 @@ async fn run_capture_lines(
 
     // On the timeout *or* output-cap truncation path the child is still
     // running (a misconfigured root scanner spewing output / SYNs at `--rate`
-    // pps). Explicitly start_kill() it, then reap with wait() so it cannot
-    // survive as an orphaned packet-blaster after rustsploit moves on.
+    // pps). Explicitly start_kill() it, abort stderr_task, and reap with wait().
     if timed_out || truncated {
+        if let Some(task) = stderr_task.take() {
+            task.abort();
+        }
         if let Err(e) = child.start_kill() {
-            // An already-exited child is fine; anything else is worth a
-            // breadcrumb so a failed kill of a packet-blasting scanner is not
-            // silently ignored.
             tracing::debug!("prescan: start_kill on timed-out/truncated child failed: {e}");
         }
-        // Reap the killed child so it doesn't linger as a zombie; the kill
-        // signal makes this return promptly. kill_on_drop is also set as a
-        // belt-and-braces backstop on any early-return paths above.
         if let Err(e) = child.wait().await {
             tracing::debug!("prescan: reaping killed child failed: {e}");
         }
         if timed_out {
             return Ok(CaptureResult::TimedOut);
         }
-        // Truncated: the live-host list we managed to read is only a PREFIX
-        // of the range. Returning it as authoritative would mean the module
-        // only ever ran against the hosts seen before the cap — a silent
-        // partial scan. Report it as truncated so the caller falls back to
-        // per-IP fan-out over the whole range.
         crate::meprintln!(
             "[!] prescan output truncated — falling back to per-IP fan-out \
              (the partial live-host list cannot be trusted as complete)."
@@ -427,20 +525,23 @@ async fn run_capture_lines(
         );
     }
 
-    // Collect stderr captured by the concurrent drain task. The task reads to
-    // EOF, so it completes once the child exits (or the pipe closes).
-    let stderr_output = match stderr_task {
-        Some(task) => match tokio::time::timeout(std::time::Duration::from_secs(5), task).await {
-            Ok(Ok(buf)) => buf,
-            Ok(Err(e)) => {
-                tracing::trace!("prescan stderr task failed: {e}");
-                String::new()
+    // Collect stderr captured by the concurrent drain task, aborting it if it
+    // does not finish within 5s.
+    let stderr_output = match stderr_task.take() {
+        Some(mut task) => {
+            match tokio::time::timeout(std::time::Duration::from_secs(5), &mut task).await {
+                Ok(Ok(buf)) => buf,
+                Ok(Err(e)) => {
+                    tracing::trace!("prescan stderr task failed: {e}");
+                    String::new()
+                }
+                Err(e) => {
+                    task.abort();
+                    tracing::trace!("prescan stderr collection timed out: {e}");
+                    String::new()
+                }
             }
-            Err(e) => {
-                tracing::trace!("prescan stderr collection timed out: {e}");
-                String::new()
-            }
-        },
+        }
         None => String::new(),
     };
 
@@ -510,7 +611,7 @@ fn parse_masscan_grepable(line: &str, malformed: &mut Vec<String>) -> Option<Str
     let ip_end = rest
         .find(|c: char| c.is_whitespace() || c == '(')
         .unwrap_or(rest.len());
-    let ip = &rest[..ip_end];
+    let ip = rest.get(..ip_end).unwrap_or("");
     if ip.is_empty() {
         return None;
     }

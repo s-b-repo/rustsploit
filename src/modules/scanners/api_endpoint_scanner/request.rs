@@ -5,8 +5,7 @@
 //! generic JSON payload, then hands the response to `log_response` for
 //! disk persistence (with body caps to keep memory bounded).
 
-use std::fs::OpenOptions;
-use std::io::Write;
+use std::fmt::Write as _;
 use std::path::Path;
 
 use anyhow::Result;
@@ -14,6 +13,7 @@ use colored::Colorize;
 use futures::StreamExt;
 use rand::seq::IndexedRandom;
 use reqwest::{Client, Method, Response};
+use tokio::io::AsyncWriteExt;
 
 use crate::module::{Finding, FindingKind};
 
@@ -83,7 +83,21 @@ fn detect_injection_signature(injection_type: &str, body: &str) -> Option<&'stat
     }
 }
 
+async fn append_log_bytes(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
+    let mut file = opts.open(path).await?;
+    file.write_all(data).await?;
+    file.flush().await
+}
+
 pub(super) async fn perform_request(spec: &RequestSpec<'_>) {
+    if crate::context::is_cancelled() {
+        return;
+    }
+
     let user_agent = match CHROME_USER_AGENTS.choose(&mut rand::rng()) {
         Some(ua) => *ua,
         None => "Mozilla/5.0",
@@ -132,29 +146,17 @@ pub(super) async fn perform_request(spec: &RequestSpec<'_>) {
             }
         }
         Err(e) => {
-            match OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(spec.result_file)
-            {
-                Ok(mut file) => {
-                    if let Err(write_err) =
-                        writeln!(file, "=== {} {} ===\nError: {}\n", full_label, spec.url, e)
-                    {
-                        crate::meprintln!("[!] Failed to write error log: {}", write_err);
-                    }
-                }
-                Err(open_err) => {
-                    tracing::debug!(
-                        "could not open error log {}: {} (request error: {e})",
-                        spec.result_file.display(),
-                        open_err
-                    );
-                    crate::meprintln!(
-                        "\n{}",
-                        format!("[!] Request failed for {}: {}", full_label, e).red()
-                    );
-                }
+            let entry = format!("=== {} {} ===\nError: {}\n\n", full_label, spec.url, e);
+            if let Err(write_err) = append_log_bytes(spec.result_file, entry.as_bytes()).await {
+                tracing::debug!(
+                    "could not append error log {}: {} (request error: {e})",
+                    spec.result_file.display(),
+                    write_err
+                );
+                crate::meprintln!(
+                    "\n{}",
+                    format!("[!] Request failed for {}: {}", full_label, e).red()
+                );
             }
         }
     }
@@ -169,19 +171,23 @@ async fn log_response(
     injection_type: Option<&str>,
     findings: &FindingSink,
 ) -> Result<()> {
+    if crate::context::is_cancelled() {
+        return Ok(());
+    }
+
     let status = resp.status();
     let headers = resp.headers().clone();
+    let content_length = resp.content_length();
 
-    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut log_entry = String::new();
 
     // Early short-circuit: when the server advertises a body too large to
     // safely capture, don't even start the stream.
-    if let Some(cl) = headers.get("content-length")
-        && let Ok(s) = cl.to_str()
-        && let Ok(len) = s.parse::<usize>()
+    if let Some(len) = content_length
         && len > 5_000_000
     {
-        writeln!(file, "Body skipped (Content-Length: {} > 5MB)", len)?;
+        writeln!(log_entry, "Body skipped (Content-Length: {} > 5MB)", len)?;
+        append_log_bytes(path, log_entry.as_bytes()).await?;
         return Ok(());
     }
 
@@ -189,15 +195,36 @@ async fn log_response(
     // can't OOM the scanner.
     let max_body = 5_000_000usize;
     let mut body_data = Vec::new();
+    let mut stream_truncated = false;
     let mut stream = resp.bytes_stream();
-    while let Some(chunk) = stream.next().await {
+    let cancel_token = crate::context::cancellation_token();
+    loop {
+        if crate::context::is_cancelled() {
+            return Ok(());
+        }
+        let next_chunk = match &cancel_token {
+            Some(tok) => {
+                tokio::select! {
+                    c = stream.next() => c,
+                    () = tok.cancelled() => return Ok(()),
+                }
+            }
+            None => stream.next().await,
+        };
+        let Some(chunk) = next_chunk else {
+            break;
+        };
         match chunk {
             Ok(chunk_bytes) => {
-                body_data.extend_from_slice(&chunk_bytes);
-                if body_data.len() > max_body {
-                    writeln!(file, "  Body truncated (exceeded {}B limit)", max_body)?;
+                if body_data.len().saturating_add(chunk_bytes.len()) > max_body {
+                    let remaining = max_body.saturating_sub(body_data.len());
+                    if let Some(prefix) = chunk_bytes.get(..remaining) {
+                        body_data.extend_from_slice(prefix);
+                    }
+                    stream_truncated = true;
                     break;
                 }
+                body_data.extend_from_slice(&chunk_bytes);
             }
             Err(e) => {
                 tracing::debug!("stream read error: {e}");
@@ -205,43 +232,60 @@ async fn log_response(
             }
         }
     }
-    let body_bytes = bytes::Bytes::from(body_data);
-    let body_len = body_bytes.len();
-    let max_len = 1_000_000;
-    let truncated = body_len > max_len;
-    let body = if truncated {
-        &body_bytes[..max_len]
-    } else {
-        &body_bytes[..]
-    };
+
+    if stream_truncated {
+        writeln!(log_entry, "  Body truncated (exceeded {}B limit)", max_body)?;
+    }
+
+    let max_len = 1_000_000usize;
+    let truncated = body_data.len() > max_len;
+    if truncated {
+        body_data.truncate(max_len);
+    }
+    let body_len = body_data.len();
 
     writeln!(
-        file,
+        log_entry,
         "======================================================="
     )?;
-    writeln!(file, "Timestamp: {}", chrono::Local::now().to_rfc3339())?;
-    writeln!(file, "Request: {} {}", method, url)?;
-    writeln!(file, "User-Agent: {}", user_agent)?;
     writeln!(
-        file,
+        log_entry,
+        "Timestamp: {}",
+        chrono::Local::now().to_rfc3339()
+    )?;
+    writeln!(log_entry, "Request: {} {}", method, url)?;
+    writeln!(log_entry, "User-Agent: {}", user_agent)?;
+    writeln!(
+        log_entry,
         "-------------------------------------------------------"
     )?;
-    writeln!(file, "Status: {}", status)?;
-    writeln!(file, "Headers:")?;
+    writeln!(log_entry, "Status: {}", status)?;
+    writeln!(log_entry, "Headers:")?;
 
     for (k, v) in headers.iter() {
-        writeln!(file, "  {}: {:?}", k, v)?;
+        writeln!(log_entry, "  {}: {:?}", k, v)?;
     }
-    writeln!(file, "Body Length: {} bytes", body.len())?;
+    writeln!(log_entry, "Body Length: {} bytes", body_len)?;
     writeln!(
-        file,
+        log_entry,
         "-------------------------------------------------------"
     )?;
 
-    match String::from_utf8(body.to_vec()) {
+    let utf8_body = match String::from_utf8(body_data) {
+        Ok(s) => Ok(s),
+        Err(err) if truncated && err.utf8_error().error_len().is_none() => {
+            let valid_up_to = err.utf8_error().valid_up_to();
+            let mut bytes = err.into_bytes();
+            bytes.truncate(valid_up_to);
+            String::from_utf8(bytes)
+        }
+        Err(err) => Err(err),
+    };
+
+    match utf8_body {
         Ok(body_str) => {
             writeln!(
-                file,
+                log_entry,
                 "Body Preview{}:\n{}",
                 if truncated { " (TRUNCATED)" } else { "" },
                 body_str
@@ -252,39 +296,43 @@ async fn log_response(
             if let Some(itype) = injection_type
                 && let Some(signature) = detect_injection_signature(itype, &body_str)
             {
+                let clean_url = crate::utils::sanitize::scrub_stored_text(url);
+                let clean_label = crate::utils::sanitize::scrub_stored_text(method);
                 let message = format!(
                     "{} injection signature detected ({}) at {}",
-                    itype, signature, url
+                    itype, signature, clean_url
                 );
                 crate::events::emit(crate::events::ModuleEvent::Finding {
                     module: "api_endpoint_scanner".to_string(),
-                    target: url.to_string(),
+                    target: clean_url.clone(),
                     kind: "Vulnerable".to_string(),
                     message: message.clone(),
                 });
                 findings.lock().await.push(Finding {
-                    target: url.to_string(),
+                    target: clean_url.clone(),
                     kind: FindingKind::Vulnerable,
                     message,
                     data: Some(serde_json::json!({
-                        "url": url,
+                        "url": clean_url,
                         "injection_type": itype,
                         "signature": signature,
                         "status": status.as_u16(),
-                        "label": method,
+                        "label": clean_label,
                     })),
                 });
             }
         }
         Err(e) => {
-            writeln!(file, "Body is binary or non-UTF8")?;
+            writeln!(log_entry, "Body is binary or non-UTF8")?;
             tracing::debug!("response body from {url} is not UTF-8: {e}");
         }
     }
     writeln!(
-        file,
+        log_entry,
         "=======================================================\n"
     )?;
+
+    append_log_bytes(path, log_entry.as_bytes()).await?;
 
     Ok(())
 }

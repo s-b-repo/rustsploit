@@ -37,7 +37,8 @@ STRICT_SECTIONS=" A B C "
 total=0
 errors=0
 warnings=0
-: > /tmp/rsf-annotate-lines.txt 2>/dev/null || true
+TMP_SUMMARY=$(mktemp)
+trap 'rm -f "$TMP_SUMMARY"' EXIT
 
 while IFS=$'\t' read -r section file line pattern text; do
     case "$section" in ''|\#*) continue ;; esac
@@ -60,7 +61,7 @@ while IFS=$'\t' read -r section file line pattern text; do
     echo "::${level} file=${file},line=${line},title=${label} [${section}] ${pattern}::${snippet}"
     printf -- "- \`%s:%s\` **[%s]** \`%s\` — %s\n" \
         "$file" "$line" "$section" "$pattern" "$snippet" \
-        >> /tmp/rsf-annotate-lines.txt 2>/dev/null || true
+        >> "$TMP_SUMMARY" 2>/dev/null || true
 done < "$FINDINGS"
 
 echo "::notice title=${TITLE}::${total} finding(s): ${errors} broken (A/B/C), ${warnings} banned (other sections)"
@@ -77,12 +78,11 @@ if [ -n "$SUMMARY_FILE" ]; then
             echo ""
             echo "<details><summary>Show all ${total}</summary>"
             echo ""
-            cat /tmp/rsf-annotate-lines.txt 2>/dev/null || true
+            cat "$TMP_SUMMARY" 2>/dev/null || true
             echo ""
             echo "</details>"
         fi
     } >> "$SUMMARY_FILE"
 fi
 
-rm -f /tmp/rsf-annotate-lines.txt 2>/dev/null || true
 exit 0

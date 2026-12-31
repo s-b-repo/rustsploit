@@ -141,44 +141,23 @@ pub(crate) fn info() -> ModuleInfo {
     }
 }
 
-/// Build the base URL with scheme from target and port.
+/// Build the base URL with scheme from target and port (IPv6-safe).
 fn build_base_url(target: &str, port: u16, use_tls: bool) -> String {
     let scheme = if use_tls { "https" } else { "http" };
-    if port == 443 && use_tls {
-        format!("{}://{}", scheme, target)
-    } else if port == 80 && !use_tls {
-        format!("{}://{}", scheme, target)
-    } else {
-        format!("{}://{}:{}", scheme, target, port)
-    }
+    crate::utils::sanitize::build_base_url(scheme, target, port)
 }
 
 /// Extract document links from HTML content.
 fn extract_doc_links(html: &str, base_url: &str) -> Vec<String> {
     let mut links = Vec::new();
-    // Simple href extraction - look for href="..." containing document extensions
-    for cap in html.split("href=\"").skip(1) {
-        if let Some(end) = cap.find('"') {
-            let href = &cap[..end];
-            let lower = href.to_lowercase();
-            if DOC_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
-                let full_url = if href.starts_with("http://") || href.starts_with("https://") {
-                    href.to_string()
-                } else if href.starts_with('/') {
-                    format!("{}{}", base_url, href)
-                } else {
-                    format!("{}/{}", base_url, href)
-                };
-                if !links.contains(&full_url) {
-                    links.push(full_url);
-                }
-            }
-        }
-    }
-    // Also check href='...' (single quotes)
-    for cap in html.split("href='").skip(1) {
-        if let Some(end) = cap.find('\'') {
-            let href = &cap[..end];
+    for (attr_prefix, quote) in [("href=\"", '"'), ("href='", '\'')] {
+        for cap in html.split(attr_prefix).skip(1) {
+            let Some(end) = cap.find(quote) else {
+                continue;
+            };
+            let Some(href) = cap.get(..end) else {
+                continue;
+            };
             let lower = href.to_lowercase();
             if DOC_EXTENSIONS.iter().any(|ext| lower.ends_with(ext)) {
                 let full_url = if href.starts_with("http://") || href.starts_with("https://") {
@@ -200,19 +179,17 @@ fn extract_doc_links(html: &str, base_url: &str) -> Vec<String> {
 /// Extract email addresses from text content.
 fn extract_emails(text: &str) -> Vec<String> {
     let mut emails = Vec::new();
-    // Simple email regex-like extraction
-    let words: Vec<&str> = text.split_whitespace().collect();
-    for word in words {
+    for word in text.split_whitespace() {
         let cleaned = word.trim_matches(|c: char| {
             !c.is_alphanumeric() && c != '@' && c != '.' && c != '-' && c != '_'
         });
-        if cleaned.contains('@') && cleaned.contains('.') {
-            let parts: Vec<&str> = cleaned.split('@').collect();
-            if parts.len() == 2 && !parts[0].is_empty() && parts[1].contains('.') {
-                if !emails.contains(&cleaned.to_string()) {
-                    emails.push(cleaned.to_string());
-                }
-            }
+        if let Some((local, domain)) = cleaned.split_once('@')
+            && !local.is_empty()
+            && !domain.contains('@')
+            && domain.contains('.')
+            && !emails.iter().any(|e| e == cleaned)
+        {
+            emails.push(cleaned.to_string());
         }
     }
     emails
@@ -228,26 +205,28 @@ fn extract_form_digest(html: &str) -> Vec<String> {
         "FormDigestValue\":\"",
     ] {
         for cap in html.split(pattern).skip(1) {
-            let end_char = if pattern.ends_with("\"") { '"' } else { '"' };
-            if let Some(end) = cap.find(end_char) {
-                let token = &cap[..end];
-                if !token.is_empty() && !digests.contains(&token.to_string()) {
-                    digests.push(token.to_string());
-                }
+            if let Some(end) = cap.find('"')
+                && let Some(token) = cap.get(..end)
+                && !token.is_empty()
+                && !digests.iter().any(|d| d == token)
+            {
+                digests.push(token.to_string());
             }
         }
     }
-    // Also look for input hidden with name="__REQUESTDIGEST"
-    if let Some(idx) = html.find("name=\"__REQUESTDIGEST\"") {
-        let snippet = &html[idx..std::cmp::min(idx + 300, html.len())];
-        if let Some(val_start) = snippet.find("value=\"") {
-            let after = &snippet[val_start + 7..];
-            if let Some(end) = after.find('"') {
-                let token = &after[..end];
-                if !token.is_empty() && !digests.contains(&token.to_string()) {
-                    digests.push(token.to_string());
-                }
-            }
+    // Also look for input hidden with name="__REQUESTDIGEST" (UTF-8 char-safe slice)
+    if let Some(idx) = html.find("name=\"__REQUESTDIGEST\"")
+        && let Some(rest) = html.get(idx..)
+    {
+        let snippet: String = rest.chars().take(300).collect();
+        if let Some(val_start) = snippet.find("value=\"")
+            && let Some(after) = snippet.get(val_start + 7..)
+            && let Some(end) = after.find('"')
+            && let Some(token) = after.get(..end)
+            && !token.is_empty()
+            && !digests.iter().any(|d| d == token)
+        {
+            digests.push(token.to_string());
         }
     }
     digests
@@ -262,11 +241,11 @@ fn extract_internal_hostnames(text: &str) -> Vec<String> {
         for cap in text.split(prefix).skip(1) {
             // Get the hostname portion (up to / or " or ' or space)
             let end = cap
-                .find(|c: char| {
-                    c == '/' || c == '"' || c == '\'' || c == ' ' || c == '>' || c == '\\'
-                })
+                .find(['/', '"', '\'', ' ', '>', '\\'])
                 .unwrap_or(cap.len());
-            let hostname = &cap[..end];
+            let Some(hostname) = cap.get(..end) else {
+                continue;
+            };
             // Filter for internal-looking hostnames (contain dots, not public CDNs)
             if hostname.contains('.')
                 && !hostname.is_empty()
@@ -319,10 +298,10 @@ fn looks_internal(host: &str) -> bool {
         return true;
     }
     // Non-public TLDs or single-label names with dots (e.g. server01.dept)
-    let parts: Vec<&str> = lower.split('.').collect();
-    if parts.len() == 2
-        && parts[1].len() <= 4
-        && !["com", "org", "net", "edu", "gov", "io"].contains(&parts[1])
+    if let Some((_, tld)) = lower.split_once('.')
+        && !tld.contains('.')
+        && tld.len() <= 4
+        && !["com", "org", "net", "edu", "gov", "io"].contains(&tld)
     {
         return true;
     }
@@ -340,10 +319,7 @@ fn looks_internal(host: &str) -> bool {
         "sp",
         "sharepoint",
     ];
-    if internal_patterns.iter().any(|p| lower.contains(p)) && !lower.ends_with(".com") {
-        return true;
-    }
-    false
+    internal_patterns.iter().any(|p| lower.contains(p)) && !lower.ends_with(".com")
 }
 
 /// Extract potential staff names from document metadata hints in HTML.
@@ -365,18 +341,24 @@ fn extract_staff_names(text: &str) -> Vec<String> {
         for cap in text.split(pattern).skip(1) {
             // Extract the value
             let start = cap.find(|c: char| c.is_alphabetic()).unwrap_or(0);
-            let after = &cap[start..];
-            let end = after
-                .find(|c: char| c == '"' || c == '<' || c == ',' || c == '}')
-                .unwrap_or(after.len().min(60));
-            let name = after[..end].trim();
+            let Some(after) = cap.get(start..) else {
+                continue;
+            };
+            let fallback: String;
+            let slice = if let Some(end) = after.find(['"', '<', ',', '}']) {
+                after.get(..end).unwrap_or("")
+            } else {
+                fallback = after.chars().take(60).collect();
+                fallback.as_str()
+            };
+            let name = slice.trim();
             if !name.is_empty()
                 && name.len() > 2
                 && name.len() < 60
                 && name.contains(' ')
                 && !name.contains('\\')
                 && !name.contains('/')
-                && !names.contains(&name.to_string())
+                && !names.iter().any(|n| n == name)
             {
                 names.push(name.to_string());
             }
@@ -418,13 +400,93 @@ fn sanitize_download_filename(raw_url_or_name: &str) -> Option<String> {
     }
 }
 
+/// Read an HTTP response body with the framework size cap, logging any error
+/// at debug level instead of silently dropping it.
+async fn read_body_or_debug(resp: reqwest::Response, label: &str) -> Option<String> {
+    match crate::utils::network::read_http_body_text_capped(
+        resp,
+        crate::utils::safe_io::DEFAULT_BODY_CAP,
+    )
+    .await
+    {
+        Ok(b) => Some(b),
+        Err(e) => {
+            tracing::debug!("SharePoint {label} body read failed: {e}");
+            None
+        }
+    }
+}
+
+/// Convert a byte count to MiB without lossy integer-to-float `as` casts.
+fn bytes_to_mib(bytes: u64) -> f64 {
+    match u32::try_from(bytes) {
+        Ok(b) => f64::from(b) / 1_048_576.0,
+        Err(e) => {
+            tracing::trace!("byte count exceeds u32 ({e}), scaling via KiB");
+            f64::from(u32::try_from(bytes / 1024).unwrap_or(u32::MAX)) / 1024.0
+        }
+    }
+}
+
+/// Scrub untrusted values and append any non-empty unique entries to `dest`.
+fn push_scrubbed_unique(dest: &mut Vec<String>, items: Vec<String>) {
+    for item in items {
+        let safe = crate::utils::sanitize::scrub_stored_text(&item);
+        if !safe.is_empty() && !dest.contains(&safe) {
+            dest.push(safe);
+        }
+    }
+}
+
+/// Extract emails, staff names, CSRF digests, and internal hostnames from a page.
+fn collect_page_metadata(
+    body: &str,
+    all_emails: &mut Vec<String>,
+    all_names: &mut Vec<String>,
+    all_digests: &mut Vec<String>,
+    all_hostnames: &mut Vec<String>,
+) {
+    push_scrubbed_unique(all_emails, extract_emails(body));
+    push_scrubbed_unique(all_names, extract_staff_names(body));
+    push_scrubbed_unique(all_digests, extract_form_digest(body));
+    push_scrubbed_unique(all_hostnames, extract_internal_hostnames(body));
+}
+
+/// Return true if the final URL after redirects looks like an authentication portal.
+fn is_likely_login_redirect(resp: &reqwest::Response) -> bool {
+    let final_url = resp.url().as_str().to_lowercase();
+    final_url.contains("authenticate.aspx")
+        || final_url.contains("login.microsoftonline.com")
+        || final_url.contains("/_login/")
+}
+
+/// Return true if the response declares an HTML content type.
+fn is_html_response(resp: &reqwest::Response) -> bool {
+    crate::utils::header_string(resp.headers(), "content-type")
+        .to_lowercase()
+        .contains("text/html")
+}
+
+/// Escape characters that are special in XML element text.
+fn xml_escape(input: &str) -> String {
+    input
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
 /// Join `filename` under `output_dir`, never overwriting: if the target
 /// exists, suffix ` (1)`, ` (2)`, ... before the extension.
-fn unique_download_path(output_dir: &str, filename: &str) -> std::path::PathBuf {
+async fn unique_download_path(output_dir: &str, filename: &str) -> std::path::PathBuf {
     let dir = std::path::Path::new(output_dir);
     let candidate = dir.join(filename);
-    if !candidate.exists() {
-        return candidate;
+    match tokio::fs::try_exists(&candidate).await {
+        Ok(false) => return candidate,
+        Ok(true) => {}
+        Err(e) => {
+            tracing::debug!("try_exists failed for {}: {e}", candidate.display());
+            return candidate;
+        }
     }
     let stem = std::path::Path::new(filename)
         .file_stem()
@@ -441,11 +503,86 @@ fn unique_download_path(output_dir: &str, filename: &str) -> std::path::PathBuf 
             format!("{stem} ({n}).{ext}")
         };
         let candidate = dir.join(name);
-        if !candidate.exists() {
-            return candidate;
+        match tokio::fs::try_exists(&candidate).await {
+            Ok(false) => return candidate,
+            Ok(true) => {}
+            Err(e) => {
+                tracing::debug!("try_exists failed for {}: {e}", candidate.display());
+                return candidate;
+            }
         }
     }
     dir.join(filename)
+}
+
+/// Download a discovered SharePoint document and write it safely to `output_dir`.
+/// Returns the actual downloaded byte count on success.
+async fn download_document(
+    client: &reqwest::Client,
+    url: &str,
+    raw_name: &str,
+    output_dir: &str,
+) -> Option<u64> {
+    let safe_url = crate::utils::sanitize::scrub_stored_text(url);
+    let dl_resp = match client.get(url).send().await {
+        Ok(r) => r,
+        Err(e) => {
+            crate::meprintln!("    [!] Download GET for {} failed: {}", safe_url, e);
+            return None;
+        }
+    };
+    if !dl_resp.status().is_success() {
+        crate::meprintln!(
+            "    [!] Download GET for {} returned HTTP {} — skipped",
+            safe_url,
+            dl_resp.status()
+        );
+        return None;
+    }
+    if is_likely_login_redirect(&dl_resp) || is_html_response(&dl_resp) {
+        crate::meprintln!(
+            "    [!] Download GET for {} returned HTML/login response — skipped",
+            safe_url
+        );
+        return None;
+    }
+    let Some(filename) = sanitize_download_filename(raw_name) else {
+        crate::meprintln!(
+            "    [!] Skipping download with unsafe filename from {}",
+            safe_url
+        );
+        return None;
+    };
+    let filepath = unique_download_path(output_dir, &filename).await;
+    match crate::utils::safe_io::read_http_body_capped(
+        dl_resp,
+        crate::utils::safe_io::DEFAULT_BODY_CAP,
+    )
+    .await
+    {
+        Ok(bytes) => {
+            let actual_len = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
+            if let Err(e) = crate::utils::persistence::atomic_write(&filepath, &bytes).await {
+                crate::meprintln!("    [!] Write error for {}: {}", filepath.display(), e);
+                None
+            } else {
+                crate::mprintln!(
+                    "{}",
+                    format!(
+                        "    [+] Saved: {} ({} bytes)",
+                        filepath.display(),
+                        bytes.len()
+                    )
+                    .green()
+                );
+                Some(actual_len)
+            }
+        }
+        Err(e) => {
+            crate::meprintln!("    [!] Download body read failed for {}: {}", safe_url, e);
+            None
+        }
+    }
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
@@ -477,6 +614,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     } else {
         String::new()
     };
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+    let base_url = base_url.trim_end_matches('/').to_string();
+    let escaped_base_url = xml_escape(&base_url);
     let timeout_secs: u64 = 15;
 
     let client = build_http_client(Duration::from_secs(timeout_secs))?;
@@ -508,29 +650,30 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // GET / and check MicrosoftSharePointTeamServices header
     match client.get(&base_url).send().await {
         Ok(resp) => {
-            if let Some(sp_header) = resp.headers().get("MicrosoftSharePointTeamServices") {
-                if let Ok(val) = sp_header.to_str() {
-                    sp_version = val.to_string();
-                    crate::mprintln!(
-                        "{}",
-                        format!("[+] SharePoint version (header): {}", val).green()
-                    );
-                    outcome.findings.push(Finding {
-                        target: target.to_string(),
-                        kind: FindingKind::Banner,
-                        message: format!("SharePoint version detected: {}", val),
-                        data: None,
-                    });
-                }
+            let val =
+                crate::utils::header_string(resp.headers(), "MicrosoftSharePointTeamServices");
+            if !val.is_empty() {
+                let safe_val = crate::utils::sanitize::scrub_stored_text(&val);
+                sp_version = safe_val.clone();
+                crate::mprintln!(
+                    "{}",
+                    format!("[+] SharePoint version (header): {}", safe_val).green()
+                );
+                outcome.findings.push(Finding {
+                    target: target.to_string(),
+                    kind: FindingKind::Banner,
+                    message: format!("SharePoint version detected: {}", safe_val),
+                    data: None,
+                });
             }
             // Check X-SharePointHealthScore header (indicates SP)
-            if let Some(health) = resp.headers().get("X-SharePointHealthScore") {
-                if let Ok(val) = health.to_str() {
-                    crate::mprintln!(
-                        "{}",
-                        format!("[+] X-SharePointHealthScore: {}", val).green()
-                    );
-                }
+            let health_val = crate::utils::header_string(resp.headers(), "X-SharePointHealthScore");
+            if !health_val.is_empty() {
+                let safe_health = crate::utils::sanitize::scrub_stored_text(&health_val);
+                crate::mprintln!(
+                    "{}",
+                    format!("[+] X-SharePointHealthScore: {}", safe_health).green()
+                );
             }
         }
         Err(e) => {
@@ -549,31 +692,32 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     {
         Ok(resp) => {
             let status = resp.status();
-            if status.is_success() {
-                crate::mprintln!(
-                    "{}",
-                    format!("[+] /_api/web/RegionalSettings accessible ({})", status).green()
-                );
-                if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                    resp,
-                    crate::utils::safe_io::DEFAULT_BODY_CAP,
-                )
-                .await
-                {
-                    outcome.findings.push(Finding {
-                        target: target.to_string(),
-                        kind: FindingKind::Note,
-                        message: format!(
-                            "SharePoint REST API accessible anonymously: /_api/web/RegionalSettings"
-                        ),
-                        data: Some(serde_json::json!({ "status": status.as_u16() })),
-                    });
-                    // Extract metadata from API response
-                    let emails = extract_emails(&body);
-                    for e in emails {
-                        if !all_emails.contains(&e) {
-                            all_emails.push(e);
-                        }
+            let redirected_login = is_likely_login_redirect(&resp);
+            if status.is_success() && !redirected_login {
+                if let Some(body) = read_body_or_debug(resp, "/_api/web/RegionalSettings").await {
+                    if body.contains("RegionalSettings")
+                        || body.contains("odata")
+                        || body.contains("LocaleId")
+                        || body.contains("TimeZone")
+                    {
+                        crate::mprintln!(
+                            "{}",
+                            format!("[+] /_api/web/RegionalSettings accessible ({})", status)
+                                .green()
+                        );
+                        outcome.findings.push(Finding {
+                            target: target.to_string(),
+                            kind: FindingKind::Note,
+                            message: "SharePoint REST API accessible anonymously: /_api/web/RegionalSettings".to_string(),
+                            data: Some(serde_json::json!({ "status": status.as_u16() })),
+                        });
+                        // Extract metadata from API response
+                        push_scrubbed_unique(&mut all_emails, extract_emails(&body));
+                    } else {
+                        crate::mprintln!(
+                            "{}",
+                            "[*] /_api/web/RegionalSettings returned non-REST body".dimmed()
+                        );
                     }
                 }
             } else {
@@ -595,35 +739,41 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     ctx.rate_limit(&normalized).await;
     let vti_url = format!("{}/_vti_pvt/service.cnf", base_url);
     match client.get(&vti_url).send().await {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                resp,
-                crate::utils::safe_io::DEFAULT_BODY_CAP,
-            )
-            .await
+        Ok(resp) if resp.status().is_success() && !is_likely_login_redirect(&resp) => {
+            if let Some(body) = read_body_or_debug(resp, "/_vti_pvt/service.cnf").await
+                && body.contains("vti_")
             {
-                crate::mprintln!(
-                    "{}",
-                    format!("[+] /_vti_pvt/service.cnf accessible").green()
-                );
+                crate::mprintln!("{}", "[+] /_vti_pvt/service.cnf accessible".green());
                 for line in body.lines() {
-                    if line.starts_with("vti_extenderversion:") {
-                        let ver = line.replace("vti_extenderversion:", "").trim().to_string();
-                        if sp_version.is_empty() {
-                            sp_version = ver.clone();
+                    if let Some(raw_ver) = line.strip_prefix("vti_extenderversion:") {
+                        let ver = crate::utils::sanitize::scrub_stored_text(raw_ver.trim());
+                        if !ver.is_empty() {
+                            if sp_version.is_empty() {
+                                sp_version = ver.clone();
+                            }
+                            crate::mprintln!(
+                                "{}",
+                                format!("[+] Extender version: {}", ver).green()
+                            );
+                            outcome.findings.push(Finding {
+                                target: target.to_string(),
+                                kind: FindingKind::Banner,
+                                message: format!("SharePoint extender version: {}", ver),
+                                data: None,
+                            });
                         }
-                        crate::mprintln!("{}", format!("[+] Extender version: {}", ver).green());
-                        outcome.findings.push(Finding {
-                            target: target.to_string(),
-                            kind: FindingKind::Banner,
-                            message: format!("SharePoint extender version: {}", ver),
-                            data: None,
-                        });
                     }
                 }
             }
         }
-        _ => {
+        Ok(resp) => {
+            crate::mprintln!(
+                "{}",
+                format!("[*] /_vti_pvt/service.cnf: {}", resp.status()).dimmed()
+            );
+        }
+        Err(e) => {
+            tracing::debug!("/_vti_pvt/service.cnf request failed: {e}");
             crate::mprintln!("{}", "[*] /_vti_pvt/service.cnf not accessible".dimmed());
         }
     }
@@ -631,7 +781,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // SOAP: sitedata.asmx GetSiteAndWeb
     ctx.rate_limit(&normalized).await;
     let sitedata_url = format!("{}/_vti_bin/sitedata.asmx", base_url);
-    let soap_body = SOAP_GET_SITE_AND_WEB.replace("{url}", &base_url);
+    let soap_body = SOAP_GET_SITE_AND_WEB.replace("{url}", &escaped_base_url);
     match client
         .post(&sitedata_url)
         .header("Content-Type", "text/xml; charset=utf-8")
@@ -646,22 +796,19 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         Ok(resp) => {
             let status = resp.status();
             if status.is_success() {
-                if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                    resp,
-                    crate::utils::safe_io::DEFAULT_BODY_CAP,
-                )
-                .await
-                {
+                if let Some(body) = read_body_or_debug(resp, "sitedata.asmx GetSiteAndWeb").await {
                     crate::mprintln!("{}", "[+] sitedata.asmx GetSiteAndWeb responded".green());
                     // Extract GUID or site info
                     if body.contains("<strSite>") || body.contains("<strWeb>") {
+                        let snippet: String = body.chars().take(500).collect();
+                        let safe_snippet = crate::utils::sanitize::scrub_stored_text(&snippet);
                         outcome.findings.push(Finding {
                             target: target.to_string(),
                             kind: FindingKind::Note,
                             message: "SOAP GetSiteAndWeb accessible anonymously - site collection info leaked".to_string(),
                             data: Some(serde_json::json!({
                                 "endpoint": sitedata_url,
-                                "response_snippet": body.chars().take(500).collect::<String>()
+                                "response_snippet": safe_snippet
                             })),
                         });
                     }
@@ -704,12 +851,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .send()
         .await
     {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                resp,
-                crate::utils::safe_io::DEFAULT_BODY_CAP,
-            )
-            .await
+        Ok(resp) if resp.status().is_success() && !is_likely_login_redirect(&resp) => {
+            if let Some(body) = read_body_or_debug(resp, "/_api/web/lists").await
+                && (body.contains("\"Title\":")
+                    || body.contains("SP.List")
+                    || body.contains("odata")
+                    || body.contains("<feed"))
             {
                 crate::mprintln!(
                     "{}",
@@ -725,18 +872,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 });
                 // Extract list names from JSON
                 for segment in body.split("\"Title\":\"").skip(1) {
-                    if let Some(end) = segment.find('"') {
-                        let title = &segment[..end];
-                        crate::mprintln!("{}", format!("    [list] {}", title).green());
+                    if let Some(end) = segment.find('"')
+                        && let Some(title) = segment.get(..end)
+                    {
+                        let safe_title = crate::utils::sanitize::scrub_stored_text(title);
+                        crate::mprintln!("{}", format!("    [list] {}", safe_title).green());
                     }
                 }
                 // Also extract metadata from the response
-                let emails = extract_emails(&body);
-                for e in emails {
-                    if !all_emails.contains(&e) {
-                        all_emails.push(e);
-                    }
-                }
+                push_scrubbed_unique(&mut all_emails, extract_emails(&body));
             }
         }
         Ok(resp) => {
@@ -767,14 +911,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         match client.get(&allitems_url).send().await {
             Ok(resp) => {
                 let status = resp.status();
-                if status.is_success() {
+                if status.is_success() && !is_likely_login_redirect(&resp) {
                     lib_accessible = true;
-                    if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                        resp,
-                        crate::utils::safe_io::DEFAULT_BODY_CAP,
-                    )
-                    .await
-                    {
+                    if let Some(body) = read_body_or_debug(resp, &allitems_url).await {
                         page_content = body;
                     }
                     crate::mprintln!(
@@ -808,14 +947,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             match client.get(&lib_url).send().await {
                 Ok(resp) => {
                     let status = resp.status();
-                    if status.is_success() {
+                    if status.is_success() && !is_likely_login_redirect(&resp) {
                         lib_accessible = true;
-                        if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                            resp,
-                            crate::utils::safe_io::DEFAULT_BODY_CAP,
-                        )
-                        .await
-                        {
+                        if let Some(body) = read_body_or_debug(resp, &lib_url).await {
                             page_content = body;
                         }
                         crate::mprintln!(
@@ -834,39 +968,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             accessible_libraries.push(lib_path.to_string());
         }
 
-        // Extract document links from any page content we retrieved
+        // Extract document links and metadata from any page content we retrieved
         if !page_content.is_empty() {
-            let links = extract_doc_links(&page_content, &base_url);
-            for link in &links {
-                if !all_doc_urls.contains(link) {
-                    all_doc_urls.push(link.clone());
+            for link in extract_doc_links(&page_content, &base_url) {
+                if !all_doc_urls.contains(&link) {
+                    all_doc_urls.push(link);
                 }
             }
-            // Extract metadata
-            let emails = extract_emails(&page_content);
-            for e in emails {
-                if !all_emails.contains(&e) {
-                    all_emails.push(e);
-                }
-            }
-            let names = extract_staff_names(&page_content);
-            for n in names {
-                if !all_names.contains(&n) {
-                    all_names.push(n);
-                }
-            }
-            let digests = extract_form_digest(&page_content);
-            for d in digests {
-                if !all_digests.contains(&d) {
-                    all_digests.push(d);
-                }
-            }
-            let hostnames = extract_internal_hostnames(&page_content);
-            for h in hostnames {
-                if !all_hostnames.contains(&h) {
-                    all_hostnames.push(h);
-                }
-            }
+            collect_page_metadata(
+                &page_content,
+                &mut all_emails,
+                &mut all_names,
+                &mut all_digests,
+                &mut all_hostnames,
+            );
         }
 
         // SOAP: Try GetList for each library
@@ -885,31 +1000,30 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .await
         {
             Ok(resp) if resp.status().is_success() => {
-                if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                    resp,
-                    crate::utils::safe_io::DEFAULT_BODY_CAP,
-                )
-                .await
+                if let Some(body) = read_body_or_debug(resp, "SOAP GetList").await
+                    && (body.contains("<sListMetadata>") || body.contains("<GetListResult>"))
                 {
-                    if body.contains("<sListMetadata>") || body.contains("<GetListResult>") {
-                        crate::mprintln!(
-                            "{}",
-                            format!("[+] SOAP GetList '{}' returned data", list_name).green()
-                        );
-                        // Extract doc links from SOAP response
-                        let links = extract_doc_links(&body, &base_url);
-                        for link in links {
-                            if !all_doc_urls.contains(&link) {
-                                all_doc_urls.push(link);
-                            }
+                    crate::mprintln!(
+                        "{}",
+                        format!("[+] SOAP GetList '{}' returned data", list_name).green()
+                    );
+                    // Extract doc links from SOAP response
+                    for link in extract_doc_links(&body, &base_url) {
+                        if !all_doc_urls.contains(&link) {
+                            all_doc_urls.push(link);
                         }
-                        if !accessible_libraries.contains(&lib_path.to_string()) {
-                            accessible_libraries.push(lib_path.to_string());
-                        }
+                    }
+                    if !accessible_libraries.iter().any(|l| l == lib_path) {
+                        accessible_libraries.push(lib_path.to_string());
                     }
                 }
             }
-            _ => {}
+            Ok(resp) => {
+                tracing::debug!("SOAP GetList '{}' status: {}", list_name, resp.status());
+            }
+            Err(e) => {
+                tracing::debug!("SOAP GetList '{}' failed: {e}", list_name);
+            }
         }
     }
 
@@ -924,13 +1038,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     );
 
     // Create output directory if downloading
-    if download_files && !output_dir.is_empty() {
-        if let Err(e) = std::fs::create_dir_all(&output_dir) {
-            crate::mprintln!(
-                "{}",
-                format!("[!] Failed to create output dir: {}", e).yellow()
-            );
-        }
+    if download_files
+        && !output_dir.is_empty()
+        && let Err(e) = tokio::fs::create_dir_all(&output_dir).await
+    {
+        crate::mprintln!(
+            "{}",
+            format!("[!] Failed to create output dir: {}", e).yellow()
+        );
     }
 
     // Attempt to access each discovered document URL
@@ -941,96 +1056,48 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
         ctx.rate_limit(&normalized).await;
 
+        let safe_doc_url = crate::utils::sanitize::scrub_stored_text(doc_url);
         match client.head(doc_url).send().await {
             Ok(resp) => {
                 let status = resp.status();
-                if status.is_success() {
-                    let content_length = resp
-                        .headers()
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0);
+                if status.is_success()
+                    && !is_likely_login_redirect(&resp)
+                    && !is_html_response(&resp)
+                {
+                    let content_length =
+                        crate::utils::header_string(resp.headers(), "content-length")
+                            .parse::<u64>()
+                            .unwrap_or(0);
 
                     total_docs += 1;
-                    total_bytes += content_length;
+                    total_bytes = total_bytes.saturating_add(content_length);
 
                     crate::mprintln!(
                         "{}",
-                        format!("[+] ACCESSIBLE: {} ({} bytes)", doc_url, content_length).green()
+                        format!(
+                            "[+] ACCESSIBLE: {} ({} bytes)",
+                            safe_doc_url, content_length
+                        )
+                        .green()
                     );
 
                     // Download if requested
                     if download_files && !output_dir.is_empty() {
                         ctx.rate_limit(&normalized).await;
-                        match client.get(doc_url).send().await {
-                            Ok(dl_resp) if dl_resp.status().is_success() => {
-                                let Some(filename) = sanitize_download_filename(doc_url) else {
-                                    crate::meprintln!(
-                                        "    [!] Skipping download with unsafe filename from {}",
-                                        doc_url
-                                    );
-                                    continue;
-                                };
-                                let filepath = unique_download_path(&output_dir, &filename);
-                                match crate::utils::safe_io::read_http_body_capped(
-                                    dl_resp,
-                                    crate::utils::safe_io::DEFAULT_BODY_CAP,
-                                )
-                                .await
-                                {
-                                    Ok(bytes) => {
-                                        total_bytes = total_bytes.saturating_sub(content_length)
-                                            + bytes.len() as u64;
-                                        if let Err(e) = std::fs::write(&filepath, &bytes) {
-                                            crate::meprintln!(
-                                                "    [!] Write error for {}: {}",
-                                                filepath.display(),
-                                                e
-                                            );
-                                        } else {
-                                            crate::mprintln!(
-                                                "{}",
-                                                format!(
-                                                    "    [+] Saved: {} ({} bytes)",
-                                                    filepath.display(),
-                                                    bytes.len()
-                                                )
-                                                .green()
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        crate::meprintln!(
-                                            "    [!] Download body read failed for {}: {}",
-                                            doc_url,
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                            Ok(dl_resp) => {
-                                crate::meprintln!(
-                                    "    [!] Download GET for {} returned HTTP {} — skipped",
-                                    doc_url,
-                                    dl_resp.status()
-                                );
-                            }
-                            Err(e) => {
-                                crate::meprintln!(
-                                    "    [!] Download GET for {} failed: {}",
-                                    doc_url,
-                                    e
-                                );
-                            }
+                        if let Some(actual_len) =
+                            download_document(&client, doc_url, doc_url, &output_dir).await
+                        {
+                            total_bytes = total_bytes
+                                .saturating_sub(content_length)
+                                .saturating_add(actual_len);
                         }
                     }
                 } else {
-                    crate::mprintln!("{}", format!("[*] {}: {}", doc_url, status).dimmed());
+                    crate::mprintln!("{}", format!("[*] {}: {}", safe_doc_url, status).dimmed());
                 }
             }
             Err(e) => {
-                crate::mprintln!("{}", format!("[-] {}: {}", doc_url, e).dimmed());
+                crate::mprintln!("{}", format!("[-] {}: {}", safe_doc_url, e).dimmed());
             }
         }
     }
@@ -1050,6 +1117,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     ];
 
     for lib_path in &accessible_libraries {
+        if ctx.is_cancelled() {
+            break;
+        }
         for filename in common_filenames {
             if ctx.is_cancelled() {
                 break;
@@ -1061,91 +1131,46 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 continue;
             }
 
+            let safe_file_url = crate::utils::sanitize::scrub_stored_text(&file_url);
             match client.head(&file_url).send().await {
-                Ok(resp) if resp.status().is_success() => {
-                    let content_length = resp
-                        .headers()
-                        .get("content-length")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|v| v.parse::<u64>().ok())
-                        .unwrap_or(0);
+                Ok(resp)
+                    if resp.status().is_success()
+                        && !is_likely_login_redirect(&resp)
+                        && !is_html_response(&resp) =>
+                {
+                    let content_length =
+                        crate::utils::header_string(resp.headers(), "content-length")
+                            .parse::<u64>()
+                            .unwrap_or(0);
 
                     total_docs += 1;
-                    total_bytes += content_length;
+                    total_bytes = total_bytes.saturating_add(content_length);
                     all_doc_urls.push(file_url.clone());
 
                     crate::mprintln!(
                         "{}",
-                        format!("[+] FOUND: {} ({} bytes)", file_url, content_length).green()
+                        format!("[+] FOUND: {} ({} bytes)", safe_file_url, content_length).green()
                     );
 
                     if download_files && !output_dir.is_empty() {
                         ctx.rate_limit(&normalized).await;
-                        match client.get(&file_url).send().await {
-                            Ok(dl_resp) if dl_resp.status().is_success() => {
-                                let Some(safe_name) = sanitize_download_filename(filename) else {
-                                    crate::meprintln!(
-                                        "    [!] Skipping download with unsafe filename '{}'",
-                                        filename
-                                    );
-                                    continue;
-                                };
-                                let filepath = unique_download_path(&output_dir, &safe_name);
-                                match crate::utils::safe_io::read_http_body_capped(
-                                    dl_resp,
-                                    crate::utils::safe_io::DEFAULT_BODY_CAP,
-                                )
-                                .await
-                                {
-                                    Ok(bytes) => {
-                                        if let Err(e) = std::fs::write(&filepath, &bytes) {
-                                            crate::meprintln!(
-                                                "    [!] Write error for {}: {}",
-                                                filepath.display(),
-                                                e
-                                            );
-                                        } else {
-                                            crate::mprintln!(
-                                                "{}",
-                                                format!("    [+] Saved: {}", filepath.display())
-                                                    .green()
-                                            );
-                                        }
-                                    }
-                                    Err(e) => {
-                                        crate::meprintln!(
-                                            "    [!] Download body read failed for {}: {}",
-                                            file_url,
-                                            e
-                                        );
-                                    }
-                                }
-                            }
-                            Ok(dl_resp) => {
-                                crate::meprintln!(
-                                    "    [!] Download GET for {} returned HTTP {} — skipped",
-                                    file_url,
-                                    dl_resp.status()
-                                );
-                            }
-                            Err(e) => {
-                                crate::meprintln!(
-                                    "    [!] Download GET for {} failed: {}",
-                                    file_url,
-                                    e
-                                );
-                            }
+                        if let Some(actual_len) =
+                            download_document(&client, &file_url, filename, &output_dir).await
+                        {
+                            total_bytes = total_bytes
+                                .saturating_sub(content_length)
+                                .saturating_add(actual_len);
                         }
                     }
                 }
                 Ok(resp) => {
                     crate::mprintln!(
                         "{}",
-                        format!("[*] {}: {}", file_url, resp.status()).dimmed()
+                        format!("[*] {}: {}", safe_file_url, resp.status()).dimmed()
                     );
                 }
                 Err(e) => {
-                    crate::mprintln!("{}", format!("[-] {}: {}", file_url, e).dimmed());
+                    crate::mprintln!("{}", format!("[-] {}: {}", safe_file_url, e).dimmed());
                 }
             }
         }
@@ -1176,42 +1201,24 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
         let page_url = format!("{}{}", base_url, page);
         match client.get(&page_url).send().await {
-            Ok(resp) if resp.status().is_success() => {
-                if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                    resp,
-                    crate::utils::safe_io::DEFAULT_BODY_CAP,
-                )
-                .await
-                {
+            Ok(resp) if resp.status().is_success() && !is_likely_login_redirect(&resp) => {
+                if let Some(body) = read_body_or_debug(resp, page).await {
                     crate::mprintln!("{}", format!("[+] {} accessible", page).green());
-                    // Extract all metadata
-                    let emails = extract_emails(&body);
-                    for e in emails {
-                        if !all_emails.contains(&e) {
-                            all_emails.push(e);
-                        }
-                    }
-                    let names = extract_staff_names(&body);
-                    for n in names {
-                        if !all_names.contains(&n) {
-                            all_names.push(n);
-                        }
-                    }
-                    let digests = extract_form_digest(&body);
-                    for d in digests {
-                        if !all_digests.contains(&d) {
-                            all_digests.push(d);
-                        }
-                    }
-                    let hostnames = extract_internal_hostnames(&body);
-                    for h in hostnames {
-                        if !all_hostnames.contains(&h) {
-                            all_hostnames.push(h);
-                        }
-                    }
+                    collect_page_metadata(
+                        &body,
+                        &mut all_emails,
+                        &mut all_names,
+                        &mut all_digests,
+                        &mut all_hostnames,
+                    );
                 }
             }
-            _ => {}
+            Ok(resp) => {
+                tracing::debug!("metadata page {} returned {}", page, resp.status());
+            }
+            Err(e) => {
+                tracing::debug!("metadata page {} failed: {e}", page);
+            }
         }
     }
 
@@ -1276,33 +1283,30 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // ================================================================
     // PHASE 5: SOAP Information Gathering
     // ================================================================
-    crate::mprintln!(
-        "{}",
-        "[Phase 5] SOAP information gathering...".bold().cyan()
-    );
+    if !ctx.is_cancelled() {
+        crate::mprintln!(
+            "{}",
+            "[Phase 5] SOAP information gathering...".bold().cyan()
+        );
 
-    // sitedata.asmx GetSiteUrl
-    ctx.rate_limit(&normalized).await;
-    let soap_body = SOAP_GET_SITE_URL.replace("{url}", &base_url);
-    match client
-        .post(&sitedata_url)
-        .header("Content-Type", "text/xml; charset=utf-8")
-        .header(
-            "SOAPAction",
-            "http://schemas.microsoft.com/sharepoint/soap/GetSiteUrl",
-        )
-        .body(soap_body)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                resp,
-                crate::utils::safe_io::DEFAULT_BODY_CAP,
+        // sitedata.asmx GetSiteUrl
+        ctx.rate_limit(&normalized).await;
+        let soap_body = SOAP_GET_SITE_URL.replace("{url}", &escaped_base_url);
+        match client
+            .post(&sitedata_url)
+            .header("Content-Type", "text/xml; charset=utf-8")
+            .header(
+                "SOAPAction",
+                "http://schemas.microsoft.com/sharepoint/soap/GetSiteUrl",
             )
+            .body(soap_body)
+            .send()
             .await
-            {
-                if body.contains("<GetSiteUrlResult>") || body.contains("<siteUrl>") {
+        {
+            Ok(resp) if resp.status().is_success() => {
+                if let Some(body) = read_body_or_debug(resp, "SOAP GetSiteUrl").await
+                    && (body.contains("<GetSiteUrlResult>") || body.contains("<siteUrl>"))
+                {
                     crate::mprintln!("{}", "[+] SOAP GetSiteUrl accessible".green());
                     outcome.findings.push(Finding {
                         target: target.to_string(),
@@ -1316,115 +1320,127 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     });
                 }
             }
-        }
-        _ => {
-            crate::mprintln!("{}", "[*] SOAP GetSiteUrl: not accessible".dimmed());
-        }
-    }
-
-    // webs.asmx WebUrlFromPageUrl
-    ctx.rate_limit(&normalized).await;
-    let webs_url = format!("{}/_vti_bin/webs.asmx", base_url);
-    let soap_body = SOAP_WEB_URL_FROM_PAGE.replace("{url}", &format!("{}/default.aspx", base_url));
-    match client
-        .post(&webs_url)
-        .header("Content-Type", "text/xml; charset=utf-8")
-        .header(
-            "SOAPAction",
-            "http://schemas.microsoft.com/sharepoint/soap/WebUrlFromPageUrl",
-        )
-        .body(soap_body)
-        .send()
-        .await
-    {
-        Ok(resp) if resp.status().is_success() => {
-            if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                resp,
-                crate::utils::safe_io::DEFAULT_BODY_CAP,
-            )
-            .await
-            {
-                if body.contains("<WebUrlFromPageUrlResult>") {
-                    crate::mprintln!("{}", "[+] SOAP WebUrlFromPageUrl accessible".green());
-                    outcome.findings.push(Finding {
-                        target: target.to_string(),
-                        kind: FindingKind::Note,
-                        message:
-                            "SOAP WebUrlFromPageUrl accessible - URL resolution available anonymously"
-                                .to_string(),
-                        data: Some(serde_json::json!({
-                            "endpoint": webs_url,
-                            "operation": "WebUrlFromPageUrl"
-                        })),
-                    });
-                }
-            }
-        }
-        _ => {
-            crate::mprintln!("{}", "[*] SOAP WebUrlFromPageUrl: not accessible".dimmed());
-        }
-    }
-
-    // Authentication.asmx Mode
-    ctx.rate_limit(&normalized).await;
-    let auth_url = format!("{}/_vti_bin/Authentication.asmx", base_url);
-    match client
-        .post(&auth_url)
-        .header("Content-Type", "text/xml; charset=utf-8")
-        .header(
-            "SOAPAction",
-            "http://schemas.microsoft.com/sharepoint/soap/Mode",
-        )
-        .body(SOAP_AUTH_MODE)
-        .send()
-        .await
-    {
-        Ok(resp) => {
-            let status = resp.status();
-            if status.is_success() {
-                if let Ok(body) = crate::utils::network::read_http_body_text_capped(
-                    resp,
-                    crate::utils::safe_io::DEFAULT_BODY_CAP,
-                )
-                .await
-                {
-                    crate::mprintln!("{}", "[+] Authentication.asmx Mode accessible".green());
-                    // Extract auth mode
-                    let mode = if body.contains("Windows") {
-                        "Windows"
-                    } else if body.contains("Forms") {
-                        "Forms"
-                    } else if body.contains("None") {
-                        "None"
-                    } else {
-                        "Unknown"
-                    };
-                    crate::mprintln!("{}", format!("    Auth mode: {}", mode).green());
-                    outcome.findings.push(Finding {
-                        target: target.to_string(),
-                        kind: FindingKind::Note,
-                        message: format!(
-                            "Authentication mode disclosed: {} (via Authentication.asmx)",
-                            mode
-                        ),
-                        data: Some(serde_json::json!({
-                            "endpoint": auth_url,
-                            "mode": mode
-                        })),
-                    });
-                }
-            } else {
+            Ok(resp) => {
                 crate::mprintln!(
                     "{}",
-                    format!("[*] Authentication.asmx Mode: {}", status).dimmed()
+                    format!("[*] SOAP GetSiteUrl: {}", resp.status()).dimmed()
                 );
             }
+            Err(e) => {
+                tracing::debug!("SOAP GetSiteUrl failed: {e}");
+                crate::mprintln!("{}", "[*] SOAP GetSiteUrl: not accessible".dimmed());
+            }
         }
-        Err(e) => {
-            crate::mprintln!(
-                "{}",
-                format!("[-] Authentication.asmx error: {}", e).dimmed()
-            );
+
+        // webs.asmx WebUrlFromPageUrl
+        if !ctx.is_cancelled() {
+            ctx.rate_limit(&normalized).await;
+            let webs_url = format!("{}/_vti_bin/webs.asmx", base_url);
+            let soap_body = SOAP_WEB_URL_FROM_PAGE
+                .replace("{url}", &format!("{}/default.aspx", escaped_base_url));
+            match client
+                .post(&webs_url)
+                .header("Content-Type", "text/xml; charset=utf-8")
+                .header(
+                    "SOAPAction",
+                    "http://schemas.microsoft.com/sharepoint/soap/WebUrlFromPageUrl",
+                )
+                .body(soap_body)
+                .send()
+                .await
+            {
+                Ok(resp) if resp.status().is_success() => {
+                    if let Some(body) = read_body_or_debug(resp, "SOAP WebUrlFromPageUrl").await
+                        && body.contains("<WebUrlFromPageUrlResult>")
+                    {
+                        crate::mprintln!("{}", "[+] SOAP WebUrlFromPageUrl accessible".green());
+                        outcome.findings.push(Finding {
+                            target: target.to_string(),
+                            kind: FindingKind::Note,
+                            message: "SOAP WebUrlFromPageUrl accessible - URL resolution available anonymously".to_string(),
+                            data: Some(serde_json::json!({
+                                "endpoint": webs_url,
+                                "operation": "WebUrlFromPageUrl"
+                            })),
+                        });
+                    }
+                }
+                Ok(resp) => {
+                    crate::mprintln!(
+                        "{}",
+                        format!("[*] SOAP WebUrlFromPageUrl: {}", resp.status()).dimmed()
+                    );
+                }
+                Err(e) => {
+                    tracing::debug!("SOAP WebUrlFromPageUrl failed: {e}");
+                    crate::mprintln!("{}", "[*] SOAP WebUrlFromPageUrl: not accessible".dimmed());
+                }
+            }
+        }
+
+        // Authentication.asmx Mode
+        if !ctx.is_cancelled() {
+            ctx.rate_limit(&normalized).await;
+            let auth_url = format!("{}/_vti_bin/Authentication.asmx", base_url);
+            match client
+                .post(&auth_url)
+                .header("Content-Type", "text/xml; charset=utf-8")
+                .header(
+                    "SOAPAction",
+                    "http://schemas.microsoft.com/sharepoint/soap/Mode",
+                )
+                .body(SOAP_AUTH_MODE)
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if status.is_success() {
+                        if let Some(body) =
+                            read_body_or_debug(resp, "Authentication.asmx Mode").await
+                        {
+                            crate::mprintln!(
+                                "{}",
+                                "[+] Authentication.asmx Mode accessible".green()
+                            );
+                            // Extract auth mode
+                            let mode = if body.contains("Windows") {
+                                "Windows"
+                            } else if body.contains("Forms") {
+                                "Forms"
+                            } else if body.contains("None") {
+                                "None"
+                            } else {
+                                "Unknown"
+                            };
+                            crate::mprintln!("{}", format!("    Auth mode: {}", mode).green());
+                            outcome.findings.push(Finding {
+                                target: target.to_string(),
+                                kind: FindingKind::Note,
+                                message: format!(
+                                    "Authentication mode disclosed: {} (via Authentication.asmx)",
+                                    mode
+                                ),
+                                data: Some(serde_json::json!({
+                                    "endpoint": auth_url,
+                                    "mode": mode
+                                })),
+                            });
+                        }
+                    } else {
+                        crate::mprintln!(
+                            "{}",
+                            format!("[*] Authentication.asmx Mode: {}", status).dimmed()
+                        );
+                    }
+                }
+                Err(e) => {
+                    crate::mprintln!(
+                        "{}",
+                        format!("[-] Authentication.asmx error: {}", e).dimmed()
+                    );
+                }
+            }
         }
     }
 
@@ -1433,6 +1449,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // ================================================================
     // SUMMARY
     // ================================================================
+    let total_mib = bytes_to_mib(total_bytes);
     crate::mprintln!("{}", "=== Summary ===".bold());
     crate::mprintln!(
         "{}",
@@ -1453,12 +1470,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("  Documents found: {}", total_docs).cyan());
     crate::mprintln!(
         "{}",
-        format!(
-            "  Total data: {:.1} MB ({} bytes)",
-            total_bytes as f64 / 1_048_576.0,
-            total_bytes
-        )
-        .cyan()
+        format!("  Total data: {:.1} MB ({} bytes)", total_mib, total_bytes).cyan()
     );
     crate::mprintln!(
         "{}",
@@ -1474,20 +1486,24 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Primary finding: document harvesting
     if total_docs > 0 {
+        let safe_doc_urls: Vec<String> = all_doc_urls
+            .iter()
+            .map(|u| crate::utils::sanitize::scrub_stored_text(u))
+            .collect();
         outcome.findings.push(Finding {
             target: target.to_string(),
             kind: FindingKind::Vulnerable,
             message: format!(
                 "Anonymous document harvesting: {} documents ({:.1} MB) accessible from {} libraries",
                 total_docs,
-                total_bytes as f64 / 1_048_576.0,
+                total_mib,
                 accessible_libraries.len()
             ),
             data: Some(serde_json::json!({
                 "total_documents": total_docs,
                 "total_bytes": total_bytes,
                 "libraries": accessible_libraries,
-                "document_urls": all_doc_urls,
+                "document_urls": safe_doc_urls,
             })),
         });
     }
@@ -1507,7 +1523,10 @@ crate::register_native_module!(
 
 #[cfg(test)]
 mod tests {
-    use super::sanitize_download_filename;
+    use super::{
+        bytes_to_mib, extract_doc_links, extract_emails, extract_staff_names, looks_internal,
+        sanitize_download_filename,
+    };
 
     #[test]
     fn traversal_filenames_are_neutralized() {
@@ -1520,5 +1539,38 @@ mod tests {
         assert_eq!(sanitize_download_filename(".."), None); // audit-allow: test
         assert_eq!(sanitize_download_filename(""), None); // audit-allow: test
         assert_eq!(sanitize_download_filename("/"), None); // audit-allow: test
+    }
+
+    #[test]
+    fn extractors_handle_utf8_and_variants_safely() {
+        let emails = extract_emails("contact alice.smith@corp.local and bad@@host.com");
+        assert_eq!(emails, vec!["alice.smith@corp.local"]); // audit-allow: test
+
+        let names = extract_staff_names("author\":\"José García-López López\", \"Editor\":\"Bob\"");
+        assert!(names.is_empty() || names.iter().all(|n| n.contains(' '))); // audit-allow: test
+
+        // Ensure multi-byte UTF-8 beyond 60 bytes without delimiters does not panic.
+        let utf8_no_delim = format!("author\":\"{}", "é".repeat(50));
+        let utf8_names = extract_staff_names(&utf8_no_delim);
+        assert!(utf8_names.is_empty()); // audit-allow: test
+
+        assert!(looks_internal("intranet.corp")); // audit-allow: test
+        assert!(!looks_internal("example.com")); // audit-allow: test
+
+        let links = extract_doc_links(
+            r#"<a href="/Docs/a.pdf">A</a><a href='/Docs/b.xlsx'>B</a>"#,
+            "https://sp.example",
+        );
+        let expected = vec![
+            "https://sp.example/Docs/a.pdf",
+            "https://sp.example/Docs/b.xlsx",
+        ];
+        assert_eq!(links, expected); // audit-allow: test
+    }
+
+    #[test]
+    fn bytes_to_mib_scales_small_and_large() {
+        assert!((bytes_to_mib(1_048_576) - 1.0).abs() < 1e-6); // audit-allow: test
+        assert!((bytes_to_mib(5_368_709_120) - 5120.0).abs() < 0.1); // audit-allow: test
     }
 }

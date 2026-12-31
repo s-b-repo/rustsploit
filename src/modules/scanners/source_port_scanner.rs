@@ -7,9 +7,9 @@ use crate::utils::{
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 use std::{
-    fs::File,
-    io::{BufWriter, Write},
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs},
+    fmt::Write as _,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::Instant,
 };
@@ -60,8 +60,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     let settings = prompt_settings(target).await?;
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
 
-    let (ip_str, ip) = resolve_target(target)?;
+    let (ip_str, ip) = resolve_target(target).await?;
+    let target_display = crate::utils::network::format_host_port(&ip_str, settings.dest_port);
 
     // Warn about privileged ports requiring root
     if settings.source_start < 1024 && !crate::utils::is_root() {
@@ -86,13 +90,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!(
         "\n{}",
         format!(
-            "[*] Scanning {} source ports ({}-{}) against {}:{} via {}",
-            total,
-            settings.source_start,
-            settings.source_end,
-            ip_str,
-            settings.dest_port,
-            protocol_label
+            "[*] Scanning {} source ports ({}-{}) against {} via {}",
+            total, settings.source_start, settings.source_end, target_display, protocol_label
         )
         .cyan()
         .bold()
@@ -114,9 +113,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut tasks = Vec::with_capacity(total);
 
     for src_port in source_ports {
-        if crate::context::is_cancelled() {
+        if ctx.is_cancelled() || crate::context::is_cancelled() {
             break;
         }
+        ctx.rate_limit(&ip_str).await;
         let permit = semaphore.clone().acquire_owned().await?;
         let allowed = allowed_ports.clone();
         let prog = progress.clone();
@@ -125,6 +125,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let timeout_secs = settings.timeout_secs;
         let scan_udp = settings.scan_udp;
         let ip_str = ip_str.clone();
+        let target_display = target_display.clone();
         // Carry this job's CancellationToken into the spawned task.
         // `crate::context::is_cancelled()` reads a tokio task-local that
         // `tokio::spawn` does not inherit, so it is always false here and an
@@ -132,8 +133,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let cancel = ctx.cancel.clone();
 
         let handle = tokio::spawn(async move {
-            let _permit = permit;
+            let permit = permit;
             if cancel.is_cancelled() {
+                drop(permit);
                 return;
             }
 
@@ -142,6 +144,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             } else {
                 probe_tcp(ip, dest_port, src_port, timeout_secs).await
             };
+            drop(permit);
 
             match result {
                 ProbeResult::Allowed { banner } => {
@@ -157,20 +160,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     let proto = if scan_udp { "UDP" } else { "TCP" };
                     let line = if banner.is_empty() {
                         format!(
-                            "[{}] src:{} -> {}:{} => {}",
+                            "[{}] src:{} -> {} => {}",
                             proto,
                             src_port,
-                            ip_str,
-                            dest_port,
+                            target_display,
                             "ALLOWED".green().bold()
                         )
                     } else {
                         format!(
-                            "[{}] src:{} -> {}:{} => {} | Banner: {}",
+                            "[{}] src:{} -> {} => {} | Banner: {}",
                             proto,
                             src_port,
-                            ip_str,
-                            dest_port,
+                            target_display,
                             "ALLOWED".green().bold(),
                             banner.trim().bright_black()
                         )
@@ -230,11 +231,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("\n{}", "=== Source Port Scan Summary ===".cyan().bold());
     crate::mprintln!(
         "{}",
-        format!(
-            "Target: {}:{} ({})",
-            ip_str, settings.dest_port, protocol_label
-        )
-        .white()
+        format!("Target: {} ({})", target_display, protocol_label).white()
     );
     crate::mprintln!(
         "{}",
@@ -282,9 +279,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             target: ip_str.clone(),
             kind: FindingKind::Vulnerable,
             message: format!(
-                "Source port bypass: {}:{} allows traffic from src port {} {}",
-                ip_str, settings.dest_port, r.source_port,
-                if well_known.is_empty() { String::new() } else { format!("({})", well_known) }
+                "Source port bypass: {} allows traffic from src port {} {}",
+                target_display,
+                r.source_port,
+                if well_known.is_empty() {
+                    String::new()
+                } else {
+                    format!("({})", well_known)
+                }
             ),
             data: Some(serde_json::json!({
                 "host": ip_str,
@@ -299,47 +301,41 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Save results
     if !settings.output_file.is_empty() {
-        let file = File::create(&settings.output_file)?;
-        if let Err(e) = crate::utils::set_secure_permissions(&settings.output_file, 0o600) {
-            crate::meprintln!(
-                "[!] Failed to chmod 0o600 on {}: {} — file may be world-readable",
-                settings.output_file,
-                e
-            );
-        }
-        let mut writer = BufWriter::new(file);
-        writeln!(writer, "Source Port Scan Results")?;
+        let mut content = String::new();
+        writeln!(content, "Source Port Scan Results")?;
+        writeln!(content, "Target: {} ({})", target_display, protocol_label)?;
         writeln!(
-            writer,
-            "Target: {}:{} ({})",
-            ip_str, settings.dest_port, protocol_label
-        )?;
-        writeln!(
-            writer,
+            content,
             "Range: {}-{}",
             settings.source_start, settings.source_end
         )?;
-        writeln!(writer, "Duration: {:.2}s", elapsed.as_secs_f64())?;
-        writeln!(writer, "Allowed: {}/{}\n", results.len(), total)?;
+        writeln!(content, "Duration: {:.2}s", elapsed.as_secs_f64())?;
+        writeln!(content, "Allowed: {}/{}\n", results.len(), total)?;
         for r in &results {
             let wk = well_known_source_port(r.source_port);
             if wk.is_empty() {
                 writeln!(
-                    writer,
-                    "ALLOWED src:{} -> {}:{}",
-                    r.source_port, ip_str, settings.dest_port
+                    content,
+                    "ALLOWED src:{} -> {}",
+                    r.source_port, target_display
                 )?;
             } else {
                 writeln!(
-                    writer,
-                    "ALLOWED src:{} ({}) -> {}:{}",
-                    r.source_port, wk, ip_str, settings.dest_port
+                    content,
+                    "ALLOWED src:{} ({}) -> {}",
+                    r.source_port, wk, target_display
                 )?;
             }
             if !r.banner.is_empty() {
-                writeln!(writer, "  Banner: {}", r.banner.trim())?;
+                writeln!(content, "  Banner: {}", r.banner.trim())?;
             }
         }
+        let out_path = PathBuf::from(&settings.output_file);
+        tokio::task::spawn_blocking(move || {
+            crate::utils::persistence::atomic_write_private(&out_path, content.as_bytes())
+        })
+        .await
+        .context("output write task failed")??;
         crate::mprintln!(
             "\n{}",
             format!("[*] Results saved to {}", settings.output_file).cyan()
@@ -377,10 +373,14 @@ async fn prompt_settings(target: &str) -> Result<ScanSettings> {
         "2" => (1u16, 1023u16),
         "3" => (49152, 65535),
         "4" => {
-            let s = cfg_prompt_int_range("source_start", "Start source port", 1, 1, 65535).await?
-                as u16;
-            let e = cfg_prompt_int_range("source_end", "End source port", 65535, 1, 65535).await?
-                as u16;
+            let s = u16::try_from(
+                cfg_prompt_int_range("source_start", "Start source port", 1, 1, 65535).await?,
+            )
+            .context("invalid source_start port")?;
+            let e = u16::try_from(
+                cfg_prompt_int_range("source_end", "End source port", 65535, 1, 65535).await?,
+            )
+            .context("invalid source_end port")?;
             if s > e {
                 return Err(anyhow!("Start port must be <= end port"));
             }
@@ -389,7 +389,7 @@ async fn prompt_settings(target: &str) -> Result<ScanSettings> {
         _ => (1, 65535),
     };
 
-    let total = (source_end as u32) - (source_start as u32) + 1;
+    let total = u32::from(source_end).saturating_sub(u32::from(source_start)) + 1;
     crate::mprintln!(
         "{}",
         format!(
@@ -400,16 +400,21 @@ async fn prompt_settings(target: &str) -> Result<ScanSettings> {
     );
 
     let scan_udp = cfg_prompt_yes_no("scan_udp", "Use UDP instead of TCP?", false).await?;
-    let concurrency = cfg_prompt_int_range(
-        "concurrency",
-        "Concurrency (parallel probes)",
-        500,
-        1,
-        10000,
+    let concurrency = usize::try_from(
+        cfg_prompt_int_range(
+            "concurrency",
+            "Concurrency (parallel probes)",
+            500,
+            1,
+            10000,
+        )
+        .await?,
     )
-    .await? as usize;
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "Connection timeout (seconds)", 3, 1, 60).await? as u64;
+    .context("invalid concurrency")?;
+    let timeout_secs = u64::try_from(
+        cfg_prompt_int_range("timeout", "Connection timeout (seconds)", 3, 1, 60).await?,
+    )
+    .context("invalid timeout")?;
     let verbose =
         cfg_prompt_yes_no("verbose", "Verbose output (show denied/filtered)?", false).await?;
     let default_name = format!(
@@ -458,7 +463,7 @@ async fn probe_tcp(ip: IpAddr, dest_port: u16, src_port: u16, timeout_secs: u64)
             {
                 ProbeResult::Denied
             } else {
-                tracing::debug!("source-port connect to {dest}:{dest_port} failed: {e}");
+                tracing::debug!("source-port connect to {dest} failed: {e}");
                 ProbeResult::Error(e.to_string())
             }
         }
@@ -497,10 +502,11 @@ async fn probe_udp(ip: IpAddr, dest_port: u16, src_port: u16, timeout_secs: u64)
     let mut buf = [0u8; 512];
     match timeout(Duration::from_secs(timeout_secs), sock.recv(&mut buf)).await {
         Ok(Ok(n)) => {
-            let banner = if n > 0 {
-                String::from_utf8_lossy(&buf[..n]).to_string()
-            } else {
-                String::new()
+            let banner = match buf.get(..n) {
+                Some(slice) if !slice.is_empty() => {
+                    crate::utils::sanitize::scrub_stored_text(&String::from_utf8_lossy(slice))
+                }
+                _ => String::new(),
             };
             ProbeResult::Allowed { banner }
         }
@@ -525,7 +531,9 @@ async fn quick_banner(stream: &tokio::net::TcpStream, timeout_secs: u64) -> Stri
     match timeout(window, stream.readable()).await {
         Ok(Ok(())) => match stream.try_read(&mut buf) {
             Ok(n) if n > 0 => match buf.get(..n) {
-                Some(slice) => String::from_utf8_lossy(slice).trim().to_string(),
+                Some(slice) => {
+                    crate::utils::sanitize::scrub_stored_text(String::from_utf8_lossy(slice).trim())
+                }
                 None => String::new(),
             },
             _ => String::new(),
@@ -534,9 +542,9 @@ async fn quick_banner(stream: &tokio::net::TcpStream, timeout_secs: u64) -> Stri
     }
 }
 
-fn resolve_target(input: &str) -> Result<(String, IpAddr)> {
+async fn resolve_target(input: &str) -> Result<(String, IpAddr)> {
     let cleaned = input.trim().trim_start_matches('[').trim_end_matches(']');
-    let addrs: Vec<_> = (cleaned, 0).to_socket_addrs()?.collect();
+    let addrs = crate::utils::network::resolve_host_port(cleaned, 0).await?;
     if let Some(addr) = addrs.iter().find(|a| a.is_ipv4()) {
         Ok((addr.ip().to_string(), addr.ip()))
     } else if let Some(addr) = addrs.first() {
@@ -603,26 +611,26 @@ impl ProgressTracker {
     }
 
     fn should_print(&self) -> bool {
-        let diff = self.current - self.last_print;
+        let diff = self.current.saturating_sub(self.last_print);
         diff >= 200 || self.current == self.total
     }
 
     fn print_progress(&mut self, start: &Instant) {
-        if self.current == 0 {
+        if self.current == 0 || self.total == 0 {
             return;
         }
-        let pct = (self.current as f64 / self.total as f64) * 100.0;
+        let current_f = f64::from(u32::try_from(self.current).unwrap_or(u32::MAX));
+        let total_f = f64::from(u32::try_from(self.total).unwrap_or(u32::MAX));
+        let remaining_f =
+            f64::from(u32::try_from(self.total.saturating_sub(self.current)).unwrap_or(u32::MAX));
+        let pct = (current_f / total_f) * 100.0;
         let elapsed = start.elapsed();
         let rate = if elapsed.as_secs() > 0 {
-            self.current as f64 / elapsed.as_secs_f64()
+            current_f / elapsed.as_secs_f64()
         } else {
             0.0
         };
-        let eta = if rate > 0.0 {
-            (self.total - self.current) as f64 / rate
-        } else {
-            0.0
-        };
+        let eta = if rate > 0.0 { remaining_f / rate } else { 0.0 };
 
         crate::mprint!(
             "\r{}",

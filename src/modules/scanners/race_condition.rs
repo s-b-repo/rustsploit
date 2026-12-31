@@ -93,9 +93,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("race-condition probe requires a single-host target")?;
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     let (host, port) = eh::parse_host_port(target, DEFAULT_PORT)?;
     let scheme = eh::scheme_for(port);
-    let base = format!("{scheme}://{host}:{port}");
+    let base = crate::utils::sanitize::build_base_url(scheme, &host, port);
+    let host_port = crate::utils::network::format_host_port(&host, port);
 
     let opts = crate::tenant::resolve();
     let global_options = opts.global_options();
@@ -112,14 +116,25 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .try_get("race_method")
         .filter(|m| !m.trim().is_empty())
         .unwrap_or_else(|| "POST".to_string());
+    let parsed_method: reqwest::Method = method
+        .trim()
+        .parse()
+        .with_context(|| format!("invalid HTTP method '{}'", method))?;
     let count: usize = global_options
         .try_get("race_count")
         .and_then(|v| v.parse().ok())
         .map(|n: usize| n.clamp(2, 10_000))
         .unwrap_or(20);
     let body = global_options.try_get("race_body");
+    let content_type: &'static str = match body.as_deref().map(str::trim_start) {
+        Some(s) if s.starts_with('{') || s.starts_with('[') => "application/json",
+        _ => "application/x-www-form-urlencoded",
+    };
 
-    let changes_state = !method.eq_ignore_ascii_case("GET");
+    let changes_state = !matches!(
+        parsed_method,
+        reqwest::Method::GET | reqwest::Method::HEAD | reqwest::Method::OPTIONS
+    );
     let client = eh::http_client(Duration::from_secs(15))?;
     let url = format!("{base}{path}");
 
@@ -130,6 +145,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut joinset: JoinSet<(u16, Instant)> = JoinSet::new();
 
     for _ in 0..count {
+        if ctx.is_cancelled() {
+            break;
+        }
         let permit = sem
             .clone()
             .acquire_owned()
@@ -137,15 +155,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .context("semaphore closed")?;
         let client = client.clone();
         let url = url.clone();
-        let method = method.clone();
+        let req_method = parsed_method.clone();
         let body = body.clone();
+        let cancel = ctx.cancel.clone();
         joinset.spawn(async move {
             let started = Instant::now();
-            let mut req = client.request(method.parse().unwrap_or(reqwest::Method::POST), &url);
+            if cancel.is_cancelled() {
+                drop(permit);
+                return (0u16, started);
+            }
+            let mut req = client.request(req_method, &url);
             if let Some(b) = body {
-                req = req
-                    .header("content-type", "application/x-www-form-urlencoded")
-                    .body(b);
+                req = req.header("content-type", content_type).body(b);
             }
             let status = match req.send().await {
                 Ok(resp) => resp.status().as_u16(),
@@ -242,8 +263,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             target: host.clone(),
             kind: FindingKind::Vulnerable,
             message: format!(
-                "Race/TOCTOU ({}:{}{}): {}/{} successes ({}ms spread)",
-                host, port, path, successes, count, spread
+                "Race/TOCTOU ({}{}): {}/{} successes ({}ms spread)",
+                host_port, path, successes, count, spread
             ),
             data: Some(payload),
         });
@@ -257,10 +278,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         outcome.findings.push(Finding {
             target: host.clone(),
             kind: FindingKind::Note,
-            message: format!(
-                "Race/TOCTOU inconclusive ({}:{}{}): {}",
-                host, port, path, msg
-            ),
+            message: format!("Race/TOCTOU inconclusive ({}{}): {}", host_port, path, msg),
             data: Some(serde_json::json!({
                 "host": host, "port": port, "path": path, "method": method,
                 "requests": count, "successes": successes,

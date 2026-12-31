@@ -63,11 +63,14 @@ async fn redis_command(
     cmd: &str,
     timeout_dur: Duration,
 ) -> Result<String> {
-    stream
-        .write_all(cmd.as_bytes())
+    timeout(timeout_dur, stream.write_all(cmd.as_bytes()))
         .await
+        .context("Redis write timed out")?
         .context("Failed to send Redis command")?;
-    stream.flush().await?;
+    timeout(timeout_dur, stream.flush())
+        .await
+        .context("Redis flush timed out")?
+        .context("Failed to flush Redis command")?;
 
     let mut buf = vec![0u8; 8192];
     let n = timeout(timeout_dur, stream.read(&mut buf))
@@ -83,7 +86,7 @@ async fn redis_command(
         crate::mprintln!("{}", "[*] Redis response truncated at 8KB".dimmed());
     }
 
-    Ok(String::from_utf8_lossy(&buf[..n]).to_string())
+    Ok(String::from_utf8_lossy(buf.get(..n).unwrap_or(&[])).to_string())
 }
 
 /// Extract a value from Redis INFO output
@@ -124,8 +127,8 @@ fn extract_config_value(response: &str) -> Option<String> {
     //   * `Some("")` — key present with an empty value (its wire line is
     //     empty, so the non-empty filter above leaves only the key line);
     //   * `None` — no data lines at all (error reply or unparseable body).
-    if data_lines.len() >= 2 {
-        return Some(data_lines[1].to_string());
+    if let Some(val) = data_lines.get(1) {
+        return Some((*val).to_string());
     }
     if data_lines.len() == 1 {
         return Some(String::new());
@@ -158,9 +161,27 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("[*] Target: {}", target).cyan());
 
     let port = cfg_prompt_port("port", "Redis port", 6379).await?;
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "Connection timeout (seconds)", 5, 1, 300).await? as u64;
+    let timeout_secs = u64::try_from(
+        cfg_prompt_int_range("timeout", "Connection timeout (seconds)", 5, 1, 300).await?,
+    )
+    .context("timeout out of range")?;
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
+    let output_path = if save_results {
+        let default_name = format!(
+            "redis_scan_results_{}.txt",
+            target.replace(['/', ':', '.', '[', ']', '\\'], "_")
+        );
+        Some(cfg_prompt_output_file("output_file", "Output file", &default_name).await?)
+    } else {
+        None
+    };
+
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     let timeout_dur = Duration::from_secs(timeout_secs);
     let addr = crate::utils::network::format_host_port(target, port);
@@ -179,7 +200,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", "[*] Sending PING...".dimmed());
     ctx.rate_limit(target).await;
     let ping_resp = redis_command(&mut stream, "PING\r\n", timeout_dur).await?;
-    let ping_ok = ping_resp.trim().contains("+PONG");
+    let ping_ok = ping_resp.trim().starts_with("+PONG");
 
     if ping_ok {
         crate::mprintln!(
@@ -191,10 +212,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         outcome.findings.push(Finding {
             target: target.to_string(),
             kind: FindingKind::Vulnerable,
-            message: format!(
-                "Redis at {}:{} accepts unauthenticated commands",
-                target, port
-            ),
+            message: format!("Redis at {} accepts unauthenticated commands", addr),
             data: Some(serde_json::json!({
                 "host": target,
                 "port": port,
@@ -215,133 +233,160 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     let mut report_lines: Vec<String> = Vec::new();
-    report_lines.push(format!("Target: {}:{}", target, port));
+    report_lines.push(format!("Target: {}", addr));
     report_lines.push("Authentication: NONE (unauthenticated access)".into());
 
     // Step 2: INFO
-    crate::mprintln!("{}", "[*] Gathering server info...".dimmed());
-    ctx.rate_limit(target).await;
-    match redis_command(&mut stream, "INFO\r\n", timeout_dur).await {
-        Ok(info_resp) => {
-            let version =
-                extract_info_field(&info_resp, "redis_version").unwrap_or_else(|| "unknown".into());
-            let clients = extract_info_field(&info_resp, "connected_clients")
-                .unwrap_or_else(|| "unknown".into());
-            let memory = extract_info_field(&info_resp, "used_memory_human")
-                .unwrap_or_else(|| "unknown".into());
-            let os = extract_info_field(&info_resp, "os").unwrap_or_else(|| "unknown".into());
-            let tcp_port_val =
-                extract_info_field(&info_resp, "tcp_port").unwrap_or_else(|| port.to_string());
+    if !ctx.is_cancelled() {
+        crate::mprintln!("{}", "[*] Gathering server info...".dimmed());
+        ctx.rate_limit(target).await;
+        match redis_command(&mut stream, "INFO\r\n", timeout_dur).await {
+            Ok(info_resp) => {
+                let version = crate::utils::sanitize::scrub_stored_text(
+                    &extract_info_field(&info_resp, "redis_version")
+                        .unwrap_or_else(|| "unknown".into()),
+                );
+                let clients = crate::utils::sanitize::scrub_stored_text(
+                    &extract_info_field(&info_resp, "connected_clients")
+                        .unwrap_or_else(|| "unknown".into()),
+                );
+                let memory = crate::utils::sanitize::scrub_stored_text(
+                    &extract_info_field(&info_resp, "used_memory_human")
+                        .unwrap_or_else(|| "unknown".into()),
+                );
+                let os = crate::utils::sanitize::scrub_stored_text(
+                    &extract_info_field(&info_resp, "os").unwrap_or_else(|| "unknown".into()),
+                );
+                let tcp_port_val = crate::utils::sanitize::scrub_stored_text(
+                    &extract_info_field(&info_resp, "tcp_port").unwrap_or_else(|| port.to_string()),
+                );
 
-            crate::mprintln!("{}", format!("[+] Redis version:      {}", version).green());
-            crate::mprintln!("{}", format!("[+] Connected clients:  {}", clients).green());
-            crate::mprintln!("{}", format!("[+] Memory usage:       {}", memory).green());
-            crate::mprintln!("{}", format!("[+] OS:                 {}", os).green());
-            crate::mprintln!(
-                "{}",
-                format!("[+] TCP port:           {}", tcp_port_val).green()
-            );
+                crate::mprintln!("{}", format!("[+] Redis version:      {}", version).green());
+                crate::mprintln!("{}", format!("[+] Connected clients:  {}", clients).green());
+                crate::mprintln!("{}", format!("[+] Memory usage:       {}", memory).green());
+                crate::mprintln!("{}", format!("[+] OS:                 {}", os).green());
+                crate::mprintln!(
+                    "{}",
+                    format!("[+] TCP port:           {}", tcp_port_val).green()
+                );
 
-            outcome.findings.push(Finding {
-                target: target.to_string(),
-                kind: FindingKind::Banner,
-                message: format!("Redis {} on {} (os={})", version, target, os),
-                data: Some(serde_json::json!({
-                    "host": target,
-                    "port": port,
-                    "version": version,
-                    "os": os,
-                    "memory": memory,
-                })),
-            });
+                outcome.findings.push(Finding {
+                    target: target.to_string(),
+                    kind: FindingKind::Banner,
+                    message: format!("Redis {} on {} (os={})", version, addr, os),
+                    data: Some(serde_json::json!({
+                        "host": target,
+                        "port": port,
+                        "version": version,
+                        "os": os,
+                        "memory": memory,
+                    })),
+                });
 
-            report_lines.push(format!("Version: {}", version));
-            report_lines.push(format!("Clients: {}", clients));
-            report_lines.push(format!("Memory: {}", memory));
-            report_lines.push(format!("OS: {}", os));
-        }
-        Err(e) => {
-            crate::mprintln!("{}", format!("[!] INFO command failed: {}", e).yellow());
+                report_lines.push(format!("Version: {}", version));
+                report_lines.push(format!("Clients: {}", clients));
+                report_lines.push(format!("Memory: {}", memory));
+                report_lines.push(format!("OS: {}", os));
+            }
+            Err(e) => {
+                crate::mprintln!("{}", format!("[!] INFO command failed: {}", e).yellow());
+            }
         }
     }
 
     // Step 3: CONFIG GET requirepass
-    crate::mprintln!("{}", "[*] Checking requirepass...".dimmed());
-    ctx.rate_limit(target).await;
-    match redis_command(&mut stream, "CONFIG GET requirepass\r\n", timeout_dur).await {
-        Ok(resp) => match extract_config_value(&resp) {
-            Some(pass_val) if pass_val.is_empty() => {
+    if !ctx.is_cancelled() {
+        crate::mprintln!("{}", "[*] Checking requirepass...".dimmed());
+        ctx.rate_limit(target).await;
+        match redis_command(&mut stream, "CONFIG GET requirepass\r\n", timeout_dur).await {
+            Ok(resp) => match extract_config_value(&resp) {
+                Some(pass_val) if pass_val.is_empty() => {
+                    crate::mprintln!(
+                        "{}",
+                        "[+] requirepass is EMPTY - no password set!".red().bold()
+                    );
+                    report_lines.push("requirepass: EMPTY (no password)".into());
+                }
+                Some(pass_val) => {
+                    let clean_pass = crate::utils::sanitize::scrub_stored_text(&pass_val);
+                    crate::mprintln!(
+                        "{}",
+                        "[-] requirepass is set (but was bypassed via unauthenticated access)"
+                            .yellow()
+                    );
+                    report_lines.push(format!("requirepass: set (value: {})", clean_pass));
+                }
+                None => {
+                    // Unparseable response is NOT evidence of an empty password:
+                    // report it as unknown instead of the old EMPTY verdict.
+                    crate::mprintln!(
+                        "{}",
+                        "[!] CONFIG GET requirepass returned no parseable value - requirepass unknown"
+                            .yellow()
+                    );
+                    report_lines
+                        .push("requirepass: unknown (unparseable CONFIG GET response)".into());
+                }
+            },
+            Err(e) => {
                 crate::mprintln!(
                     "{}",
-                    "[+] requirepass is EMPTY - no password set!".red().bold()
+                    format!("[!] CONFIG GET requirepass failed: {}", e).yellow()
                 );
-                report_lines.push("requirepass: EMPTY (no password)".into());
             }
-            Some(pass_val) => {
-                crate::mprintln!(
-                    "{}",
-                    "[-] requirepass is set (but was bypassed via unauthenticated access)".yellow()
-                );
-                report_lines.push(format!("requirepass: set (value: {})", pass_val));
-            }
-            None => {
-                // Unparseable response is NOT evidence of an empty password:
-                // report it as unknown instead of the old EMPTY verdict.
-                crate::mprintln!(
-                    "{}",
-                    "[!] CONFIG GET requirepass returned no parseable value - requirepass unknown"
-                        .yellow()
-                );
-                report_lines.push("requirepass: unknown (unparseable CONFIG GET response)".into());
-            }
-        },
-        Err(e) => {
-            crate::mprintln!(
-                "{}",
-                format!("[!] CONFIG GET requirepass failed: {}", e).yellow()
-            );
         }
     }
 
     // Step 4: CONFIG GET dir
-    crate::mprintln!("{}", "[*] Checking working directory...".dimmed());
-    ctx.rate_limit(target).await;
-    match redis_command(&mut stream, "CONFIG GET dir\r\n", timeout_dur).await {
-        Ok(resp) => {
-            let dir_val = match extract_config_value(&resp) {
-                Some(v) if !v.is_empty() => v,
-                _ => "unknown".to_string(),
-            };
-            crate::mprintln!("{}", format!("[+] Working directory:  {}", dir_val).green());
-            report_lines.push(format!("Working directory: {}", dir_val));
+    if !ctx.is_cancelled() {
+        crate::mprintln!("{}", "[*] Checking working directory...".dimmed());
+        ctx.rate_limit(target).await;
+        match redis_command(&mut stream, "CONFIG GET dir\r\n", timeout_dur).await {
+            Ok(resp) => {
+                let dir_val = match extract_config_value(&resp) {
+                    Some(v) if !v.is_empty() => crate::utils::sanitize::scrub_stored_text(&v),
+                    _ => "unknown".to_string(),
+                };
+                crate::mprintln!("{}", format!("[+] Working directory:  {}", dir_val).green());
+                report_lines.push(format!("Working directory: {}", dir_val));
 
-            if dir_val.contains("/var") || dir_val.contains("/tmp") || dir_val.contains("/home") {
-                crate::mprintln!("{}", "[!] Writable directory detected - potential RCE via CONFIG SET dir + dbfilename".red().bold());
-                report_lines.push("EXPLOITATION: Writable dir may allow RCE via CONFIG SET".into());
+                if dir_val.contains("/var") || dir_val.contains("/tmp") || dir_val.contains("/home")
+                {
+                    crate::mprintln!(
+                        "{}",
+                        "[!] Writable directory detected - potential RCE via CONFIG SET dir + dbfilename"
+                            .red()
+                            .bold()
+                    );
+                    report_lines
+                        .push("EXPLOITATION: Writable dir may allow RCE via CONFIG SET".into());
+                }
             }
-        }
-        Err(e) => {
-            crate::mprintln!("{}", format!("[!] CONFIG GET dir failed: {}", e).yellow());
+            Err(e) => {
+                crate::mprintln!("{}", format!("[!] CONFIG GET dir failed: {}", e).yellow());
+            }
         }
     }
 
     // Step 5: DBSIZE
-    crate::mprintln!("{}", "[*] Checking database size...".dimmed());
-    ctx.rate_limit(target).await;
-    match redis_command(&mut stream, "DBSIZE\r\n", timeout_dur).await {
-        Ok(resp) => {
-            if let Some(count) = extract_dbsize(&resp) {
-                crate::mprintln!("{}", format!("[+] Database keys:      {}", count).green());
-                report_lines.push(format!("Database keys: {}", count));
-            } else {
-                crate::mprintln!(
-                    "{}",
-                    format!("[*] DBSIZE response: {}", resp.trim()).dimmed()
-                );
+    if !ctx.is_cancelled() {
+        crate::mprintln!("{}", "[*] Checking database size...".dimmed());
+        ctx.rate_limit(target).await;
+        match redis_command(&mut stream, "DBSIZE\r\n", timeout_dur).await {
+            Ok(resp) => {
+                if let Some(count) = extract_dbsize(&resp) {
+                    crate::mprintln!("{}", format!("[+] Database keys:      {}", count).green());
+                    report_lines.push(format!("Database keys: {}", count));
+                } else {
+                    crate::mprintln!(
+                        "{}",
+                        format!("[*] DBSIZE response: {}", resp.trim()).dimmed()
+                    );
+                }
             }
-        }
-        Err(e) => {
-            crate::mprintln!("{}", format!("[!] DBSIZE failed: {}", e).yellow());
+            Err(e) => {
+                crate::mprintln!("{}", format!("[!] DBSIZE failed: {}", e).yellow());
+            }
         }
     }
 
@@ -360,13 +405,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("  4. Lua RCE (< 5.0):  EVAL \"os.execute('id')\" 0");
 
     // Save results
-    if save_results {
-        let default_name = format!(
-            "redis_scan_results_{}.txt",
-            target.replace(['/', ':', '.', '[', ']', '\\'], "_")
-        );
-        let output_path =
-            cfg_prompt_output_file("output_file", "Output file", &default_name).await?;
+    if let Some(output_path) = output_path {
         let content = report_lines.join("\n");
         tokio::fs::write(&output_path, content)
             .await

@@ -94,7 +94,7 @@ fn build_tool_definitions() -> Vec<Tool> {
                 "type": "object",
                 "properties": {
                     "module_path": { "type": "string", "description": "Full module path" },
-                    "target": { "type": "string", "description": "IP, hostname, CIDR, comma-list, 'random', or a Bluetooth MAC" },
+                    "target": { "type": "string", "description": "IP, hostname, CIDR, comma-list, 'random', or a Bluetooth MAC (optional for local or targetless radio modules)" },
                     "port": { "type": "integer", "description": "Optional port override" },
                     "timeout": { "type": "integer", "description": "Per-call timeout in seconds, 1-86400 (scoped to this run via ModuleConfig)" },
                     "verbose": { "type": "boolean", "description": "Enable verbose output" },
@@ -105,7 +105,7 @@ fn build_tool_definitions() -> Vec<Tool> {
                         "additionalProperties": { "type": "string" }
                     }
                 },
-                "required": ["module_path", "target"]
+                "required": ["module_path"]
             }),
         },
         // ── Credentials ───────────────────────────────────────────────
@@ -119,11 +119,13 @@ fn build_tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "search_creds".into(),
-            description: "Search credentials by host, service, or username. Secrets are masked (\"********\") unless reveal:true is passed.".into(),
+            description: "Search credentials by host, service, or username (paged). Secrets are masked (\"********\") unless reveal:true is passed.".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Search query" },
+                    "limit": { "type": "integer", "description": "Max entries (default 200, max 1000; 0 = default)" },
+                    "offset": { "type": "integer", "description": "Skip this many entries" },
                     "reveal": { "type": "boolean", "description": "Return the unredacted secret (default false)" }
                 },
                 "required": ["query"]
@@ -238,11 +240,13 @@ fn build_tool_definitions() -> Vec<Tool> {
         },
         Tool {
             name: "search_loot".into(),
-            description: "Search loot by host, type, or description".into(),
+            description: "Search loot by host, type, or description (paged)".into(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string" }
+                    "query": { "type": "string" },
+                    "limit": { "type": "integer", "description": "Max entries (default 200, max 1000; 0 = default)" },
+                    "offset": { "type": "integer", "description": "Skip this many entries" }
                 },
                 "required": ["query"]
             }),
@@ -377,8 +381,8 @@ pub fn tool_hints(name: &str) -> Option<ToolHints> {
             open_world: false,
         },
         // Local deletes: removing what is already gone changes nothing more.
-        "clear_target" | "delete_cred" | "delete_host" | "delete_service" | "unset_option"
-        | "kill_job" => ToolHints {
+        "clear_target" | "delete_cred" | "delete_host" | "delete_service" | "delete_loot"
+        | "unset_option" | "kill_job" => ToolHints {
             read_only: false,
             destructive: true,
             idempotent: true,
@@ -501,8 +505,8 @@ pub async fn call_tool(name: &str, args: Value) -> ToolResult {
 
         // ── Target tools ──────────────────────────────────────────
         "set_target" => handle_set_target(&args).await,
-        "get_target" => handle_get_target(),
-        "clear_target" => handle_clear_target(),
+        "get_target" => handle_get_target().await,
+        "clear_target" => handle_clear_target().await,
 
         // ── Execution ─────────────────────────────────────────────
         "run_module" => handle_run_module(&args).await,
@@ -561,8 +565,25 @@ macro_rules! require_str {
     };
 }
 
+/// Extract a required string parameter without trimming whitespace (for
+/// credentials/secrets and loot bodies where leading/trailing spaces matter).
+macro_rules! require_raw_str {
+    ($args:expr, $key:expr) => {
+        match raw_nonempty_str_param($args, $key) {
+            Some(v) => v,
+            None => return ToolResult::error(format!("Missing required parameter: {}", $key)),
+        }
+    };
+}
+
 fn str_param<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
     args.get(key).and_then(|v| v.as_str())
+}
+
+fn raw_nonempty_str_param<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
+    args.get(key)
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
 }
 
 /// Non-empty string parameter, matching the WebSocket `require_str` contract.
@@ -625,16 +646,35 @@ fn page_window(args: &Value) -> (usize, usize) {
     (offset, capped)
 }
 
-fn prompts_param(args: &Value) -> HashMap<String, String> {
+type PromptMap = HashMap<String, String>;
+
+fn prompts_param(args: &Value) -> Result<PromptMap, ToolResult> {
     let mut map = HashMap::new();
-    if let Some(obj) = args.get("prompts").and_then(|v| v.as_object()) {
-        for (k, v) in obj {
-            if let Some(s) = v.as_str() {
+    let Some(raw) = args.get("prompts") else {
+        return Ok(map);
+    };
+    if raw.is_null() {
+        return Ok(map);
+    }
+    let Some(obj) = raw.as_object() else {
+        return Err(ToolResult::error(
+            "Invalid 'prompts': must be a JSON object of string values".into(),
+        ));
+    };
+    for (k, v) in obj {
+        match v.as_str() {
+            Some(s) => {
                 map.insert(k.clone(), s.to_string());
+            }
+            None => {
+                return Err(ToolResult::error(format!(
+                    "Invalid prompt value for '{}': must be a string",
+                    k
+                )));
             }
         }
     }
-    map
+    Ok(map)
 }
 
 /// Bound on one prompt key / value. The WS RPC path bounds the map only through
@@ -651,8 +691,16 @@ const MAX_PROMPT_VALUE_LEN: usize = 4096;
 // ── Module tools ──────────────────────────────────────────────────────────
 
 fn handle_list_modules(args: &Value) -> ToolResult {
-    let modules = crate::commands::discover_modules();
-    let filtered: Vec<&String> = if let Some(cat) = str_param(args, "category") {
+    let modules = crate::commands::discover_modules_cached();
+    let filtered: Vec<&String> = if let Some(raw_cat) = str_param(args, "category") {
+        let cat = raw_cat.trim();
+        if !crate::commands::categories().contains(&cat) {
+            return ToolResult::error(format!(
+                "Unknown category '{}' (valid: {})",
+                cat,
+                crate::commands::categories().join(", ")
+            ));
+        }
         let prefix = format!("{}/", cat);
         modules.iter().filter(|m| m.starts_with(&prefix)).collect()
     } else {
@@ -667,7 +715,7 @@ fn handle_search_modules(args: &Value) -> ToolResult {
         return ToolResult::error(format!("query too long (max {MAX_QUERY_LEN} characters)"));
     }
     let q_lower = query.to_lowercase();
-    let modules = crate::commands::discover_modules();
+    let modules = crate::commands::discover_modules_cached();
     let matched: Vec<&String> = modules
         .iter()
         .filter(|m| m.to_lowercase().contains(&q_lower))
@@ -763,6 +811,56 @@ pub(crate) fn module_info_value(path: &str) -> Option<Value> {
 
 // ── Target tools ──────────────────────────────────────────────────────────
 
+/// Read the current tenant's stored target plus pure in-memory size/subnet
+/// metadata (no process-global `GLOBAL_CONFIG` access and no blocking `std::fs`
+/// calls on the async executor).
+pub(crate) async fn tenant_target_snapshot() -> (Option<String>, u64, bool) {
+    let stored = crate::tenant::resolve()
+        .global_options()
+        .get("__target")
+        .await
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let (size, is_subnet) = match stored.as_deref() {
+        None => (0u64, false),
+        Some(t) if t.contains(',') => {
+            let parts: Vec<&str> = t
+                .split(',')
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .collect();
+            let mut total = 0u64;
+            let mut any_subnet = false;
+            for part in parts {
+                if part.contains('/')
+                    && !part.contains("://")
+                    && let Ok(net) = crate::utils::parse_subnet(part)
+                {
+                    any_subnet = true;
+                    let count =
+                        u64::try_from(crate::utils::subnet_host_count(&net)).unwrap_or(u64::MAX);
+                    total = total.saturating_add(count);
+                } else {
+                    total = total.saturating_add(1);
+                }
+            }
+            (total, any_subnet)
+        }
+        Some(t) if t.contains('/') && !t.contains("://") => match crate::utils::parse_subnet(t) {
+            Ok(net) => (
+                u64::try_from(crate::utils::subnet_host_count(&net)).unwrap_or(u64::MAX),
+                true,
+            ),
+            Err(e) => {
+                tracing::debug!("MCP target subnet estimate failed for {:?}: {}", t, e);
+                (1, false)
+            }
+        },
+        Some(_) => (1, false),
+    };
+    (stored, size, is_subnet)
+}
+
 async fn handle_set_target(args: &Value) -> ToolResult {
     let target = require_str!(args, "target");
     if !crate::api::validate_target(target) {
@@ -774,16 +872,18 @@ async fn handle_set_target(args: &Value) -> ToolResult {
     if let Err((code, msg)) = crate::api::ssrf_gate(target).await {
         return ToolResult::error(format!("[{}] {}", code, msg));
     }
-    match crate::config::GLOBAL_CONFIG.set_target(target) {
-        Ok(()) => ToolResult::text(format!("Target set to: {}", target)),
-        Err(e) => ToolResult::error(format!("Failed to set target: {}", e)),
+    if !crate::tenant::resolve()
+        .global_options()
+        .set("__target", target)
+        .await
+    {
+        return ToolResult::error("Failed to store target in tenant options".into());
     }
+    ToolResult::text(format!("Target set to: {}", target))
 }
 
-fn handle_get_target() -> ToolResult {
-    let target = crate::config::GLOBAL_CONFIG.get_target();
-    let size = crate::config::GLOBAL_CONFIG.get_target_size();
-    let is_subnet = crate::config::GLOBAL_CONFIG.is_subnet();
+async fn handle_get_target() -> ToolResult {
+    let (target, size, is_subnet) = tenant_target_snapshot().await;
     ToolResult::json(&json!({
         "target": target,
         "size": size,
@@ -791,36 +891,94 @@ fn handle_get_target() -> ToolResult {
     }))
 }
 
-fn handle_clear_target() -> ToolResult {
-    crate::config::GLOBAL_CONFIG.clear_target();
+async fn handle_clear_target() -> ToolResult {
+    crate::tenant::resolve()
+        .global_options()
+        .unset("__target")
+        .await;
     ToolResult::text("Target cleared".into())
 }
 
 // ── Execution ─────────────────────────────────────────────────────────────
 
+struct CancelOnDrop(tokio_util::sync::CancellationToken);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.cancel();
+    }
+}
+
 async fn handle_run_module(args: &Value) -> ToolResult {
     let module_path = require_str!(args, "module_path").to_string();
-    let target = require_str!(args, "target").to_string();
     let verbose = bool_param(args, "verbose").unwrap_or(false);
 
     if !crate::api::validate_module_name(&module_path) {
         return ToolResult::error("Invalid module name".into());
     }
-    if !crate::api::validate_target(&target) {
-        return ToolResult::error("Invalid target format".into());
-    }
-    if crate::api::is_blocked_target(&target) {
-        return ToolResult::error("Target matches blocked address range".into());
-    }
-    if let Err((code, msg)) = crate::api::ssrf_gate(&target).await {
-        return ToolResult::error(format!("[{}] {}", code, msg));
-    }
-
-    if !crate::commands::discover_modules().contains(&module_path) {
+    if !crate::commands::is_known_module_path(&module_path) {
         return ToolResult::error(format!("Module '{}' not found", module_path));
     }
 
-    let mut prompts = prompts_param(args);
+    let target_kind = crate::module::find(&module_path)
+        .map(|m| m.capabilities().effective_target_kind())
+        .unwrap_or(crate::module::TargetKind::Network);
+
+    let target = nonempty_str_param(args, "target").unwrap_or("").to_string();
+    match target_kind {
+        crate::module::TargetKind::Network => {
+            if target.is_empty() {
+                return ToolResult::error("Missing required parameter: target".into());
+            }
+            if !crate::api::validate_target(&target) {
+                return ToolResult::error("Invalid target format".into());
+            }
+            if crate::api::is_blocked_target(&target) {
+                return ToolResult::error("Target matches blocked address range".into());
+            }
+            if let Err((code, msg)) = crate::api::ssrf_gate(&target).await {
+                return ToolResult::error(format!("[{}] {}", code, msg));
+            }
+        }
+        crate::module::TargetKind::Radio => {
+            if !target.is_empty() && !crate::api::validate_target(&target) {
+                return ToolResult::error("Invalid target format".into());
+            }
+        }
+        crate::module::TargetKind::Local => {
+            if target.len() > 256 || target.chars().any(|c| c.is_control()) {
+                return ToolResult::error(
+                    "Invalid target: too long (max 256) or contains control characters".into(),
+                );
+            }
+        }
+    }
+
+    let raw_prompts = match prompts_param(args) {
+        Ok(map) => map,
+        Err(err) => return err,
+    };
+    // Canonicalize all prompt keys before stripping target-like keys (`rhost`
+    // folds to `target`, `rport` -> `port`, `threads` -> `concurrency`, etc.)
+    // so case/alias variants cannot bypass downstream checks.
+    let mut prompts: HashMap<String, String> = HashMap::with_capacity(raw_prompts.len());
+    for (k, v) in raw_prompts {
+        let canonical = crate::options::canonical_key(&k);
+        if crate::api::is_target_like_key(&canonical) || canonical == "subnet" {
+            continue;
+        }
+        if canonical.len() > MAX_PROMPT_KEY_LEN || v.len() > MAX_PROMPT_VALUE_LEN {
+            return ToolResult::error(format!(
+                "Prompt '{}' exceeds the maximum length ({} key / {} value)",
+                canonical, MAX_PROMPT_KEY_LEN, MAX_PROMPT_VALUE_LEN
+            ));
+        }
+        if let Err(msg) = crate::api::validate_prompt_key_and_value(&canonical, &v) {
+            return ToolResult::error(msg.to_string());
+        }
+        prompts.insert(canonical, v);
+    }
+
     // Port is optional: absent or null means "use the module default". If it IS
     // present it must be a valid 1-65535 integer — reject an out-of-range value
     // explicitly rather than silently dropping it (which would fall back to the
@@ -833,25 +991,6 @@ async fn handle_run_module(args: &Value) -> ToolResult {
                     .or_insert_with(|| port.to_string());
             }
             _ => return ToolResult::error("Invalid 'port': must be an integer 1-65535".into()),
-        }
-    }
-    // Strip target-like keys (case-insensitive, incl. `__target`) from prompts
-    // to prevent SSRF bypass via prompt override.
-    prompts.retain(|k, _| !crate::api::is_target_like_key(k));
-
-    // Prompt shape guard — the SAME checks the WS RPC path applies (an MCP
-    // prompt used to be able to carry a non-alphanumeric key, or a value with
-    // `` ` `` / `$(...)` that a module inlines into a shell command line).
-    // Shared with the WS handler so the two transports cannot drift apart.
-    for (k, v) in &prompts {
-        if k.len() > MAX_PROMPT_KEY_LEN || v.len() > MAX_PROMPT_VALUE_LEN {
-            return ToolResult::error(format!(
-                "Prompt '{}' exceeds the maximum length ({} key / {} value)",
-                k, MAX_PROMPT_KEY_LEN, MAX_PROMPT_VALUE_LEN
-            ));
-        }
-        if let Err(msg) = crate::api::validate_prompt_key_and_value(k, v) {
-            return ToolResult::error(msg.to_string());
         }
     }
 
@@ -872,7 +1011,8 @@ async fn handle_run_module(args: &Value) -> ToolResult {
     //
     // `custom_prompts` has the highest precedence, so a value arriving via the
     // `prompts` map OVERRIDES the equivalent top-level argument. Re-apply the
-    // range/path checks to the merged map.
+    // range/path checks to the canonicalized merged map, rejecting both
+    // non-numeric and out-of-range values strictly.
     if let Some(of) = prompts.get("output_file")
         && crate::api::is_unsafe_output_file(of)
     {
@@ -880,17 +1020,21 @@ async fn handle_run_module(args: &Value) -> ToolResult {
             "Invalid 'output_file': path traversal or dotfile not permitted".into(),
         );
     }
-    if let Some(p) = prompts.get("port")
-        && let Ok(port) = p.parse::<u32>()
-        && !(1..=65535).contains(&port)
-    {
-        return ToolResult::error("Invalid 'port': must be an integer 1-65535".into());
+    if let Some(p) = prompts.get("port") {
+        match p.trim().parse::<u16>() {
+            Ok(port) if port != 0 => {}
+            _ => {
+                return ToolResult::error("Invalid 'port': must be an integer 1-65535".into());
+            }
+        }
     }
-    if let Some(c) = prompts.get("concurrency")
-        && let Ok(conc) = c.parse::<u32>()
-        && (conc == 0 || conc > 4096)
-    {
-        return ToolResult::error("Invalid 'concurrency': must be 1-4096".into());
+    if let Some(c) = prompts.get("concurrency") {
+        match c.trim().parse::<usize>() {
+            Ok(conc) if (1..=4096).contains(&conc) => {}
+            _ => {
+                return ToolResult::error("Invalid 'concurrency': must be 1-4096".into());
+            }
+        }
     }
 
     // Carry any per-call `timeout` directly on `ModuleConfig::timeout_secs` so
@@ -908,7 +1052,9 @@ async fn handle_run_module(args: &Value) -> ToolResult {
 
     // Final pre-dispatch SSRF check immediately before execution to narrow the
     // DNS-rebinding window after prompt destination checks (matching `ws.rs`).
-    if let Err((code, msg)) = crate::api::ssrf_pre_dispatch(&target).await {
+    if target_kind == crate::module::TargetKind::Network
+        && let Err((code, msg)) = crate::api::ssrf_pre_dispatch(&target).await
+    {
         return ToolResult::error(format!("[{}] {}", code, msg));
     }
 
@@ -964,22 +1110,35 @@ async fn handle_run_module(args: &Value) -> ToolResult {
     };
 
     // Collecting variant: the structured `ModuleOutcome` (findings included)
-    // rides back in `structuredContent` below. An MCP caller previously got
-    // only the console text blob and had to scrape prose (banner art,
-    // "[+] ..." lines) to learn what the module actually found — the
-    // findings were routed into loot/workspace but never returned.
-    let run = crate::context::run_with_context_target(module_config, target.clone(), || async {
-        crate::output::OUTPUT_BUFFER
-            .scope(buf_clone, async {
-                crate::commands::run_module_collecting(&module_path, &target, verbose).await
-            })
-            .await
-    });
-    let deadline = crate::rate_limit::foreground_run_timeout();
+    // rides back in `structuredContent` below. Cancel via CancellationToken
+    // (and drop guard) if the deadline expires or the caller cancels so
+    // module tasks and `ctx.spawned` subtasks terminate cleanly.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let cancel_guard = CancelOnDrop(cancel.clone());
+    let run = crate::context::run_with_context_target_and_cancel(
+        module_config,
+        target.clone(),
+        cancel.clone(),
+        || async {
+            crate::output::OUTPUT_BUFFER
+                .scope(buf_clone, async {
+                    crate::commands::run_module_collecting(&module_path, &target, verbose).await
+                })
+                .await
+        },
+    );
+    let base_deadline = crate::rate_limit::foreground_run_timeout();
+    let deadline = match (base_deadline, timeout_secs) {
+        (Some(base), Some(req)) => Some(base.max(std::time::Duration::from_secs(req))),
+        (Some(base), None) => Some(base),
+        (None, Some(req)) => Some(std::time::Duration::from_secs(req)),
+        (None, None) => None,
+    };
     let (result, _ctx) = match deadline {
         Some(timeout) => match tokio::time::timeout(timeout, run).await {
             Ok(pair) => pair,
             Err(elapsed) => {
+                cancel.cancel();
                 let mut partial = output_buf.drain_stdout();
                 let stderr_partial = output_buf.drain_stderr();
                 if !stderr_partial.is_empty() {
@@ -994,6 +1153,7 @@ async fn handle_run_module(args: &Value) -> ToolResult {
                     elapsed
                 );
                 let deadline_secs = timeout.as_secs();
+                drop(cancel_guard);
                 return ToolResult::error_structured(
                     format!(
                         "Module run exceeded the {}s foreground deadline; rerun with background:true{}",
@@ -1020,6 +1180,7 @@ async fn handle_run_module(args: &Value) -> ToolResult {
         },
         None => run.await,
     };
+    drop(cancel_guard);
 
     let stdout = output_buf.drain_stdout();
     let stderr = output_buf.drain_stderr();
@@ -1120,7 +1281,8 @@ fn creds_payload(creds: &[crate::cred_store::CredEntry], reveal: bool) -> Vec<Va
                     "service": c.service,
                     "username": c.username,
                     "secret": c.secret,
-                    "cred_type": format!("{:?}", c.cred_type),
+                    "cred_type": format!("{}", c.cred_type),
+                    "timestamp": c.timestamp,
                     "valid": c.valid,
                     "source_module": c.source_module,
                 })
@@ -1132,7 +1294,8 @@ fn creds_payload(creds: &[crate::cred_store::CredEntry], reveal: bool) -> Vec<Va
                     "service": c.service,
                     "username": c.username,
                     "secret": "********",
-                    "cred_type": format!("{:?}", c.cred_type),
+                    "cred_type": format!("{}", c.cred_type),
+                    "timestamp": c.timestamp,
                     "valid": c.valid,
                     "source_module": c.source_module,
                 })
@@ -1155,17 +1318,19 @@ async fn handle_search_creds(args: &Value) -> ToolResult {
         return ToolResult::error(format!("query too long (max {MAX_QUERY_LEN} characters)"));
     }
     let results = crate::tenant::resolve().cred_store().search(query).await;
+    let (offset, limit) = page_window(args);
+    let page: Vec<_> = results.into_iter().skip(offset).take(limit).collect();
     // Same reveal gate as `list_creds` (and the WS `search_creds` RPC): a search
     // result used to carry the raw secret, so "find the admin password" handed
     // it straight back.
     let reveal = bool_param(args, "reveal").unwrap_or(false);
-    ToolResult::json(&creds_payload(&results, reveal))
+    ToolResult::json(&creds_payload(&page, reveal))
 }
 
 async fn handle_add_cred(args: &Value) -> ToolResult {
     let host = require_str!(args, "host");
-    let username = require_str!(args, "username");
-    let secret = require_str!(args, "secret");
+    let username = require_raw_str!(args, "username");
+    let secret = require_raw_str!(args, "secret");
     // Distinguish "missing" from "out of range": `u16_param` returns None for a
     // absent *or* malformed *or* out-of-range value, and the old single
     // message ("Missing required parameter: port") reported a typo'd
@@ -1409,13 +1574,15 @@ async fn handle_search_loot(args: &Value) -> ToolResult {
         return ToolResult::error(format!("query too long (max {MAX_QUERY_LEN} characters)"));
     }
     let results = crate::tenant::resolve().loot_store().search(query).await;
-    ToolResult::json(&results)
+    let (offset, limit) = page_window(args);
+    let page: Vec<_> = results.into_iter().skip(offset).take(limit).collect();
+    ToolResult::json(&page)
 }
 
 async fn handle_add_loot(args: &Value) -> ToolResult {
     let host = require_str!(args, "host");
     let loot_type = require_str!(args, "loot_type");
-    let data = require_str!(args, "data");
+    let data = require_raw_str!(args, "data");
     let description = str_param(args, "description").unwrap_or("");
 
     if host.len() > 256 || loot_type.len() > 256 {
@@ -1460,15 +1627,35 @@ async fn handle_list_options() -> ToolResult {
 }
 
 async fn handle_set_option(args: &Value) -> ToolResult {
-    let key = require_str!(args, "key");
+    let raw_key = require_str!(args, "key");
     let value = require_str!(args, "value");
+    let canonical = crate::options::canonical_key(raw_key);
     // Reserved `__`-prefixed keys carry transport state (the API persists
-    // the caller's target under `__target`). The WS set-option RPC rejects
-    // them; this tool accepted them, so an MCP caller could overwrite the
-    // effective target of later runs.
-    if key.starts_with("__") {
+    // the caller's target under `__target`), and target-like keys (`target`,
+    // `rhost`, `subnet`, ...) must go through `set_target` so SSRF guards run.
+    if canonical.starts_with("__") {
         return ToolResult::error(
             "Option keys starting with '__' are reserved for internal state".into(),
+        );
+    }
+    if crate::api::is_target_like_key(&canonical) || canonical == "subnet" {
+        return ToolResult::error(format!(
+            "Option '{}' sets target scope; use set_target instead",
+            canonical
+        ));
+    }
+    if canonical.len() > MAX_PROMPT_KEY_LEN || value.len() > MAX_PROMPT_VALUE_LEN {
+        return ToolResult::error(format!(
+            "Option '{}' exceeds maximum length ({} key / {} value)",
+            canonical, MAX_PROMPT_KEY_LEN, MAX_PROMPT_VALUE_LEN
+        ));
+    }
+    if let Err(msg) = crate::api::validate_prompt_key_and_value(&canonical, value) {
+        return ToolResult::error(msg.to_string());
+    }
+    if canonical == "output_file" && crate::api::is_unsafe_output_file(value) {
+        return ToolResult::error(
+            "Invalid 'output_file': path traversal or dotfile not permitted".into(),
         );
     }
     // Route through the typed registry: framework keys are validated and
@@ -1480,30 +1667,35 @@ async fn handle_set_option(args: &Value) -> ToolResult {
     // bypasses every per-request SSRF check and fires on all later runs. Run the
     // same destination validation request prompts get — shared with the WS
     // set_option RPC so one transport cannot store what the other rejects.
-    if let Err((code, msg)) = crate::api::validate_option_destination(key, value).await {
+    if let Err((code, msg)) = crate::api::validate_option_destination(&canonical, value).await {
         return ToolResult::error(format!("[{}] {}", code, msg));
     }
     if let Err(e) = crate::tenant::resolve()
         .global_options()
-        .set_checked(key, value)
+        .set_checked(&canonical, value)
         .await
     {
-        return ToolResult::error(format!("Failed to set '{}': {}", key, e));
+        return ToolResult::error(format!("Failed to set '{}': {}", canonical, e));
     }
-    ToolResult::text(format!("{} => {}", key, value))
+    ToolResult::text(format!("{} => {}", canonical, value))
 }
 
 async fn handle_unset_option(args: &Value) -> ToolResult {
-    let key = require_str!(args, "key");
-    if key.starts_with("__") {
+    let raw_key = require_str!(args, "key");
+    let canonical = crate::options::canonical_key(raw_key);
+    if canonical.starts_with("__") {
         return ToolResult::error(
             "Option keys starting with '__' are reserved for internal state".into(),
         );
     }
-    if crate::tenant::resolve().global_options().unset(key).await {
-        ToolResult::text(format!("Option '{}' removed", key))
+    if crate::tenant::resolve()
+        .global_options()
+        .unset(&canonical)
+        .await
+    {
+        ToolResult::text(format!("Option '{}' removed", canonical))
     } else {
-        ToolResult::error(format!("Option '{}' not found", key))
+        ToolResult::error(format!("Option '{}' not found", canonical))
     }
 }
 

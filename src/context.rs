@@ -40,7 +40,6 @@ pub(crate) fn cache_insert(map: &mut HashMap<String, String>, key: String, value
 /// Refcount of active batch guards. Batch mode is active when > 0.
 static BATCH_REFCOUNT: AtomicUsize = AtomicUsize::new(0);
 static BATCH_CACHE: std::sync::LazyLock<PromptCache> = std::sync::LazyLock::new(new_prompt_cache);
-static LAST_CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 static BATCH_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static CACHE_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -58,40 +57,18 @@ impl Drop for BatchGuard {
 /// Activate global batch mode. Returns a guard that automatically
 /// deactivates it when dropped (including on `?` early returns).
 /// Nested/concurrent calls are safe — batch stays active until all guards drop.
-/// The cache is cleared lazily on first access in each new batch generation,
-/// so this function is lock-free and safe to call from async code.
-///
-/// The generation advances on EVERY entry, not just the first: the old
-/// `prev == 0` condition left two overlapping batches on the SAME generation,
-/// so the second batch reused (was poisoned by) the first batch's cached
-/// answers — colliding prompt keys across tenants and modules. Each batch
-/// entry now starts a fresh generation whose first cache access clears it.
+/// The cache is cleared under its mutex on first access in each new batch
+/// generation (`cached_prompt`), so this function is lock-free and race-free.
 pub(crate) fn enter_batch_mode() -> BatchGuard {
     BATCH_REFCOUNT.fetch_add(1, Ordering::AcqRel);
     BATCH_GEN.fetch_add(1, Ordering::Release);
     BatchGuard(())
 }
 
+/// Shared batch prompt cache. Generation-based clearing is performed strictly
+/// while holding the mutex inside `utils::prompt::cached_prompt` so no
+/// unsynchronized `try_lock` check-then-act race can wipe freshly cached keys.
 pub(crate) fn batch_cache() -> &'static PromptCache {
-    let current_gen = BATCH_GEN.load(std::sync::atomic::Ordering::Acquire);
-    let last_gen = LAST_CACHE_GEN.load(std::sync::atomic::Ordering::Acquire);
-    if current_gen != last_gen {
-        // Only advance the watermark once the clear actually happened. A
-        // contended `try_lock` used to fall through to the store anyway,
-        // permanently skipping the clear and leaking the previous batch's
-        // answers into this one.
-        match BATCH_CACHE.try_lock() {
-            Ok(mut cache) => {
-                cache.clear();
-                LAST_CACHE_GEN.store(current_gen, std::sync::atomic::Ordering::Release);
-            }
-            Err(e) => {
-                tracing::debug!(
-                    "batch prompt cache contended ({e}); skipping clear (watermark not advanced)"
-                );
-            }
-        }
-    }
     &BATCH_CACHE
 }
 
@@ -134,6 +111,44 @@ pub(crate) fn scan_counters() -> Option<Arc<ScanCounters>> {
     SCAN_COUNTERS.try_with(|c| c.clone()).ok()
 }
 
+/// Owns the tracked `JoinSet` for a single module run outside `Arc<RunContext>`
+/// so spawned child futures that capture `Arc<RunContext>` do not create a
+/// self-referential `Arc` cycle. Dropping this guard (on normal completion,
+/// timeout, cancellation, or panic) synchronously aborts every tracked spawn
+/// so child tasks can never leak as orphans.
+pub(crate) struct SpawnGuard {
+    set: Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>,
+}
+
+impl SpawnGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            set: Arc::new(std::sync::Mutex::new(tokio::task::JoinSet::new())),
+        }
+    }
+
+    pub(crate) fn weak(&self) -> std::sync::Weak<std::sync::Mutex<tokio::task::JoinSet<()>>> {
+        Arc::downgrade(&self.set)
+    }
+
+    pub(crate) async fn abort_and_drain(&self) {
+        abort_joinset_arc(&self.set).await;
+    }
+}
+
+impl Default for SpawnGuard {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for SpawnGuard {
+    fn drop(&mut self) {
+        let mut guard = self.set.lock().unwrap_or_else(|e| e.into_inner());
+        guard.abort_all();
+    }
+}
+
 /// Per-run context carrying module config, target, and structured output accumulator.
 pub struct RunContext {
     /// Module configuration for this run (prompts, api_mode, etc.)
@@ -169,16 +184,11 @@ pub struct RunContext {
     /// batch can reuse them. Ordinary runs leave it false so a one-off
     /// answer does NOT silently become a sticky global option.
     pub prompt_only: bool,
-    /// Tracked task spawns. Modules call `crate::context::spawn(...)` to
-    /// register a `tokio::spawn`; the scheduler aborts every handle here
-    /// in `Module::cleanup` so cancelled runs don't leak orphan tasks.
-    ///
-    /// A `std` Mutex (not tokio's) because `spawn()` is a sync fn called
-    /// from async contexts: it only ever holds the guard across the cheap,
-    /// non-awaiting `JoinSet::spawn` push. `abort_all_spawned()` swaps the
-    /// set out under the lock so it can await task exits without holding a
-    /// sync guard across an await point.
-    pub spawned: std::sync::Mutex<tokio::task::JoinSet<()>>,
+    /// Weak reference to the run's tracked spawn `JoinSet` (owned by
+    /// [`SpawnGuard`]). Weak breaks the `Arc<RunContext>` ↔ `JoinSet` cycle so
+    /// dropping a run future on timeout/cancellation frees `SpawnGuard` and
+    /// immediately aborts every child task.
+    pub spawned: std::sync::Weak<std::sync::Mutex<tokio::task::JoinSet<()>>>,
 }
 
 impl RunContext {
@@ -193,7 +203,7 @@ impl RunContext {
             module_path: String::new(),
             batch_mode: false,
             prompt_only: false,
-            spawned: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+            spawned: std::sync::Weak::new(),
         }
     }
 
@@ -209,8 +219,18 @@ impl RunContext {
             module_path: String::new(),
             batch_mode: false,
             prompt_only: false,
-            spawned: std::sync::Mutex::new(tokio::task::JoinSet::new()),
+            spawned: std::sync::Weak::new(),
         }
+    }
+
+    /// Attach a [`SpawnGuard`]'s weak handle so `context::spawn` tracks child
+    /// tasks without forming an `Arc` cycle.
+    pub fn with_spawn_tracker(
+        mut self,
+        spawned: std::sync::Weak<std::sync::Mutex<tokio::task::JoinSet<()>>>,
+    ) -> Self {
+        self.spawned = spawned;
+        self
     }
 
     /// Attach an externally-managed cancellation token (e.g. one owned by
@@ -249,6 +269,22 @@ pub(crate) fn is_cancelled() -> bool {
     RUN_CONTEXT
         .try_with(|ctx| ctx.cancel.is_cancelled())
         .unwrap_or(false)
+}
+
+/// Clone the active run's `CancellationToken` (or a fresh never-cancelled
+/// token when called outside a `RUN_CONTEXT`) so tasks launched via
+/// `tokio::spawn` can check cancellation accurately without relying on the
+/// task-local `RUN_CONTEXT` that spawned tasks do not inherit.
+pub(crate) fn cancel_token() -> tokio_util::sync::CancellationToken {
+    match RUN_CONTEXT.try_with(|ctx| ctx.cancel.clone()) {
+        Ok(token) => token,
+        Err(e) => {
+            tracing::trace!(
+                "no RunContext in scope ({e}); returning fresh never-cancelled token"
+            );
+            tokio_util::sync::CancellationToken::new()
+        }
+    }
 }
 
 pub(crate) fn is_batch_active() -> bool {
@@ -290,20 +326,24 @@ pub(crate) fn cancellation_token() -> Option<tokio_util::sync::CancellationToken
 /// Returns the tenant_id for the current run, or `None` if not in a
 /// tenant-scoped context (shell mode / no RunContext).
 ///
-/// Falls back to the `CURRENT_TENANT` task-local when the RunContext carries
-/// no tenant (e.g. tasks the API dispatcher re-scoped without a RunContext).
-/// Without that fallback, attribution helpers (`events::emit`, checkpoint
-/// ownership) saw `None` while `tenant::resolve()` saw the real tenant —
-/// splitting one request's findings and checkpoint markers across two stores.
+/// Precedence matches `tenant::current_tenant_id()`, `inherit_tenant_id()`,
+/// and `current_tenant_id_or_empty()`: explicit `CURRENT_TENANT` task-local
+/// wins, falling back to `RUN_CONTEXT.tenant_id` so every subsystem resolves
+/// the same tenant.
 pub(crate) fn current_tenant_id() -> Option<String> {
-    match RUN_CONTEXT.try_with(|ctx| ctx.tenant_id.clone()) {
-        Ok(Some(tid)) => return Some(tid),
-        Ok(None) => {}
+    match crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()) {
+        Ok(tid) => return Some(tid),
         Err(e) => {
-            tracing::trace!("no RunContext in scope ({e}); falling back to CURRENT_TENANT");
+            tracing::trace!("no CURRENT_TENANT task-local in scope ({e})");
         }
     }
-    crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()).ok()
+    match RUN_CONTEXT.try_with(|ctx| ctx.tenant_id.clone()) {
+        Ok(tid) => tid,
+        Err(e) => {
+            tracing::trace!("no RunContext in scope ({e}); no tenant id active");
+            None
+        }
+    }
 }
 
 /// [`current_tenant_id`] with the shell-mode empty-string fallback applied
@@ -361,13 +401,16 @@ where
     let attached = RUN_CONTEXT.try_with(|ctx| ctx.clone()).ok();
     let tenant = crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()).ok();
     let out_buf = crate::output::OUTPUT_BUFFER.try_with(|b| b.clone()).ok();
+    let counters = SCAN_COUNTERS.try_with(|c| c.clone()).ok();
 
-    // Wrap the future so it re-establishes the captured task-locals. Scoping
-    // is layered so each task-local wraps the previous one; the boxed trait
-    // object erases the differing concrete future types.
+    let tracker = attached.as_ref().and_then(|ctx| ctx.spawned.upgrade());
+
     let scoped = async move {
         let mut fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
             Box::pin(future);
+        if let Some(c) = counters {
+            fut = Box::pin(SCAN_COUNTERS.scope(c, fut));
+        }
         if let Some(buf) = out_buf {
             fut = Box::pin(crate::output::OUTPUT_BUFFER.scope(buf, fut));
         }
@@ -380,54 +423,28 @@ where
         fut.await;
     };
 
-    match RUN_CONTEXT.try_with(|ctx| ctx.clone()).ok() {
-        Some(ctx) => {
-            // Poison recovery via into_inner(): JoinSet holds plain task
-            // handles, so its state stays valid even if another thread
-            // panicked while holding the guard. Tracking must not be lost.
-            let mut joinset = ctx.spawned.lock().unwrap_or_else(|e| e.into_inner());
+    match tracker {
+        Some(set) => {
+            let mut joinset = set.lock().unwrap_or_else(|e| e.into_inner());
             joinset.spawn(scoped);
         }
         None => {
-            // Outside a RunContext the tracked-set path is unavailable; the
-            // re-scoped wrapper is a no-op then (all captures are None), so a
-            // plain spawn keeps the old behaviour.
             tokio::spawn(scoped);
         }
     }
 }
 
-/// Abort every tracked spawn registered during the current run. Called by
-/// the scheduler in `Module::cleanup` and on cancellation paths.
-pub(crate) async fn abort_all_spawned() {
-    let run_ctx = match RUN_CONTEXT.try_with(|ctx| ctx.clone()) {
-        Ok(ctx) => ctx,
-        Err(e) => {
-            tracing::trace!(
-                "abort_all_spawned with no RunContext in scope ({e}); nothing to abort"
-            );
-            return;
-        }
-    };
-    {
-        let ctx = &run_ctx;
-        // Loop until the tracked set STAYS empty. A single swap-drain pass (the
-        // old behaviour) let a spawn that raced in after the swap land in the
-        // fresh set and survive as an orphan; bounded rounds keep a
-        // spawn-during-abort storm from livelocking the shutdown path.
-        for _ in 0..16 {
-            let mut joinset = {
-                let mut guard = ctx.spawned.lock().unwrap_or_else(|e| e.into_inner());
-                if guard.is_empty() {
-                    break;
-                }
-                std::mem::take(&mut *guard)
-            };
-            joinset.abort_all();
-            // Drain — abort_all only marks; we want to await so handles drop
-            // before we return.
-            while joinset.join_next().await.is_some() {}
-        }
+async fn abort_joinset_arc(set: &Arc<std::sync::Mutex<tokio::task::JoinSet<()>>>) {
+    for _ in 0..16 {
+        let mut joinset = {
+            let mut guard = set.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_empty() {
+                break;
+            }
+            std::mem::take(&mut *guard)
+        };
+        joinset.abort_all();
+        while joinset.join_next().await.is_some() {}
     }
 }
 
@@ -456,31 +473,11 @@ fn inherit_tenant_id(rc: &mut RunContext) {
     }
 }
 
-/// Execute an async closure inside a task-local `RUN_CONTEXT` with a target.
-/// Returns the closure's result plus the `RunContext`.
-/// Automatically inherits the tenant identity from `CURRENT_TENANT` (or an
-/// outer `RUN_CONTEXT`) if set.
-pub(crate) async fn run_with_context_target<F, Fut, T>(
-    config: crate::config::ModuleConfig,
-    target: String,
-    f: F,
-) -> (T, std::sync::Arc<RunContext>)
-where
-    F: FnOnce() -> Fut,
-    Fut: std::future::Future<Output = T>,
-{
-    let mut rc = RunContext::with_target(config, target);
-    inherit_tenant_id(&mut rc);
-    let ctx = std::sync::Arc::new(rc);
-    let ctx_clone = ctx.clone();
-    let result = RUN_CONTEXT.scope(ctx_clone, f()).await;
-    (result, ctx)
-}
-
-/// Same as `run_with_context_target`, but threads an externally-managed
-/// `CancellationToken` into the `RunContext`. Used by the job manager so that
-/// `Job::kill` can signal cooperative cancellation to module code via
-/// `crate::context::is_cancelled()`.
+/// Execute an async closure inside a task-local `RUN_CONTEXT` with a target
+/// and an externally-managed `CancellationToken`. Returns the closure's result
+/// plus the `RunContext`. Automatically inherits the tenant identity from
+/// `CURRENT_TENANT` (or an outer `RUN_CONTEXT`) if set, and lets `Job::kill`
+/// signal cooperative cancellation via `crate::context::is_cancelled()`.
 pub(crate) async fn run_with_context_target_and_cancel<F, Fut, T>(
     config: crate::config::ModuleConfig,
     target: String,
@@ -491,10 +488,14 @@ where
     F: FnOnce() -> Fut,
     Fut: std::future::Future<Output = T>,
 {
-    let mut rc = RunContext::with_target(config, target).with_cancellation(cancel);
+    let spawn_guard = SpawnGuard::new();
+    let mut rc = RunContext::with_target(config, target)
+        .with_cancellation(cancel)
+        .with_spawn_tracker(spawn_guard.weak());
     inherit_tenant_id(&mut rc);
     let ctx = std::sync::Arc::new(rc);
     let ctx_clone = ctx.clone();
     let result = RUN_CONTEXT.scope(ctx_clone, f()).await;
+    spawn_guard.abort_and_drain().await;
     (result, ctx)
 }

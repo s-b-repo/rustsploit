@@ -20,6 +20,9 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
     // Local checklist: registered `local`, so the scheduler drops any
     // network target and runs this once on local state (no per-host fan-out).
     let target = ctx.target.as_single().unwrap_or("");
@@ -27,9 +30,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut outcome = ModuleOutcome::ok();
     crate::mprintln!(
         "{}",
-        format!("[*] Linux Privilege Escalation Enumeration")
-            .cyan()
-            .bold()
+        "[*] Linux Privilege Escalation Enumeration".cyan().bold()
     );
 
     let checks = &[

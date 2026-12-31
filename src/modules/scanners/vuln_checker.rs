@@ -36,18 +36,24 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     } else {
         target.to_string()
     };
-    let target = normalize_target(&raw)?;
 
     let filter = cfg_prompt_default("filter", "Module filter (blank = all)", "").await?;
     let show_all_str = cfg_prompt_default("show_all", "Show not-vulnerable results? (y/n)", "n")
         .await?
         .to_lowercase();
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    let target = normalize_target(&raw)?;
     let show_all = matches!(show_all_str.as_str(), "y" | "yes" | "true");
 
     let probes = build_probe_registry();
+    let filter_lower = filter.to_lowercase();
     let filtered: Vec<&Probe> = probes
         .iter()
-        .filter(|p| filter.is_empty() || p.module.to_lowercase().contains(&filter.to_lowercase()))
+        .filter(|p| filter_lower.is_empty() || p.module.to_lowercase().contains(&filter_lower))
         .collect();
 
     let total = filtered.len();
@@ -83,7 +89,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     };
 
     for (i, probe) in filtered.iter().enumerate() {
-        if crate::context::is_cancelled() {
+        if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
             break;
         }
         if (i + 1) % 10 == 0 || i + 1 == total {
@@ -196,22 +202,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             Some(s) => s.clone(),
             None => String::new(),
         };
+        let host_port = crate::utils::network::format_host_port(&target, *port);
         crate::mprintln!(
-            "{} '{}' banner at {}:{} — {} probe module(s) fingerprinted",
+            "{} '{}' banner at {} — {} probe module(s) fingerprinted",
             "[?]".yellow(),
             marker,
-            target,
-            port,
+            host_port,
             modules.len()
         );
         outcome = outcome.with(Finding {
             target: target.to_string(),
             kind: FindingKind::Note,
             message: format!(
-                "Service '{}' banner observed at {}:{} (fingerprint only; {} matching probe modules)",
+                "Service '{}' banner observed at {} (fingerprint only; {} matching probe modules)",
                 marker,
-                target,
-                port,
+                host_port,
                 modules.len()
             ),
             data: Some(serde_json::json!({
@@ -303,11 +308,28 @@ async fn run_probe(probe: &Probe, target: &str, client: Option<&reqwest::Client>
                 Some(c) => c,
                 None => return ProbeResult::Error("no HTTP client".into()),
             };
-            let base = format!("{}://{}:{}", scheme, target, port);
+            let base = crate::utils::sanitize::build_base_url(scheme, target, *port);
             let url = format!("{}{}", base, path);
             match client.get(&url).send().await {
                 Ok(resp) => {
                     let server = crate::utils::network::header_string(resp.headers(), "server")
+                        .to_lowercase();
+                    let powered_by =
+                        crate::utils::network::header_string(resp.headers(), "x-powered-by")
+                            .to_lowercase();
+                    let set_cookies = resp
+                        .headers()
+                        .get_all("set-cookie")
+                        .iter()
+                        .filter_map(|v| match v.to_str() {
+                            Ok(s) => Some(s),
+                            Err(e) => {
+                                tracing::trace!("non-UTF-8 set-cookie header at {}: {}", base, e);
+                                None
+                            }
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" ")
                         .to_lowercase();
                     let body = match crate::utils::network::read_http_body_text_capped(
                         resp,
@@ -327,7 +349,11 @@ async fn run_probe(probe: &Probe, target: &str, client: Option<&reqwest::Client>
                     };
                     for &m in *markers {
                         let ml = m.to_lowercase();
-                        if body.contains(&ml) || server.contains(&ml) {
+                        if body.contains(&ml)
+                            || server.contains(&ml)
+                            || powered_by.contains(&ml)
+                            || set_cookies.contains(&ml)
+                        {
                             return ProbeResult::Unknown(format!(
                                 "'{}' detected at {} ({})",
                                 m, base, probe.module
@@ -343,10 +369,7 @@ async fn run_probe(probe: &Probe, target: &str, client: Option<&reqwest::Client>
             let addr = crate::utils::network::format_host_port(target, *port);
             match crate::utils::network::tcp_connect(&addr, Duration::from_secs(3)).await {
                 Ok(_) => ProbeResult::OpenPort(*port),
-                Err(e) => ProbeResult::NotVulnerable(format!(
-                    "{}:{} closed/unreachable: {e}",
-                    target, port
-                )),
+                Err(e) => ProbeResult::NotVulnerable(format!("{} closed/unreachable: {e}", addr)),
             }
         }
         ProbeType::TcpBanner { port, marker } => {
@@ -369,7 +392,9 @@ async fn run_probe(probe: &Probe, target: &str, client: Option<&reqwest::Client>
                                 ProbeResult::BannerMatch {
                                     port: *port,
                                     marker: *marker,
-                                    banner: banner.trim().to_string(),
+                                    banner: crate::utils::sanitize::scrub_stored_text(
+                                        banner.trim(),
+                                    ),
                                 }
                             } else {
                                 ProbeResult::NotVulnerable(format!(
@@ -387,7 +412,7 @@ async fn run_probe(probe: &Probe, target: &str, client: Option<&reqwest::Client>
                         }
                     }
                 }
-                Err(e) => ProbeResult::NotVulnerable(format!("{}:{} closed: {e}", target, port)),
+                Err(e) => ProbeResult::NotVulnerable(format!("{} closed: {e}", addr)),
             }
         }
         ProbeType::Skip => {

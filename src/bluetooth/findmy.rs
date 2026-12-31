@@ -55,9 +55,10 @@ pub fn build_findmy_advertisement(
     payload_prefix: &[u8; 22],
 ) -> [u8; 24] {
     let mut out = [0u8; 24];
-    out[0] = subtype;
-    out[1] = status_byte;
-    out[2..24].copy_from_slice(payload_prefix);
+    if let Some((hdr, body)) = out.split_at_mut_checked(2) {
+        hdr.copy_from_slice(&[subtype, status_byte]);
+        body.copy_from_slice(payload_prefix);
+    }
     out
 }
 
@@ -68,19 +69,16 @@ pub fn build_findmy_adv_data(subtype: u8, status_byte: u8, payload_prefix: &[u8;
     out.extend_from_slice(&[0x02, 0x01, 0x06]);
     out.push(27); // manufacturer-specific AD length: 0xFF + 2-byte company id + 24-byte payload
     out.push(0xFF);
-    out.push(APPLE_COMPANY_ID as u8);
-    out.push((APPLE_COMPANY_ID >> 8) as u8);
+    out.extend_from_slice(&APPLE_COMPANY_ID.to_le_bytes());
     let mfr = build_findmy_advertisement(subtype, status_byte, payload_prefix);
     out.extend_from_slice(&mfr);
-    if out.len() > 31 {
-        return out[..31].to_vec();
-    }
+    out.truncate(31);
     out
 }
 
 pub fn build_airtag_clone_advertisement() -> [u8; 24] {
     let mut prefix = [0u8; 22];
-    rand::rng().fill(&mut prefix[..]);
+    rand::rng().fill(&mut prefix);
     let status = FindMyStatus {
         battery_level: 7,
         sound_playing: false,
@@ -92,17 +90,22 @@ pub fn build_airtag_clone_advertisement() -> [u8; 24] {
 }
 
 pub fn parse_findmy_advertisement(payload: &[u8]) -> Result<(u8, u8, [u8; 22])> {
-    if payload.len() < 24 {
+    let [subtype, status_byte, rest @ ..] = payload else {
         return Err(anyhow!(
             "Find My payload too short: {} bytes",
             payload.len()
         ));
-    }
-    let subtype = payload[0];
-    let status_byte = payload[1];
-    let mut body = [0u8; 22];
-    body.copy_from_slice(&payload[2..24]);
-    Ok((subtype, status_byte, body))
+    };
+    let body_slice = rest.get(..22).ok_or_else(|| {
+        anyhow!(
+            "Find My payload too short: {} bytes (need >= 24)",
+            payload.len()
+        )
+    })?;
+    let body: [u8; 22] = body_slice
+        .try_into()
+        .map_err(|e| anyhow!("Find My body length mismatch: {e}"))?;
+    Ok((*subtype, *status_byte, body))
 }
 
 #[cfg(test)]
@@ -112,51 +115,56 @@ mod tests {
     #[test]
     fn status_byte_layout() {
         let s = FindMyStatus {
-            battery_level: 5,
+            battery_level: 13,
             sound_playing: true,
             moving: false,
             primary_tracker: true,
             battery_high_nibble: false,
         };
         let b = s.byte();
-        assert_eq!(b & 0x0E, 5 << 1);
-        assert_ne!(b & status::SOUND_PLAYING, 0);
-        assert_ne!(b & status::PRIMARY_TRACKER, 0);
-        assert_eq!(b & status::MOVING, 0);
+        assert_eq!(b & 0x1E, 13 << 1); // audit-allow: test
+        assert_ne!(b & status::SOUND_PLAYING, 0); // audit-allow: test
+        assert_ne!(b & status::PRIMARY_TRACKER, 0); // audit-allow: test
+        assert_eq!(b & status::MOVING, 0); // audit-allow: test
+        assert_eq!(b & status::BATTERY_HIGH_NIBBLE_FOLLOWS, 0); // audit-allow: test
     }
 
     #[test]
     fn adv_data_layout() {
         let prefix = [0xAB; 22];
         let adv = build_findmy_adv_data(FINDMY_SUBTYPE_NEAR_OWNER, 0x80, &prefix);
-        assert_eq!(adv[0], 0x02);
-        assert_eq!(adv[1], 0x01);
-        assert_eq!(adv[2], 0x06);
-        let mfr_len = adv[3] as usize;
-        assert!(mfr_len >= 25);
-        assert_eq!(adv[4], 0xFF);
-        let cid = u16::from_le_bytes([adv[5], adv[6]]);
-        assert_eq!(cid, APPLE_COMPANY_ID);
-        assert_eq!(adv[7], FINDMY_SUBTYPE_NEAR_OWNER);
-        assert_eq!(adv[8], 0x80);
+        assert_eq!(adv.len(), 31); // audit-allow: test
+        assert_eq!(adv.get(..3), Some([0x02, 0x01, 0x06].as_slice())); // audit-allow: test
+        let mfr_len = usize::from(adv.get(3).copied().unwrap_or(0));
+        assert!(mfr_len >= 25); // audit-allow: test
+        assert_eq!(adv.get(4), Some(&0xFF)); // audit-allow: test
+        let cid = u16::from_le_bytes([
+            adv.get(5).copied().unwrap_or(0),
+            adv.get(6).copied().unwrap_or(0),
+        ]);
+        assert_eq!(cid, APPLE_COMPANY_ID); // audit-allow: test
+        assert_eq!(adv.get(7), Some(&FINDMY_SUBTYPE_NEAR_OWNER)); // audit-allow: test
+        assert_eq!(adv.get(8), Some(&0x80)); // audit-allow: test
     }
 
     #[test]
     fn roundtrip_parse() {
         let prefix = [0x33u8; 22];
         let mfr = build_findmy_advertisement(FINDMY_SUBTYPE_SEPARATED, 0x42, &prefix);
-        let (sub, st, body) = parse_findmy_advertisement(&mfr).expect("parse");
-        assert_eq!(sub, FINDMY_SUBTYPE_SEPARATED);
-        assert_eq!(st, 0x42);
-        assert_eq!(body, prefix);
+        let (sub, st, body) = parse_findmy_advertisement(&mfr).expect("parse"); // audit-allow: test
+        assert_eq!(sub, FINDMY_SUBTYPE_SEPARATED); // audit-allow: test
+        assert_eq!(st, 0x42); // audit-allow: test
+        assert_eq!(body, prefix); // audit-allow: test
+        assert!(parse_findmy_advertisement(&mfr[..23]).is_err()); // audit-allow: test
     }
 
     #[test]
     fn airtag_clone_advertisement_is_wellformed() {
         let m = build_airtag_clone_advertisement();
-        let (sub, st, body) = parse_findmy_advertisement(&m).expect("parse");
-        assert!(sub == FINDMY_SUBTYPE_NEAR_OWNER || sub == FINDMY_SUBTYPE_SEPARATED);
-        assert!(st != 0);
-        assert_eq!(body.len(), 22);
+        let (sub, st, body) = parse_findmy_advertisement(&m).expect("parse"); // audit-allow: test
+        let valid_sub = sub == FINDMY_SUBTYPE_NEAR_OWNER || sub == FINDMY_SUBTYPE_SEPARATED;
+        assert!(valid_sub); // audit-allow: test
+        assert!(st != 0); // audit-allow: test
+        assert_eq!(body.len(), 22); // audit-allow: test
     }
 }

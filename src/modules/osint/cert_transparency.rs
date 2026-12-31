@@ -45,11 +45,18 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
     let target = ctx
         .target
         .as_single()
         .context("cert_transparency requires a single domain target")?;
     let domain = sanitize_domain(target).with_context(|| format!("invalid domain '{}'", target))?;
+
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
 
     if !crate::utils::is_batch_mode() {
         crate::mprintln!(
@@ -59,12 +66,14 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         crate::mprintln!("[*] Querying crt.sh for {}", domain.cyan());
     }
 
+    ctx.rate_limit(&domain).await;
     let url = format!(
         "{}/?q={}&output=json",
         CRT_SH_BASE,
         urlencoding_encode(&domain)
     );
-    let client = crate::utils::build_http_client(Duration::from_secs(DEFAULT_TIMEOUT_SECS))
+    let timeout_secs: u64 = ctx.options.get_or("timeout", DEFAULT_TIMEOUT_SECS).max(1);
+    let client = crate::utils::build_http_client(Duration::from_secs(timeout_secs))
         .context("failed to construct HTTP client")?;
     let resp = client
         .get(&url)
@@ -227,8 +236,8 @@ fn sanitize_domain(input: &str) -> Result<String> {
     {
         anyhow::bail!("domain contains characters that are not letters, digits, '-' or '.'");
     }
-    if trimmed.starts_with('.') || trimmed.starts_with('-') {
-        anyhow::bail!("domain cannot start with '.' or '-'");
+    if trimmed.starts_with('.') || trimmed.starts_with('-') || trimmed.contains("..") {
+        anyhow::bail!("domain cannot start with '.' or '-' or contain '..'");
     }
     // Must contain at least one dot (TLDs alone aren't useful here).
     if !trimmed.contains('.') {
@@ -238,16 +247,31 @@ fn sanitize_domain(input: &str) -> Result<String> {
 }
 
 /// Normalise a CT-log name string into a candidate subdomain. Filters out
-/// wildcards, email addresses, and entries unrelated to the queried domain.
+/// wildcards, email addresses, control characters, and entries unrelated to
+/// the queried domain.
 fn normalize_name(raw: &str, domain: &str) -> Option<String> {
-    let s = raw.trim().trim_end_matches('.').to_ascii_lowercase();
-    if s.is_empty() || s.contains('@') {
+    let trimmed = raw.trim().trim_end_matches('.').to_ascii_lowercase();
+    if trimmed.is_empty() || trimmed.contains('@') {
         return None;
     }
-    // Strip leading wildcard label.
-    let s = s.strip_prefix("*.").unwrap_or(&s).to_string();
+    // Strip leading wildcard labels (e.g. `*.example.com`).
+    let mut s = trimmed.as_str();
+    while let Some(rest) = s.strip_prefix("*.") {
+        s = rest;
+    }
+    if s.is_empty()
+        || s.len() > 253
+        || s.starts_with('.')
+        || s.starts_with('-')
+        || s.contains("..")
+        || !s
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_')
+    {
+        return None;
+    }
     if s == domain || s.ends_with(&format!(".{}", domain)) {
-        Some(s)
+        Some(s.to_string())
     } else {
         None
     }

@@ -10,9 +10,11 @@ use anyhow::{Result, anyhow};
 use colored::Colorize;
 use std::{
     collections::HashSet,
+    fmt::Write as _,
     fs::File,
-    io::{BufRead, BufReader, Read, Write},
-    net::{SocketAddr, ToSocketAddrs},
+    io::{BufRead, BufReader, Read},
+    net::{IpAddr, SocketAddr},
+    path::PathBuf,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -114,8 +116,9 @@ impl Statistics {
         let found = self.ssh_found.load(Ordering::Relaxed);
         let errors = self.errors.load(Ordering::Relaxed);
         let elapsed = self.start_time.elapsed().as_secs_f64();
+        let scanned_f = f64::from(u32::try_from(scanned).unwrap_or(u32::MAX));
         let rate = if elapsed > 0.0 {
-            scanned as f64 / elapsed
+            scanned_f / elapsed
         } else {
             0.0
         };
@@ -157,24 +160,8 @@ pub(crate) struct SshScanResult {
     pub banner: String,
 }
 
-/// Grab SSH banner from a host
-fn grab_ssh_banner(host: &str, port: u16, timeout_secs: u64) -> Option<String> {
-    // Build address
-    let addr_str = if host.contains(':') && !host.starts_with('[') {
-        format!("[{}]:{}", host, port)
-    } else {
-        crate::utils::network::format_host_port(host, port)
-    };
-
-    // Resolve and connect
-    let addrs: Vec<SocketAddr> = match addr_str.to_socket_addrs() {
-        Ok(a) => a.collect(),
-        Err(e) => {
-            tracing::trace!(target = %addr_str, "SSH scanner DNS resolve failed: {}", e);
-            return None;
-        }
-    };
-
+/// Grab SSH banner from resolved socket addresses
+fn grab_ssh_banner_addrs(addrs: &[SocketAddr], timeout_secs: u64) -> Option<String> {
     if addrs.is_empty() {
         return None;
     }
@@ -182,27 +169,39 @@ fn grab_ssh_banner(host: &str, port: u16, timeout_secs: u64) -> Option<String> {
     let timeout = Duration::from_secs(timeout_secs);
 
     for addr in addrs {
-        if let Ok(stream) = crate::utils::blocking_tcp_connect(&addr, timeout) {
-            if let Err(e) = stream.set_read_timeout(Some(timeout)) {
-                tracing::trace!("set_read_timeout failed for {}: {}", addr, e);
+        let stream = match crate::utils::blocking_tcp_connect(addr, timeout) {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::trace!("SSH connect to {} failed: {e}", addr);
                 continue;
             }
-            if let Err(e) = stream.set_write_timeout(Some(timeout)) {
-                tracing::trace!("set_write_timeout failed for {}: {}", addr, e);
-                continue;
-            }
+        };
+        if let Err(e) = stream.set_read_timeout(Some(timeout)) {
+            tracing::trace!("set_read_timeout failed for {}: {}", addr, e);
+            continue;
+        }
+        if let Err(e) = stream.set_write_timeout(Some(timeout)) {
+            tracing::trace!("set_write_timeout failed for {}: {}", addr, e);
+            continue;
+        }
 
-            let mut stream = stream;
-            let mut buffer = [0u8; 1024];
+        let mut stream = stream;
+        let mut buffer = [0u8; 1024];
 
-            match stream.read(&mut buffer) {
-                Ok(n) if n > 0 => {
-                    let banner = String::from_utf8_lossy(&buffer[..n]).trim().to_string();
+        match stream.read(&mut buffer) {
+            Ok(n) if n > 0 => {
+                if let Some(slice) = buffer.get(..n) {
+                    let banner = crate::utils::sanitize::scrub_stored_text(
+                        String::from_utf8_lossy(slice).trim(),
+                    );
                     if banner.starts_with("SSH-") {
                         return Some(banner);
                     }
                 }
-                _ => {}
+            }
+            Ok(_) => {}
+            Err(e) => {
+                tracing::trace!("SSH banner read from {} failed: {e}", addr);
             }
         }
     }
@@ -214,7 +213,7 @@ fn grab_ssh_banner(host: &str, port: u16, timeout_secs: u64) -> Option<String> {
 fn parse_targets(spec: &str, port: u16) -> Vec<(String, u16)> {
     let mut targets = Vec::new();
 
-    for s in spec.split(&[',', ' ', '\n'][..]) {
+    for s in spec.split([',', ' ', '\n']) {
         let s = s.trim();
         if s.is_empty() {
             continue;
@@ -225,11 +224,12 @@ fn parse_targets(spec: &str, port: u16) -> Vec<(String, u16)> {
             && let Ok(network) = s.parse::<IpNetwork>()
         {
             const MAX_CIDR_HOSTS: usize = 65536;
+            const MAX_CIDR_HOSTS_U128: u128 = 65536;
             let host_count: u128 = match network.size() {
-                ipnetwork::NetworkSize::V4(n) => n as u128,
+                ipnetwork::NetworkSize::V4(n) => u128::from(n),
                 ipnetwork::NetworkSize::V6(n) => n,
             };
-            if host_count > MAX_CIDR_HOSTS as u128 {
+            if host_count > MAX_CIDR_HOSTS_U128 {
                 crate::mprintln!(
                     "{}",
                     format!(
@@ -246,18 +246,16 @@ fn parse_targets(spec: &str, port: u16) -> Vec<(String, u16)> {
         }
 
         // Try IP range (e.g., 192.168.1.1-254)
-        if s.contains('-') && s.contains('.') {
-            let parts: Vec<&str> = s.rsplitn(2, '.').collect();
-            if parts.len() == 2
-                && let Some((start_str, end_str)) = parts[0].split_once('-')
-                && let (Ok(start), Ok(end)) = (start_str.parse::<u8>(), end_str.parse::<u8>())
-            {
-                let base = parts[1];
-                for i in start..=end {
-                    targets.push((format!("{}.{}", base, i), port));
-                }
-                continue;
+        if s.contains('-')
+            && s.contains('.')
+            && let Some((base, range_part)) = s.rsplit_once('.')
+            && let Some((start_str, end_str)) = range_part.split_once('-')
+            && let (Ok(start), Ok(end)) = (start_str.parse::<u8>(), end_str.parse::<u8>())
+        {
+            for i in start..=end {
+                targets.push((format!("{}.{}", base, i), port));
             }
+            continue;
         }
 
         // Single IP/hostname
@@ -280,11 +278,22 @@ fn load_targets_from_file(path: &str, port: u16) -> Result<Vec<(String, u16)>> {
             continue;
         }
 
-        // Check for port override (host:port)
+        // Bare IPv4 or IPv6 literal without explicit port override.
+        if line.parse::<IpAddr>().is_ok() {
+            targets.push((line.to_string(), port));
+            continue;
+        }
+
+        // Check for port override (host:port or [ipv6]:port)
         if let Some((host, port_str)) = line.rsplit_once(':')
+            && ((host.starts_with('[') && host.ends_with(']')) || !host.contains(':'))
             && let Ok(p) = port_str.parse::<u16>()
         {
-            targets.push((host.to_string(), p));
+            let clean_host = host
+                .strip_prefix('[')
+                .and_then(|h| h.strip_suffix(']'))
+                .unwrap_or(host);
+            targets.push((clean_host.to_string(), p));
             continue;
         }
 
@@ -301,7 +310,8 @@ fn clamp_threads(raw: usize) -> usize {
     raw.clamp(1, 256)
 }
 
-pub(crate) async fn scan_ssh(
+async fn scan_ssh(
+    ctx: &ModuleCtx,
     targets: Vec<(String, u16)>,
     threads: usize,
     timeout_secs: u64,
@@ -326,14 +336,17 @@ pub(crate) async fn scan_ssh(
     });
 
     // Scan tasks
+    let cancel = ctx.cancel.clone();
     let mut handles = Vec::new();
 
     for (host, port) in targets {
-        if crate::context::is_cancelled() {
+        if ctx.is_cancelled() || crate::context::is_cancelled() {
             break;
         }
+        ctx.rate_limit(&host).await;
         let results = Arc::clone(&results);
         let stats = Arc::clone(&stats);
+        let cancel_task = cancel.clone();
 
         // Acquire BEFORE spawning: bounded outstanding tasks instead of
         // spawning one task per target and letting them queue on the permit.
@@ -346,18 +359,29 @@ pub(crate) async fn scan_ssh(
         };
 
         let handle: tokio::task::JoinHandle<Result<()>> = tokio::spawn(async move {
-            let _permit = permit;
-            if crate::context::is_cancelled() {
+            let permit = permit;
+            if cancel_task.is_cancelled() || crate::context::is_cancelled() {
+                drop(permit);
                 return Ok(());
             }
 
-            let host_clone = host.clone();
-            let result =
-                spawn_blocking(move || grab_ssh_banner(&host_clone, port, timeout_secs)).await;
+            let addrs = match crate::utils::network::resolve_host_port(&host, port).await {
+                Ok(a) => a,
+                Err(e) => {
+                    tracing::trace!(target = %host, "SSH scanner DNS resolve failed: {e}");
+                    drop(permit);
+                    stats.record_scan(false, false);
+                    return Ok(());
+                }
+            };
+
+            let result = spawn_blocking(move || grab_ssh_banner_addrs(&addrs, timeout_secs)).await;
+            drop(permit);
 
             match result {
                 Ok(Some(banner)) => {
                     stats.record_scan(true, false);
+                    let target_display = crate::utils::network::format_host_port(&host, port);
                     let result = SshScanResult {
                         host: host.clone(),
                         port,
@@ -365,7 +389,7 @@ pub(crate) async fn scan_ssh(
                     };
                     crate::mprintln!(
                         "\r{}",
-                        format!("[+] {}:{} - {}", host, port, banner).green()
+                        format!("[+] {} - {}", target_display, banner).green()
                     );
                     if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
                         crate::meprintln!("[!] Flush failed: {}", e);
@@ -413,24 +437,24 @@ pub(crate) async fn scan_ssh(
 }
 
 /// Save results to file
-fn save_results(results: &[SshScanResult], path: &str) -> Result<()> {
-    let mut file = File::create(path)?;
-    if let Err(e) = crate::utils::set_secure_permissions(path, 0o600) {
-        crate::meprintln!(
-            "[!] Failed to chmod 0o600 on {}: {} — file may be world-readable",
-            path,
-            e
-        );
-    }
-
-    writeln!(file, "# SSH Scan Results")?;
-    writeln!(file, "# Generated by RustSploit SSH Scanner")?;
-    writeln!(file, "# Total: {} SSH services found", results.len())?;
-    writeln!(file)?;
+async fn save_results(results: &[SshScanResult], path: &str) -> Result<()> {
+    let mut content = String::new();
+    writeln!(content, "# SSH Scan Results")?;
+    writeln!(content, "# Generated by RustSploit SSH Scanner")?;
+    writeln!(content, "# Total: {} SSH services found", results.len())?;
+    writeln!(content)?;
 
     for result in results {
-        writeln!(file, "{}:{} - {}", result.host, result.port, result.banner)?;
+        let target_display = crate::utils::network::format_host_port(&result.host, result.port);
+        writeln!(content, "{} - {}", target_display, result.banner)?;
     }
+
+    let out_path = PathBuf::from(path);
+    spawn_blocking(move || {
+        crate::utils::persistence::atomic_write_private(&out_path, content.as_bytes())
+    })
+    .await
+    .context("save results task failed")??;
 
     crate::mprintln!("{}", format!("[+] Results saved to: {}", path).green());
     Ok(())
@@ -454,7 +478,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Get port
     let port_str = cfg_prompt_default("port", "SSH Port", "22").await?;
-    let port: u16 = port_str.parse().unwrap_or(DEFAULT_SSH_PORT);
+    let port: u16 = match port_str.trim().parse::<u16>() {
+        Ok(p) => p,
+        Err(e) => {
+            crate::meprintln!(
+                "[!] invalid port '{}': {e} — using default {}",
+                port_str,
+                DEFAULT_SSH_PORT
+            );
+            DEFAULT_SSH_PORT
+        }
+    };
 
     // Get additional targets
     let more_targets = cfg_prompt_default(
@@ -464,47 +498,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     )
     .await?;
 
-    // Add initial target
-    if !target.trim().is_empty() {
-        targets.extend(parse_targets(target, port));
-    }
-
-    // Add additional targets
-    if !more_targets.is_empty() {
-        targets.extend(parse_targets(&more_targets, port));
-    }
-
     // Load from file?
-    if cfg_prompt_yes_no("load_from_file", "Load targets from file?", false).await? {
-        let file_path = cfg_prompt_default("target_file", "File path", "").await?;
-        if !file_path.is_empty() {
-            match load_targets_from_file(&file_path, port) {
-                Ok(file_targets) => {
-                    crate::mprintln!(
-                        "{}",
-                        format!("[*] Loaded {} targets from file", file_targets.len()).cyan()
-                    );
-                    targets.extend(file_targets);
-                }
-                Err(e) => {
-                    crate::mprintln!("{}", format!("[-] Failed to load file: {}", e).red());
-                }
+    let target_file =
+        if cfg_prompt_yes_no("load_from_file", "Load targets from file?", false).await? {
+            let file_path = cfg_prompt_default("target_file", "File path", "").await?;
+            if file_path.is_empty() {
+                None
+            } else {
+                Some(file_path)
             }
-        }
-    }
-
-    // Deduplicate
-    let unique: HashSet<_> = targets.into_iter().collect();
-    let targets: Vec<_> = unique.into_iter().collect();
-
-    if targets.is_empty() {
-        return Err(anyhow!("No targets specified"));
-    }
-
-    crate::mprintln!(
-        "{}",
-        format!("[*] Total unique targets: {}", targets.len()).cyan()
-    );
+        } else {
+            None
+        };
 
     // Get scan options
     let threads_str = cfg_prompt_default(
@@ -536,12 +541,74 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         &DEFAULT_TIMEOUT_SECS.to_string(),
     )
     .await?;
-    let timeout: u64 = timeout_str.parse().unwrap_or(DEFAULT_TIMEOUT_SECS);
+    let timeout: u64 = match timeout_str.trim().parse::<u64>() {
+        Ok(t) => t,
+        Err(e) => {
+            crate::meprintln!(
+                "[!] invalid timeout '{}': {e} — using default {}",
+                timeout_str,
+                DEFAULT_TIMEOUT_SECS
+            );
+            DEFAULT_TIMEOUT_SECS
+        }
+    };
+
+    let save_results_opt = cfg_prompt_yes_no("save_results", "Save results to file?", true).await?;
+    let output_path = if save_results_opt {
+        Some(cfg_prompt_output_file("output_file", "Output file", "ssh_scan_results.txt").await?)
+    } else {
+        None
+    };
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    // Add initial target
+    if !target.trim().is_empty() {
+        targets.extend(parse_targets(target, port));
+    }
+
+    // Add additional targets
+    if !more_targets.is_empty() {
+        targets.extend(parse_targets(&more_targets, port));
+    }
+
+    if let Some(file_path) = target_file {
+        match spawn_blocking(move || load_targets_from_file(&file_path, port)).await {
+            Ok(Ok(file_targets)) => {
+                crate::mprintln!(
+                    "{}",
+                    format!("[*] Loaded {} targets from file", file_targets.len()).cyan()
+                );
+                targets.extend(file_targets);
+            }
+            Ok(Err(e)) => {
+                crate::mprintln!("{}", format!("[-] Failed to load file: {}", e).red());
+            }
+            Err(e) => {
+                crate::mprintln!("{}", format!("[-] Failed to load file task: {}", e).red());
+            }
+        }
+    }
+
+    // Deduplicate
+    let unique: HashSet<_> = targets.into_iter().collect();
+    let targets: Vec<_> = unique.into_iter().collect();
+
+    if targets.is_empty() {
+        return Err(anyhow!("No targets specified"));
+    }
+
+    crate::mprintln!(
+        "{}",
+        format!("[*] Total unique targets: {}", targets.len()).cyan()
+    );
 
     crate::mprintln!();
 
     // Run scan
-    let results = scan_ssh(targets, threads, timeout).await;
+    let results = scan_ssh(ctx, targets, threads, timeout).await;
 
     let mut outcome = ModuleOutcome::ok();
 
@@ -578,13 +645,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Save results?
     if !results.is_empty()
-        && cfg_prompt_yes_no("save_results", "Save results to file?", true).await?
+        && let Some(output_path) = output_path
+        && let Err(e) = save_results(&results, &output_path).await
     {
-        let output_path =
-            cfg_prompt_output_file("output_file", "Output file", "ssh_scan_results.txt").await?;
-        if let Err(e) = save_results(&results, &output_path) {
-            crate::mprintln!("{}", format!("[-] Failed to save: {}", e).red());
-        }
+        crate::mprintln!("{}", format!("[-] Failed to save: {}", e).red());
     }
 
     crate::mprintln!();

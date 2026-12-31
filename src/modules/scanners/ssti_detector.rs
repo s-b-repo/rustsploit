@@ -56,7 +56,7 @@ const SSTI_PAYLOADS: &[SstiPayload] = &[
     SstiPayload {
         name: "smarty",
         payload: "{$smarty.version}",
-        engine_fingerprints: &["Smarty-", "3."],
+        engine_fingerprints: &["Smarty-"],
     },
 ];
 
@@ -65,9 +65,9 @@ const PARAM_NAMES: &[&str] = &[
 ];
 
 /// Capped body fetch: surfaces read errors, never an unbounded `.text()`.
-async fn fetch_capped(client: &reqwest::Client, url: &str) -> Option<String> {
-    match client.get(url).send().await {
-        Ok(resp) => {
+async fn fetch_capped(client: &reqwest::Client, url: &str, timeout: Duration) -> Option<String> {
+    match tokio::time::timeout(timeout, client.get(url).send()).await {
+        Ok(Ok(resp)) => {
             match crate::utils::network::read_http_body_text_capped(
                 resp,
                 crate::utils::network::DEFAULT_BODY_CAP,
@@ -81,8 +81,12 @@ async fn fetch_capped(client: &reqwest::Client, url: &str) -> Option<String> {
                 }
             }
         }
-        Err(e) => {
+        Ok(Err(e)) => {
             crate::meprintln!("[-] SSTI request to {} failed: {:#}", url, e);
+            None
+        }
+        Err(elapsed) => {
+            crate::meprintln!("[-] SSTI request to {} timed out: {}", url, elapsed);
             None
         }
     }
@@ -94,42 +98,61 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .as_single()
         .context("ssti_detector requires a single-host target")?;
 
+    let port = ctx.options.get_or("port", 443u16);
+    let timeout_secs = ctx.options.get_or("timeout", 10u64).clamp(1, 60);
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    let host = crate::utils::sanitize::sanitize_host(target);
+    if host.is_empty() {
+        anyhow::bail!("ssti_detector: empty host after sanitizing '{}'", target);
+    }
+
     crate::mprintln!(
         "{}",
         format!("[*] SSTI Detector — target: {}", target).cyan()
     );
 
-    let port = ctx.options.get_or("port", 443u16);
-    let timeout_secs = ctx.options.get_or("timeout", 10u64).clamp(1, 60);
-
-    let client = crate::utils::build_http_client(Duration::from_secs(timeout_secs))?;
-    let base_url = format!(
-        "https://{}",
-        crate::utils::network::format_host_port(target, port)
-    );
+    let timeout = Duration::from_secs(timeout_secs);
+    let client = crate::utils::build_http_client(timeout)?;
+    let scheme = crate::utils::exploit_helper::scheme_for(port);
+    let base_url = crate::utils::sanitize::build_base_url(scheme, &host, port);
 
     let mut outcome = ModuleOutcome::ok();
     let mut tested = 0u32;
     let mut vulnerable = 0u32;
+
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     // Per-parameter BASELINE first: a bare substring verdict ("49" anywhere
     // on the page) fires on innocent content. A fingerprint only counts when
     // it appears in the payload response but NOT in the baseline response
     // for a benign unique marker value on the same parameter.
     for param in PARAM_NAMES {
-        let baseline_marker = format!("rsbase{}", rand::random::<u32>());
+        if ctx.is_cancelled() {
+            break;
+        }
+        let baseline_marker = crate::utils::exploit_helper::marker("rsbase");
         let baseline_url = format!(
             "{}/?{}={}",
             base_url,
             param,
             crate::utils::url_encode(&baseline_marker)
         );
-        let Some(baseline_body) = fetch_capped(&client, &baseline_url).await else {
+        ctx.rate_limit(&host).await;
+        let Some(baseline_body) = fetch_capped(&client, &baseline_url, timeout).await else {
             continue;
         };
         tested += 1;
 
         for payload in SSTI_PAYLOADS {
+            if ctx.is_cancelled() {
+                break;
+            }
             if payload.engine_fingerprints.is_empty() {
                 continue; // polyglot covers the header phase below
             }
@@ -139,7 +162,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 param,
                 crate::utils::url_encode(payload.payload)
             );
-            let Some(body) = fetch_capped(&client, &url).await else {
+            ctx.rate_limit(&host).await;
+            let Some(body) = fetch_capped(&client, &url, timeout).await else {
                 continue;
             };
             tested += 1;
@@ -170,25 +194,34 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     })),
                 });
                 vulnerable += 1;
-                // Short-circuit: one hit per payload is enough
+                // Short-circuit: one hit per param is enough
                 break;
             }
         }
+    }
+
+    if ctx.is_cancelled() {
+        return Ok(outcome);
     }
 
     // Header-based SSTI test with polyglot only
     crate::mprintln!("{}", "[*] Testing header-based SSTI (polyglot)".dimmed());
     let polyglot = "${{<%[%'\"}}%\\";
     // Baseline body without the polyglot header, for the diff.
-    let header_baseline = fetch_capped(&client, &format!("{}/", base_url)).await;
+    ctx.rate_limit(&host).await;
+    let header_baseline = fetch_capped(&client, &format!("{}/", base_url), timeout).await;
     for header_name in &["User-Agent", "Referer", "X-Forwarded-For", "Cookie"] {
-        match client
-            .get(&base_url)
-            .header(*header_name, polyglot)
-            .send()
-            .await
+        if ctx.is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&host).await;
+        match tokio::time::timeout(
+            timeout,
+            client.get(&base_url).header(*header_name, polyglot).send(),
+        )
+        .await
         {
-            Ok(resp) => {
+            Ok(Ok(resp)) => {
                 tested += 1;
                 let body = match crate::utils::network::read_http_body_text_capped(
                     resp,
@@ -229,8 +262,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     break;
                 }
             }
-            Err(e) => {
+            Ok(Err(e)) => {
                 crate::meprintln!("[-] SSTI header '{}' failed: {:#}", header_name, e);
+            }
+            Err(elapsed) => {
+                crate::meprintln!("[-] SSTI header '{}' timed out: {}", header_name, elapsed);
             }
         }
     }

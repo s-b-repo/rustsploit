@@ -49,6 +49,9 @@ impl FrameworkAdapter for CobaltStrikeAdapter {
 
         for line in source.lines() {
             let t = line.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with("//") {
+                continue;
+            }
             if name.is_empty()
                 && let Some(v) = quoted_value(t, "name")
             {
@@ -102,19 +105,76 @@ impl FrameworkAdapter for CobaltStrikeAdapter {
 }
 
 /// Pull `name = "value"` / `name: "value"` out of a Squirrel assignment.
+/// Enforces word boundaries around `key`, requires an explicit `=` or `:`
+/// separator, and parses matched quotes with backslash-escape handling.
 fn quoted_value(line: &str, key: &str) -> Option<String> {
-    let idx = line.find(key)?;
-    let rest = &line[idx + key.len()..];
-    let rest = rest.trim_start();
-    let rest = rest.trim_start_matches(['=', ':']).trim_start();
-    let value = rest.trim_start_matches(['"', '\'']);
-    let end = value.find(['"', '\''])?;
-    let v = value[..end].trim();
-    if v.is_empty() {
-        None
-    } else {
-        Some(v.to_string())
+    let bytes = line.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel) = line.get(search_from..)?.find(key) {
+        let idx = search_from + rel;
+        let before_ok = idx == 0
+            || !bytes
+                .get(idx - 1)
+                .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        let after_key = idx + key.len();
+        let after_ok = !bytes
+            .get(after_key)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_');
+        if before_ok && after_ok {
+            let mut pos = after_key;
+            if matches!(bytes.get(pos), Some(b'"') | Some(b'\'')) {
+                pos += 1;
+            }
+            while matches!(bytes.get(pos), Some(b' ') | Some(b'\t')) {
+                pos += 1;
+            }
+            if !matches!(bytes.get(pos), Some(b'=') | Some(b':')) {
+                search_from = after_key;
+                continue;
+            }
+            pos += 1;
+            let rest = line.get(pos..)?.trim_start();
+            let parsed = parse_quoted_string(rest)?;
+            let v = parsed.trim();
+            if v.is_empty() {
+                return None;
+            }
+            return Some(v.to_string());
+        }
+        search_from = after_key;
     }
+    None
+}
+
+fn parse_quoted_string(s: &str) -> Option<String> {
+    let mut chars = s.chars();
+    let quote = chars.next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let mut out = String::new();
+    let mut escaped = false;
+    for c in chars {
+        if escaped {
+            match c {
+                'n' => out.push('\n'),
+                't' => out.push('\t'),
+                'r' => out.push('\r'),
+                other => out.push(other),
+            }
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == quote {
+            return Some(out);
+        }
+        out.push(c);
+    }
+    None
 }
 
 #[cfg(test)]

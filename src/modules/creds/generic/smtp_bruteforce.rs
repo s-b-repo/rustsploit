@@ -32,6 +32,9 @@ pub(crate) fn info() -> crate::module_info::ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     creds_helper::run(
         ctx,
         CredsRun {
@@ -85,6 +88,11 @@ fn read_smtp_line<R: BufRead>(reader: &mut R) -> Result<String> {
             match avail.iter().position(|b| *b == b'\n') {
                 Some(pos) => {
                     let upto = pos + 1;
+                    if data.len().saturating_add(upto) > MAX_SMTP_LINE {
+                        return Err(anyhow!(
+                            "SMTP response exceeded {MAX_SMTP_LINE} bytes without a newline"
+                        ));
+                    }
                     match avail.get(..upto) {
                         Some(slice) => data.extend_from_slice(slice),
                         None => return Err(anyhow!("SMTP short read slice")),
@@ -92,6 +100,11 @@ fn read_smtp_line<R: BufRead>(reader: &mut R) -> Result<String> {
                     (upto, true)
                 }
                 None => {
+                    if data.len().saturating_add(avail.len()) > MAX_SMTP_LINE {
+                        return Err(anyhow!(
+                            "SMTP response exceeded {MAX_SMTP_LINE} bytes without a newline"
+                        ));
+                    }
                     data.extend_from_slice(avail);
                     (avail.len(), false)
                 }
@@ -129,13 +142,14 @@ struct EhloFeatures {
 }
 
 fn ehlo_observe(line: &str, features: &mut EhloFeatures) {
-    if line.contains("AUTH") && line.contains("PLAIN") {
+    let upper = line.to_ascii_uppercase();
+    if upper.contains("AUTH") && upper.contains("PLAIN") {
         features.plain = true;
     }
-    if line.contains("AUTH") && line.contains("LOGIN") {
+    if upper.contains("AUTH") && upper.contains("LOGIN") {
         features.login = true;
     }
-    if line.contains("STARTTLS") {
+    if upper.contains("STARTTLS") {
         features.starttls = true;
     }
 }
@@ -309,9 +323,8 @@ fn smtp_auth_over<S: Read + Write>(
         // HELO). Reporting `Ok(false)` would type every credential as
         // definitively rejected; surface it as an error instead.
         return Ok(SmtpStep::Done(Err(anyhow!(
-            "SMTP EHLO not accepted on {}:{} — cannot attempt AUTH (STARTTLS-only or EHLO not implemented?)",
-            target,
-            port
+            "SMTP EHLO not accepted on {} — cannot attempt AUTH (STARTTLS-only or EHLO not implemented?)",
+            crate::utils::network::format_host_port(target, port)
         ))));
     }
 

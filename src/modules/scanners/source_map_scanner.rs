@@ -10,10 +10,12 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use anyhow::{Context, Result};
 use colored::Colorize;
 use std::collections::BTreeSet;
+use std::net::Ipv6Addr;
 use std::time::Duration;
 
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::parallel::{BoxFut, run_buffered, run_buffered_unordered};
+use crate::utils::sanitize::{build_base_url, scrub_stored_text};
 use crate::utils::{build_http_client, cfg_prompt_default, is_batch_mode};
 
 const SOURCEMAP_CONCURRENCY: usize = 12;
@@ -63,10 +65,17 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
+    let trimmed = t.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else if trimmed.parse::<Ipv6Addr>().is_ok()
+        || trimmed
+            .split_once('%')
+            .is_some_and(|(addr, _)| addr.parse::<Ipv6Addr>().is_ok())
+    {
+        format!("https://[{}]", trimmed)
     } else {
-        format!("https://{}", t.trim_end_matches('/'))
+        format!("https://{}", trimmed.trim_end_matches('/'))
     }
 }
 
@@ -74,15 +83,17 @@ fn extract_script_srcs(html: &str, base: &url::Url) -> Vec<url::Url> {
     let lower = html.to_ascii_lowercase();
     let mut out: BTreeSet<url::Url> = BTreeSet::new();
     let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find("<script") {
+    while let Some(rel) = lower.get(cursor..).and_then(|s| s.find("<script")) {
         let start = cursor + rel;
-        let tag_end = match html[start..].find('>') {
+        let tag_end = match html.get(start..).and_then(|s| s.find('>')) {
             Some(i) => start + i,
             None => break,
         };
-        let tag = &html[start..tag_end];
+        let Some(tag) = html.get(start..tag_end) else {
+            break;
+        };
         if let Some(src_pos) = tag.to_ascii_lowercase().find("src=") {
-            let after = &tag[src_pos + 4..];
+            let after = tag.get(src_pos + 4..).unwrap_or("");
             let src = if let Some(rest) = after.strip_prefix('"') {
                 rest.split('"').next().unwrap_or("")
             } else if let Some(rest) = after.strip_prefix('\'') {
@@ -130,29 +141,36 @@ async fn check_map(client: &reqwest::Client, url: &str) -> Option<(u16, usize, S
     // CDNs serving JS assets occasionally 429 under burst load. The probe is
     // best-effort and we'd rather move on than wait minutes on a Retry-After,
     // so use the lenient backoff preset (1 retry, ≤10s cap).
-    let r = crate::utils::throttle::with_backoff(
+    let r = match crate::utils::throttle::with_backoff(
         crate::utils::throttle::BackoffConfig::lenient(),
         url.to_string(),
         || async { client.get(url).send().await },
     )
     .await
-    .ok()?;
+    {
+        Ok(resp) => resp,
+        Err(e) => {
+            tracing::debug!("Source-map probe failed for {}: {}", url, e);
+            return None;
+        }
+    };
     let status = r.status().as_u16();
     if status >= 400 {
         return None;
     }
-    let ct = r
-        .headers()
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_ascii_lowercase();
-    let body = crate::utils::network::read_http_body_text_capped(
+    let ct = crate::utils::header_string(r.headers(), "content-type").to_ascii_lowercase();
+    let body = match crate::utils::network::read_http_body_text_capped(
         r,
         crate::utils::safe_io::DEFAULT_BODY_CAP,
     )
     .await
-    .ok()?;
+    {
+        Ok(text) => text,
+        Err(e) => {
+            tracing::debug!("Source-map body read failed for {}: {}", url, e);
+            return None;
+        }
+    };
     let trimmed = body.trim_start();
     let looks_like_map = trimmed.starts_with('{')
         && body.contains("\"version\":")
@@ -160,11 +178,40 @@ async fn check_map(client: &reqwest::Client, url: &str) -> Option<(u16, usize, S
     let html_fallback =
         trimmed.starts_with("<!") || trimmed.starts_with("<html") || ct.starts_with("text/html");
     if looks_like_map && !html_fallback {
-        let snippet: String = body.chars().take(160).collect();
+        let raw_snippet: String = body.chars().take(160).collect();
+        let snippet = scrub_stored_text(&raw_snippet);
         Some((status, body.len(), snippet))
     } else {
         None
     }
+}
+
+fn build_probe_futs(
+    urls: Vec<String>,
+    client: &reqwest::Client,
+    ctx: &ModuleCtx,
+    target: &str,
+) -> Vec<BoxFut<MapProbeResult>> {
+    urls.into_iter()
+        .map(|probe_url| {
+            let client = client.clone();
+            let cancel = ctx.cancel.clone();
+            let limiter = std::sync::Arc::clone(&ctx.limiter);
+            let module_path = ctx.module_path.clone();
+            let target_host = target.to_string();
+            Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return (probe_url, None);
+                }
+                limiter.acquire(&module_path, &target_host).await;
+                if cancel.is_cancelled() {
+                    return (probe_url, None);
+                }
+                let r = check_map(&client, &probe_url).await;
+                (probe_url, r)
+            }) as _
+        })
+        .collect()
 }
 
 /// Strip query string and fragment from a URL before appending `.map` —
@@ -185,11 +232,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     banner();
     let mut outcome = ModuleOutcome::ok();
     let url = cfg_prompt_default("url", "Target URL", &url_with_scheme(target)).await?;
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+
     let base = url::Url::parse(&url).context("bad URL")?;
+
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     let client = build_http_client(Duration::from_secs(15))?;
 
     crate::mprintln!("{}", format!("[*] Fetching {} ...", url).cyan());
+    ctx.rate_limit(target).await;
     let resp = client.get(&url).send().await.context("fetch")?;
     let html = match crate::utils::network::read_http_body_text_capped(
         resp,
@@ -211,18 +267,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let mut hits: Vec<(String, usize)> = Vec::new();
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     // Phase 1: probe each script's companion .map (concurrent fan-out).
-    let phase1_work: Vec<BoxFut<MapProbeResult>> = scripts
-        .iter()
-        .map(|s| {
-            let map_url = map_url_for(s);
-            let client = client.clone();
-            Box::pin(async move {
-                let r = check_map(&client, &map_url).await;
-                (map_url, r)
-            }) as _
-        })
-        .collect();
+    let phase1_urls: Vec<String> = scripts.iter().map(map_url_for).collect();
+    let phase1_work = build_probe_futs(phase1_urls, &client, ctx, target);
     for (map_url, r) in run_buffered(phase1_work, SOURCEMAP_CONCURRENCY).await {
         if let Some((_status, len, snippet)) = r {
             crate::mprintln!(
@@ -234,8 +285,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     // Phase 2: probe bundler-convention paths under the origin.
-    let origin = format!("{}://{}", base.scheme(), base.host_str().unwrap_or(""));
+    let host = base.host_str().context("Target URL has no host")?;
+    let port =
+        base.port_or_known_default()
+            .unwrap_or(if base.scheme().eq_ignore_ascii_case("http") {
+                80
+            } else {
+                443
+            });
+    let origin = build_base_url(base.scheme(), host, port);
     crate::mprintln!();
     crate::mprintln!(
         "{}",
@@ -245,17 +308,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         )
         .cyan()
     );
-    let phase2_work: Vec<BoxFut<MapProbeResult>> = COMMON_BUNDLE_PATHS
+    let phase2_urls: Vec<String> = COMMON_BUNDLE_PATHS
         .iter()
-        .map(|path| {
-            let full = format!("{}{}", origin, path);
-            let client = client.clone();
-            Box::pin(async move {
-                let r = check_map(&client, &full).await;
-                (full, r)
-            }) as _
-        })
+        .map(|path| format!("{}{}", origin, path))
         .collect();
+    let phase2_work = build_probe_futs(phase2_urls, &client, ctx, target);
     // Bundler-convention probes are independent and printed as-they-complete,
     // so prefer completion-order over input-order — operators see hits faster
     // and the final summary sorts hits by URL regardless.
@@ -268,6 +325,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             hits.push((full, len));
         }
     }
+
+    hits.sort_by(|a, b| a.0.cmp(&b.0));
+    hits.dedup_by(|a, b| a.0 == b.0);
 
     crate::mprintln!();
     crate::mprintln!("{}", "=== Summary ===".bold());
@@ -285,11 +345,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .yellow()
         );
         for (u, l) in hits {
-            crate::mprintln!("    - {} ({} bytes)", u, l);
+            let safe_url = scrub_stored_text(&u);
+            crate::mprintln!("    - {} ({} bytes)", safe_url, l);
             outcome.findings.push(Finding {
                 target: target.to_string(),
                 kind: FindingKind::Note,
-                message: format!("source-map disclosed at {u} ({l} bytes)"),
+                message: format!("source-map disclosed at {safe_url} ({l} bytes)"),
                 data: None,
             });
         }

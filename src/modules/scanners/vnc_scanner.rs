@@ -78,6 +78,54 @@ fn security_type_name(t: u8) -> &'static str {
     }
 }
 
+/// Parse `"RFB MMM.mmm"` into `(major, minor)`.
+fn parse_rfb_version(banner: &str) -> Option<(u16, u16)> {
+    let rest = banner.trim().strip_prefix("RFB ")?;
+    let (maj, min) = rest.split_once('.')?;
+    let major = maj.parse::<u16>().ok()?;
+    let minor = min.parse::<u16>().ok()?;
+    Some((major, minor))
+}
+
+/// Read an RFB failure reason string (4-byte big-endian length + UTF-8 text,
+/// capped at 256 bytes).
+async fn read_rfb_error_reason<S>(stream: &mut S, timeout_dur: Duration) -> Option<String>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    let mut len_buf = [0u8; 4];
+    match timeout(timeout_dur, stream.read_exact(&mut len_buf)).await {
+        Ok(Ok(_)) => {}
+        Ok(Err(e)) => {
+            tracing::debug!("Failed to read VNC error length: {}", e);
+            return None;
+        }
+        Err(e) => {
+            tracing::debug!("Timed out reading VNC error length: {}", e);
+            return None;
+        }
+    }
+    let raw_len = u32::from_be_bytes(len_buf);
+    let capped_len = usize::try_from(raw_len).unwrap_or(256).min(256);
+    if capped_len == 0 {
+        return None;
+    }
+    let mut reason_buf = vec![0u8; capped_len];
+    match timeout(timeout_dur, stream.read_exact(&mut reason_buf)).await {
+        Ok(Ok(_)) => Some(crate::utils::sanitize::scrub_stored_text(
+            &String::from_utf8_lossy(&reason_buf),
+        )),
+        Ok(Err(e)) => {
+            tracing::debug!("Failed to read VNC error reason: {}", e);
+            None
+        }
+        Err(e) => {
+            tracing::debug!("Timed out reading VNC error reason: {}", e);
+            None
+        }
+    }
+}
+
 /// Scan a single VNC target and return findings
 async fn scan_vnc(target: &str, port: u16, timeout_dur: Duration) -> Result<VncResult> {
     let addr = crate::utils::network::format_host_port(target, port);
@@ -86,94 +134,85 @@ async fn scan_vnc(target: &str, port: u16, timeout_dur: Duration) -> Result<VncR
         .await
         .context("Failed to connect to VNC server")?;
 
-    // Step 1: Read server RFB version string (12 bytes: "RFB XXX.YYY\n")
+    // Step 1: Read server RFB version string (exact 12 bytes: "RFB XXX.YYY\n")
     let mut version_buf = [0u8; 12];
-    let n = timeout(timeout_dur, stream.read(&mut version_buf))
+    timeout(timeout_dur, stream.read_exact(&mut version_buf))
         .await
         .context("Timed out reading VNC version")?
         .context("Failed to read VNC version")?;
 
-    if n < 12 {
-        return Err(anyhow!("Short read for VNC version ({} bytes)", n));
-    }
-
-    let server_version = String::from_utf8_lossy(&version_buf[..n])
-        .trim()
-        .to_string();
-    if !server_version.starts_with("RFB ") {
+    let raw_version = String::from_utf8_lossy(&version_buf).trim().to_string();
+    let server_version = crate::utils::sanitize::scrub_stored_text(&raw_version);
+    let Some((major, minor)) = parse_rfb_version(&server_version) else {
         return Err(anyhow!("Not a VNC server (got: {})", server_version));
-    }
+    };
 
-    // Step 2: Send back the same version
-    stream
-        .write_all(&version_buf[..n])
+    // Step 2: Negotiate RFC 6143 client RFB version
+    let (client_version, is_rfb_33): (&[u8; 12], bool) = if major == 3 && minor < 7 {
+        (b"RFB 003.003\n", true)
+    } else if major == 3 && minor == 7 {
+        (b"RFB 003.007\n", false)
+    } else {
+        (b"RFB 003.008\n", false)
+    };
+
+    timeout(timeout_dur, stream.write_all(client_version))
         .await
+        .context("Timed out sending VNC version")?
         .context("Failed to send VNC version")?;
-    stream.flush().await?;
+    timeout(timeout_dur, stream.flush())
+        .await
+        .context("Timed out flushing VNC version")?
+        .context("Failed to flush VNC version")?;
 
     // Step 3: Read security types
     // In RFB 3.3: server sends 4-byte security type
-    // In RFB 3.7+: server sends count byte followed by type bytes
-    let mut sec_buf = [0u8; 256];
-    let sec_n = timeout(timeout_dur, stream.read(&mut sec_buf))
-        .await
-        .context("Timed out reading security types")?
-        .context("Failed to read security types")?;
-
-    if sec_n == 0 {
-        return Err(anyhow!("Connection closed after version exchange"));
-    }
-
+    // In RFB 3.7+: server sends 1-byte count followed by `count` type bytes
     let mut security_types = Vec::new();
     let mut no_auth = false;
     let mut error_msg = None;
 
-    // Detect RFB 3.3 vs 3.7+ format
-    if server_version.contains("003.003") {
-        // RFB 3.3: 4-byte big-endian security type
-        if sec_n >= 4 {
-            let sec_type = u32::from_be_bytes([sec_buf[0], sec_buf[1], sec_buf[2], sec_buf[3]]);
-            if sec_type == 0 {
-                // Error: read reason string (length + message)
-                if sec_n > 8 {
-                    let msg_len = std::cmp::min(
-                        u32::from_be_bytes([sec_buf[4], sec_buf[5], sec_buf[6], sec_buf[7]])
-                            as usize,
-                        sec_n.saturating_sub(8),
-                    );
-                    error_msg = Some(String::from_utf8_lossy(&sec_buf[8..8 + msg_len]).to_string());
-                }
-            } else if sec_type > 255 {
-                tracing::warn!("Unknown VNC security type {sec_type}, skipping");
-            } else {
-                let t = sec_type as u8;
-                security_types.push(t);
-                if t == 1 {
-                    no_auth = true;
-                }
-            }
-        }
-    } else {
-        // RFB 3.7+: first byte = count of security types
-        let count = std::cmp::min(sec_buf[0] as usize, sec_n.saturating_sub(1));
-        if sec_buf[0] == 0 {
-            // Error follows: 4-byte length + string
-            if sec_n >= 5 {
-                let msg_len = std::cmp::min(
-                    u32::from_be_bytes([sec_buf[1], sec_buf[2], sec_buf[3], sec_buf[4]]) as usize,
-                    sec_n.saturating_sub(5),
-                );
-                error_msg = Some(String::from_utf8_lossy(&sec_buf[5..5 + msg_len]).to_string());
-            }
+    if is_rfb_33 {
+        let mut sec_buf = [0u8; 4];
+        timeout(timeout_dur, stream.read_exact(&mut sec_buf))
+            .await
+            .context("Timed out reading RFB 3.3 security type")?
+            .context("Failed to read RFB 3.3 security type")?;
+        let sec_type = u32::from_be_bytes(sec_buf);
+        if sec_type == 0 {
+            error_msg = read_rfb_error_reason(&mut stream, timeout_dur).await;
         } else {
-            for i in 0..count {
-                let idx = i + 1;
-                if idx < sec_n && idx < sec_buf.len() {
-                    let t = sec_buf[idx];
+            match u8::try_from(sec_type) {
+                Ok(t) => {
                     security_types.push(t);
                     if t == 1 {
                         no_auth = true;
                     }
+                }
+                Err(e) => {
+                    tracing::warn!("Unknown VNC security type {sec_type} ({e}), skipping");
+                }
+            }
+        }
+    } else {
+        let mut count_buf = [0u8; 1];
+        timeout(timeout_dur, stream.read_exact(&mut count_buf))
+            .await
+            .context("Timed out reading security type count")?
+            .context("Failed to read security type count")?;
+        let [count] = count_buf;
+        if count == 0 {
+            error_msg = read_rfb_error_reason(&mut stream, timeout_dur).await;
+        } else {
+            let mut types_buf = vec![0u8; usize::from(count)];
+            timeout(timeout_dur, stream.read_exact(&mut types_buf))
+                .await
+                .context("Timed out reading security types")?
+                .context("Failed to read security types")?;
+            for t in types_buf {
+                security_types.push(t);
+                if t == 1 {
+                    no_auth = true;
                 }
             }
         }
@@ -203,9 +242,8 @@ impl std::fmt::Display for VncResult {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "{}:{} | {} | Security: [{}]",
-            self.host,
-            self.port,
+            "{} | {} | Security: [{}]",
+            crate::utils::network::format_host_port(&self.host, self.port),
             self.version,
             self.security_types
                 .iter()
@@ -234,8 +272,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("[*] Target: {}", target).cyan());
 
     let port = cfg_prompt_port("port", "VNC port", 5900).await?;
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "Connection timeout (seconds)", 5, 1, 300).await? as u64;
+    let timeout_secs: u64 =
+        cfg_prompt_int_range("timeout", "Connection timeout (seconds)", 5, 1, 300)
+            .await?
+            .try_into()
+            .context("timeout value out of range")?;
     let scan_display_range = cfg_prompt_yes_no(
         "scan_range",
         "Scan display range :0-:10 (ports 5900-5910)?",
@@ -243,6 +284,19 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     )
     .await?;
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
+    let output_path = if save_results {
+        let default_name = format!(
+            "vnc_scan_results_{}.txt",
+            target.replace(['/', ':', '.', '[', ']', '\\'], "_")
+        );
+        Some(cfg_prompt_output_file("output_file", "Output file", &default_name).await?)
+    } else {
+        None
+    };
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
 
     let timeout_dur = Duration::from_secs(timeout_secs);
 
@@ -256,14 +310,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut outcome = ModuleOutcome::ok();
 
     for p in &ports {
-        if crate::context::is_cancelled() {
+        if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
             break;
         }
-        let display_num = p - 5900;
+        ctx.rate_limit(target).await;
+        let display_num: Option<u16> = p.checked_sub(5900);
+        let display_label = match display_num {
+            Some(d) => format!(" (display :{})", d),
+            None => String::new(),
+        };
+        let host_port = crate::utils::network::format_host_port(target, *p);
         crate::mprintln!();
         crate::mprintln!(
             "{}",
-            format!("[*] Scanning {}:{} (display :{})", target, p, display_num).bold()
+            format!("[*] Scanning {}{}", host_port, display_label).bold()
         );
 
         match scan_vnc(target, *p, timeout_dur).await {
@@ -275,21 +335,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                             .red()
                             .bold()
                     );
+                    let event_ver = match display_num {
+                        Some(d) => format!("noauth display=:{}", d),
+                        None => "noauth".to_string(),
+                    };
                     crate::events::emit(crate::events::ModuleEvent::ServiceDetected {
                         host: target.to_string(),
                         port: *p,
                         service: "vnc".to_string(),
-                        version: Some(format!("noauth display=:{}", display_num)),
+                        version: Some(event_ver),
                     });
 
                     // No-auth VNC is a vulnerability
                     outcome.findings.push(Finding {
-                        target: format!("{}:{}", target, p),
+                        target: host_port.clone(),
                         kind: FindingKind::Vulnerable,
-                        message: format!(
-                            "VNC server requires no authentication (display :{})",
-                            display_num
-                        ),
+                        message: format!("VNC server requires no authentication{}", display_label),
                         data: Some(serde_json::json!({
                             "host": target,
                             "port": p,
@@ -307,16 +368,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         host: target.to_string(),
                         port: *p,
                         service: "vnc".to_string(),
-                        version: Some(format!("display=:{}", display_num)),
+                        version: display_num.map(|d| format!("display=:{}", d)),
                     });
 
                     // Open VNC with auth is informational
                     outcome.findings.push(Finding {
-                        target: format!("{}:{}", target, p),
+                        target: host_port.clone(),
                         kind: FindingKind::Banner,
                         message: format!(
-                            "VNC service detected: {} (display :{})",
-                            result.version, display_num
+                            "VNC service detected: {}{}",
+                            result.version, display_label
                         ),
                         data: Some(serde_json::json!({
                             "host": target,
@@ -347,7 +408,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 results.push(result);
             }
             Err(e) => {
-                crate::mprintln!("{}", format!("[-] {}:{} - {}", target, p, e).dimmed());
+                crate::mprintln!("{}", format!("[-] {} - {}", host_port, e).dimmed());
             }
         }
     }
@@ -372,22 +433,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         );
     }
 
-    if save_results && !results.is_empty() {
-        let default_name = format!(
-            "vnc_scan_results_{}.txt",
-            target.replace(['/', ':', '.', '[', ']', '\\'], "_")
-        );
-        let output_path =
-            cfg_prompt_output_file("output_file", "Output file", &default_name).await?;
+    if let Some(ref output_path) = output_path
+        && !results.is_empty()
+    {
         let content = results
             .iter()
             .map(|r| r.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        tokio::fs::write(&output_path, content)
+        tokio::fs::write(output_path, content)
             .await
             .with_context(|| format!("Failed to write results to {}", output_path))?;
-        if let Err(e) = crate::utils::set_secure_permissions(&output_path, 0o600) {
+        if let Err(e) =
+            crate::utils::privilege::set_secure_permissions_async(output_path, 0o600).await
+        {
             crate::meprintln!("[!] Failed to set file permissions: {}", e);
         }
         crate::mprintln!(
@@ -400,3 +459,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "vnc_scanner", native);
+
+#[cfg(test)]
+mod tests {
+    use super::parse_rfb_version;
+
+    #[test]
+    fn parses_rfb_versions() {
+        assert_eq!(parse_rfb_version("RFB 003.003\n"), Some((3, 3))); // audit-allow: test
+        assert_eq!(parse_rfb_version("RFB 003.008"), Some((3, 8))); // audit-allow: test
+        assert_eq!(parse_rfb_version("RFB 004.001"), Some((4, 1))); // audit-allow: test
+        assert_eq!(parse_rfb_version("SSH-2.0-OpenSSH"), None); // audit-allow: test
+    }
+}

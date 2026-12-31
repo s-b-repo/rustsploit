@@ -121,18 +121,17 @@ fn body_evidence_for(path: &str, body: &str) -> bool {
     MARKERS.iter().any(|m| bl.contains(m))
 }
 
-async fn probe_exposure_url(
-    client: &reqwest::Client,
-    url: &str,
-    path: &str,
-    description: &str,
-    target: &str,
-    findings: &Arc<tokio::sync::Mutex<Vec<Finding>>>,
-    exposed: &Arc<std::sync::atomic::AtomicU32>,
-    tested: &Arc<std::sync::atomic::AtomicU32>,
+struct ProbeCtx {
+    client: reqwest::Client,
+    target: String,
+    findings: Arc<tokio::sync::Mutex<Vec<Finding>>>,
+    exposed: Arc<std::sync::atomic::AtomicU32>,
+    tested: Arc<std::sync::atomic::AtomicU32>,
     timeout_dur: Duration,
-) {
-    let resp = match tokio::time::timeout(timeout_dur, client.get(url).send()).await {
+}
+
+async fn probe_exposure_url(probe: &ProbeCtx, url: &str, path: &str, description: &str) {
+    let resp = match tokio::time::timeout(probe.timeout_dur, probe.client.get(url).send()).await {
         Ok(Ok(r)) => r,
         Ok(Err(e)) => {
             crate::meprintln!("[!] exposure probe {} failed: {}", url, e);
@@ -143,7 +142,9 @@ async fn probe_exposure_url(
             return;
         }
     };
-    tested.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    probe
+        .tested
+        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let status = resp.status().as_u16();
     match status {
         200 => {
@@ -160,7 +161,9 @@ async fn probe_exposure_url(
                 }
             };
             if body_evidence_for(path, &body) {
-                exposed.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                probe
+                    .exposed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 crate::mprintln!(
                     "{}",
                     format!(
@@ -171,8 +174,8 @@ async fn probe_exposure_url(
                     )
                     .green()
                 );
-                findings.lock().await.push(Finding {
-                    target: target.to_string(),
+                probe.findings.lock().await.push(Finding {
+                    target: probe.target.clone(),
                     kind: FindingKind::Note,
                     message: format!("{} at {} (HTTP 200 with body evidence)", description, url),
                     data: Some(serde_json::json!({"url": url, "path": path, "status": 200, "evidence_bytes": body.len()})),
@@ -190,8 +193,8 @@ async fn probe_exposure_url(
                 "[*] {} returned 403 (may exist but denied — unconfirmed)",
                 url
             );
-            findings.lock().await.push(Finding {
-                target: target.to_string(),
+            probe.findings.lock().await.push(Finding {
+                target: probe.target.clone(),
                 kind: FindingKind::Note,
                 message: format!("{} at {} returned 403 — exists-unconfirmed, content denied", description, url),
                 data: Some(serde_json::json!({"url": url, "path": path, "status": 403, "evidence": "forbidden-only"})),
@@ -244,59 +247,52 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let tested = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let exposed = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let findings_lock = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+    let probe_ctx = Arc::new(ProbeCtx {
+        client,
+        target: target.to_string(),
+        findings: findings_lock.clone(),
+        exposed: exposed.clone(),
+        tested: tested.clone(),
+        timeout_dur,
+    });
     let mut tasks: Vec<tokio::task::JoinHandle<()>> = Vec::new();
 
     for (path, description) in EXPOSURE_PATHS.iter() {
         if ctx.is_cancelled() {
             break;
         }
+        ctx.rate_limit(target).await;
         let path = *path;
         let description = *description;
-        let client = client.clone();
+        let probe = probe_ctx.clone();
         let base = base_url.clone();
         let http = http_url.clone();
-        let t = target.to_string();
         let permit = sem.clone();
-        let tested_c = tested.clone();
-        let exposed_c = exposed.clone();
-        let findings = findings_lock.clone();
+        let cancel = ctx.cancel.clone();
 
         let h = tokio::spawn(async move {
             // Hold the permit for the task lifetime; a closed semaphore means
             // shutdown — skip this probe.
-            let _p = match permit.acquire().await {
+            let guard = match permit.acquire().await {
                 Ok(g) => g,
                 Err(e) => {
                     tracing::debug!("exposure probe skipped: semaphore closed ({e})");
                     return;
                 }
             };
+            if cancel.is_cancelled() {
+                drop(guard);
+                return;
+            }
             let url = format!("{}/{}", base, path);
-            probe_exposure_url(
-                &client,
-                &url,
-                path,
-                description,
-                &t,
-                &findings,
-                &exposed_c,
-                &tested_c,
-                timeout_dur,
-            )
-            .await;
+            probe_exposure_url(&probe, &url, path, description).await;
+            if cancel.is_cancelled() {
+                drop(guard);
+                return;
+            }
             let url = format!("{}/{}", http, path);
-            probe_exposure_url(
-                &client,
-                &url,
-                path,
-                description,
-                &t,
-                &findings,
-                &exposed_c,
-                &tested_c,
-                timeout_dur,
-            )
-            .await;
+            probe_exposure_url(&probe, &url, path, description).await;
+            drop(guard);
         });
         tasks.push(h);
     }

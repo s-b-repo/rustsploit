@@ -93,23 +93,25 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         return Err(anyhow!("No valid ports specified"));
     }
 
-    let concurrency = cfg_prompt_int_range(
+    let concurrency_raw = cfg_prompt_int_range(
         "concurrency",
         "Concurrency (simultaneous probes)",
         DEFAULT_CONCURRENCY,
         1,
         500,
     )
-    .await? as usize;
+    .await?;
+    let concurrency = usize::try_from(concurrency_raw).context("invalid concurrency")?;
 
-    let timeout_secs = cfg_prompt_int_range(
+    let timeout_secs_raw = cfg_prompt_int_range(
         "timeout",
         "Connection timeout (seconds)",
         DEFAULT_TIMEOUT_SECS,
         1,
         60,
     )
-    .await? as u64;
+    .await?;
+    let timeout_secs = u64::try_from(timeout_secs_raw).context("invalid timeout")?;
 
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
     let output_file = if save_results {
@@ -158,12 +160,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let tgt = target_str.clone();
         let p = *port;
         let to = timeout_secs;
+        let cancel = ctx.cancel.clone();
         handles.push(tokio::spawn(async move {
-            let _permit = permit;
-            if crate::context::is_cancelled() {
+            let permit = permit;
+            if cancel.is_cancelled() {
+                drop(permit);
                 return None;
             }
-            probe_service(&tgt, p, to).await
+            let res = probe_service(&tgt, p, to).await;
+            drop(permit);
+            res
         }));
     }
 
@@ -210,7 +216,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // single-target runs; in a sweep, findings flow through `outcome` instead and
     // only hosts that actually have services print their results table.
     if save_results && !output_file.is_empty() && !crate::utils::is_batch_mode() {
-        save_results_to_file(&results, &output_file, target)?;
+        save_results_to_file(&results, &output_file, target).await?;
         crate::mprintln!("{}", format!("[*] Results saved to {}", output_file).cyan());
     }
 
@@ -400,41 +406,58 @@ fn enrich_with_recog(r: &mut ServiceResult, db_name: &str, banner: &str) -> bool
     true
 }
 
-fn save_results_to_file(results: &[ServiceResult], path: &str, target: &str) -> Result<()> {
-    use std::io::Write;
-    let mut f = std::fs::File::create(path)
-        .with_context(|| format!("Failed to create output file: {}", path))?;
-    if let Err(e) = crate::utils::set_secure_permissions(path, 0o600) {
-        crate::meprintln!(
-            "[!] Failed to chmod 0o600 on {}: {} — file may be world-readable",
-            path,
-            e
-        );
-    }
-
-    writeln!(f, "Service Version Scan Results for {}", target)?;
+async fn save_results_to_file(results: &[ServiceResult], path: &str, target: &str) -> Result<()> {
+    use std::fmt::Write;
+    let mut out = String::new();
+    writeln!(out, "Service Version Scan Results for {}", target)?;
     writeln!(
-        f,
+        out,
         "Timestamp: {}",
         chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
     )?;
-    writeln!(f, "{}", "-".repeat(80))?;
-    writeln!(f, "{:<8} {:<16} {:<30} Notes", "Port", "Service", "Version")?;
-    writeln!(f, "{}", "-".repeat(80))?;
+    writeln!(out, "{}", "-".repeat(80))?;
+    writeln!(
+        out,
+        "{:<8} {:<16} {:<30} Notes",
+        "Port", "Service", "Version"
+    )?;
+    writeln!(out, "{}", "-".repeat(80))?;
 
     for r in results {
         writeln!(
-            f,
+            out,
             "{:<8} {:<16} {:<30} {}",
             r.port, r.service, r.version, r.notes
         )?;
         if !r.banner.is_empty() {
-            writeln!(f, "         Banner: {}", sanitize_banner(&r.banner))?;
+            writeln!(out, "         Banner: {}", sanitize_banner(&r.banner))?;
         }
     }
 
-    writeln!(f, "\n{} services detected.", results.len())?;
+    writeln!(out, "\n{} services detected.", results.len())?;
+    crate::utils::persistence::atomic_write(std::path::Path::new(path), out.as_bytes())
+        .await
+        .with_context(|| format!("Failed to write output file: {}", path))?;
     Ok(())
+}
+
+async fn read_with_timeout(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    dur: Duration,
+    label: &str,
+) -> Option<usize> {
+    match timeout(dur, stream.read(buf)).await {
+        Ok(Ok(n)) => Some(n),
+        Ok(Err(e)) => {
+            tracing::trace!("{label} read error: {e}");
+            None
+        }
+        Err(e) => {
+            tracing::trace!("{label} read timed out: {e}");
+            None
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -448,23 +471,20 @@ fn parse_port_list(input: &str) -> Result<Vec<u16>> {
         if token.is_empty() {
             continue;
         }
-        if token.contains('-') {
-            let parts: Vec<&str> = token.splitn(2, '-').collect();
-            if parts.len() == 2 {
-                let start: u16 = parts[0]
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("Invalid port range start: {}", parts[0]))?;
-                let end: u16 = parts[1]
-                    .trim()
-                    .parse()
-                    .with_context(|| format!("Invalid port range end: {}", parts[1]))?;
-                if start > end {
-                    return Err(anyhow!("Invalid port range: {}-{}", start, end));
-                }
-                for p in start..=end {
-                    ports.push(p);
-                }
+        if let Some((start_str, end_str)) = token.split_once('-') {
+            let start: u16 = start_str
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid port range start: {}", start_str))?;
+            let end: u16 = end_str
+                .trim()
+                .parse()
+                .with_context(|| format!("Invalid port range end: {}", end_str))?;
+            if start > end {
+                return Err(anyhow!("Invalid port range: {}-{}", start, end));
+            }
+            for p in start..=end {
+                ports.push(p);
             }
         } else {
             let p: u16 = token
@@ -521,7 +541,12 @@ async fn probe_service(target: &str, port: u16, timeout_secs: u64) -> Option<Ser
     // number is not a service identification — require banner/version (or a
     // protocol-response note) before reporting the service at all.
     match probed {
-        Some(r) if has_service_evidence(&r) => Some(r),
+        Some(mut r) if has_service_evidence(&r) => {
+            r.banner = crate::utils::sanitize::scrub_stored_text(&r.banner);
+            r.version = crate::utils::sanitize::scrub_stored_text(&r.version);
+            r.notes = crate::utils::sanitize::scrub_stored_text(&r.notes);
+            Some(r)
+        }
         Some(r) => {
             tracing::debug!(
                 port,
@@ -562,7 +587,8 @@ async fn probe_ftp(mut stream: TcpStream, port: u16, dur: Duration) -> Option<Se
         return Some(r);
     }
 
-    let banner = String::from_utf8_lossy(&buf[..n]).to_string();
+    let slice = buf.get(..n)?;
+    let banner = String::from_utf8_lossy(slice).to_string();
     r.banner = banner.trim().to_string();
 
     // Detect version
@@ -590,10 +616,11 @@ async fn probe_ftp(mut stream: TcpStream, port: u16, dur: Duration) -> Option<Se
     let anon_cmd = b"USER anonymous\r\n";
     if stream.write_all(anon_cmd).await.is_ok() {
         let mut anon_buf = vec![0u8; 512];
-        if let Ok(Ok(an)) = timeout(dur, stream.read(&mut anon_buf)).await
+        if let Some(an) = read_with_timeout(&mut stream, &mut anon_buf, dur, "FTP USER").await
             && an > 0
+            && let Some(slice) = anon_buf.get(..an)
         {
-            let resp = String::from_utf8_lossy(&anon_buf[..an]);
+            let resp = String::from_utf8_lossy(slice);
             if resp.starts_with("230") {
                 // 230 = Logged in without password
                 r.notes = "ANONYMOUS LOGIN ALLOWED (no password)".to_string();
@@ -601,10 +628,12 @@ async fn probe_ftp(mut stream: TcpStream, port: u16, dur: Duration) -> Option<Se
                 // 331 = Password required — send anonymous email
                 if stream.write_all(b"PASS anonymous@\r\n").await.is_ok() {
                     let mut pass_buf = vec![0u8; 512];
-                    if let Ok(Ok(pn)) = timeout(dur, stream.read(&mut pass_buf)).await
+                    if let Some(pn) =
+                        read_with_timeout(&mut stream, &mut pass_buf, dur, "FTP PASS").await
                         && pn > 0
+                        && let Some(pslice) = pass_buf.get(..pn)
                     {
-                        let pass_resp = String::from_utf8_lossy(&pass_buf[..pn]);
+                        let pass_resp = String::from_utf8_lossy(pslice);
                         if pass_resp.starts_with("230") {
                             r.notes = "ANONYMOUS LOGIN ALLOWED".to_string();
                         } else if pass_resp.starts_with("530") {
@@ -632,12 +661,14 @@ async fn probe_ssh(mut stream: TcpStream, port: u16, dur: Duration) -> Option<Se
         return Some(r);
     }
 
-    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+    let slice = buf.get(..n)?;
+    let banner = String::from_utf8_lossy(slice).trim().to_string();
     r.banner = banner.clone();
 
     // SSH-2.0-OpenSSH_8.9p1 Ubuntu-3ubuntu0.6
-    if let Some(idx) = banner.find("SSH-") {
-        let rest = &banner[idx..];
+    if let Some(idx) = banner.find("SSH-")
+        && let Some(rest) = banner.get(idx..)
+    {
         r.version = rest.to_string();
         if let Some(sw) = rest.split_whitespace().next() {
             r.version = sw.to_string();
@@ -664,12 +695,13 @@ async fn probe_telnet(mut stream: TcpStream, port: u16, dur: Duration) -> Option
 
     // Telnet negotiation bytes (IAC commands) start with 0xFF. Strip them for
     // display but keep the readable portion.
-    let text_start = buf[..n]
+    let slice = buf.get(..n)?;
+    let text_start = slice
         .iter()
-        .position(|&b| b != 0xFF && b.is_ascii_graphic() || b == b' ')
-        .unwrap_or(n);
+        .position(|&b| (b != 0xFF && b.is_ascii_graphic()) || b == b' ')
+        .unwrap_or(slice.len());
 
-    let readable = String::from_utf8_lossy(&buf[text_start..n])
+    let readable = String::from_utf8_lossy(slice.get(text_start..).unwrap_or(&[]))
         .trim()
         .to_string();
     r.banner = readable;
@@ -699,7 +731,8 @@ async fn probe_smtp(mut stream: TcpStream, port: u16, dur: Duration) -> Option<S
         return Some(r);
     }
 
-    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+    let slice = buf.get(..n)?;
+    let banner = String::from_utf8_lossy(slice).trim().to_string();
     r.banner = banner.clone();
 
     let lower = banner.to_lowercase();
@@ -745,7 +778,8 @@ async fn probe_pop3(mut stream: TcpStream, port: u16, dur: Duration) -> Option<S
         return Some(r);
     }
 
-    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+    let slice = buf.get(..n)?;
+    let banner = String::from_utf8_lossy(slice).trim().to_string();
     r.banner = banner.clone();
 
     if banner.starts_with("+OK") {
@@ -774,7 +808,8 @@ async fn probe_imap(mut stream: TcpStream, port: u16, dur: Duration) -> Option<S
         return Some(r);
     }
 
-    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+    let slice = buf.get(..n)?;
+    let banner = String::from_utf8_lossy(slice).trim().to_string();
     r.banner = banner.clone();
 
     if banner.starts_with("* OK") {
@@ -798,25 +833,15 @@ async fn probe_https(target: &str, port: u16, dur: Duration) -> Option<ServiceRe
     r.service = "HTTPS".to_string();
 
     let url = format!(
-        "https://{}/",
-        crate::utils::network::format_host_port(target, port)
+        "{}/",
+        crate::utils::sanitize::build_base_url("https", target, port)
     );
     let client = crate::utils::build_http_client(dur).ok()?;
     match client.get(&url).send().await {
         Ok(resp) => {
             let status = resp.status();
-            let server = resp
-                .headers()
-                .get("server")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
-            let powered_by = resp
-                .headers()
-                .get("x-powered-by")
-                .and_then(|v| v.to_str().ok())
-                .unwrap_or("")
-                .to_string();
+            let server = crate::utils::header_string(resp.headers(), "server");
+            let powered_by = crate::utils::header_string(resp.headers(), "x-powered-by");
             r.banner = format!("{}", status);
             if !server.is_empty() {
                 r.version = server.clone();
@@ -857,17 +882,18 @@ async fn probe_mysql(mut stream: TcpStream, port: u16, dur: Duration) -> Option<
     //   byte  3  : sequence id
     //   byte  4  : protocol version (typically 10)
     //   byte  5+ : null-terminated version string
-    let protocol_version = buf[4];
+    let protocol_version = *buf.get(4)?;
     r.notes = format!("Protocol v{}", protocol_version);
 
     // Extract null-terminated version string starting at byte 5.
-    if n > 5 {
-        let version_bytes = &buf[5..n];
+    if let Some(version_bytes) = buf.get(5..n) {
         let version_end = version_bytes
             .iter()
             .position(|&b| b == 0)
             .unwrap_or(version_bytes.len());
-        let version_str = String::from_utf8_lossy(&version_bytes[..version_end]).to_string();
+        let version_str =
+            String::from_utf8_lossy(version_bytes.get(..version_end).unwrap_or(version_bytes))
+                .to_string();
         if !version_str.is_empty() {
             r.version = version_str.clone();
             r.banner = format!("MySQL {}", version_str);
@@ -902,20 +928,21 @@ async fn probe_postgres(mut stream: TcpStream, port: u16, dur: Duration) -> Opti
     }
 
     let mut buf = vec![0u8; 1024];
-    if let Ok(Ok(n)) = timeout(dur, stream.read(&mut buf)).await
+    if let Some(n) = read_with_timeout(&mut stream, &mut buf, dur, "PostgreSQL SSL").await
         && n > 0
+        && let Some(slice) = buf.get(..n)
     {
-        match buf[0] {
-            b'S' => {
+        match slice.first().copied() {
+            Some(b'S') => {
                 r.notes = "SSL supported".to_string();
                 r.version = "PostgreSQL (SSL)".to_string();
             }
-            b'N' => {
+            Some(b'N') => {
                 r.notes = "SSL not supported".to_string();
                 r.version = "PostgreSQL".to_string();
             }
             _ => {
-                r.banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+                r.banner = String::from_utf8_lossy(slice).trim().to_string();
             }
         }
     }
@@ -939,7 +966,10 @@ async fn probe_redis(mut stream: TcpStream, port: u16, dur: Duration) -> Option<
         _ => return Some(r),
     };
 
-    let response = String::from_utf8_lossy(&buf[..n]).to_string();
+    let Some(slice) = buf.get(..n) else {
+        return Some(r);
+    };
+    let response = String::from_utf8_lossy(slice).to_string();
 
     if response.contains("NOAUTH") || response.contains("-ERR") {
         r.notes = "Authentication required".to_string();
@@ -978,10 +1008,10 @@ async fn probe_mongodb(mut stream: TcpStream, port: u16, dur: Duration) -> Optio
     }
 
     let mut buf = vec![0u8; 4096];
-    if let Ok(Ok(n)) = timeout(dur, stream.read(&mut buf)).await
+    if let Some(n) = read_with_timeout(&mut stream, &mut buf, dur, "MongoDB isMaster").await
         && n > 0
+        && let Some(data) = buf.get(..n)
     {
-        let data = &buf[..n];
         // Look for version string pattern in the BSON response.
         // MongoDB includes "version" : "x.y.z" in the isMaster reply.
         let text = String::from_utf8_lossy(data);
@@ -1011,15 +1041,17 @@ async fn probe_memcached(mut stream: TcpStream, port: u16, dur: Duration) -> Opt
         _ => return Some(r),
     };
 
-    let response = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+    let Some(slice) = buf.get(..n) else {
+        return Some(r);
+    };
+    let response = String::from_utf8_lossy(slice).trim().to_string();
     r.banner = response.clone();
 
     // Expected: "VERSION x.y.z"
-    if response.starts_with("VERSION") {
-        let parts: Vec<&str> = response.splitn(2, ' ').collect();
-        if parts.len() == 2 {
-            r.version = parts[1].trim().to_string();
-        }
+    if response.starts_with("VERSION")
+        && let Some((_, ver)) = response.split_once(' ')
+    {
+        r.version = ver.trim().to_string();
     }
 
     Some(r)
@@ -1042,9 +1074,9 @@ async fn probe_rdp(mut stream: TcpStream, port: u16, dur: Duration) -> Option<Se
             return None;
         }
     };
-    let tpkt_len: u16 = 4 + 1 + x224_len as u16; // TPKT header (4) + x224 length byte + x224 payload
+    let tpkt_len: u16 = 4 + 1 + u16::from(x224_len); // TPKT header (4) + x224 length byte + x224 payload
 
-    let mut pkt = Vec::with_capacity(tpkt_len as usize);
+    let mut pkt = Vec::with_capacity(usize::from(tpkt_len));
     // TPKT header
     pkt.push(0x03); // version
     pkt.push(0x00); // reserved
@@ -1063,10 +1095,10 @@ async fn probe_rdp(mut stream: TcpStream, port: u16, dur: Duration) -> Option<Se
     }
 
     let mut buf = vec![0u8; 1024];
-    if let Ok(Ok(n)) = timeout(dur, stream.read(&mut buf)).await {
+    if let Some(n) = read_with_timeout(&mut stream, &mut buf, dur, "RDP X.224 CC").await {
         if n >= 7 {
             // TPKT response: version=3, X.224 CC code=0xD0
-            if buf[0] == 0x03 && buf[5] == 0xD0 {
+            if buf.first() == Some(&0x03) && buf.get(5) == Some(&0xD0) {
                 r.version = "RDP (X.224 CC confirmed)".to_string();
                 r.notes = "RDP service confirmed".to_string();
             } else {
@@ -1091,15 +1123,17 @@ async fn probe_vnc(mut stream: TcpStream, port: u16, dur: Duration) -> Option<Se
         return Some(r);
     }
 
-    let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+    let Some(slice) = buf.get(..n) else {
+        return Some(r);
+    };
+    let banner = String::from_utf8_lossy(slice).trim().to_string();
     r.banner = banner.clone();
 
     // Expected: "RFB 003.008\n" (or 003.003, 003.007, etc.)
-    if banner.starts_with("RFB ") {
-        let parts: Vec<&str> = banner.splitn(2, ' ').collect();
-        if parts.len() == 2 {
-            r.version = format!("RFB {}", parts[1].trim());
-        }
+    if banner.starts_with("RFB ")
+        && let Some((_, ver)) = banner.split_once(' ')
+    {
+        r.version = format!("RFB {}", ver.trim());
         r.notes = "VNC server".to_string();
     }
 
@@ -1127,12 +1161,15 @@ async fn probe_elasticsearch(
         _ => return Some(r),
     };
 
-    let response = String::from_utf8_lossy(&buf[..n]).to_string();
+    let Some(slice) = buf.get(..n) else {
+        return Some(r);
+    };
+    let response = String::from_utf8_lossy(slice).to_string();
 
     // Extract the JSON body (after the blank line).
-    if let Some(body_start) = response.find("\r\n\r\n") {
-        let body = &response[body_start + 4..];
-
+    if let Some(body_start) = response.find("\r\n\r\n")
+        && let Some(body) = response.get(body_start + 4..)
+    {
         // Extract "number" field from the version object.
         // We parse manually to avoid pulling in serde_json just for this probe.
         if let Some(ver) = extract_json_field(body, "number") {
@@ -1161,10 +1198,11 @@ async fn probe_generic(mut stream: TcpStream, port: u16, dur: Duration) -> Optio
 
     // First, try a passive read (many services send banners on connect).
     let short_dur = Duration::from_secs(dur.as_secs().min(2));
-    if let Ok(Ok(n)) = timeout(short_dur, stream.read(&mut buf)).await
+    if let Some(n) = read_with_timeout(&mut stream, &mut buf, short_dur, "generic banner").await
         && n > 0
+        && let Some(slice) = buf.get(..n)
     {
-        let banner = String::from_utf8_lossy(&buf[..n]).trim().to_string();
+        let banner = String::from_utf8_lossy(slice).trim().to_string();
         r.banner = banner.clone();
         detect_service_from_banner(&banner, &mut r);
         return Some(r);
@@ -1173,10 +1211,12 @@ async fn probe_generic(mut stream: TcpStream, port: u16, dur: Duration) -> Optio
     // Fallback: send an HTTP GET and see if we get an HTTP response.
     let http_req = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_string();
     if stream.write_all(http_req.as_bytes()).await.is_ok()
-        && let Ok(Ok(n)) = timeout(short_dur, stream.read(&mut buf)).await
+        && let Some(n) =
+            read_with_timeout(&mut stream, &mut buf, short_dur, "generic HTTP fallback").await
         && n > 0
+        && let Some(slice) = buf.get(..n)
     {
-        let resp = String::from_utf8_lossy(&buf[..n]).to_string();
+        let resp = String::from_utf8_lossy(slice).to_string();
         if resp.starts_with("HTTP/") {
             r.service = "HTTP".to_string();
             if let Some(server) = extract_http_header(&resp, "server") {
@@ -1203,12 +1243,10 @@ fn detect_service_from_banner(banner: &str, r: &mut ServiceResult) {
 
     if lower.contains("ssh-") {
         r.service = "SSH".to_string();
-        if let Some(idx) = banner.find("SSH-") {
-            r.version = banner[idx..]
-                .split_whitespace()
-                .next()
-                .unwrap_or("")
-                .to_string();
+        if let Some(idx) = banner.find("SSH-")
+            && let Some(rest) = banner.get(idx..)
+        {
+            r.version = rest.split_whitespace().next().unwrap_or("").to_string();
         }
     } else if lower.starts_with("220") && (lower.contains("ftp") || lower.contains("ready")) {
         r.service = "FTP".to_string();
@@ -1232,8 +1270,9 @@ fn extract_version_after(text: &str, keyword: &str) -> String {
     let lower = text.to_lowercase();
     let kw_lower = keyword.to_lowercase();
     if let Some(idx) = lower.find(&kw_lower) {
-        let start = idx;
-        let rest = &text[start..];
+        let rest = text
+            .get(idx..)
+            .unwrap_or_else(|| lower.get(idx..).unwrap_or(""));
         // Take until whitespace or end.
         let token = rest.split(['\r', '\n']).next().unwrap_or("").trim();
         token.to_string()
@@ -1276,14 +1315,15 @@ fn extract_http_header(response: &str, header: &str) -> Option<String> {
 fn extract_json_field(json: &str, key: &str) -> Option<String> {
     let pattern = format!("\"{}\"", key);
     let idx = json.find(&pattern)?;
-    let after_key = &json[idx + pattern.len()..];
+    let after_key = json.get(idx + pattern.len()..)?;
     // Skip whitespace and colon.
     let after_colon = after_key.trim_start().strip_prefix(':')?;
     let after_ws = after_colon.trim_start();
     if after_ws.starts_with('"') {
         let value_start = 1; // skip opening quote
-        let value_end = after_ws[value_start..].find('"')?;
-        Some(after_ws[value_start..value_start + value_end].to_string())
+        let rest = after_ws.get(value_start..)?;
+        let value_end = rest.find('"')?;
+        rest.get(..value_end).map(|s| s.to_string())
     } else {
         None
     }
@@ -1296,7 +1336,7 @@ fn extract_bson_string_field(text: &str, field: &str) -> Option<String> {
     // their field names separated by null bytes. We look for readable
     // version-like patterns near the field name.
     let idx = text.find(field)?;
-    let after = &text[idx + field.len()..];
+    let after = text.get(idx + field.len()..)?;
     // Skip non-printable / null padding and look for a version pattern.
     let clean: String = after
         .chars()
@@ -1327,7 +1367,7 @@ fn build_is_master_query() -> Vec<u8> {
         d.push(0x00); // terminator
         d
     };
-    let doc_size = (4 + doc_body.len()) as i32;
+    let doc_size = i32::try_from(4 + doc_body.len()).unwrap_or(i32::MAX);
     bson.extend_from_slice(&doc_size.to_le_bytes());
     bson.extend_from_slice(&doc_body);
 
@@ -1354,8 +1394,10 @@ fn build_is_master_query() -> Vec<u8> {
     msg.extend_from_slice(&number_to_return.to_le_bytes());
     msg.extend_from_slice(&bson);
 
-    let total_len = msg.len() as i32;
-    msg[0..4].copy_from_slice(&total_len.to_le_bytes());
+    let total_len = i32::try_from(msg.len()).unwrap_or(i32::MAX);
+    if let Some(hdr) = msg.get_mut(0..4) {
+        hdr.copy_from_slice(&total_len.to_le_bytes());
+    }
 
     msg
 }

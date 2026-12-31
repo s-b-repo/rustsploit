@@ -75,6 +75,9 @@ impl FtpErrorType {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     creds_helper::run(
         ctx,
         CredsRun {
@@ -124,16 +127,19 @@ async fn try_ftp_login(
     )
     .await;
     match tcp_result {
-        Ok(Ok(tcp_stream)) => match AsyncFtpStream::connect_with_stream(tcp_stream).await {
-            Ok(mut ftp) => {
-                match ftp.login(user, pass).await {
-                    Ok(_) => {
+        Ok(Ok(tcp_stream)) => {
+            match tokio::time::timeout(timeout, AsyncFtpStream::connect_with_stream(tcp_stream))
+                .await
+            {
+                Ok(Ok(mut ftp)) => match tokio::time::timeout(timeout, ftp.login(user, pass)).await
+                {
+                    Ok(Ok(())) => {
                         if let Err(e) = ftp.quit().await {
                             crate::meprintln!("[!] FTP quit error: {}", e);
                         }
                         return Ok(true);
                     }
-                    Err(e) => {
+                    Ok(Err(e)) => {
                         let msg = e.to_string();
                         match FtpErrorType::classify_error(&msg) {
                             FtpErrorType::AuthenticationFailed => return Ok(false),
@@ -166,10 +172,12 @@ async fn try_ftp_login(
                             }
                         }
                     }
-                }
+                    Err(e) => return Err(anyhow!("FTP login timed out: {e}")),
+                },
+                Ok(Err(e)) => return Err(anyhow!("FTP handshake error: {}", e)),
+                Err(e) => return Err(anyhow!("FTP handshake timed out: {e}")),
             }
-            Err(e) => return Err(anyhow!("FTP handshake error: {}", e)),
-        },
+        }
         Ok(Err(e)) => return Err(e.into()),
         Err(e) => return Err(anyhow!("Timeout: {e}")),
     }
@@ -187,9 +195,15 @@ async fn try_ftp_login(
         Err(e) => return Err(anyhow!("FTPS connect timed out: {}", e)),
     };
 
-    let ftp_plain_tls = match AsyncNativeTlsFtpStream::connect_with_stream(tcp_stream_tls).await {
-        Ok(s) => s,
-        Err(e) => return Err(anyhow!("FTPS FTP handshake failed: {}", e)),
+    let ftp_plain_tls = match tokio::time::timeout(
+        timeout,
+        AsyncNativeTlsFtpStream::connect_with_stream(tcp_stream_tls),
+    )
+    .await
+    {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Err(anyhow!("FTPS FTP handshake failed: {}", e)),
+        Err(e) => return Err(anyhow!("FTPS handshake timed out: {e}")),
     };
 
     let connector = AsyncNativeTlsConnector::from(
@@ -198,22 +212,38 @@ async fn try_ftp_login(
             .danger_accept_invalid_hostnames(true),
     );
 
-    let mut ftp_tls = match ftp_plain_tls.into_secure(connector, domain).await {
-        Ok(s) => s,
-        Err(e) => return Err(anyhow!("TLS Upgrade: {}", e)),
-    };
+    let mut ftp_tls =
+        match tokio::time::timeout(timeout, ftp_plain_tls.into_secure(connector, domain)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) => return Err(anyhow!("TLS Upgrade: {}", e)),
+            Err(e) => return Err(anyhow!("TLS upgrade timed out: {e}")),
+        };
 
-    match ftp_tls.login(user, pass).await {
-        Ok(_) => {
+    match tokio::time::timeout(timeout, ftp_tls.login(user, pass)).await {
+        Ok(Ok(())) => {
             if let Err(e) = ftp_tls.quit().await {
                 crate::meprintln!("[!] FTP quit error: {}", e);
             }
             Ok(true)
         }
-        Err(e) => match FtpErrorType::classify_error(&e.to_string()) {
-            FtpErrorType::AuthenticationFailed => Ok(false),
-            _ => Err(anyhow!("FTPS Error: {}", e)),
-        },
+        Ok(Err(e)) => {
+            let msg = e.to_string();
+            match FtpErrorType::classify_error(&msg) {
+                FtpErrorType::AuthenticationFailed => Ok(false),
+                FtpErrorType::ConnectionLimitExceeded => {
+                    sleep(Duration::from_secs(1)).await;
+                    Err(anyhow!("Connection limit exceeded (421)"))
+                }
+                FtpErrorType::ConnectionFailed => {
+                    Err(anyhow!("FTPS connection error during login: {}", msg))
+                }
+                FtpErrorType::Unknown | FtpErrorType::TlsRequired => {
+                    tracing::debug!("FTPS login rejected ({}): treating as auth failure", msg);
+                    Ok(false)
+                }
+            }
+        }
+        Err(e) => Err(anyhow!("FTPS login timed out: {e}")),
     }
 }
 

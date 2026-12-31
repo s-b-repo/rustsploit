@@ -59,6 +59,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         DEFAULT_POP3_PORT
     };
 
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+    let cancel = ctx.cancel.clone();
+    let prompt_only = ctx.prompt_only;
+
     creds_helper::run(
         ctx,
         CredsRun {
@@ -70,24 +76,39 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             password_only: false,
             skip_precheck: false,
         },
-        move |host, port, user, pass, timeout| async move {
-            // Blocking std IO probe, kept off the async runtime; the
-            // helper's outer timeout bounds the attempt.
-            let joined = tokio::task::spawn_blocking(move || {
-                attempt_pop3_login(&host, port, &user, &pass, use_ssl, timeout)
-            })
-            .await;
-            match joined {
-                Ok(Ok(true)) => LoginResult::Success,
-                Ok(Ok(false)) => LoginResult::AuthFailed,
-                Ok(Err(f)) => LoginResult::Error {
-                    message: f.message,
-                    retryable: f.retryable,
-                },
-                Err(e) => LoginResult::Error {
-                    message: format!("task panic: {e}"),
-                    retryable: false,
-                },
+        move |host, port, user, pass, timeout| {
+            let cancel = cancel.clone();
+            async move {
+                if prompt_only {
+                    return LoginResult::Error {
+                        message: "prompt-only dry run".to_string(),
+                        retryable: false,
+                    };
+                }
+                if cancel.is_cancelled() {
+                    return LoginResult::Error {
+                        message: "cancelled".to_string(),
+                        retryable: false,
+                    };
+                }
+                // Blocking std IO probe, kept off the async runtime; the
+                // helper's outer timeout bounds the attempt.
+                let joined = tokio::task::spawn_blocking(move || {
+                    attempt_pop3_login(&host, port, &user, &pass, use_ssl, timeout, &cancel)
+                })
+                .await;
+                match joined {
+                    Ok(Ok(true)) => LoginResult::Success,
+                    Ok(Ok(false)) => LoginResult::AuthFailed,
+                    Ok(Err(f)) => LoginResult::Error {
+                        message: f.message,
+                        retryable: f.retryable,
+                    },
+                    Err(e) => LoginResult::Error {
+                        message: format!("task panic: {e}"),
+                        retryable: false,
+                    },
+                }
             }
         },
     )
@@ -100,10 +121,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 /// an early close as a connection error instead of a clean negative.
 const MAX_POP3_LINE: usize = 4096;
 
-fn read_pop3_line(stream: &mut impl Read) -> std::result::Result<String, ProbeFailure> {
+fn read_pop3_line(
+    stream: &mut impl Read,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> std::result::Result<String, ProbeFailure> {
     let mut data: Vec<u8> = Vec::with_capacity(128);
     let mut chunk = [0u8; 512];
     loop {
+        if cancel.is_cancelled() {
+            return Err(fail("cancelled", false));
+        }
         let n = stream.read(&mut chunk)?;
         if n == 0 {
             if data.is_empty() {
@@ -143,6 +170,7 @@ fn pop3_authenticate(
     stream: &mut (impl Read + Write),
     user: &str,
     pass: &str,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> std::result::Result<bool, ProbeFailure> {
     // CRLF injection guard: USER/PASS are interpolated into protocol lines,
     // so a credential containing CR/LF would inject extra POP3 commands.
@@ -156,10 +184,11 @@ fn pop3_authenticate(
     // Read the server greeting. A greeting that is not `+OK ...` (e.g. `-ERR`
     // or garbage) means the endpoint is not speaking POP3 correctly — that is
     // a connection/protocol problem, not a credential rejection.
-    let greeting = read_pop3_line(stream)?;
+    let greeting = read_pop3_line(stream, cancel)?;
     if !greeting.starts_with("+OK") {
+        let safe_greeting = crate::utils::sanitize::scrub_stored_text(&greeting);
         return Err(fail(
-            format!("unexpected POP3 server greeting: {greeting}"),
+            format!("unexpected POP3 server greeting: {safe_greeting}"),
             true,
         ));
     }
@@ -168,14 +197,15 @@ fn pop3_authenticate(
     stream
         .write_all(format!("USER {user}\r\n").as_bytes())
         .map_err(ProbeFailure::from)?;
-    let user_reply = read_pop3_line(stream)?;
+    let user_reply = read_pop3_line(stream, cancel)?;
     if user_reply.starts_with("-ERR") {
         // Server definitively rejected the username.
         return Ok(false);
     }
     if !user_reply.starts_with("+OK") {
+        let safe_reply = crate::utils::sanitize::scrub_stored_text(&user_reply);
         return Err(fail(
-            format!("unexpected reply to USER: {user_reply}"),
+            format!("unexpected reply to USER: {safe_reply}"),
             true,
         ));
     }
@@ -184,7 +214,7 @@ fn pop3_authenticate(
     stream
         .write_all(format!("PASS {pass}\r\n").as_bytes())
         .map_err(ProbeFailure::from)?;
-    let pass_reply = read_pop3_line(stream)?;
+    let pass_reply = read_pop3_line(stream, cancel)?;
     if pass_reply.starts_with("+OK") {
         if let Err(e) = stream.write_all(b"QUIT\r\n") {
             crate::meprintln!("[!] POP3 QUIT write error: {}", e);
@@ -199,8 +229,9 @@ fn pop3_authenticate(
         return Ok(false);
     }
 
+    let safe_reply = crate::utils::sanitize::scrub_stored_text(&pass_reply);
     Err(fail(
-        format!("unexpected reply to PASS: {pass_reply}"),
+        format!("unexpected reply to PASS: {safe_reply}"),
         true,
     ))
 }
@@ -212,6 +243,7 @@ fn attempt_pop3_login(
     pass: &str,
     use_ssl: bool,
     timeout: Duration,
+    cancel: &tokio_util::sync::CancellationToken,
 ) -> std::result::Result<bool, ProbeFailure> {
     let addr = crate::utils::network::format_host_port(target, port);
 
@@ -233,15 +265,17 @@ fn attempt_pop3_login(
         .map_err(ProbeFailure::from)?;
 
     if use_ssl {
-        let connector =
-            TlsConnector::new().map_err(|e| fail(format!("TLS connector: {e}"), false))?;
+        let connector = TlsConnector::builder()
+            .danger_accept_invalid_certs(!crate::utils::network::get_global_strict_tls())
+            .build()
+            .map_err(|e| fail(format!("TLS connector: {e}"), false))?;
         let mut tls_stream = connector
             .connect(target, stream)
             .map_err(|e| fail(format!("TLS handshake: {e}"), false))?;
-        pop3_authenticate(&mut tls_stream, user, pass)
+        pop3_authenticate(&mut tls_stream, user, pass, cancel)
     } else {
         let mut plain_stream = stream;
-        pop3_authenticate(&mut plain_stream, user, pass)
+        pop3_authenticate(&mut plain_stream, user, pass, cancel)
     }
 }
 

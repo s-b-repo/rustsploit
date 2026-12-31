@@ -7,7 +7,6 @@
 //!   - `perform_injection` for SQLi/NoSQLi/CMDi/Traversal
 //!   - `super::idenum::perform_id_enumeration` for IDOR-style id sweeps
 
-use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -26,6 +25,15 @@ use super::config::{Endpoint, SPOOF_HEADERS, ScanConfig, ScanModule};
 use super::idenum::perform_id_enumeration;
 use super::request::RequestSpec;
 use super::request::perform_request;
+
+/// Shared per-endpoint scan context passed across scan helpers.
+struct EndpointTarget<'a> {
+    client: &'a Client,
+    url: &'a str,
+    dir: &'a Path,
+    config: &'a ScanConfig,
+    findings: &'a FindingSink,
+}
 
 /// Expand seed payloads with dynamic mutations if enabled.
 fn expand_with_mutations(
@@ -53,6 +61,10 @@ pub(super) async fn scan_endpoint(
     endpoint: Endpoint,
     findings: &FindingSink,
 ) {
+    if crate::context::is_cancelled() {
+        return;
+    }
+
     // Per-endpoint output dir keyed on `<sanitized_key>_<path_hash>` so two
     // endpoints that sanitize to the same name still get separate directories.
     use std::collections::hash_map::DefaultHasher;
@@ -70,7 +82,7 @@ pub(super) async fn scan_endpoint(
     );
     let endpoint_dir = Path::new(&config.output_dir).join(&sanitized_key);
 
-    if let Err(e) = fs::create_dir_all(&endpoint_dir) {
+    if let Err(e) = tokio::fs::create_dir_all(&endpoint_dir).await {
         crate::meprintln!(
             "\n{}",
             format!("[!] Failed to create dir for {}: {}", endpoint.key, e).red()
@@ -78,116 +90,80 @@ pub(super) async fn scan_endpoint(
         return;
     }
 
-    let url = format!(
-        "{}{}",
-        config.target_base,
-        encode_path_segments(&endpoint.path)
-    );
+    let encoded_path = encode_path_segments(&endpoint.path);
+    let url = if encoded_path.is_empty()
+        || encoded_path.starts_with('/')
+        || encoded_path.starts_with('?')
+    {
+        format!("{}{}", config.target_base, encoded_path)
+    } else {
+        format!("{}/{}", config.target_base, encoded_path)
+    };
+
+    let target = EndpointTarget {
+        client,
+        url: &url,
+        dir: &endpoint_dir,
+        config,
+        findings,
+    };
 
     for method in &config.methods {
+        if crate::context::is_cancelled() {
+            return;
+        }
         let method_str = method.as_str().to_string();
 
         for module in &config.modules {
+            if crate::context::is_cancelled() {
+                return;
+            }
             match module {
                 ScanModule::Baseline => {
-                    scan_method(
-                        client,
-                        &url,
-                        method.clone(),
-                        &endpoint_dir,
-                        &method_str,
-                        config,
-                        findings,
-                    )
-                    .await;
+                    scan_method(&target, method.clone(), &method_str).await;
                 }
                 ScanModule::Spoofing => {
-                    scan_spoofing(
-                        client,
-                        &url,
+                    scan_spoofing(&target, method.clone(), &method_str).await;
+                }
+                ScanModule::SQLi => {
+                    run_injection_module(
+                        &target,
                         method.clone(),
-                        &endpoint_dir,
-                        &method_str,
-                        config,
-                        findings,
+                        config.sqli_payloads.as_deref(),
+                        PayloadCategory::SQLi,
+                        "SQLi",
                     )
                     .await;
                 }
-                ScanModule::SQLi => {
-                    if let Some(payloads) = &config.sqli_payloads {
-                        let effective =
-                            expand_with_mutations(payloads, PayloadCategory::SQLi, config);
-                        for payload in &effective {
-                            perform_injection(
-                                client,
-                                &url,
-                                method.clone(),
-                                "SQLi",
-                                payload,
-                                &endpoint_dir,
-                                config,
-                                findings,
-                            )
-                            .await;
-                        }
-                    }
-                }
                 ScanModule::NoSQLi => {
-                    if let Some(payloads) = &config.nosqli_payloads {
-                        let effective =
-                            expand_with_mutations(payloads, PayloadCategory::NoSQLi, config);
-                        for payload in &effective {
-                            perform_injection(
-                                client,
-                                &url,
-                                method.clone(),
-                                "NoSQLi",
-                                payload,
-                                &endpoint_dir,
-                                config,
-                                findings,
-                            )
-                            .await;
-                        }
-                    }
+                    run_injection_module(
+                        &target,
+                        method.clone(),
+                        config.nosqli_payloads.as_deref(),
+                        PayloadCategory::NoSQLi,
+                        "NoSQLi",
+                    )
+                    .await;
                 }
                 ScanModule::CMDi => {
-                    if let Some(payloads) = &config.cmdi_payloads {
-                        let effective =
-                            expand_with_mutations(payloads, PayloadCategory::CMDi, config);
-                        for payload in &effective {
-                            perform_injection(
-                                client,
-                                &url,
-                                method.clone(),
-                                "CMDi",
-                                payload,
-                                &endpoint_dir,
-                                config,
-                                findings,
-                            )
-                            .await;
-                        }
-                    }
+                    run_injection_module(
+                        &target,
+                        method.clone(),
+                        config.cmdi_payloads.as_deref(),
+                        PayloadCategory::CMDi,
+                        "CMDi",
+                    )
+                    .await;
                 }
                 ScanModule::PathTraversal => {
-                    if let Some(payloads) = &config.traversal_payloads {
-                        let effective =
-                            expand_with_mutations(payloads, PayloadCategory::Traversal, config);
-                        for payload in &effective {
-                            perform_injection(
-                                client,
-                                &url,
-                                method.clone(),
-                                "Traversal",
-                                payload,
-                                &endpoint_dir,
-                                config,
-                                findings,
-                            )
-                            .await;
-                        }
-                    }
+                    run_injection_module(
+                        &target,
+                        method.clone(),
+                        config.traversal_payloads.as_deref(),
+                        PayloadCategory::Traversal,
+                        "Traversal",
+                    )
+                    .await;
                 }
                 ScanModule::IdEnumeration => {
                     perform_id_enumeration(
@@ -205,60 +181,66 @@ pub(super) async fn scan_endpoint(
     }
 }
 
-async fn scan_method(
-    client: &Client,
-    url: &str,
+async fn run_injection_module(
+    target: &EndpointTarget<'_>,
     method: Method,
-    dir: &Path,
-    method_name: &str,
-    config: &ScanConfig,
-    findings: &FindingSink,
+    seeds: Option<&[String]>,
+    category: PayloadCategory,
+    type_name: &str,
 ) {
-    let result_file = dir.join("results.txt");
+    let Some(payloads) = seeds else {
+        return;
+    };
+    let effective = expand_with_mutations(payloads, category, target.config);
+    for payload in &effective {
+        if crate::context::is_cancelled() {
+            return;
+        }
+        perform_injection(target, method.clone(), type_name, payload).await;
+    }
+}
+
+async fn scan_method(target: &EndpointTarget<'_>, method: Method, method_name: &str) {
+    let result_file = target.dir.join("results.txt");
     perform_request(&RequestSpec {
-        client,
-        url,
-        method: method.clone(),
+        client: target.client,
+        url: target.url,
+        method,
         result_file: &result_file,
         method_name,
         valid_label: "Standard",
         header: None,
         custom_json: None,
-        config,
+        config: target.config,
         injection_type: None,
-        findings,
+        findings: target.findings,
     })
     .await;
 }
 
-async fn scan_spoofing(
-    client: &Client,
-    url: &str,
-    method: Method,
-    dir: &Path,
-    method_name: &str,
-    config: &ScanConfig,
-    findings: &FindingSink,
-) {
-    let result_file = dir.join("results.txt");
+async fn scan_spoofing(target: &EndpointTarget<'_>, method: Method, method_name: &str) {
+    let result_file = target.dir.join("results.txt");
     for &header in SPOOF_HEADERS {
+        if crate::context::is_cancelled() {
+            return;
+        }
         let value = if header == "X-Forwarded-Host" {
             "localhost"
         } else {
             "127.0.0.1"
         };
         perform_request(&RequestSpec {
-            client,
-            url,
+            client: target.client,
+            url: target.url,
             method: method.clone(),
             result_file: &result_file,
             method_name,
             valid_label: &format!("Spoof-{}", header),
             header: Some((header, value)),
             custom_json: None,
-            config,
+            config: target.config,
             injection_type: None,
-            findings,
+            findings: target.findings,
         })
         .await;
     }
@@ -284,30 +266,26 @@ fn encode_path_segments(path: &str) -> String {
 }
 
 async fn perform_injection(
-    client: &Client,
-    url: &str,
+    target: &EndpointTarget<'_>,
     method: Method,
     type_name: &str,
     payload: &str,
-    dir: &Path,
-    config: &ScanConfig,
-    findings: &FindingSink,
 ) {
-    let result_file = dir.join("injection_results.txt");
+    let result_file = target.dir.join("injection_results.txt");
 
     // 1. URL injection — applies to every method.
     // Payloads are attacker-controlled test strings: URL-encode them so a
     // payload containing `&`, `#`, spaces or `%` cannot break out of the
     // `test=` parameter (or the whole request line).
     let encoded_payload = crate::utils::url_encode(payload);
-    let injected_url = if url.contains('?') {
-        format!("{}&test={}", url, encoded_payload)
+    let injected_url = if target.url.contains('?') {
+        format!("{}&test={}", target.url, encoded_payload)
     } else {
-        format!("{}?test={}", url, encoded_payload)
+        format!("{}?test={}", target.url, encoded_payload)
     };
 
     perform_request(&RequestSpec {
-        client,
+        client: target.client,
         url: &injected_url,
         method: method.clone(),
         result_file: &result_file,
@@ -315,9 +293,9 @@ async fn perform_injection(
         valid_label: &format!("{}-URL-{}", method.as_str(), payload),
         header: None,
         custom_json: None,
-        config,
+        config: target.config,
         injection_type: Some(type_name),
-        findings,
+        findings: target.findings,
     })
     .await;
 
@@ -333,17 +311,17 @@ async fn perform_injection(
             });
 
             perform_request(&RequestSpec {
-                client,
-                url,
+                client: target.client,
+                url: target.url,
                 method,
                 result_file: &result_file,
                 method_name: type_name,
                 valid_label: &format!("Body-{}", payload),
                 header: None,
                 custom_json: Some(json_payload),
-                config,
+                config: target.config,
                 injection_type: Some(type_name),
-                findings,
+                findings: target.findings,
             })
             .await;
         }

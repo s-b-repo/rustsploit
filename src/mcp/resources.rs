@@ -103,7 +103,7 @@ pub async fn read_resource(uri: &str) -> anyhow::Result<Option<ResourceContent>>
         "rustsploit:///credentials" => Some(read_credentials().await?),
         "rustsploit:///loot" => Some(read_loot().await?),
         "rustsploit:///options" => Some(read_options().await?),
-        "rustsploit:///target" => Some(read_target()?),
+        "rustsploit:///target" => Some(read_target().await?),
         "rustsploit:///status" => Some(read_status().await?),
         _ => match read_templated_resource(uri).await? {
             Some(content) => Some(content),
@@ -134,26 +134,33 @@ async fn read_templated_resource(uri: &str) -> anyhow::Result<Option<ResourceCon
             return Ok(None);
         }
         let prefix = format!("{category}/");
-        let paths: Vec<String> = crate::commands::discover_modules()
-            .into_iter()
-            .filter(|m| m.starts_with(&prefix))
-            .collect();
-        let refs: Vec<&String> = paths.iter().collect();
+        let modules = crate::commands::discover_modules_cached();
+        let refs: Vec<&String> = modules.iter().filter(|m| m.starts_with(&prefix)).collect();
         return Ok(Some(content_of(uri, &catalog_value(&refs))?));
     }
     if let Some(raw_ip) = uri.strip_prefix("rustsploit:///host/") {
         let decoded = percent_decode_segment(raw_ip);
-        let ip = decoded.as_str();
+        let ip = decoded.trim();
         if ip.is_empty() || ip.contains('/') {
             return Ok(None);
         }
+        let normalized = match ip.parse::<std::net::IpAddr>() {
+            Ok(addr) => addr.to_string(),
+            Err(e) => {
+                tracing::trace!("host resource key '{}' is not an IP literal: {e}", ip);
+                ip.to_ascii_lowercase()
+            }
+        };
         let stores = crate::tenant::resolve();
         let data = stores.workspace().get_data().await;
-        let host = data.hosts.iter().find(|h| h.ip == ip);
+        let host = data.hosts.iter().find(|h| h.ip == normalized);
         return match host {
             Some(host) => {
-                let services: Vec<&crate::workspace::ServiceEntry> =
-                    data.services.iter().filter(|s| s.host == ip).collect();
+                let services: Vec<&crate::workspace::ServiceEntry> = data
+                    .services
+                    .iter()
+                    .filter(|s| s.host == normalized)
+                    .collect();
                 Ok(Some(content_of(
                     uri,
                     &json!({ "host": host, "services": services }),
@@ -182,7 +189,13 @@ fn percent_decode_segment(raw: &str) -> String {
         out.push(b);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| raw.to_string())
+    match String::from_utf8(out) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::trace!("percent-decoded segment is not valid UTF-8: {e}");
+            raw.to_string()
+        }
+    }
 }
 
 fn hex_digit(b: u8) -> Result<u8, ()> {
@@ -257,7 +270,7 @@ fn serialize_resource(uri: &str, value: &impl serde::Serialize) -> anyhow::Resul
 // ===========================================================================
 
 async fn read_modules() -> anyhow::Result<ResourceContent> {
-    let modules = crate::commands::discover_modules();
+    let modules = crate::commands::discover_modules_cached();
     let refs: Vec<&String> = modules.iter().collect();
     let catalog = catalog_value(&refs);
 
@@ -366,10 +379,8 @@ async fn read_options() -> anyhow::Result<ResourceContent> {
     })
 }
 
-fn read_target() -> anyhow::Result<ResourceContent> {
-    let target = crate::config::GLOBAL_CONFIG.get_target();
-    let size = crate::config::GLOBAL_CONFIG.get_target_size();
-    let is_subnet = crate::config::GLOBAL_CONFIG.is_subnet();
+async fn read_target() -> anyhow::Result<ResourceContent> {
+    let (target, size, is_subnet) = super::tools::tenant_target_snapshot().await;
 
     let text = serialize_resource(
         "rustsploit:///target",
@@ -394,9 +405,13 @@ async fn read_status() -> anyhow::Result<ResourceContent> {
     let ws_data = stores.workspace().get_data().await;
     let cred_count = stores.cred_store().list().await.len();
     let loot_count = stores.loot_store().list().await.len();
-    let module_count = crate::commands::discover_modules().len();
-    let target = crate::config::GLOBAL_CONFIG.get_target();
-    let job_count = stores.job_manager().list().len();
+    let module_count = crate::commands::discover_modules_cached().len();
+    let target = stores
+        .global_options()
+        .get("__target")
+        .await
+        .filter(|t| !t.trim().is_empty());
+    let job_count = stores.job_manager().running_count();
 
     let text = serialize_resource(
         "rustsploit:///status",

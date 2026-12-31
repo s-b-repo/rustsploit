@@ -30,6 +30,10 @@ pub(crate) fn validate_target(target: &str) -> bool {
 }
 
 pub(crate) fn is_blocked_target(target: &str) -> bool {
+    let target = target.trim();
+    if target.is_empty() {
+        return false;
+    }
     // Multi-target (comma-separated): block if ANY element is blocked, so a
     // benign-looking list like "8.8.8.8,127.0.0.1" can't smuggle a blocked
     // host past the filter. Mirrors Target::parse's multi-target handling.
@@ -53,25 +57,41 @@ pub(crate) fn is_blocked_target(target: &str) -> bool {
 
     let lower = target.to_lowercase();
 
-    // Block file:// scheme unconditionally before any host extraction.
-    if lower.starts_with("file://") {
+    // Block all `file:` URLs (both `file://` and `file:/...`) unconditionally.
+    if lower.starts_with("file:") {
         return true;
+    }
+
+    if !lower.contains("://") && lower.contains('/') {
+        match lower.parse::<ipnetwork::IpNetwork>() {
+            Ok(net) => return cidr_overlaps_blocked(net),
+            Err(e) => {
+                tracing::trace!("target '{lower}' contains '/' but is not a CIDR ({e})");
+            }
+        }
     }
 
     // Try proper URL parsing first — handles @, port, scheme, and obfuscated
     // IPv4 forms (decimal, hex, octal, short) correctly.
-    let host_no_port = if let Ok(parsed) = url::Url::parse(&lower) {
-        // Percent-decode the host and strip IPv6 brackets before parsing.
-        parsed.host_str().map(|h| {
-            let decoded = percent_decode_host(h);
-            decoded
-                .strip_prefix('[')
-                .and_then(|s| s.strip_suffix(']'))
-                .unwrap_or(&decoded)
-                .to_string()
-        })
-    } else {
-        None
+    let host_no_port = match url::Url::parse(&lower) {
+        Ok(parsed) => {
+            if parsed.scheme() == "file" {
+                return true;
+            }
+            // Percent-decode the host and strip IPv6 brackets before parsing.
+            parsed.host_str().map(|h| {
+                let decoded = percent_decode_host(h);
+                decoded
+                    .strip_prefix('[')
+                    .and_then(|s| s.strip_suffix(']'))
+                    .unwrap_or(&decoded)
+                    .to_string()
+            })
+        }
+        Err(e) => {
+            tracing::trace!("target '{lower}' is not a full URL ({e})");
+            None
+        }
     };
 
     // If URL parsing succeeded, check the extracted host
@@ -162,23 +182,107 @@ pub(crate) fn is_blocked_target(target: &str) -> bool {
     false
 }
 
+fn cidr_overlaps_blocked(net: ipnetwork::IpNetwork) -> bool {
+    match net {
+        ipnetwork::IpNetwork::V4(v4net) => {
+            let start = u32::from(v4net.network());
+            let end = u32::from(v4net.broadcast());
+            // Precomputed (start, end) inclusive ranges for every blocked IPv4 prefix.
+            const BLOCKED_V4: &[(u32, u32)] = &[
+                (0x0000_0000, 0x00FF_FFFF), // 0.0.0.0/8
+                (0x0A00_0000, 0x0AFF_FFFF), // 10.0.0.0/8
+                (0x6440_0000, 0x647F_FFFF), // 100.64.0.0/10 CGNAT
+                (0x6464_64C8, 0x6464_64C8), // 100.100.100.200/32 Alibaba metadata
+                (0x7F00_0000, 0x7FFF_FFFF), // 127.0.0.0/8 loopback
+                (0xA83F_8110, 0xA83F_8110), // 168.63.129.16/32 Azure wireserver
+                (0xA9FE_0000, 0xA9FE_FFFF), // 169.254.0.0/16 link-local / IMDS
+                (0xAC10_0000, 0xAC1F_FFFF), // 172.16.0.0/12 RFC1918
+                (0xC0A8_0000, 0xC0A8_FFFF), // 192.168.0.0/16 RFC1918
+                (0xE000_0000, 0xFFFF_FFFF), // 224.0.0.0/3 multicast + reserved + broadcast
+            ];
+            BLOCKED_V4
+                .iter()
+                .any(|&(b_start, b_end)| start <= b_end && b_start <= end)
+        }
+        ipnetwork::IpNetwork::V6(v6net) => {
+            let start = u128::from(v6net.network());
+            let end = u128::from(v6net.broadcast());
+            const BLOCKED_V6: &[(u128, u128)] = &[
+                // ::/96 (unspecified, ::1 loopback, IPv4-compatible)
+                (
+                    0x0000_0000_0000_0000_0000_0000_0000_0000,
+                    0x0000_0000_0000_0000_0000_0000_FFFF_FFFF,
+                ),
+                // ::ffff:0:0/96 (IPv4-mapped)
+                (
+                    0x0000_0000_0000_0000_0000_FFFF_0000_0000,
+                    0x0000_0000_0000_0000_0000_FFFF_FFFF_FFFF,
+                ),
+                // 64:ff9b::/96 (NAT64 well-known)
+                (
+                    0x0064_FF9B_0000_0000_0000_0000_0000_0000,
+                    0x0064_FF9B_0000_0000_0000_0000_FFFF_FFFF,
+                ),
+                // 64:ff9b:1::/48 (NAT64 local-use)
+                (
+                    0x0064_FF9B_0001_0000_0000_0000_0000_0000,
+                    0x0064_FF9B_0001_FFFF_FFFF_FFFF_FFFF_FFFF,
+                ),
+                // 100::/64 (discard prefix)
+                (
+                    0x0100_0000_0000_0000_0000_0000_0000_0000,
+                    0x0100_0000_0000_0000_FFFF_FFFF_FFFF_FFFF,
+                ),
+                // 2001::/32 (Teredo)
+                (
+                    0x2001_0000_0000_0000_0000_0000_0000_0000,
+                    0x2001_0000_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+                ),
+                // 2002::/16 (6to4)
+                (
+                    0x2002_0000_0000_0000_0000_0000_0000_0000,
+                    0x2002_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+                ),
+                // fc00::/7 (ULA, includes AWS fd00:ec2::/32)
+                (
+                    0xFC00_0000_0000_0000_0000_0000_0000_0000,
+                    0xFDFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+                ),
+                // fe80::/10 (link-local)
+                (
+                    0xFE80_0000_0000_0000_0000_0000_0000_0000,
+                    0xFEBF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+                ),
+                // ff00::/8 (multicast)
+                (
+                    0xFF00_0000_0000_0000_0000_0000_0000_0000,
+                    0xFFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF_FFFF,
+                ),
+            ];
+            BLOCKED_V6
+                .iter()
+                .any(|&(b_start, b_end)| start <= b_end && b_start <= end)
+        }
+    }
+}
+
 fn percent_decode_host(host: &str) -> String {
-    let mut result = String::with_capacity(host.len());
     let bytes = host.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2]))
+    while let Some(&b) = bytes.get(i) {
+        if b == b'%'
+            && let (Some(&b1), Some(&b2)) = (bytes.get(i + 1), bytes.get(i + 2))
+            && let (Some(hi), Some(lo)) = (hex_val(b1), hex_val(b2))
         {
-            result.push((hi << 4 | lo) as char);
+            out.push((hi << 4) | lo);
             i += 3;
             continue;
         }
-        result.push(bytes[i] as char);
+        out.push(b);
         i += 1;
     }
-    result
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -412,20 +516,18 @@ pub(crate) fn looks_like_destination(raw: &str) -> bool {
             return true;
         }
     }
-    // A bare hostname: a single label (`metadata`) is not distinguishable from
-    // an ordinary word, but a dotted name whose last label is alphabetic
-    // (`.internal`, `.com`) is a resolvable destination. Requiring a dot and an
-    // alphabetic TLD rejects `admin`, `v1.2`, `2026-05-01` and file-ish values
-    // while still catching `metadata.google.internal` and `127.0.0.1.nip.io`.
-    if !val.contains(char::is_whitespace)
-        && !val.contains('/')
-        && !val.contains('\\')
-        && val.contains('.')
-        && val
+    // A bare hostname: strip trailing DNS root dots first so
+    // `metadata.google.internal.` and `127.0.0.1.nip.io.` are still recognized.
+    let val_no_root = val.trim_end_matches('.');
+    if !val_no_root.contains(char::is_whitespace)
+        && !val_no_root.contains('/')
+        && !val_no_root.contains('\\')
+        && val_no_root.contains('.')
+        && val_no_root
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
     {
-        match val.rsplit_once('.') {
+        match val_no_root.rsplit_once('.') {
             Some((_, tld)) if !tld.is_empty() && tld.chars().all(|c| c.is_ascii_alphabetic()) => {
                 return true;
             }
@@ -480,11 +582,14 @@ pub(crate) async fn validate_prompt_destinations(
     for (key, raw) in prompts.iter() {
         let lkey = key.to_ascii_lowercase();
         let is_dest_key = PROMPT_DESTINATION_KEYS.contains(&lkey.as_str());
-        let Some(candidate) = extract_ssrf_candidate(raw) else {
+        let trimmed_raw = raw.trim();
+        let Some(candidate) = extract_ssrf_candidate(trimmed_raw) else {
             // `extract_ssrf_candidate` yields `None` for host-less URLs such as
             // `file:///etc/passwd`; still check `is_blocked_target` so blocked
             // schemes cannot slip past the destination validator.
-            if (is_dest_key || looks_like_destination(raw)) && is_blocked_target(raw) {
+            if (is_dest_key || looks_like_destination(trimmed_raw))
+                && is_blocked_target(trimmed_raw)
+            {
                 return Err((
                     "SSRF_BLOCKED",
                     format!("Prompt '{key}' targets a blocked scheme or address range"),
@@ -652,6 +757,15 @@ pub(crate) async fn resolve_and_check_typed(
         return Err(SsrfCheckError::Blocked(
             "target blocked by SSRF filter".to_string(),
         ));
+    }
+    // Non-URL CIDR ranges that survived `is_blocked_target` above do not
+    // overlap any blocked prefix and have no hostname to DNS-resolve.
+    let trimmed = target.trim();
+    if !trimmed.contains("://")
+        && trimmed.contains('/')
+        && trimmed.parse::<ipnetwork::IpNetwork>().is_ok()
+    {
+        return Ok(vec![]);
     }
     let host_only = extract_ssrf_candidate(target)
         .map(|h| h.to_lowercase())
@@ -898,13 +1012,14 @@ async fn api_dispatcher(
             }
         }
     };
-    // A non-object, non-null JSON body (array/string/number) cannot merge
-    // into the params map; previously it silently became `{}` and the
-    // request proceeded with query params only. Reject it explicitly.
-    // (Empty body arrives as Null and still maps to an empty object.)
+    // A non-object, non-null JSON body (array/string/number) cannot merge into
+    // the params map — EXCEPT `POST /api/creds/import`, where ArcticFox sends a
+    // raw JSON array of credentials. Reject all other non-object bodies cleanly.
+    let is_creds_import = method.as_str() == "POST" && head == "creds" && sub == Some("import");
     let body_obj = match &body_value {
         Value::Object(o) => o.clone(),
         Value::Null => serde_json::Map::new(),
+        Value::Array(_) if is_creds_import => serde_json::Map::new(),
         _ => {
             return err_resp(
                 StatusCode::BAD_REQUEST,
@@ -977,31 +1092,9 @@ async fn api_dispatcher(
         }
         ("GET", "module", Some(_), _) => {
             // /api/module/<modulepath...> — everything after /module/ is the module path.
-            let module_path = &path["/module/".len()..];
+            let module_path = path.strip_prefix("/module/").unwrap_or("");
             params.insert("path".to_string(), Value::String(module_path.to_string()));
             "module_info"
-        }
-        // ArcticFox-compatible: POST /api/modules/{module}/run — module name in URL path.
-        //
-        // The path value is inserted AFTER the body merge: previously the body
-        // keys overwrote it, so `POST /api/modules/scanners/foo/run` with body
-        // `{"module":"exploits/bar"}` ran `exploits/bar` and attributed the run
-        // in the access log to `foo`.
-        ("POST", "modules", Some(_), Some("run")) => {
-            body_into_params!(params, body_obj);
-            if let Some(module_name) = sub {
-                params.insert("module".to_string(), Value::String(module_name.to_string()));
-            }
-            "run_module"
-        }
-        // ArcticFox-compatible: POST /api/modules/{module}/check — module check
-        // (runs module.check() if the module exposes one, otherwise returns 404).
-        ("POST", "modules", Some(_), Some("check")) => {
-            body_into_params!(params, body_obj);
-            if let Some(module_name) = sub {
-                params.insert("module".to_string(), Value::String(module_name.to_string()));
-            }
-            "check_module"
         }
 
         // ── Run / Check / Honeypot ──────────────────────────────────
@@ -1392,12 +1485,25 @@ pub(crate) async fn start_api_server(
     });
 
     // Expire the enrollment token after the TTL by dropping it from the shared
-    // state: the register-key handler already answers a missing token with
-    // "already used; rotate via the PQ session instead", so clearing it here
-    // needs no change to that path. A re-arm after expiry is intentionally NOT
-    // offered — key rotation must go through an established PQ session.
+    // Bind the TCP listener BEFORE spawning background maintenance tasks so a
+    // bind error (e.g. EADDRINUSE) never leaks background tasks retaining
+    // `Arc<PqSharedState>`, and abort both tasks automatically when the server
+    // exits via an RAII Drop guard.
+    let listener = tokio::net::TcpListener::bind(bind_address)
+        .await
+        .context(format!("Failed to bind to {}", bind_address))?;
+
+    struct AbortOnDrop(Vec<tokio::task::JoinHandle<()>>);
+    impl Drop for AbortOnDrop {
+        fn drop(&mut self) {
+            for handle in &self.0 {
+                handle.abort();
+            }
+        }
+    }
+
     let enrollment_expiry_state = pq_state.clone();
-    tokio::spawn(async move {
+    let expiry_handle = tokio::spawn(async move {
         tokio::time::sleep(std::time::Duration::from_secs(ENROLLMENT_TOKEN_TTL_SECS)).await;
         let mut slot = enrollment_expiry_state.enrollment_token.lock().await;
         if slot.take().is_some() {
@@ -1418,20 +1524,10 @@ pub(crate) async fn start_api_server(
 
     let cleanup_sessions = pq_state.sessions.clone();
     let cleanup_rate_limiter = pq_state.handshake_rate_limiter.clone();
-    tokio::spawn(async move {
+    let cleanup_handle = tokio::spawn(async move {
         let mut interval = tokio::time::interval(std::time::Duration::from_secs(300));
         loop {
             interval.tick().await;
-            // Two-phase cleanup: first take a SHORT read lock to scan
-            // last_activity (locking each session's mutex non-blockingly),
-            // then take the write lock only to remove the doomed entries.
-            // This keeps the map readable during the bulk of the work.
-            //
-            // The removal phase RE-CHECKS `last_activity` under the write lock:
-            // a session can become active (a WebSocket frame, an API call)
-            // between the scan and the removal, and deleting it there killed a
-            // live PQ session — its client lost the channel mid-request with no
-            // way to tell why.
             let doomed: Vec<[u8; 16]> = {
                 let store = cleanup_sessions.read().await;
                 let mut out = Vec::new();
@@ -1453,8 +1549,6 @@ pub(crate) async fn start_api_server(
                             Ok(sess) => {
                                 sess.last_activity.elapsed() >= std::time::Duration::from_secs(3600)
                             }
-                            // Busy means another task is actively working on this
-                            // session right now: it is not idle, so keep it.
                             Err(e) => {
                                 tracing::debug!(
                                     "pq session {id:02x?} busy during idle sweep ({e}) — keeping it"
@@ -1482,10 +1576,6 @@ pub(crate) async fn start_api_server(
             }
 
             let mut limiter = cleanup_rate_limiter.lock().await;
-            // Use the SAME window the request path gates on: the old 120 s
-            // value disagreed with `HANDSHAKE_RATE_WINDOW_SECS` (60 s), so an
-            // entry could be pruned while its timestamps still counted toward
-            // the per-IP limit, or kept long after they stopped counting.
             let window =
                 std::time::Duration::from_secs(crate::pq_middleware::HANDSHAKE_RATE_WINDOW_SECS);
             limiter.retain(|_, timestamps| {
@@ -1494,15 +1584,13 @@ pub(crate) async fn start_api_server(
             });
         }
     });
+    let bg_tasks = AbortOnDrop(vec![expiry_handle, cleanup_handle]);
 
     // The PQ middleware MUST be the outermost wrapper for /api/* so it can
     // see the encrypted body before any extractor tries to parse it. Mount
     // it as a `route_layer` so it only runs on the /api/* surface and not
     // on /health, /pq/handshake, /pq/ws which speak their own protocols.
     let api_router: Router = Router::new()
-        // Specific routes BEFORE the catch-all so the dispatcher doesn't
-        // swallow them. Identity revocation lives behind the PQ middleware
-        // so the request is AEAD-authenticated by an existing client.
         .route(
             "/api/pq/revoke-key",
             post(crate::pq_middleware::revoke_key_handler),
@@ -1512,8 +1600,6 @@ pub(crate) async fn start_api_server(
             crate::pq_middleware::pq_middleware,
         ));
 
-    // Cap the JSON request body explicitly. Axum's default is 2 MiB, but we
-    // pin it here so a future caller can't disable it upstream by accident.
     const MAX_REQUEST_BODY: usize = 2 * 1024 * 1024;
 
     let app = Router::new()
@@ -1532,8 +1618,14 @@ pub(crate) async fn start_api_server(
         .layer(axum::Extension(pq_state))
         .layer(ServiceBuilder::new().layer(TraceLayer::new_for_http()));
 
-    println!("Server running on http://{}", bind_address);
-    println!("Transport: Post-Quantum encryption (ML-KEM-768 + X25519 + ChaCha20-Poly1305)");
+    let bound_addr = listener
+        .local_addr()
+        .map(|a| a.to_string())
+        .unwrap_or_else(|_| bind_address.to_string());
+    println!("Server running on http://{}", bound_addr);
+    println!(
+        "Transport: Post-Quantum encryption (ML-KEM-1024 + Classic McEliece + X25519 + ChaCha20-Poly1305)"
+    );
     println!(
         "Endpoints: GET /health, POST /pq/handshake, POST /pq/register-key, GET /pq/ws, ALL /api/*"
     );
@@ -1554,7 +1646,10 @@ pub(crate) async fn start_api_server(
         "Bootstrap a client by POSTing its PQ public keys + this".dimmed()
     );
     println!("{}", "token to POST /pq/register-key:".dimmed());
-    println!("{}", "  { token, name, x25519_pub, mlkem_ek }".dimmed());
+    println!(
+        "{}",
+        "  { token, name, x25519_pub, mlkem_ek, mceliece_pub }".dimmed()
+    );
     println!(
         "{}",
         format!(
@@ -1570,10 +1665,6 @@ pub(crate) async fn start_api_server(
     );
     println!();
 
-    let listener = tokio::net::TcpListener::bind(bind_address)
-        .await
-        .context(format!("Failed to bind to {}", bind_address))?;
-
     axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
@@ -1581,6 +1672,7 @@ pub(crate) async fn start_api_server(
     .await
     .context("API server error")?;
 
+    drop(bg_tasks);
     Ok(())
 }
 

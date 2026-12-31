@@ -8,7 +8,6 @@
 
 use anyhow::{Context, Result, anyhow};
 use ssh2::Session;
-use std::net::ToSocketAddrs;
 use std::time::Duration;
 use tokio::{task::spawn_blocking, time::timeout};
 
@@ -47,6 +46,9 @@ pub(crate) fn info() -> crate::module_info::ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     creds_helper::run(
         ctx,
         CredsRun {
@@ -58,15 +60,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             skip_precheck: false,
         },
         |host, port, user, pass, timeout| async move {
-            let addr = crate::utils::network::format_host_port(&host, port);
-            probe(&addr, &user, &pass, timeout).await
+            probe(&host, port, &user, &pass, timeout).await
         },
     )
     .await
 }
 
-async fn probe(addr: &str, user: &str, pass: &str, timeout_duration: Duration) -> LoginResult {
-    match try_ssh_login(addr, user, pass, timeout_duration).await {
+async fn probe(
+    host: &str,
+    port: u16,
+    user: &str,
+    pass: &str,
+    timeout_duration: Duration,
+) -> LoginResult {
+    match try_ssh_login(host, port, user, pass, timeout_duration).await {
         Ok(true) => LoginResult::Success,
         Ok(false) => LoginResult::AuthFailed,
         Err(e) => LoginResult::Error {
@@ -77,27 +84,24 @@ async fn probe(addr: &str, user: &str, pass: &str, timeout_duration: Duration) -
 }
 
 async fn try_ssh_login(
-    normalized_addr: &str,
+    host: &str,
+    port: u16,
     user: &str,
     pass: &str,
     timeout_duration: Duration,
 ) -> Result<bool> {
+    let socket_addr = crate::utils::network::resolve_host_port_one(host, port)
+        .await
+        .with_context(|| {
+            format!(
+                "Cannot resolve address {}",
+                crate::utils::network::format_host_port(host, port)
+            )
+        })?;
     let user_owned = user.to_string();
     let pass_owned = pass.to_string();
-    let addr_owned = normalized_addr.to_string();
 
     let handle = spawn_blocking(move || {
-        let socket_addr: std::net::SocketAddr = addr_owned
-            .parse()
-            .or_else(|e| {
-                tracing::debug!("SSH addr parse failed ({e:#}), falling back to DNS");
-                addr_owned.to_socket_addrs().and_then(|mut a| {
-                    a.next().ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::NotFound, "No addresses resolved")
-                    })
-                })
-            })
-            .with_context(|| format!("Cannot resolve address {}", addr_owned))?;
         let tcp = crate::utils::blocking_tcp_connect(&socket_addr, timeout_duration)
             .context("Connection error")?;
         tcp.set_read_timeout(Some(timeout_duration))?;

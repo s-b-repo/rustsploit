@@ -4,21 +4,53 @@ use anyhow::{Context, Result};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 
+/// Hard upper bound on an imported nmap XML file (64 MiB) so an oversized or
+/// malicious file cannot OOM the process.
+const MAX_NMAP_XML_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Read a bounded UTF-8 file refusing symlinks (`O_NOFOLLOW` on Unix).
+async fn read_xml_bounded(path: &Path) -> Result<String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    opts.custom_flags(crate::native::io::O_NOFOLLOW);
+
+    let file = opts
+        .open(path)
+        .await
+        .with_context(|| format!("Failed to open nmap XML '{}'", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(MAX_NMAP_XML_BYTES.saturating_add(1))
+        .read_to_end(&mut raw)
+        .await
+        .with_context(|| format!("Failed to read nmap XML '{}'", path.display()))?;
+    if u64::try_from(raw.len()).unwrap_or(u64::MAX) > MAX_NMAP_XML_BYTES {
+        anyhow::bail!(
+            "nmap XML '{}' exceeds the {} MiB import cap",
+            path.display(),
+            MAX_NMAP_XML_BYTES / (1024 * 1024)
+        );
+    }
+    String::from_utf8(raw)
+        .with_context(|| format!("nmap XML '{}' is not valid UTF-8", path.display()))
+}
+
 /// Import hosts/services from an nmap XML scan into the active workspace.
 ///
 /// Real nmap output writes `<address addr="1.2.3.4" addrtype="ipv4"/>` and
 /// `<service name="http" product="Apache" version="2.4"/>` as SELF-CLOSING
-/// (empty) elements. The old parser only matched `Event::Start`, so a real
-/// scan imported as (0, 0) — silently. It also ignored `addrtype`, letting a
-/// MAC address overwrite the IP host key, and miscounted hosts.
+/// (empty) elements. Ports close before `</host>`, so ports are buffered per
+/// `<host>` and flushed *after* `track_host()` (otherwise `add_service()`
+/// rejects every port for an untracked host). Hosts marked `<status state="down"/>`
+/// are skipped, and `<hostname name="..."/>` is recorded with the host.
 ///
-/// Counts: one host per `<host>` element that carried an IP address; one
-/// service per `<port>` with a parseable portid, protocol, and a `<state>`
-/// of `open` (when a state element is present).
+/// Counts: one host per active `<host>` element that carried an IP address and
+/// landed in the workspace; one service per open `<port>` that landed in the
+/// workspace.
 pub async fn import_nmap_xml(path: &Path) -> Result<(usize, usize)> {
-    let content = tokio::fs::read_to_string(path)
-        .await
-        .with_context(|| format!("Failed to read nmap XML '{}'", path.display()))?;
+    let content = read_xml_bounded(path).await?;
 
     let mut reader = Reader::from_str(&content);
     reader.config_mut().trim_text(true);
@@ -28,18 +60,19 @@ pub async fn import_nmap_xml(path: &Path) -> Result<(usize, usize)> {
     let mut services = 0usize;
     let mut buf = Vec::new();
 
-    let mut current_host: Option<String> = None;
-    let mut host_imported = false;
-
     // Open-<port> state (a Start port's children follow until its End).
     struct OpenPort {
-        host: String,
         portid: u16,
         protocol: String,
         service_name: String,
         version: Option<String>,
         is_open: Option<bool>,
     }
+
+    let mut current_host: Option<String> = None;
+    let mut current_hostname: Option<String> = None;
+    let mut host_is_down = false;
+    let mut pending_ports: Vec<OpenPort> = Vec::new();
     let mut open_port: Option<OpenPort> = None;
 
     fn attr_str(e: &BytesStart<'_>, key: &[u8]) -> Option<String> {
@@ -63,6 +96,24 @@ pub async fn import_nmap_xml(path: &Path) -> Result<(usize, usize)> {
             && addr.parse::<std::net::IpAddr>().is_ok()
         {
             *current_host = Some(addr);
+        }
+    }
+
+    fn handle_hostname(e: &BytesStart<'_>, current_hostname: &mut Option<String>) {
+        if current_hostname.is_some() {
+            return;
+        }
+        if let Some(name) = attr_str(e, b"name") {
+            let trimmed = name.trim();
+            if !trimmed.is_empty() {
+                *current_hostname = Some(trimmed.to_string());
+            }
+        }
+    }
+
+    fn handle_status(e: &BytesStart<'_>, host_is_down: &mut bool) {
+        if let Some(state) = attr_str(e, b"state") {
+            *host_is_down = state.eq_ignore_ascii_case("down");
         }
     }
 
@@ -92,24 +143,75 @@ pub async fn import_nmap_xml(path: &Path) -> Result<(usize, usize)> {
         }
     }
 
+    async fn flush_host(
+        current_host: &mut Option<String>,
+        current_hostname: &mut Option<String>,
+        host_is_down: &mut bool,
+        pending_ports: &mut Vec<OpenPort>,
+        open_port: &mut Option<OpenPort>,
+        hosts: &mut usize,
+        services: &mut usize,
+    ) {
+        if let Some(p) = open_port.take()
+            && p.portid > 0
+            && !p.protocol.is_empty()
+            && p.is_open != Some(false)
+        {
+            pending_ports.push(p);
+        }
+        let host = current_host.take();
+        let hostname = current_hostname.take();
+        let down = *host_is_down;
+        *host_is_down = false;
+        let ports = std::mem::take(pending_ports);
+
+        if down {
+            return;
+        }
+        if let Some(host) = host {
+            if crate::workspace::track_host(&host, hostname.as_deref(), None).await {
+                *hosts += 1;
+                for p in ports {
+                    if crate::workspace::track_service(
+                        &host,
+                        p.portid,
+                        &p.protocol,
+                        &p.service_name,
+                        p.version.as_deref(),
+                    )
+                    .await
+                    {
+                        *services += 1;
+                    }
+                }
+            }
+        }
+    }
+
     loop {
         match reader.read_event_into(&mut buf) {
             Ok(Event::Start(ref e)) => match e.name().as_ref() {
+                b"host" => {
+                    current_host = None;
+                    current_hostname = None;
+                    host_is_down = false;
+                    pending_ports.clear();
+                    open_port = None;
+                }
+                b"status" => handle_status(e, &mut host_is_down),
                 b"address" => handle_address(e, &mut current_host),
+                b"hostname" => handle_hostname(e, &mut current_hostname),
                 b"port" => {
-                    if let Some(ref host) = current_host {
-                        let portid = attr_str(e, b"portid")
-                            .and_then(|s| s.parse::<u16>().ok())
-                            .unwrap_or(0);
-                        open_port = Some(OpenPort {
-                            host: host.clone(),
-                            portid,
-                            protocol: attr_str(e, b"protocol").unwrap_or_else(String::new),
-                            service_name: String::new(),
-                            version: None,
-                            is_open: None,
-                        });
-                    }
+                    let portid = attr_str(e, b"portid")
+                        .and_then(|s| s.parse::<u16>().ok())
+                        .unwrap_or(0);
+                    open_port = Some(OpenPort {
+                        portid,
+                        protocol: attr_str(e, b"protocol").unwrap_or_else(String::new),
+                        service_name: String::new(),
+                        version: None,
+                        is_open: None,
+                    });
                 }
                 b"service" => {
                     if let Some(ref mut p) = open_port {
@@ -125,7 +227,9 @@ pub async fn import_nmap_xml(path: &Path) -> Result<(usize, usize)> {
                 _ => {}
             },
             Ok(Event::Empty(ref e)) => match e.name().as_ref() {
+                b"status" => handle_status(e, &mut host_is_down),
                 b"address" => handle_address(e, &mut current_host),
+                b"hostname" => handle_hostname(e, &mut current_hostname),
                 b"service" => {
                     if let Some(ref mut p) = open_port {
                         handle_service_attrs(e, &mut p.service_name, &mut p.version);
@@ -138,18 +242,17 @@ pub async fn import_nmap_xml(path: &Path) -> Result<(usize, usize)> {
                     }
                 }
                 b"port" => {
-                    // A self-closing <port/> carries no service child; record
-                    // what we can (it still counts as a seen service if open
-                    // is unknown — nmap only emits this shape for bare ports).
-                    if let (Some(ref host), Some(portid)) = (
-                        current_host.as_ref(),
-                        attr_str(e, b"portid").and_then(|s| s.parse::<u16>().ok()),
-                    ) {
+                    if let Some(portid) = attr_str(e, b"portid").and_then(|s| s.parse::<u16>().ok())
+                    {
                         let protocol = attr_str(e, b"protocol").unwrap_or_else(String::new);
                         if portid > 0 && !protocol.is_empty() {
-                            crate::workspace::track_service(host, portid, &protocol, "", None)
-                                .await;
-                            services += 1;
+                            pending_ports.push(OpenPort {
+                                portid,
+                                protocol,
+                                service_name: String::new(),
+                                version: None,
+                                is_open: None,
+                            });
                         }
                     }
                 }
@@ -162,26 +265,20 @@ pub async fn import_nmap_xml(path: &Path) -> Result<(usize, usize)> {
                         && !p.protocol.is_empty()
                         && p.is_open != Some(false)
                     {
-                        crate::workspace::track_service(
-                            &p.host,
-                            p.portid,
-                            &p.protocol,
-                            &p.service_name,
-                            p.version.as_deref(),
-                        )
-                        .await;
-                        services += 1;
+                        pending_ports.push(p);
                     }
                 }
                 b"host" => {
-                    if let Some(ref host) = current_host
-                        && !host_imported
-                    {
-                        crate::workspace::track_host(host, None, None).await;
-                        hosts += 1;
-                    }
-                    current_host = None;
-                    host_imported = false;
+                    flush_host(
+                        &mut current_host,
+                        &mut current_hostname,
+                        &mut host_is_down,
+                        &mut pending_ports,
+                        &mut open_port,
+                        &mut hosts,
+                        &mut services,
+                    )
+                    .await;
                 }
                 _ => {}
             },
@@ -199,27 +296,16 @@ pub async fn import_nmap_xml(path: &Path) -> Result<(usize, usize)> {
     }
 
     // A truncated file (no closing </host>) still yields its last host.
-    if let Some(ref host) = current_host
-        && !host_imported
-    {
-        crate::workspace::track_host(host, None, None).await;
-        hosts += 1;
-    }
-    if let Some(p) = open_port.take()
-        && p.portid > 0
-        && !p.protocol.is_empty()
-        && p.is_open != Some(false)
-    {
-        crate::workspace::track_service(
-            &p.host,
-            p.portid,
-            &p.protocol,
-            &p.service_name,
-            p.version.as_deref(),
-        )
-        .await;
-        services += 1;
-    }
+    flush_host(
+        &mut current_host,
+        &mut current_hostname,
+        &mut host_is_down,
+        &mut pending_ports,
+        &mut open_port,
+        &mut hosts,
+        &mut services,
+    )
+    .await;
 
     Ok((hosts, services))
 }

@@ -166,7 +166,7 @@ const DEFAULT_MAX_RUNNING: usize = 5;
 
 /// Manages background jobs.
 pub struct JobManager {
-    jobs: RwLock<HashMap<u32, Job>>,
+    jobs: Arc<RwLock<HashMap<u32, Job>>>,
     max_running: AtomicU32,
     event_tx: broadcast::Sender<JobEvent>,
 }
@@ -175,7 +175,7 @@ impl JobManager {
     pub(crate) fn new() -> Self {
         let (event_tx, _) = broadcast::channel(256);
         Self {
-            jobs: RwLock::new(HashMap::new()),
+            jobs: Arc::new(RwLock::new(HashMap::new())),
             max_running: AtomicU32::new(DEFAULT_MAX_RUNNING as u32),
             event_tx,
         }
@@ -233,8 +233,8 @@ impl JobManager {
     /// `is_finished()` fallback in `list()`/`get_detail()`. Only transitions a
     /// job that is still `Running` (a `kill()` that already set `Cancelled`
     /// must win), and stamps `finished_at` for retention.
-    fn record_terminal(&self, id: u32, status: JobStatus) {
-        let mut jobs = self.jobs.write().unwrap_or_else(|e| e.into_inner());
+    fn record_terminal_in(jobs_lock: &RwLock<HashMap<u32, Job>>, id: u32, status: JobStatus) {
+        let mut jobs = jobs_lock.write().unwrap_or_else(|e| e.into_inner());
         if let Some(job) = jobs.get_mut(&id) {
             if matches!(job.status, JobStatus::Running) {
                 job.status = status;
@@ -243,6 +243,10 @@ impl JobManager {
                 job.finished_at = Some(std::time::Instant::now());
             }
         }
+    }
+
+    fn record_terminal(&self, id: u32, status: JobStatus) {
+        Self::record_terminal_in(&self.jobs, id, status);
     }
 
     /// Mark a background job as successfully completed. Called by the spawned
@@ -325,6 +329,9 @@ impl JobManager {
         }
 
         if jobs.len() >= MAX_JOBS {
+            // Refresh finished handles before pruning so completed/aborted
+            // tasks without a stamped `finished_at` are eligible for eviction.
+            Self::refresh_terminal(&mut jobs);
             let now = std::time::Instant::now();
             // First recovery: drop finished jobs past their retention window,
             // which frees the newest finished ids first.
@@ -373,6 +380,7 @@ impl JobManager {
         let evt_module = module.clone();
         let evt_target = target.clone();
         let event_tx = self.event_tx.clone();
+        let jobs_for_task = Arc::clone(&self.jobs);
 
         // `tokio::spawn` does NOT inherit the `CURRENT_TENANT` task-local, so a
         // background job would otherwise run against the process-global stores
@@ -444,14 +452,10 @@ impl JobManager {
                 })
                 .catch_unwind()
             };
-            // Keep a copy of the tenant id for the terminal-status updates below:
-            // they run OUTSIDE the CURRENT_TENANT scope (only `run_fut` is
-            // scoped), and a tenant job is registered in that tenant's own
-            // JobManager, not the global one — so the terminal transition must be
-            // applied to the same per-tenant manager (resolved via this id),
-            // otherwise the job is stuck reporting Running and never records
-            // Completed/Failed/Cancelled.
-            let tenant_for_status = tenant_for_task.clone();
+            // Keep the spawned task updating THIS JobManager directly (via
+            // `jobs_for_task`) instead of re-resolving through `tenant::resolve_for`
+            // or `JOB_MANAGER`, so ephemeral/rejected/custom managers always
+            // record terminal status accurately.
             // Re-establish the tenant context dropped by `tokio::spawn` so the
             // module's loot/hosts/findings and cfg_prompt lookups resolve to the
             // requesting tenant's stores (or stay global when spawned from CLI).
@@ -541,7 +545,12 @@ impl JobManager {
                     }
                 })
             };
-            tokio::select! {
+            enum OutcomeKind {
+                Completed,
+                Failed(String),
+                Cancelled,
+            }
+            let final_outcome = tokio::select! {
                 result = run_fut => {
                     let result = match result {
                         Ok(inner) => inner,
@@ -557,69 +566,52 @@ impl JobManager {
                         }
                     };
                     match result {
-                        Ok(_) => {
-                            // Persist the terminal status into the durable Job
-                            // record so a finished job is reported as Completed
-                            // explicitly rather than via the is_finished()
-                            // fallback (which can't distinguish success/failure).
-                            match &tenant_for_status {
-                                Some(tid) => match crate::tenant::resolve_for(tid) {
-                                    Ok(s) => s.job_manager().mark_completed(id),
-                                    Err(e) => tracing::warn!("job {}: could not resolve tenant '{}' to record completion: {}", id, tid, e),
-                                },
-                                None => JOB_MANAGER.mark_completed(id),
-                            }
-                            prog_clone.push_line(format!("[+] Completed: {} against {}", mod_clone, tgt_clone));
-                            crate::mprintln!("\n{}", format!("[*] Job completed: {} against {}", mod_clone, tgt_clone).green());
-                            if let Err(e) = event_tx.send(JobEvent::Completed { id }) {
-                                tracing::debug!("No WS subscribers for job event: {}", e);
-                            }
-                        }
-                        Err(e) => {
-                            let msg = e.to_string();
-                            // Persist the failure reason into the durable Job
-                            // record so operators polling list()/get_detail()
-                            // see Failed(msg), not a misleading "Completed".
-                            match &tenant_for_status {
-                                Some(tid) => match crate::tenant::resolve_for(tid) {
-                                    Ok(s) => s.job_manager().mark_failed(id, msg.clone()),
-                                    Err(e) => tracing::warn!("job {}: could not resolve tenant '{}' to record failure: {}", id, tid, e),
-                                },
-                                None => JOB_MANAGER.mark_failed(id, msg.clone()),
-                            }
-                            prog_clone.push_line(format!("[-] Failed: {} - {}", mod_clone, msg));
-                            crate::meprintln!("\n{}", format!("[!] Job failed: {} - {}", mod_clone, msg).red());
-                            if let Err(e) = event_tx.send(JobEvent::Failed { id, error: msg }) {
-                                tracing::debug!("No WS subscribers for job event: {}", e);
-                            }
-                        }
+                        Ok(_) => OutcomeKind::Completed,
+                        Err(e) => OutcomeKind::Failed(e.to_string()),
                     }
                 }
                 _ = async { while rx.changed().await.is_ok() { if *rx.borrow() { break; } } } => {
-                    // kill() already set status = Cancelled under the write lock;
-                    // record_terminal() won't overwrite it. This is a no-op for
-                    // status but ensures finished_at is stamped if kill() raced.
-                    match &tenant_for_status {
-                        Some(tid) => match crate::tenant::resolve_for(tid) {
-                            Ok(s) => s.job_manager().record_terminal(id, JobStatus::Cancelled),
-                            Err(e) => tracing::warn!("job {}: could not resolve tenant '{}' to record cancellation: {}", id, tid, e),
-                        },
-                        None => JOB_MANAGER.record_terminal(id, JobStatus::Cancelled),
-                    }
-                    prog_clone.push_line(format!("[!] Cancelled: {}", mod_clone));
-                    crate::mprintln!("\n{}", format!("[*] Job cancelled: {}", mod_clone).yellow());
-                    if let Err(e) = event_tx.send(JobEvent::Cancelled { id }) {
-                        tracing::debug!("No WS subscribers for job event: {}", e);
-                    }
+                    OutcomeKind::Cancelled
                 }
-            }
-            // Stop the output drainer and flush any remaining captured output so
-            // the final lines of the run are visible in get_output().
+            };
+            // Stop and await the output/counter drainer BEFORE marking the job
+            // terminal, pushing the completion banner, or broadcasting the
+            // terminal JobEvent so clients reacting to completion observe 100%
+            // of captured lines and final target counters.
             if let Err(e) = stop_tx.send(true) {
                 tracing::warn!("job output drainer stop signal failed: {e}");
             }
             if let Err(e) = drainer.await {
                 tracing::warn!("job output drainer join failed: {e}");
+            }
+            match final_outcome {
+                OutcomeKind::Completed => {
+                    Self::record_terminal_in(&jobs_for_task, id, JobStatus::Completed);
+                    prog_clone.push_line(format!(
+                        "[+] Completed: {} against {}",
+                        mod_clone, tgt_clone
+                    ));
+                    tracing::info!(job_id = id, module = %mod_clone, target = %tgt_clone, "Job completed");
+                    if let Err(e) = event_tx.send(JobEvent::Completed { id }) {
+                        tracing::debug!("No WS subscribers for job event: {}", e);
+                    }
+                }
+                OutcomeKind::Failed(msg) => {
+                    Self::record_terminal_in(&jobs_for_task, id, JobStatus::Failed(msg.clone()));
+                    prog_clone.push_line(format!("[-] Failed: {} - {}", mod_clone, msg));
+                    tracing::warn!(job_id = id, module = %mod_clone, error = %msg, "Job failed");
+                    if let Err(e) = event_tx.send(JobEvent::Failed { id, error: msg }) {
+                        tracing::debug!("No WS subscribers for job event: {}", e);
+                    }
+                }
+                OutcomeKind::Cancelled => {
+                    Self::record_terminal_in(&jobs_for_task, id, JobStatus::Cancelled);
+                    prog_clone.push_line(format!("[!] Cancelled: {}", mod_clone));
+                    tracing::info!(job_id = id, module = %mod_clone, "Job cancelled");
+                    if let Err(e) = event_tx.send(JobEvent::Cancelled { id }) {
+                        tracing::debug!("No WS subscribers for job event: {}", e);
+                    }
+                }
             }
             // The task is done: release the slot (see `kill` for the reader).
             task_alive_for_task.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -682,52 +674,45 @@ impl JobManager {
                 crate::meprintln!("[!] Job {} already finished ({}).", id, job.status);
                 return false;
             }
-            if let Err(e) = job.cancel_tx.send(true) {
-                crate::meprintln!("[!] Job cancel signal error: {}", e);
-            }
-            // Trigger cooperative cancellation visible to module code via
-            // `crate::context::is_cancelled()`. Idempotent — safe to call
-            // even if the watch::Sender already fired.
+            // Trigger cooperative cancellation first so `run_fut` can observe
+            // `context::is_cancelled()`, flush checkpoints, run cleanup hooks,
+            // and route already-discovered findings during the 2s grace window.
+            // `cancel_tx` is fired by the supervisor below ONLY if the task
+            // does not unwind cooperatively before the grace deadline expires.
             job.cancel_token.cancel();
             job.status = JobStatus::Cancelled;
             if job.finished_at.is_none() {
                 job.finished_at = Some(std::time::Instant::now());
             }
-            // The JoinHandle STAYS in the job. `running_count()` (and the
-            // `spawn` admission check) count a job whose task is still alive,
-            // so taking the handle out here released the concurrency slot
-            // while the module task could keep running through its whole
-            // grace window — `max_running` was exceeded by exactly the number
-            // of jobs in that window, which is the very limit the counter
-            // exists to enforce. Freeing the slot now has to wait until the
-            // task has actually stopped, which the supervisor below
-            // confirms via `task_alive`.
-            job.handle
-                .as_ref()
-                .map(|h| (h.abort_handle(), job.task_alive.clone()))
+            job.handle.as_ref().map(|h| {
+                (
+                    h.abort_handle(),
+                    job.task_alive.clone(),
+                    job.cancel_tx.clone(),
+                )
+            })
         };
-        if let Some((abort_handle, task_alive)) = supervision {
-            // Report the true state: the operator asked to stop the job, but
-            // the task is still unwinding and its slot stays occupied until
-            // it has exited (or been hard-aborted).
+        if let Some((abort_handle, task_alive, cancel_tx)) = supervision {
             crate::meprintln!(
                 "[!] Job {} is stopping — its slot stays in use until the task exits.",
                 id
             );
-            // Supervise the shutdown: give the job its 2s grace to honour the
-            // cooperative cancel, then hard-abort. Logged via tracing so a
-            // panic in the supervisor itself isn't silently swallowed.
             tokio::spawn(async move {
-                let deadline =
-                    tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
                 loop {
                     if !task_alive.load(std::sync::atomic::Ordering::SeqCst) {
-                        // The task is gone: `is_finished()` is true for every
-                        // slot-accounting path, so the slot is released here
-                        // and nowhere earlier.
                         return;
                     }
                     if tokio::time::Instant::now() >= deadline {
+                        if let Err(e) = cancel_tx.send(true) {
+                            tracing::debug!("Job {} cancel_tx send failed: {}", id, e);
+                        }
+                        // Give the select! arm a brief tick to flush the
+                        // output drainer cleanly before hard-aborting.
+                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                        if !task_alive.load(std::sync::atomic::Ordering::SeqCst) {
+                            return;
+                        }
                         tracing::warn!(
                             "Job {} did not exit within 2s grace — hard-aborting. Network connections, temp files, or global state may leak.",
                             id

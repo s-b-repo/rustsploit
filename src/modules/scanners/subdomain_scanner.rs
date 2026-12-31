@@ -166,19 +166,36 @@ impl std::fmt::Display for SubdomainResult {
     }
 }
 
+fn format_mb(bytes: u64) -> String {
+    let tenths = bytes.saturating_mul(10) / (1024 * 1024);
+    format!("{}.{}", tenths / 10, tenths % 10)
+}
+
 /// Resolve a hostname and return all IP addresses
 async fn resolve_subdomain(fqdn: &str, timeout_dur: Duration) -> Option<Vec<String>> {
-    let lookup_addr = format!("{}:80", fqdn);
+    let lookup_addr = crate::utils::network::format_host_port(fqdn, 80);
     match timeout(timeout_dur, tokio::net::lookup_host(&lookup_addr)).await {
         Ok(Ok(addrs)) => {
-            let ips: Vec<String> = addrs
+            let mut ips: Vec<String> = addrs
                 .map(|a| a.ip().to_string())
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
                 .collect();
-            if ips.is_empty() { None } else { Some(ips) }
+            if ips.is_empty() {
+                None
+            } else {
+                ips.sort();
+                Some(ips)
+            }
         }
-        _ => None,
+        Ok(Err(e)) => {
+            tracing::trace!("DNS lookup failed for {}: {}", fqdn, e);
+            None
+        }
+        Err(e) => {
+            tracing::trace!("DNS lookup timed out for {}: {}", fqdn, e);
+            None
+        }
     }
 }
 
@@ -189,37 +206,45 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .context("module requires a single-host target")?;
     display_banner();
 
-    // Clean domain: strip protocol, paths, ports
-    let domain = target
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or(target)
-        .split(':')
-        .next()
-        .unwrap_or(target)
-        .trim()
-        .to_lowercase();
-
-    if domain.is_empty() || !domain.contains('.') {
-        return Err(anyhow!(
-            "Invalid domain: '{}'. Provide a domain like 'example.com'",
-            target
-        ));
-    }
+    // Clean domain: strip protocol, userinfo, paths, ports, brackets, trailing dot
+    let domain = crate::utils::sanitize::sanitize_host(target)
+        .trim_end_matches('.')
+        .to_string();
 
     crate::mprintln!("{}", format!("[*] Target domain: {}", domain).cyan());
 
     let wordlist_choice =
         cfg_prompt_default("wordlist", "Wordlist (built-in / path to file)", "built-in").await?;
-    let concurrency =
-        cfg_prompt_int_range("concurrency", "Concurrent lookups", 20, 1, 200).await? as usize;
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "DNS timeout per lookup (seconds)", 5, 1, 300).await?
-            as u64;
+    let concurrency: usize = cfg_prompt_int_range("concurrency", "Concurrent lookups", 20, 1, 200)
+        .await?
+        .try_into()
+        .context("concurrency value out of range")?;
+    let timeout_secs: u64 =
+        cfg_prompt_int_range("timeout", "DNS timeout per lookup (seconds)", 5, 1, 300)
+            .await?
+            .try_into()
+            .context("timeout value out of range")?;
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
+    let output_path = if save_results {
+        let default_file = format!(
+            "subdomains_{}.txt",
+            domain.replace(['.', ':', '/', '[', ']', '\\'], "_")
+        );
+        Some(cfg_prompt_output_file("output_file", "Output file", &default_file).await?)
+    } else {
+        None
+    };
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    if domain.is_empty() || !domain.contains('.') || domain.parse::<std::net::IpAddr>().is_ok() {
+        return Err(anyhow!(
+            "Invalid domain: '{}'. Provide a domain like 'example.com'",
+            target
+        ));
+    }
 
     let timeout_dur = Duration::from_secs(timeout_secs);
 
@@ -244,8 +269,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             crate::mprintln!(
                 "{}",
                 format!(
-                    "[*] Large wordlist detected ({:.1} MB) — streaming in batches of {}",
-                    meta.len() as f64 / (1024.0 * 1024.0),
+                    "[*] Large wordlist detected ({} MB) — streaming in batches of {}",
+                    format_mb(meta.len()),
                     BATCH_SIZE
                 )
                 .cyan()
@@ -260,7 +285,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 .with_context(|| format!("Failed to read wordlist: {}", wordlist_choice))?;
             let v: Vec<String> = content
                 .lines()
-                .map(|l| l.trim().to_lowercase())
+                .map(|l| l.trim().trim_matches('.').to_lowercase())
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
                 .collect();
             WordlistSource::InMemory(v)
@@ -278,8 +303,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             crate::mprintln!(
                 "{}",
                 format!(
-                    "[*] Streaming wordlist ({:.1} MB, total unknown until processed)",
-                    *size as f64 / (1024.0 * 1024.0)
+                    "[*] Streaming wordlist ({} MB, total unknown until processed)",
+                    format_mb(*size)
                 )
                 .cyan()
             );
@@ -297,6 +322,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Wildcard detection: test multiple random non-existent subdomains to reduce false negatives
     let mut wildcard_hits: Vec<Vec<String>> = Vec::new();
     for i in 0..3u32 {
+        if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&domain).await;
         let probe = format!("xz9q7k{}r{}.{}", rand::random::<u32>(), i, domain);
         if let Some(ips) = resolve_subdomain(&probe, timeout_dur).await {
             wildcard_hits.push(ips);
@@ -340,9 +369,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         tested: Arc<AtomicU64>,
         found: Arc<AtomicU64>,
         semaphore: Arc<Semaphore>,
+        cancel: tokio_util::sync::CancellationToken,
     }
 
     async fn scan_batch(
+        ctx: &ModuleCtx,
         batch: Vec<String>,
         domain: &str,
         timeout_dur: Duration,
@@ -354,9 +385,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             tested,
             found,
             semaphore,
+            cancel,
         } = state;
         let mut handles = Vec::with_capacity(batch.len());
         for sub in batch {
+            if cancel.is_cancelled() || crate::context::is_cancelled() {
+                break;
+            }
             // Acquire the permit BEFORE tokio::spawn so that a 100k-line batch
             // doesn't materialize 100k task structs at once.
             let permit = match Arc::clone(semaphore).acquire_owned().await {
@@ -366,15 +401,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     break;
                 }
             };
+            ctx.rate_limit(domain).await;
             let domain = domain.to_string();
             let results = Arc::clone(results);
             let tested = Arc::clone(tested);
             let found = Arc::clone(found);
             let wf = wildcard_filter.clone();
+            let cancel_task = cancel.clone();
 
             handles.push(tokio::spawn(async move {
-                let _permit = permit;
-                if crate::context::is_cancelled() {
+                let permit = permit;
+                if cancel_task.is_cancelled() || crate::context::is_cancelled() {
+                    drop(permit);
                     return;
                 }
                 let fqdn = format!("{}.{}", sub, domain);
@@ -384,6 +422,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         && is_wildcard_subset(&ips, wildcard_ips)
                     {
                         tested.fetch_add(1, Ordering::Relaxed);
+                        drop(permit);
                         return;
                     }
                     crate::mprintln!("{}", format!("[+] {} -> {}", fqdn, ips.join(", ")).green());
@@ -394,9 +433,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         ips,
                     });
                 }
+                drop(permit);
 
                 let done = tested.fetch_add(1, Ordering::Relaxed) + 1;
-                if done.is_multiple_of(50) {
+                if done % 50 == 0 && !crate::utils::is_batch_mode() {
                     crate::mprint!(
                         "\r{} {} tested, {} found    ",
                         "[Progress]".cyan(),
@@ -421,26 +461,41 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         tested: Arc::clone(&tested),
         found: Arc::clone(&found),
         semaphore: Arc::clone(&semaphore),
+        cancel: ctx.cancel.clone(),
     };
 
     match source {
         WordlistSource::InMemory(batch) => {
-            scan_batch(batch, &domain, timeout_dur, wf_outer.clone(), &scan_state).await;
+            scan_batch(
+                ctx,
+                batch,
+                &domain,
+                timeout_dur,
+                wf_outer.clone(),
+                &scan_state,
+            )
+            .await;
         }
         WordlistSource::Streaming { path, size: _ } => {
             // Read batches on a blocking thread, send to async side via channel.
             let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<String>>(2);
             let read_path = path.clone();
+            let cancel_reader = ctx.cancel.clone();
             let reader_handle = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
                 crate::utils::load_lines_batched(&read_path, BATCH_SIZE, |raw_batch| {
+                    if cancel_reader.is_cancelled() || crate::context::is_cancelled() {
+                        return;
+                    }
                     // normalize per-line (lowercase, drop comments) on the reader thread
                     let cleaned: Vec<String> = raw_batch
                         .into_iter()
-                        .map(|l| l.trim().to_lowercase())
+                        .map(|l| l.trim().trim_matches('.').to_lowercase())
                         .filter(|l| !l.is_empty() && !l.starts_with('#'))
                         .collect();
                     if !cleaned.is_empty()
                         && let Err(e) = tx.blocking_send(cleaned)
+                        && !cancel_reader.is_cancelled()
+                        && !crate::context::is_cancelled()
                     {
                         crate::meprintln!("[!] Channel send failed: {}", e);
                     }
@@ -449,13 +504,25 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
             let mut batch_idx = 0usize;
             while let Some(batch) = rx.recv().await {
+                if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
+                    break;
+                }
                 batch_idx += 1;
                 crate::mprintln!(
                     "{}",
                     format!("[*] Batch {}: {} entries", batch_idx, batch.len()).cyan()
                 );
-                scan_batch(batch, &domain, timeout_dur, wf_outer.clone(), &scan_state).await;
+                scan_batch(
+                    ctx,
+                    batch,
+                    &domain,
+                    timeout_dur,
+                    wf_outer.clone(),
+                    &scan_state,
+                )
+                .await;
             }
+            drop(rx);
 
             match reader_handle.await {
                 Ok(Ok(total_lines)) => {
@@ -514,22 +581,23 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
-    if save_results && !results.is_empty() {
-        let default_file = format!("subdomains_{}.txt", domain.replace('.', "_"));
-        let output_path =
-            cfg_prompt_output_file("output_file", "Output file", &default_file).await?;
+    if let Some(ref output_path) = output_path
+        && !results.is_empty()
+    {
         let content = results
             .iter()
             .map(|r| r.to_string())
             .collect::<Vec<_>>()
             .join("\n");
         tokio::fs::write(
-            &output_path,
+            output_path,
             format!("Subdomain Enumeration - {}\n\n{}", domain, content),
         )
         .await
         .with_context(|| format!("Failed to write results to {}", output_path))?;
-        if let Err(e) = crate::utils::set_secure_permissions(&output_path, 0o600) {
+        if let Err(e) =
+            crate::utils::privilege::set_secure_permissions_async(output_path, 0o600).await
+        {
             crate::meprintln!("[!] Failed to set file permissions: {}", e);
         }
         crate::mprintln!(

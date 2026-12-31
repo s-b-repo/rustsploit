@@ -78,14 +78,14 @@ pub(crate) struct Cli {
     /// the `(module, target)`-derived default for this run, so a sweep can be
     /// continued after moving its target spelling (e.g. hostname → IP) or
     /// cloned onto a second pass.
-    #[arg(long, value_name = "SCAN_ID", requires = "module")]
+    #[arg(long, value_name = "SCAN_ID")]
     pub resume: Option<String>,
 
     /// Dry-run plan mode: resolve the module's options (same prompt-harvest a
     /// mass scan performs), print what WOULD run — target, host count,
     /// effective port/concurrency/timeout, precheck behaviour — and dispatch
     /// nothing. Useful for tuning a sweep before committing to it.
-    #[arg(long, requires = "module")]
+    #[arg(long)]
     pub plan: bool,
 
     /// Execute a resource script file on startup

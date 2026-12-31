@@ -43,6 +43,16 @@ fn module_timeout() -> Option<std::time::Duration> {
     }
 }
 
+struct RestoreStdoutGuard;
+
+impl Drop for RestoreStdoutGuard {
+    fn drop(&mut self) {
+        if let Err(e) = crate::native::io::restore_protocol_stdout() {
+            eprintln!("[MCP] failed to restore stdout on shutdown: {e}");
+        }
+    }
+}
+
 /// Run the MCP server over the official `rmcp` SDK on a stdio transport.
 ///
 /// The protocol channel (JSON-RPC over the original stdout) is isolated from
@@ -52,6 +62,9 @@ fn module_timeout() -> Option<std::time::Duration> {
 pub async fn run_mcp_server() -> anyhow::Result<()> {
     let protocol_out = crate::native::io::isolate_protocol_stdout()
         .context("Cannot isolate protocol stdout — aborting to prevent JSON-RPC corruption")?;
+    // Restore fd 1 on every exit path (including early `?` errors during
+    // handshake or shutdown) so the saved stdout fd never leaks.
+    let restore_guard = RestoreStdoutGuard;
 
     eprintln!("[MCP] RustSploit MCP server started (rmcp SDK, stdio transport)");
     eprintln!("[MCP] Protocol stdout isolated — module output is captured via OUTPUT_BUFFER only");
@@ -72,11 +85,7 @@ pub async fn run_mcp_server() -> anyhow::Result<()> {
 
     eprintln!("[MCP] server stopped: {quit_reason:?}");
 
-    // Hand fd 1 back to the real stdout now that the protocol stream is done,
-    // so any shutdown logging goes to the terminal instead of /dev/null.
-    if let Err(e) = crate::native::io::restore_protocol_stdout() {
-        eprintln!("[MCP] failed to restore stdout on shutdown: {e}");
-    }
+    drop(restore_guard);
     Ok(())
 }
 
@@ -110,21 +119,19 @@ fn parse_http_bind(bind: &str) -> anyhow::Result<std::net::SocketAddr> {
     }
 }
 
-/// Constant-time Bearer token check for `--mcp-http`. Equalizes lengths
-/// before calling `ct_eq` so response timing does not leak token length.
+/// Constant-time Bearer token check for `--mcp-http`. Compares fixed-size
+/// SHA-256 digests with `ct_eq` so response timing does not leak the expected
+/// token length and untrusted headers cannot trigger large heap allocations.
 fn bearer_token_matches(header_value: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
     use subtle::ConstantTimeEq;
     let supplied = match header_value.strip_prefix("Bearer ") {
         Some(tok) => tok.as_bytes(),
         None => return false,
     };
-    let expected_b = expected.as_bytes();
-    let max_len = supplied.len().max(expected_b.len());
-    let mut padded_supplied = vec![0u8; max_len];
-    let mut padded_expected = vec![0u8; max_len];
-    padded_supplied[..supplied.len()].copy_from_slice(supplied);
-    padded_expected[..expected_b.len()].copy_from_slice(expected_b);
-    padded_supplied.ct_eq(&padded_expected).unwrap_u8() == 1 && supplied.len() == expected_b.len()
+    let supplied_digest = Sha256::digest(supplied);
+    let expected_digest = Sha256::digest(expected.as_bytes());
+    bool::from(supplied_digest.ct_eq(&expected_digest))
 }
 
 /// Axum middleware enforcing `Authorization: Bearer <token>` on `/mcp` when a
@@ -171,8 +178,14 @@ pub async fn run_mcp_server_http(bind: &str) -> anyhow::Result<()> {
     let loopback = addr.ip().is_loopback();
 
     let env_token = match std::env::var("RUSTSPLOIT_MCP_TOKEN") {
-        Ok(v) if !v.trim().is_empty() => Some(v),
-        Ok(_) => None,
+        Ok(v) => {
+            let trimmed = v.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
         Err(std::env::VarError::NotPresent) => None,
         Err(e) => {
             tracing::warn!("RUSTSPLOIT_MCP_TOKEN unreadable ({e}); treating as unset");
@@ -228,9 +241,16 @@ pub async fn run_mcp_server_http(bind: &str) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .with_context(|| format!("Failed to bind MCP HTTP server on {}", addr))?;
+    let bound_addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            tracing::debug!("failed to query MCP HTTP listener local_addr: {e}");
+            addr
+        }
+    };
     eprintln!(
         "[MCP] RustSploit MCP server listening (Streamable HTTP) on http://{}/mcp",
-        addr
+        bound_addr
     );
     axum::serve(listener, router)
         .await
@@ -304,28 +324,43 @@ impl ServerHandler for RustsploitHandler {
 
         // Bound execution so one hung tool cannot wedge the server. On expiry,
         // surface a JSON-RPC error instead of blocking the connection.
-        let result = match module_timeout() {
-            Some(dur) => {
-                match tokio::time::timeout(dur, super::tools::call_tool(&name, arguments)).await {
-                    Ok(r) => r,
-                    Err(elapsed) => {
-                        tracing::debug!("MCP tool '{}' timed out: {elapsed}", name);
-                        eprintln!(
-                            "[MCP] tool '{}' exceeded {}s timeout — aborting call",
-                            name,
-                            dur.as_secs()
-                        );
-                        return Err(McpError::internal_error(
-                            format!("Tool '{}' timed out after {} seconds", name, dur.as_secs()),
-                            None,
-                        ));
+        //
+        // `run_module` manages its own bounded foreground deadline (honoring
+        // `foreground_run_timeout()` and per-call `timeout: 1..=86400`),
+        // cancels its `CancellationToken` cleanly, and returns partial output;
+        // wrapping it in the shorter 300s default tool timeout would drop it
+        // abruptly and discard partial output.
+        let result = if name == "run_module" {
+            super::tools::call_tool(&name, arguments).await
+        } else {
+            match module_timeout() {
+                Some(dur) => {
+                    match tokio::time::timeout(dur, super::tools::call_tool(&name, arguments)).await
+                    {
+                        Ok(r) => r,
+                        Err(elapsed) => {
+                            tracing::debug!("MCP tool '{}' timed out: {elapsed}", name);
+                            eprintln!(
+                                "[MCP] tool '{}' exceeded {}s timeout — aborting call",
+                                name,
+                                dur.as_secs()
+                            );
+                            return Err(McpError::internal_error(
+                                format!(
+                                    "Tool '{}' timed out after {} seconds",
+                                    name,
+                                    dur.as_secs()
+                                ),
+                                None,
+                            ));
+                        }
                     }
                 }
+                None => super::tools::call_tool(&name, arguments).await,
             }
-            None => super::tools::call_tool(&name, arguments).await,
         };
 
-        Ok(to_rmcp_tool_result(&name, result))
+        Ok(to_rmcp_tool_result(result))
     }
 
     async fn list_resources(
@@ -507,38 +542,17 @@ fn as_structured_object(value: Value) -> Value {
 
 /// Map an internal tool result to rmcp's `CallToolResult`. The text blocks
 /// stay as they always were; when the handler produced a structured payload
-/// it rides along as `structuredContent`. A schema-bearing tool whose result
-/// has no structured payload (an argument-validation error) gets a minimal
-/// `{"error": …}` object synthesised, so the result still conforms to the
-/// advertised `outputSchema` instead of omitting the field entirely.
-fn to_rmcp_tool_result(name: &str, r: super::types::ToolResult) -> CallToolResult {
-    let mut first_text = String::new();
+/// it rides along as `structuredContent`. When `r.structured` is `None` (e.g.
+/// an argument-validation error on a schema-bearing tool), leave
+/// `structuredContent` omitted rather than synthesising an `{"error": …}`
+/// payload that would fail strict `outputSchema` validation for required keys.
+fn to_rmcp_tool_result(r: super::types::ToolResult) -> CallToolResult {
     let content: Vec<Content> = r
         .content
         .into_iter()
-        .enumerate()
-        .map(|(i, c)| {
-            if i == 0 {
-                first_text = c.text.clone();
-            }
-            Content::text(c.text)
-        })
+        .map(|c| Content::text(c.text))
         .collect();
-    let structured = match r.structured {
-        Some(value) => Some(as_structured_object(value)),
-        None => {
-            if super::tools::tool_output_schema(name).is_some() {
-                let message = if first_text.is_empty() {
-                    format!("tool '{}' failed without details", name)
-                } else {
-                    first_text
-                };
-                Some(json!({ "error": message }))
-            } else {
-                None
-            }
-        }
-    };
+    let structured = r.structured.map(as_structured_object);
     let mut result = if r.is_error == Some(true) {
         CallToolResult::error(content)
     } else {
@@ -586,7 +600,8 @@ mod tests {
     fn bearer_token_check_is_strict() {
         assert!(bearer_token_matches("Bearer s3cr3t-tok", "s3cr3t-tok")); // audit-allow: test
         assert!(!bearer_token_matches("Bearer wrong", "s3cr3t-tok")); // audit-allow: test
-        assert!(!bearer_token_matches("Bearer s3cr3t-tok-extra", "s3cr3t-tok")); // audit-allow: test
+        let extra = bearer_token_matches("Bearer s3cr3t-tok-extra", "s3cr3t-tok");
+        assert!(!extra); // audit-allow: test
         assert!(!bearer_token_matches("Basic s3cr3t-tok", "s3cr3t-tok")); // audit-allow: test
         assert!(!bearer_token_matches("s3cr3t-tok", "s3cr3t-tok")); // audit-allow: test
         assert!(!bearer_token_matches("Bearer ", "s3cr3t-tok")); // audit-allow: test

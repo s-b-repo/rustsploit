@@ -67,18 +67,27 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         DEFAULT_HTTP_PORT
     };
 
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+
     // One shared client for the whole run (build_http_client caches by
     // timeout internally and reqwest clients are cheap Arc clones). The
     // per-attempt deadline comes from the helper's probe timeout and is set
     // per-request below, so the client-level timeout only needs to be a
-    // sane upper bound.
-    let client = Arc::new(
-        build_http_client(Duration::from_secs(60)).context("Failed to build HTTP client")?,
-    );
+    // sane upper bound. Skipped during prompt-harvest dry runs.
+    let client = if ctx.prompt_only {
+        None
+    } else {
+        Some(Arc::new(
+            build_http_client(Duration::from_secs(60)).context("Failed to build HTTP client")?,
+        ))
+    };
     let scheme: &'static str = if use_https { "https" } else { "http" };
     // Baseline verdict cache: `Some(enforces_auth)` once any attempt has
     // observed the unauthenticated response. See module docs.
     let baseline: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
+    let cancel = ctx.cancel.clone();
 
     creds_helper::run(
         ctx,
@@ -94,9 +103,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             let client = client.clone();
             let url_path = url_path.clone();
             let baseline = baseline.clone();
+            let cancel = cancel.clone();
             async move {
-                let addr = crate::utils::network::format_host_port(&host, port);
-                let url = format!("{scheme}://{addr}{url_path}");
+                if cancel.is_cancelled() {
+                    return LoginResult::Error {
+                        message: "cancelled".to_string(),
+                        retryable: false,
+                    };
+                }
+                let Some(client) = client else {
+                    return LoginResult::Error {
+                        message: "HTTP client not initialized".to_string(),
+                        retryable: false,
+                    };
+                };
+                let base_url = crate::utils::sanitize::build_base_url(scheme, &host, port);
+                let url = format!("{base_url}{url_path}");
                 probe(&client, &url, &user, &pass, timeout, &baseline).await
             }
         },
@@ -120,15 +142,14 @@ async fn probe(
     // A failed baseline is NOT cached: the next attempt retries the probe
     // instead of permanently downgrading to "unenforced".
     let enforces_auth = {
-        let guard = baseline.lock().await;
+        let mut guard = baseline.lock().await;
         match *guard {
             Some(v) => v,
             None => match client.get(url).timeout(timeout).send().await {
                 Ok(resp) => {
                     let status = resp.status().as_u16();
                     let v = matches!(status, 401 | 403 | 407);
-                    drop(guard);
-                    *baseline.lock().await = Some(v);
+                    *guard = Some(v);
                     v
                 }
                 Err(e) => {

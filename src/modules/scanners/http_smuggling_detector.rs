@@ -39,25 +39,28 @@ enum RawProbe {
 
 async fn raw_probe(host: &str, port: u16, raw: &str, timeout: Duration) -> RawProbe {
     let addr = crate::utils::network::format_host_port(host, port);
-    let mut stream =
-        match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(&addr)).await {
-            Ok(Ok(s)) => s,
-            Ok(Err(e)) => return RawProbe::Failed(format!("connect {addr}: {e}")),
-            Err(e) => return RawProbe::Failed(format!("connect {addr} timed out: {e}")),
-        };
-    if let Err(e) = tokio::time::timeout(timeout, stream.write_all(raw.as_bytes())).await {
-        return RawProbe::Failed(format!("write to {addr}: {e}"));
+    let mut stream = match crate::utils::network::tcp_connect_str(&addr, timeout).await {
+        Ok(s) => s,
+        Err(e) => return RawProbe::Failed(format!("connect {addr}: {e}")),
+    };
+    match tokio::time::timeout(timeout, stream.write_all(raw.as_bytes())).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => return RawProbe::Failed(format!("write to {addr}: {e}")),
+        Err(e) => return RawProbe::Failed(format!("write to {addr} timed out: {e}")),
     }
     let mut buf = vec![0u8; 8192];
     match tokio::time::timeout(timeout, stream.read(&mut buf)).await {
+        Ok(Ok(0)) => RawProbe::Failed(format!("peer {addr} closed connection without response")),
         Ok(Ok(n)) => {
-            let text = String::from_utf8_lossy(&buf[..n]).to_string();
+            let slice = buf.get(..n).unwrap_or(&[]);
+            let text = String::from_utf8_lossy(slice);
             let status = text
                 .lines()
                 .next()
                 .and_then(|l| l.split_whitespace().nth(1))
                 .and_then(|code| code.parse::<u16>().ok());
-            RawProbe::Responded(status, text.chars().take(200).collect())
+            let scrubbed = crate::utils::sanitize::scrub_stored_text(&text);
+            RawProbe::Responded(status, scrubbed.chars().take(200).collect())
         }
         Ok(Err(e)) => RawProbe::Failed(format!("read from {addr}: {e}")),
         Err(elapsed) => {
@@ -72,8 +75,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("module requires a single-host target")?;
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "HTTP timeout (seconds)", 10, 1, 60).await? as u64;
+    let timeout_secs_raw =
+        cfg_prompt_int_range("timeout", "HTTP timeout (seconds)", 10, 1, 60).await?;
+    let timeout_secs = u64::try_from(timeout_secs_raw).unwrap_or(10);
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
     let timeout = Duration::from_secs(timeout_secs);
 
     // Parse scheme/host/port bracket-aware (target may be a bare host, a

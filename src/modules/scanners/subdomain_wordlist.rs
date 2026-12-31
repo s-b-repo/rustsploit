@@ -105,17 +105,29 @@ impl std::fmt::Display for SubdomainResult {
 
 /// Resolve a hostname to the set of IP addresses it points at.
 async fn resolve_subdomain(fqdn: &str, timeout_dur: Duration) -> Option<Vec<String>> {
-    let lookup_addr = format!("{}:80", fqdn);
+    let lookup_addr = crate::utils::network::format_host_port(fqdn, 80);
     match timeout(timeout_dur, tokio::net::lookup_host(&lookup_addr)).await {
         Ok(Ok(addrs)) => {
-            let ips: Vec<String> = addrs
+            let mut ips: Vec<String> = addrs
                 .map(|a| a.ip().to_string())
                 .collect::<std::collections::HashSet<_>>()
                 .into_iter()
                 .collect();
-            if ips.is_empty() { None } else { Some(ips) }
+            if ips.is_empty() {
+                None
+            } else {
+                ips.sort();
+                Some(ips)
+            }
         }
-        _ => None,
+        Ok(Err(e)) => {
+            tracing::trace!("DNS lookup failed for {}: {}", fqdn, e);
+            None
+        }
+        Err(e) => {
+            tracing::trace!("DNS lookup timed out for {}: {}", fqdn, e);
+            None
+        }
     }
 }
 
@@ -124,11 +136,13 @@ struct ScanState {
     tested: Arc<AtomicU64>,
     found: Arc<AtomicU64>,
     semaphore: Arc<Semaphore>,
+    cancel: tokio_util::sync::CancellationToken,
 }
 
 /// Resolve one batch of candidate labels against `domain`, honouring the
 /// concurrency limit, cancellation, and the wildcard filter.
 async fn scan_batch(
+    ctx: &ModuleCtx,
     batch: Vec<String>,
     domain: &str,
     timeout_dur: Duration,
@@ -140,9 +154,13 @@ async fn scan_batch(
         tested,
         found,
         semaphore,
+        cancel,
     } = state;
     let mut handles = Vec::with_capacity(batch.len());
     for sub in batch {
+        if cancel.is_cancelled() || crate::context::is_cancelled() {
+            break;
+        }
         // Acquire the permit BEFORE spawning so a huge batch does not
         // materialize one task struct per line up front.
         let permit = match Arc::clone(semaphore).acquire_owned().await {
@@ -152,15 +170,18 @@ async fn scan_batch(
                 break;
             }
         };
+        ctx.rate_limit(domain).await;
         let domain = domain.to_string();
         let results = Arc::clone(results);
         let tested = Arc::clone(tested);
         let found = Arc::clone(found);
         let wf = wildcard_filter.clone();
+        let cancel_task = cancel.clone();
 
         handles.push(tokio::spawn(async move {
-            if crate::context::is_cancelled() {
-                // `permit` (moved in) drops here, freeing the slot.
+            let permit = permit;
+            if cancel_task.is_cancelled() || crate::context::is_cancelled() {
+                drop(permit);
                 return;
             }
             let fqdn = format!("{}.{}", sub, domain);
@@ -182,7 +203,7 @@ async fn scan_batch(
             }
 
             let done = tested.fetch_add(1, Ordering::Relaxed) + 1;
-            if done.is_multiple_of(100) {
+            if done % 100 == 0 && !crate::utils::is_batch_mode() {
                 crate::mprint!(
                     "\r{} {} tested, {} found    ",
                     "[Progress]".cyan(),
@@ -213,26 +234,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .context("module requires a single-host target")?;
     display_banner();
 
-    // Clean domain: strip protocol, path and port.
-    let domain = target
-        .trim()
-        .trim_start_matches("http://")
-        .trim_start_matches("https://")
-        .split('/')
-        .next()
-        .unwrap_or(target)
-        .split(':')
-        .next()
-        .unwrap_or(target)
-        .trim()
-        .to_lowercase();
-
-    if domain.is_empty() || !domain.contains('.') {
-        return Err(anyhow!(
-            "Invalid domain: '{}'. Provide a domain like 'example.com'",
-            target
-        ));
-    }
+    // Clean domain: strip protocol, userinfo, path, port, brackets, trailing dot.
+    let domain = crate::utils::sanitize::sanitize_host(target)
+        .trim_end_matches('.')
+        .to_string();
 
     crate::mprintln!("{}", format!("[*] Target domain: {}", domain).cyan());
 
@@ -252,6 +257,29 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             .try_into()
             .context("timeout value out of range")?;
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
+    let output_path = if save_results {
+        let default_file = format!(
+            "subdomains_{}.txt",
+            domain.replace(['.', ':', '/', '[', ']', '\\'], "_")
+        );
+        Some(
+            crate::utils::cfg_prompt_output_file("output_file", "Output file", &default_file)
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    if domain.is_empty() || !domain.contains('.') || domain.parse::<std::net::IpAddr>().is_ok() {
+        return Err(anyhow!(
+            "Invalid domain: '{}'. Provide a domain like 'example.com'",
+            target
+        ));
+    }
 
     let timeout_dur = Duration::from_secs(timeout_secs);
 
@@ -299,6 +327,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // resolve, the zone has wildcard DNS and raw hits are meaningless.
     let mut wildcard_hits: Vec<Vec<String>> = Vec::new();
     for i in 0..3u32 {
+        if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
+            break;
+        }
+        ctx.rate_limit(&domain).await;
         let probe = format!("zq7x4k{}v{}.{}", rand::random::<u32>(), i, domain);
         if let Some(ips) = resolve_subdomain(&probe, timeout_dur).await {
             wildcard_hits.push(ips);
@@ -345,21 +377,28 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         tested: Arc::new(AtomicU64::new(0)),
         found: Arc::new(AtomicU64::new(0)),
         semaphore: Arc::new(Semaphore::new(concurrency.clamp(1, Semaphore::MAX_PERMITS))),
+        cancel: ctx.cancel.clone(),
     };
 
     // Stream the wordlist in batches on a blocking thread so memory stays
     // bounded regardless of file size; scan each batch on the async side.
     let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<String>>(2);
     let read_path = wordlist_display.clone();
+    let cancel_reader = ctx.cancel.clone();
     let reader_handle = tokio::task::spawn_blocking(move || -> anyhow::Result<usize> {
         crate::utils::load_lines_batched(&read_path, BATCH_SIZE, |raw_batch| {
+            if cancel_reader.is_cancelled() || crate::context::is_cancelled() {
+                return;
+            }
             let cleaned: Vec<String> = raw_batch
                 .into_iter()
-                .map(|l| l.trim().to_lowercase())
+                .map(|l| l.trim().trim_matches('.').to_lowercase())
                 .filter(|l| !l.is_empty() && !l.starts_with('#'))
                 .collect();
             if !cleaned.is_empty()
                 && let Err(e) = tx.blocking_send(cleaned)
+                && !cancel_reader.is_cancelled()
+                && !crate::context::is_cancelled()
             {
                 crate::meprintln!("[!] Channel send failed: {}", e);
             }
@@ -368,6 +407,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let mut batch_idx = 0usize;
     while let Some(batch) = rx.recv().await {
+        if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
+            break;
+        }
         batch_idx += 1;
         if batch_idx > 1 {
             crate::mprintln!(
@@ -375,8 +417,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 format!("[*] Batch {}: {} entries", batch_idx, batch.len()).dimmed()
             );
         }
-        scan_batch(batch, &domain, timeout_dur, wildcard_filter.clone(), &state).await;
+        scan_batch(
+            ctx,
+            batch,
+            &domain,
+            timeout_dur,
+            wildcard_filter.clone(),
+            &state,
+        )
+        .await;
     }
+    drop(rx);
 
     match reader_handle.await {
         Ok(Ok(total_lines)) => crate::mprintln!(
@@ -431,23 +482,23 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     }
 
-    if save_results && !results.is_empty() {
-        let default_file = format!("subdomains_{}.txt", domain.replace('.', "_"));
-        let output_path =
-            crate::utils::cfg_prompt_output_file("output_file", "Output file", &default_file)
-                .await?;
+    if let Some(ref output_path) = output_path
+        && !results.is_empty()
+    {
         let content = results
             .iter()
             .map(|r| r.to_string())
             .collect::<Vec<_>>()
             .join("\n");
         tokio::fs::write(
-            &output_path,
+            output_path,
             format!("Subdomain Enumeration - {}\n\n{}", domain, content),
         )
         .await
         .with_context(|| format!("Failed to write results to {}", output_path))?;
-        if let Err(e) = crate::utils::set_secure_permissions(&output_path, 0o600) {
+        if let Err(e) =
+            crate::utils::privilege::set_secure_permissions_async(output_path, 0o600).await
+        {
             crate::meprintln!("[!] Failed to set file permissions: {}", e);
         }
         crate::mprintln!(

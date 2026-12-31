@@ -7,7 +7,7 @@
 //!
 //! FOR AUTHORIZED SECURITY TESTING ONLY.
 
-use anyhow::{Context, Result, anyhow};
+use anyhow::{Context, Result};
 use colored::Colorize;
 use std::net::{IpAddr, SocketAddr};
 use tokio::time::{Duration, timeout};
@@ -75,13 +75,21 @@ ST: ssdp:all\r\n\
 
 /// Memcached UDP stats — exposed servers return megabytes of cache statistics.
 /// Amplification factor: ~51,000x.
-fn memcached_probe() -> Vec<u8> {
+fn memcached_probe(req_id: u16) -> Vec<u8> {
     let mut pkt = Vec::with_capacity(15);
-    // UDP binary header (request ID, sequence, total datagrams, reserved)
-    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00]);
+    // UDP binary header (request ID, sequence 0, total datagrams 1, reserved 0)
+    pkt.extend_from_slice(&req_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x00, 0x00, 0x00, 0x01, 0x00, 0x00]);
     // "stats\r\n"
     pkt.extend_from_slice(b"stats\r\n");
     pkt
+}
+
+/// Compute amplification ratio without raw `as f64` casts.
+fn calc_amplification(resp_bytes: usize, probe_bytes: usize) -> f64 {
+    let r = u32::try_from(resp_bytes).unwrap_or(u32::MAX);
+    let p = u32::try_from(probe_bytes.max(1)).unwrap_or(u32::MAX);
+    f64::from(r) / f64::from(p)
 }
 
 // ============================================================================
@@ -99,10 +107,10 @@ struct ProbeResult {
 
 /// Check if a DNS response indicates an open resolver.
 fn check_dns(buf: &[u8], n: usize, probe_len: usize, expected_txid: u16) -> Option<ProbeResult> {
-    if n < 12 {
+    if n < 12 || buf.len() < 12 {
         return None;
     }
-    let response_txid = u16::from_be_bytes([buf[0], buf[1]]);
+    let response_txid = u16::from_be_bytes([*buf.first()?, *buf.get(1)?]);
     if response_txid != expected_txid {
         tracing::debug!(
             "DNS reply TXID {:#06x} != probe {:#06x} — not proof",
@@ -112,16 +120,18 @@ fn check_dns(buf: &[u8], n: usize, probe_len: usize, expected_txid: u16) -> Opti
         return None;
     }
     // Byte 2: QR(1) Opcode(4) AA(1) TC(1) RD(1); byte 3: RA(1) Z(3) RCODE(4).
-    let qr = (buf[2] >> 7) & 1;
+    let b2 = *buf.get(2)?;
+    let b3 = *buf.get(3)?;
+    let qr = (b2 >> 7) & 1;
     // Recursion Available — authoritative-only nameservers answer our query
     // (QR=1) but never offer recursion, so they are NOT usable amplification
     // resolvers even though they reply.
-    let ra = (buf[3] >> 7) & 1;
-    let rcode = buf[3] & 0x0F;
+    let ra = (b3 >> 7) & 1;
+    let rcode = b3 & 0x0F;
     if qr != 1 {
         return None;
     }
-    let answer_count = u16::from_be_bytes([buf[6], buf[7]]);
+    let answer_count = u16::from_be_bytes([*buf.get(6)?, *buf.get(7)?]);
     let rcode_str = match rcode {
         0 => "NOERROR",
         2 => "SERVFAIL",
@@ -151,7 +161,7 @@ fn check_dns(buf: &[u8], n: usize, probe_len: usize, expected_txid: u16) -> Opti
         protocol: "DNS",
         port: 53,
         response_size: n,
-        amplification: n as f64 / probe_len as f64,
+        amplification: calc_amplification(n, probe_len),
         detail: format!("rcode={}, answers={}", rcode_str, answer_count),
     })
 }
@@ -161,16 +171,18 @@ fn check_ntp(buf: &[u8], n: usize) -> Option<ProbeResult> {
     if n < 8 {
         return None;
     }
-    // NTP mode 7 response: first byte & 0x07 == 0x07, or response bit set
-    let mode = buf[0] & 0x07;
-    if mode != 7 && mode != 6 {
+    // NTP mode 6/7 response: response bit (0x80) set and mode == 7 or 6
+    let b0 = *buf.first()?;
+    let is_response = (b0 & 0x80) != 0;
+    let mode = b0 & 0x07;
+    if !is_response || (mode != 7 && mode != 6) {
         return None;
     }
     Some(ProbeResult {
         protocol: "NTP",
         port: 123,
         response_size: n,
-        amplification: n as f64 / NTP_MONLIST_PROBE.len() as f64,
+        amplification: calc_amplification(n, NTP_MONLIST_PROBE.len()),
         detail: format!("monlist response ({} bytes)", n),
     })
 }
@@ -180,16 +192,17 @@ fn check_ssdp(buf: &[u8], n: usize) -> Option<ProbeResult> {
     if n < 10 {
         return None;
     }
-    let response = String::from_utf8_lossy(&buf[..n]);
+    let slice = buf.get(..n)?;
+    let response = String::from_utf8_lossy(slice);
     if !response.contains("HTTP/1.1") && !response.contains("NOTIFY") {
         return None;
     }
     let server = match response
         .lines()
-        .find(|l| l.to_lowercase().starts_with("server:"))
+        .find(|l| l.to_ascii_lowercase().starts_with("server:"))
     {
         Some(line) => match line.split_once(':') {
-            Some((_, v)) => v.trim().to_string(),
+            Some((_, v)) => crate::utils::sanitize::scrub_stored_text(v.trim()),
             None => String::new(),
         },
         None => String::new(),
@@ -198,7 +211,7 @@ fn check_ssdp(buf: &[u8], n: usize) -> Option<ProbeResult> {
         protocol: "SSDP",
         port: 1900,
         response_size: n,
-        amplification: n as f64 / SSDP_MSEARCH_PROBE.len() as f64,
+        amplification: calc_amplification(n, SSDP_MSEARCH_PROBE.len()),
         detail: if server.is_empty() {
             "UPnP device".to_string()
         } else {
@@ -208,20 +221,35 @@ fn check_ssdp(buf: &[u8], n: usize) -> Option<ProbeResult> {
 }
 
 /// Check if a Memcached response indicates an exposed instance.
-fn check_memcached(buf: &[u8], n: usize, probe_len: usize) -> Option<ProbeResult> {
-    if n < 8 {
+fn check_memcached(
+    buf: &[u8],
+    n: usize,
+    probe_len: usize,
+    expected_req_id: u16,
+) -> Option<ProbeResult> {
+    if n < 8 || buf.len() < 8 {
         return None;
     }
-    let response = String::from_utf8_lossy(&buf[..n]);
-    if !response.contains("STAT") && !response.contains("END") {
+    let resp_req_id = u16::from_be_bytes([*buf.first()?, *buf.get(1)?]);
+    if resp_req_id != expected_req_id {
+        tracing::debug!(
+            "Memcached reply req_id {:#06x} != probe {:#06x}",
+            resp_req_id,
+            expected_req_id
+        );
         return None;
     }
+    let slice = buf.get(8..n)?;
+    let response = String::from_utf8_lossy(slice);
     let stat_count = response.matches("STAT ").count();
+    if stat_count == 0 {
+        return None;
+    }
     Some(ProbeResult {
         protocol: "Memcached",
         port: 11211,
         response_size: n,
-        amplification: n as f64 / probe_len as f64,
+        amplification: calc_amplification(n, probe_len),
         detail: format!("{} stats returned", stat_count),
     })
 }
@@ -245,16 +273,24 @@ fn meets_threshold(protocol: &str, amplification: f64) -> bool {
 }
 
 /// Probe a single IP for all selected amplification protocols.
-async fn probe_host(ip: IpAddr, protocols: &ProbeConfig, timeout_ms: u64) -> Vec<ProbeResult> {
+async fn probe_host(
+    ctx: &ModuleCtx,
+    ip: IpAddr,
+    protocols: &ProbeConfig,
+    timeout_ms: u64,
+) -> Vec<ProbeResult> {
     let mut results = Vec::new();
     let dur = Duration::from_millis(timeout_ms);
 
-    if protocols.dns {
+    if protocols.dns && !ctx.is_cancelled() {
         // Two independent TXID-verified samples: a single truncated/unsolicited
         // datagram must not decide the verdict.
         let mut dns_ok: Option<ProbeResult> = None;
         let mut samples_ok = 0usize;
         for _ in 0..2 {
+            if ctx.is_cancelled() {
+                break;
+            }
             let txid: u16 = rand::random::<u16>();
             let probe = dns_probe(txid);
             let probe_len = probe.len();
@@ -280,6 +316,7 @@ async fn probe_host(ip: IpAddr, protocols: &ProbeConfig, timeout_ms: u64) -> Vec
         }
     }
     if protocols.ntp
+        && !ctx.is_cancelled()
         && let Some(r) = probe_single(ip, 123, &NTP_MONLIST_PROBE, dur, |buf, n, _| {
             check_ntp(buf, n)
         })
@@ -289,6 +326,7 @@ async fn probe_host(ip: IpAddr, protocols: &ProbeConfig, timeout_ms: u64) -> Vec
         results.push(r);
     }
     if protocols.ssdp
+        && !ctx.is_cancelled()
         && let Some(r) = probe_single(ip, 1900, SSDP_MSEARCH_PROBE, dur, |buf, n, _| {
             check_ssdp(buf, n)
         })
@@ -297,9 +335,14 @@ async fn probe_host(ip: IpAddr, protocols: &ProbeConfig, timeout_ms: u64) -> Vec
     {
         results.push(r);
     }
-    if protocols.memcached {
-        let probe = memcached_probe();
-        if let Some(r) = probe_single(ip, 11211, &probe, dur, check_memcached).await
+    if protocols.memcached && !ctx.is_cancelled() {
+        let req_id: u16 = rand::random::<u16>();
+        let probe = memcached_probe(req_id);
+        let probe_len = probe.len();
+        if let Some(r) = probe_single(ip, 11211, &probe, dur, move |buf, n, _| {
+            check_memcached(buf, n, probe_len, req_id)
+        })
+        .await
             && meets_threshold(r.protocol, r.amplification)
         {
             results.push(r);
@@ -345,7 +388,9 @@ async fn probe_single(
     // Collect every datagram arriving within the window (amplification
     // services like memcached stats span many datagrams): the FIRST packet
     // carries the protocol evidence, the total bytes carry the factor.
-    let deadline = std::time::Instant::now() + dur;
+    let Some(deadline) = std::time::Instant::now().checked_add(dur) else {
+        return None;
+    };
     let mut first_buf = [0u8; 4096];
     let mut first_n = 0usize;
     let mut total: usize = 0;
@@ -365,8 +410,12 @@ async fn probe_single(
                 total = total.saturating_add(n);
                 if datagrams == 1 {
                     let copy_len = n.min(first_buf.len());
-                    first_buf[..copy_len].copy_from_slice(&buf[..copy_len]);
-                    first_n = n;
+                    if let (Some(dst), Some(src)) =
+                        (first_buf.get_mut(..copy_len), buf.get(..copy_len))
+                    {
+                        dst.copy_from_slice(src);
+                    }
+                    first_n = copy_len;
                 }
                 if total >= 1024 * 1024 || datagrams >= 64 {
                     break;
@@ -379,7 +428,7 @@ async fn probe_single(
             Err(elapsed) => {
                 tracing::debug!(
                     "probe window elapsed ({elapsed}) with {} datagram(s) collected",
-                    first_n
+                    datagrams
                 );
                 break;
             }
@@ -391,7 +440,7 @@ async fn probe_single(
     }
     let mut result = check(&first_buf, first_n, payload.len())?;
     result.response_size = total;
-    result.amplification = total as f64 / payload.len().max(1) as f64;
+    result.amplification = calc_amplification(total, payload.len());
     Some(result)
 }
 
@@ -484,9 +533,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let timeout_ms: u64 = match cfg_prompt_default("timeout", "Probe timeout (ms)", "3000")
         .await?
-        .parse()
+        .trim()
+        .parse::<u64>()
     {
-        Ok(v) => v,
+        Ok(v) => v.clamp(100, 60_000),
         Err(e) => {
             crate::meprintln!("[!] Invalid probe timeout ({}); falling back to 3000ms", e);
             3000
@@ -499,6 +549,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         cfg_prompt_yes_no("verbose", "Verbose output?", false).await?
     };
 
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     if !batch {
         crate::mprintln!(
             "[*] Protocols: {}",
@@ -509,41 +566,43 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         crate::mprintln!();
     }
 
-    // Resolve target IP
-    let ip: IpAddr = match target.parse() {
+    // Resolve target IP (handles IPv4, bare/bracketed IPv6, and DNS hostnames with timeout)
+    let trimmed_target = target.trim().trim_start_matches('[').trim_end_matches(']');
+    let ip: IpAddr = match trimmed_target.parse::<IpAddr>() {
         Ok(ip) => ip,
         Err(e) => {
             tracing::debug!("parse IP failed: {e}");
-            match tokio::net::lookup_host(format!("{}:0", target)).await {
-                Ok(mut addrs) => match addrs.next() {
-                    Some(sa) => sa.ip(),
-                    None => return Err(anyhow!("No addresses resolved for target: {}", target)),
-                },
-                Err(resolv_err) => {
-                    return Err(anyhow!("Cannot resolve target {}: {}", target, resolv_err));
-                }
-            }
+            timeout(
+                Duration::from_secs(5),
+                crate::utils::network::resolve_host_port_one(trimmed_target, 0),
+            )
+            .await
+            .with_context(|| format!("DNS lookup timed out for target: {}", target))?
+            .with_context(|| format!("Cannot resolve target {}", target))?
+            .ip()
         }
     };
+    let ip_str = ip.to_string();
 
     if !batch {
-        crate::mprintln!("[*] Scanning {}...", ip);
+        crate::mprintln!("[*] Scanning {}...", ip_str);
         crate::mprintln!();
     }
 
     ctx.rate_limit(target).await;
-    let results = probe_host(ip, &protocols, timeout_ms).await;
+    let results = probe_host(ctx, ip, &protocols, timeout_ms).await;
 
     for r in &results {
+        let host_port = crate::utils::network::format_host_port(&ip_str, r.port);
         outcome.findings.push(Finding {
-            target: ip.to_string(),
+            target: ip_str.clone(),
             kind: FindingKind::Vulnerable,
             message: format!(
-                "{} amplification on {}:{} — {:.1}x ({} bytes, {})",
-                r.protocol, ip, r.port, r.amplification, r.response_size, r.detail
+                "{} amplification on {} — {:.1}x ({} bytes, {})",
+                r.protocol, host_port, r.amplification, r.response_size, r.detail
             ),
             data: Some(serde_json::json!({
-                "host": ip.to_string(),
+                "host": ip_str,
                 "port": r.port,
                 "protocol": r.protocol,
                 "amplification": r.amplification,
@@ -559,11 +618,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     } else if batch {
         for r in &results {
+            let host_port = crate::utils::network::format_host_port(&ip_str, r.port);
             crate::mprintln!(
                 "{}",
                 format!(
-                    "[+] {}:{} {} — {:.1}x amplification ({} bytes, {})",
-                    ip, r.port, r.protocol, r.amplification, r.response_size, r.detail
+                    "[+] {} {} — {:.1}x amplification ({} bytes, {})",
+                    host_port, r.protocol, r.amplification, r.response_size, r.detail
                 )
                 .green()
                 .bold()
@@ -704,11 +764,21 @@ mod tests {
     fn dns_response(txid: u16) -> Vec<u8> {
         // QR=1 RD=1 RA=1, NOERROR, 1 answer; padded to a plausible size.
         let mut v = vec![0u8; 64];
-        v[0..2].copy_from_slice(&txid.to_be_bytes());
-        v[2] = 0x81;
-        v[3] = 0x80;
-        v[6] = 0;
-        v[7] = 1;
+        if let Some(head) = v.get_mut(0..2) {
+            head.copy_from_slice(&txid.to_be_bytes());
+        }
+        if let Some(b) = v.get_mut(2) {
+            *b = 0x81;
+        }
+        if let Some(b) = v.get_mut(3) {
+            *b = 0x80;
+        }
+        if let Some(b) = v.get_mut(6) {
+            *b = 0;
+        }
+        if let Some(b) = v.get_mut(7) {
+            *b = 1;
+        }
         v
     }
 

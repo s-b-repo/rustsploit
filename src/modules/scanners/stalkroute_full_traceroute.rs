@@ -21,7 +21,7 @@ use colored::Colorize;
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use anyhow::{Context, Result, anyhow, bail};
 
-const IPV4_FLAG_DF: u16 = 2;
+const IPV4_FLAG_DF: u8 = 2;
 
 const USE_RANDOM_OS_SIG: bool = true;
 const SPOOF_SRC_IP_CONFIG: Option<&str> = None;
@@ -69,7 +69,12 @@ fn generate_os_signature() -> OsSignatureParams {
             df_flag: false,
         },
     ];
-    sigs[rng.random_range(0..sigs.len())].clone()
+    let idx = rng.random_range(0..sigs.len());
+    sigs.get(idx).cloned().unwrap_or(OsSignatureParams {
+        id: rng.random(),
+        tos: 0,
+        df_flag: false,
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -139,6 +144,18 @@ fn craft_probe_packet(
         .take(payload_size)
         .collect();
 
+    let src_ip = src_ip_override
+        .or_else(|| {
+            SPOOF_SRC_IP_CONFIG.and_then(|s| match s.parse::<Ipv4Addr>() {
+                Ok(ip) => Some(ip),
+                Err(e) => {
+                    tracing::warn!("Invalid SPOOF_SRC_IP_CONFIG '{}': {}", s, e);
+                    None
+                }
+            })
+        })
+        .unwrap_or(Ipv4Addr::UNSPECIFIED);
+
     let (transport_header_len, transport_packet_data) = match protocol_type {
         ProbeProtocolType::Icmp => {
             let mut buf = vec![0u8; 8 + payload.len()];
@@ -156,14 +173,14 @@ fn craft_probe_packet(
         }
         ProbeProtocolType::Udp => {
             let mut buf = vec![0u8; 8 + payload.len()];
+            let udp_len = u16::try_from(buf.len()).context("UDP packet length exceeds u16")?;
             let mut pkt = MutableUdpPacket::new(&mut buf)
                 .ok_or_else(|| anyhow!("Failed to create UDP packet"))?;
             pkt.set_source(rng.random_range(33434..=65535));
             pkt.set_destination(rng.random_range(33434..=65535));
-            pkt.set_length((8 + payload.len()) as u16);
+            pkt.set_length(udp_len);
             pkt.set_payload(&payload);
-            let src = src_ip_override.unwrap_or(Ipv4Addr::new(0, 0, 0, 0));
-            pkt.set_checksum(udp::ipv4_checksum(&pkt.to_immutable(), &src, &dst_ip));
+            pkt.set_checksum(udp::ipv4_checksum(&pkt.to_immutable(), &src_ip, &dst_ip));
             (buf.len(), buf)
         }
         ProbeProtocolType::Tcp => {
@@ -179,24 +196,14 @@ fn craft_probe_packet(
             pkt.set_window(rng.random_range(1024..=65535));
             pkt.set_urgent_ptr(0);
             pkt.set_payload(&payload);
-            let src = src_ip_override.unwrap_or(Ipv4Addr::new(0, 0, 0, 0));
-            pkt.set_checksum(tcp::ipv4_checksum(&pkt.to_immutable(), &src, &dst_ip));
+            pkt.set_checksum(tcp::ipv4_checksum(&pkt.to_immutable(), &src_ip, &dst_ip));
             (buf.len(), buf)
         }
     };
 
-    let total_len = (IPV4_HEADER_LEN + transport_header_len) as u16;
-    let mut ip_buf = vec![0u8; total_len as usize];
-
-    let src_ip = src_ip_override
-        .or_else(|| {
-            SPOOF_SRC_IP_CONFIG
-                .map(str::parse)
-                .transpose()
-                .ok()
-                .flatten()
-        })
-        .unwrap_or(Ipv4Addr::new(0, 0, 0, 0));
+    let total_len_usize = IPV4_HEADER_LEN + transport_header_len;
+    let total_len = u16::try_from(total_len_usize).context("IPv4 packet length exceeds u16")?;
+    let mut ip_buf = vec![0u8; total_len_usize];
 
     {
         let mut ip = MutableIpv4Packet::new(&mut ip_buf)
@@ -211,11 +218,11 @@ fn craft_probe_packet(
         ip.set_destination(dst_ip);
         ip.set_dscp(sig.tos >> 2);
         ip.set_ecn(sig.tos & 0x03);
-        let mut flags = 0;
+        let mut flags: u8 = 0;
         if sig.df_flag {
             flags |= IPV4_FLAG_DF;
         }
-        ip.set_flags(flags.try_into().unwrap_or(0));
+        ip.set_flags(flags);
         ip.set_payload(&transport_packet_data);
         ip.set_checksum(ipv4::checksum(&ip.to_immutable()));
     }
@@ -301,7 +308,7 @@ impl ProbeSockets {
             let mut buf = [0u8; 1500];
             let mut src = self.receiver_fd.get_ref();
             match Read::read(&mut src, &mut buf) {
-                Ok(len) if len > 0 => return Some(buf[..len].to_vec()),
+                Ok(len) if len > 0 => return buf.get(..len).map(|s| s.to_vec()),
                 Ok(_len) => {
                     // A zero-length read or a spurious wakeup: re-wait for the
                     // next readiness event.
@@ -333,16 +340,24 @@ impl ProbeSockets {
 /// socket performs only a routing-table lookup and sends no packets, so this
 /// is the exact address the kernel would have chosen.
 async fn local_source_for(dst_ip: Ipv4Addr) -> Option<Ipv4Addr> {
-    let probe = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0u16))
-        .await
-        .ok()?;
-    probe
-        .connect(SocketAddr::new(IpAddr::V4(dst_ip), 0))
-        .await
-        .ok()?;
+    let probe = match tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0u16)).await {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!("local_source_for bind failed: {}", e);
+            return None;
+        }
+    };
+    if let Err(e) = probe.connect(SocketAddr::new(IpAddr::V4(dst_ip), 80)).await {
+        tracing::debug!("local_source_for route lookup to {} failed: {}", dst_ip, e);
+        return None;
+    }
     match probe.local_addr() {
         Ok(SocketAddr::V4(a)) => Some(*a.ip()),
-        _ => None,
+        Ok(SocketAddr::V6(_)) => None,
+        Err(e) => {
+            tracing::debug!("local_source_for local_addr failed: {}", e);
+            None
+        }
     }
 }
 
@@ -363,35 +378,48 @@ async fn send_and_receive_one(
 
     while let Some(data) = sockets.recv_until(deadline).await {
         let rtt = start.elapsed().as_secs_f32() * 1000.0;
-        // Parse source IP from the raw IP header (raw sockets include it)
-        let responder = if data.len() >= 20 {
-            Ipv4Addr::new(data[12], data[13], data[14], data[15])
-        } else {
+        let Some(ip_pkt) = ipv4::Ipv4Packet::new(&data) else {
+            continue;
+        };
+        let outer_ihl = usize::from(ip_pkt.get_header_length()) * 4;
+        if ip_pkt.get_version() != 4
+            || outer_ihl < 20
+            || ip_pkt.get_next_level_protocol() != IpNextHeaderProtocols::Icmp
+        {
+            continue;
+        }
+        let responder = ip_pkt.get_source();
+        let Some(ip_payload) = data.get(outer_ihl..) else {
+            continue;
+        };
+        let Some(icmp_pkt) = icmp::IcmpPacket::new(ip_payload) else {
             continue;
         };
 
-        if let Some(ip_pkt) = ipv4::Ipv4Packet::new(&data)
-            && ip_pkt.get_next_level_protocol() == IpNextHeaderProtocols::Icmp
-            && let Some(icmp_pkt) = icmp::IcmpPacket::new(ip_pkt.payload())
-        {
-            let icmp_type = icmp_pkt.get_icmp_type();
-            let icmp_code = icmp_pkt.get_icmp_code();
-            tracing::trace!("ICMP response: type={}, code={}", icmp_type.0, icmp_code.0);
-            let mut matched = false;
+        let icmp_type = icmp_pkt.get_icmp_type();
+        let icmp_code = icmp_pkt.get_icmp_code();
+        tracing::trace!("ICMP response: type={}, code={}", icmp_type.0, icmp_code.0);
+        let mut matched = false;
 
-            if icmp_type == IcmpTypes::TimeExceeded
-                || icmp_type == IcmpTypes::DestinationUnreachable
+        if icmp_type == IcmpTypes::TimeExceeded || icmp_type == IcmpTypes::DestinationUnreachable {
+            // RFC 792: TimeExceeded and DestinationUnreachable have an 8-byte
+            // ICMP header (type, code, checksum, 4-byte unused/next-hop-MTU)
+            // followed by the embedded original IPv4 header + 64 bits of payload.
+            if let Some(embedded) = icmp_pkt.packet().get(8..)
+                && let Some(inner) = ipv4::Ipv4Packet::new(embedded)
+                && inner.get_version() == 4
+                && inner.get_destination() == target_final_dst_ip
+                && inner.get_identification() == probe_ip_id
             {
-                if let Some(inner) = ipv4::Ipv4Packet::new(icmp_pkt.payload())
-                    && inner.get_destination() == target_final_dst_ip
-                    && inner.get_identification() == probe_ip_id
-                {
+                let inner_ihl = usize::from(inner.get_header_length()) * 4;
+                if inner_ihl >= 20 {
                     let proto = inner.get_next_level_protocol();
                     match probe_protocol {
                         ProbeProtocolType::Icmp => {
                             if proto == IpNextHeaderProtocols::Icmp
+                                && let Some(inner_transport) = embedded.get(inner_ihl..)
                                 && let Some(echo_req) =
-                                    echo_request::EchoRequestPacket::new(inner.payload())
+                                    echo_request::EchoRequestPacket::new(inner_transport)
                                 && echo_req.get_icmp_type() == IcmpTypes::EchoRequest
                                 && echo_req.get_identifier() == probe_icmp_echo_id
                                 && echo_req.get_sequence_number() == probe_icmp_echo_seq
@@ -406,33 +434,33 @@ async fn send_and_receive_one(
                         }
                     }
                 }
-            } else if icmp_type == IcmpTypes::EchoReply
-                && probe_protocol == ProbeProtocolType::Icmp
-                && let Some(reply) = echo_reply::EchoReplyPacket::new(icmp_pkt.packet())
-                && reply.get_identifier() == probe_icmp_echo_id
-                && reply.get_sequence_number() == probe_icmp_echo_seq
-                && responder == target_final_dst_ip
-            {
-                matched = true;
             }
+        } else if icmp_type == IcmpTypes::EchoReply
+            && probe_protocol == ProbeProtocolType::Icmp
+            && let Some(reply) = echo_reply::EchoReplyPacket::new(icmp_pkt.packet())
+            && reply.get_identifier() == probe_icmp_echo_id
+            && reply.get_sequence_number() == probe_icmp_echo_seq
+            && responder == target_final_dst_ip
+        {
+            matched = true;
+        }
 
-            if matched {
-                let desc = match icmp_type {
-                    IcmpTypes::EchoReply => "echo-reply".to_string(),
-                    IcmpTypes::DestinationUnreachable => "unreachable".to_string(),
-                    IcmpTypes::TimeExceeded => "time-exceeded".to_string(),
-                    _ => format!("type {}", icmp_type.0),
-                };
-                return Ok(Some(ProbeSingleResponse {
-                    source_ip: responder,
-                    rtt_ms: rtt,
-                    icmp_info: ReceivedIcmpInfo {
-                        icmp_type: icmp_type.0,
-                        description: desc,
-                    },
-                    probe_protocol_used: probe_protocol.to_string_lc(),
-                }));
-            }
+        if matched {
+            let desc = match icmp_type {
+                IcmpTypes::EchoReply => "echo-reply".to_string(),
+                IcmpTypes::DestinationUnreachable => "unreachable".to_string(),
+                IcmpTypes::TimeExceeded => "time-exceeded".to_string(),
+                _ => format!("type {}", icmp_type.0),
+            };
+            return Ok(Some(ProbeSingleResponse {
+                source_ip: responder,
+                rtt_ms: rtt,
+                icmp_info: ReceivedIcmpInfo {
+                    icmp_type: icmp_type.0,
+                    description: desc,
+                },
+                probe_protocol_used: probe_protocol.to_string_lc(),
+            }));
         }
     }
 
@@ -449,15 +477,20 @@ struct TracerouteHop {
     reached_target: bool,
 }
 
-async fn execute_traceroute(target_name: &str) -> Result<Vec<TracerouteHop>> {
+async fn execute_traceroute(ctx: &ModuleCtx, target_name: &str) -> Result<Vec<TracerouteHop>> {
     crate::mprintln!(
         "{}",
         format!("[+] Traceroute to {} (max {} hops)", target_name, MAX_TTL).cyan()
     );
 
-    let resolved_ips = tokio::net::lookup_host(format!("{}:0", target_name))
-        .await
-        .with_context(|| format!("Could not resolve target: {}", target_name))?;
+    let lookup_target = crate::utils::network::format_host_port(target_name, 0);
+    let resolved_ips = tokio::time::timeout(
+        Duration::from_secs(10),
+        tokio::net::lookup_host(&lookup_target),
+    )
+    .await
+    .with_context(|| format!("DNS lookup timed out for target: {}", target_name))?
+    .with_context(|| format!("Could not resolve target: {}", target_name))?;
 
     let mut target_ipv4: Option<Ipv4Addr> = None;
     for sock_addr in resolved_ips {
@@ -477,11 +510,14 @@ async fn execute_traceroute(target_name: &str) -> Result<Vec<TracerouteHop>> {
         format!("[*] Resolved {} to {}", target_name, dst_ip).green()
     );
 
-    let spoof_src: Option<Ipv4Addr> = SPOOF_SRC_IP_CONFIG
-        .map(str::parse)
-        .transpose()
-        .ok()
-        .flatten();
+    let spoof_src: Option<Ipv4Addr> =
+        SPOOF_SRC_IP_CONFIG.and_then(|s| match s.parse::<Ipv4Addr>() {
+            Ok(ip) => Some(ip),
+            Err(e) => {
+                tracing::warn!("Invalid SPOOF_SRC_IP_CONFIG '{}': {}", s, e);
+                None
+            }
+        });
 
     // Effective probe source for BOTH the IP header and the L4 pseudo-header.
     // When no spoof is configured this is the address the kernel would actually
@@ -516,22 +552,23 @@ async fn execute_traceroute(target_name: &str) -> Result<Vec<TracerouteHop>> {
     let mut hops: Vec<TracerouteHop> = Vec::new();
 
     for ttl_val in 1..=MAX_TTL {
-        if crate::context::is_cancelled() {
+        if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
             crate::mprintln!("{}", "[!] Cancelled — stopping traceroute".yellow());
             break;
         }
         let line_prefix = format!("[TTL={:2}] ", ttl_val).yellow().to_string();
         let mut ttl_responded = false;
+        let icmp_probe_seq = u16::from(ttl_val);
 
         for _probe_idx in 0..PROBE_COUNT {
-            if crate::context::is_cancelled() {
+            if ctx.cancel.is_cancelled() || crate::context::is_cancelled() {
                 break;
             }
+            ctx.rate_limit(target_name).await;
             // Scope RNG to avoid holding it across await
             let (icmp_probe_id, packet_bytes, protocol_used, os_sig_params) = {
                 let mut rng = rand::rng();
                 let icmp_probe_id = rng.random_range(33434..=65535);
-                let icmp_probe_seq = ttl_val as u16;
 
                 let (packet_bytes, protocol_used, os_sig_params) = craft_probe_packet(
                     dst_ip,
@@ -550,7 +587,7 @@ async fn execute_traceroute(target_name: &str) -> Result<Vec<TracerouteHop>> {
                 protocol_used,
                 os_sig_params.id,
                 icmp_probe_id,
-                ttl_val as u16,
+                icmp_probe_seq,
                 Duration::from_secs(2),
             )
             .await?;
@@ -598,7 +635,10 @@ async fn execute_traceroute(target_name: &str) -> Result<Vec<TracerouteHop>> {
                 let mut rng = rand::rng(); // New RNG for jitter
                 rng.random_range(JITTER_RANGE.0..JITTER_RANGE.1)
             };
-            tokio::time::sleep(Duration::from_secs_f32(jitter_duration)).await;
+            tokio::select! {
+                () = ctx.cancel.cancelled() => break,
+                () = tokio::time::sleep(Duration::from_secs_f32(jitter_duration)) => {}
+            }
         }
 
         if !ttl_responded {
@@ -614,18 +654,21 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("module requires a single-host target")?;
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
     crate::utils::require_root("stalkroute_full_traceroute (raw ICMP/TCP/UDP probes)")?;
 
     crate::mprintln!("by suicidalteddy");
     crate::mprintln!("github.com/s-b-repo");
     crate::mprintln!("medium.com/@suicdalteddy/about");
 
-    if target.is_empty() {
+    let host = crate::utils::sanitize::sanitize_host(target);
+    if host.is_empty() {
         bail!("No target provided.");
     }
 
-    ctx.rate_limit(target).await;
-    let hops = execute_traceroute(target).await.map_err(|e| {
+    let hops = execute_traceroute(ctx, &host).await.map_err(|e| {
         crate::meprintln!("{}", format!("[-] Error: {}", e).red());
         e
     })?;

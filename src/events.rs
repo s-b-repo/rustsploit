@@ -122,11 +122,33 @@ pub struct TenantEvent {
     pub event: ModuleEvent,
 }
 
-/// Singleton event bus. One per process, lazily initialised.
+/// Singleton event bus (process-wide, kept for legacy `subscribe()` callers).
 static EVENT_BUS: std::sync::OnceLock<broadcast::Sender<TenantEvent>> = std::sync::OnceLock::new();
+
+/// Per-tenant isolated broadcast channels so one tenant's high-volume mass
+/// scan cannot overflow the ring buffer and cause `RecvError::Lagged` event
+/// loss for another tenant.
+static TENANT_BUSES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, broadcast::Sender<TenantEvent>>>,
+> = std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+const MAX_TENANT_BUSES: usize = 512;
 
 fn bus() -> &'static broadcast::Sender<TenantEvent> {
     EVENT_BUS.get_or_init(|| broadcast::channel(CHANNEL_CAPACITY).0)
+}
+
+fn tenant_sender(tenant_id: &str) -> broadcast::Sender<TenantEvent> {
+    let mut map = TENANT_BUSES.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(tx) = map.get(tenant_id) {
+        return tx.clone();
+    }
+    if map.len() >= MAX_TENANT_BUSES {
+        map.retain(|_, tx| tx.receiver_count() > 0);
+    }
+    let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+    map.insert(tenant_id.to_string(), tx.clone());
+    tx
 }
 
 /// Subscribe to the module-event stream.
@@ -137,35 +159,38 @@ pub fn subscribe() -> broadcast::Receiver<TenantEvent> {
     bus().subscribe()
 }
 
-/// Emit a structured event. Automatically tags with the current tenant
-/// context.
-///
-/// The precedence mirrors `tenant::resolve()` exactly — `CURRENT_TENANT`
-/// (the task-local the API/WS dispatchers scope per request) first, then the
-/// `RunContext::tenant_id` fallback. The previous order was inverted relative
-/// to the resolver, so an event could be attributed to a different tenant than
-/// the stores the producing code read/wrote, which both mis-routed the event
-/// and (for a subscriber filtering on `tenant_id`) leaked it across tenants.
-pub fn emit(event: ModuleEvent) {
-    let tenant_id = crate::tenant::CURRENT_TENANT
-        .try_with(|t| t.clone())
-        .ok()
-        .or_else(crate::context::current_tenant_id);
-    if let Err(e) = bus().send(TenantEvent { tenant_id, event }) {
+/// Subscribe to an isolated per-tenant event channel so high-volume scans by
+/// other tenants cannot overflow this tenant's buffer.
+pub fn subscribe_for(tenant_id: &str) -> broadcast::Receiver<TenantEvent> {
+    tenant_sender(tenant_id).subscribe()
+}
+
+fn dispatch_event(te: TenantEvent) {
+    if let Some(ref tid) = te.tenant_id {
+        let tx = {
+            let map = TENANT_BUSES.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(tid).cloned()
+        };
+        if let Some(tx) = tx
+            && let Err(e) = tx.send(te.clone())
+        {
+            tracing::trace!("Tenant event bus '{}': no active subscribers ({})", tid, e);
+        }
+    }
+    if let Err(e) = bus().send(te) {
         tracing::trace!("Event bus: no active subscribers ({})", e);
     }
 }
 
-/// Emit a structured event tagged with an explicit tenant. For events produced
-/// *outside* any `CURRENT_TENANT`/`RunContext` scope (e.g. the PQ handshake
-/// lifecycle in the middleware), pass the owning client's name so the event is
-/// routed to that tenant's subscribers only. `None` leaves it untagged, in
-/// which case subscribers drop it per the tenant-filtering contract — so it is
-/// never broadcast across tenants.
+/// Emit a structured event. Automatically tags with the current tenant context.
+pub fn emit(event: ModuleEvent) {
+    let tenant_id = crate::tenant::current_tenant_id();
+    dispatch_event(TenantEvent { tenant_id, event });
+}
+
+/// Emit a structured event tagged with an explicit tenant.
 pub fn emit_for(tenant_id: Option<String>, event: ModuleEvent) {
-    if let Err(e) = bus().send(TenantEvent { tenant_id, event }) {
-        tracing::trace!("Event bus: no active subscribers ({})", e);
-    }
+    dispatch_event(TenantEvent { tenant_id, event });
 }
 
 /// Subscriber count, useful for debug logging.

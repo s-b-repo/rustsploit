@@ -11,12 +11,11 @@ use reqwest::{Client, header};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fmt::Write as FmtWrite; // Rename to avoid conflict with io::Write
-use std::fs::OpenOptions;
-use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::fs;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::{Semaphore, mpsc};
 
 // --- Enums & Config ---
@@ -111,7 +110,7 @@ fn encode_payload(input: &str, encoding: EncodingType) -> String {
             // Use actual Unicode code points for proper encoding
             input
                 .chars()
-                .map(|c| format!("\\u{:04X}", c as u32))
+                .map(|c| format!("\\u{:04X}", u32::from(c)))
                 .collect()
         }
         EncodingType::HtmlEntity => input
@@ -127,7 +126,10 @@ fn encode_payload(input: &str, encoding: EncodingType) -> String {
             .collect(),
         EncodingType::Decimal => {
             // Use Unicode code point for proper decimal encoding
-            input.chars().map(|c| format!("&#{};", c as u32)).collect()
+            input
+                .chars()
+                .map(|c| format!("&#{};", u32::from(c)))
+                .collect()
         }
         EncodingType::Octal => input
             .as_bytes()
@@ -142,7 +144,7 @@ fn encode_payload(input: &str, encoding: EncodingType) -> String {
                 .as_bytes()
                 .iter()
                 .map(|b| match [0, 1, 2].choose(&mut rng).copied().unwrap_or(0) {
-                    0 if b.is_ascii() => String::from(*b as char),
+                    0 if b.is_ascii() => String::from(char::from(*b)),
                     0 => format!("%{:02X}", b),
                     1 => format!("%{:02X}", b),
                     _ => format!("\\x{:02X}", b),
@@ -177,11 +179,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         "1" => setup_quick_attack(target).await?,
         "2" => {
             let cfg = setup_wizard(target).await?;
-            save_template(&cfg).await?;
-            crate::mprintln!("\n{}", "Template saved. Exiting module.".green());
+            save_template(ctx, &cfg).await?;
+            if !ctx.prompt_only {
+                crate::mprintln!("\n{}", "Template saved. Exiting module.".green());
+            }
             return Ok(ModuleOutcome::ok());
         }
-        "3" => load_template().await?,
+        "3" => load_template(ctx).await?,
         "4" => setup_wizard(target).await?,
         _ => {
             crate::mprintln!(
@@ -191,6 +195,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             setup_quick_attack(target).await?
         }
     };
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
 
     execute_fuzz(ctx, target, config).await
 }
@@ -424,8 +432,9 @@ async fn parse_target_interactive(raw: &str) -> Result<String> {
     };
 
     // Ensure protocol
-    let url = if !base.starts_with("http") {
-        format!("http://{}", base)
+    let lower = base.to_ascii_lowercase();
+    let url = if !lower.starts_with("http://") && !lower.starts_with("https://") {
+        crate::utils::sanitize::build_base_url("http", &base, 80)
     } else {
         base
     };
@@ -451,8 +460,11 @@ async fn parse_target_interactive(raw: &str) -> Result<String> {
 
 // --- Persistence ---
 
-async fn save_template(config: &SequentialFuzzerConfig) -> Result<()> {
+async fn save_template(ctx: &ModuleCtx, config: &SequentialFuzzerConfig) -> Result<()> {
     let name = cfg_prompt_default("template_name", "Template Name", "fuzz_template.json").await?;
+    if ctx.prompt_only {
+        return Ok(());
+    }
     let json = serde_json::to_string_pretty(config)?;
     fs::write(&name, json)
         .await
@@ -461,8 +473,11 @@ async fn save_template(config: &SequentialFuzzerConfig) -> Result<()> {
     Ok(())
 }
 
-async fn load_template() -> Result<SequentialFuzzerConfig> {
+async fn load_template(ctx: &ModuleCtx) -> Result<SequentialFuzzerConfig> {
     let path = cfg_prompt_existing_file("template_file", "Template File").await?;
+    if ctx.prompt_only {
+        return Ok(SequentialFuzzerConfig::default());
+    }
     let content = safe_read_to_string(&path, None)?;
     let config: SequentialFuzzerConfig = serde_json::from_str(&content).context("Invalid JSON")?;
     crate::mprintln!("{}", "Loaded Config.".green());
@@ -521,13 +536,14 @@ async fn execute_fuzz(
                     let file_path = format!("{}/raw_{}.txt", writer_dir, res.status);
                     let line = format!("[Size: {}] {}\n", res.size, res.path);
 
-                    match OpenOptions::new()
+                    match fs::OpenOptions::new()
                         .create(true)
                         .append(true)
                         .open(&file_path)
+                        .await
                     {
                         Ok(mut file) => {
-                            if let Err(e) = file.write_all(line.as_bytes()) {
+                            if let Err(e) = file.write_all(line.as_bytes()).await {
                                 crate::meprintln!("[!] Write failed: {}", e);
                             }
                         }
@@ -636,7 +652,8 @@ async fn execute_fuzz(
     // We do this by attempting to acquire ALL permits.
     // This will block until all active tasks release their permits.
     crate::mprintln!("Generation done. Waiting for active tasks to complete...");
-    if let Err(e) = sem.acquire_many(config.concurrency as u32).await {
+    let permit_count = u32::try_from(config.concurrency).unwrap_or(256);
+    if let Err(e) = sem.acquire_many(permit_count).await {
         crate::meprintln!("[!] Semaphore acquire failed: {}", e);
     }
 
@@ -777,7 +794,7 @@ async fn spawn_combinations_iterative(cc: &CombinationCtx<'_>) {
             return;
         }
         // 1. Build String from Indices
-        let current_payload: String = indices.iter().map(|&i| charset[i]).collect();
+        let current_payload: String = indices.iter().filter_map(|&i| charset.get(i)).collect();
 
         // 2. Execute Task Logic
         ctx.rate_limit(target).await;
@@ -820,7 +837,7 @@ async fn spawn_combinations_iterative(cc: &CombinationCtx<'_>) {
                             )
                             .await
                             {
-                                Ok(bytes) => bytes.len() as u64,
+                                Ok(bytes) => u64::try_from(bytes.len()).unwrap_or(u64::MAX),
                                 Err(e) => {
                                     request_errors.fetch_add(1, Ordering::Relaxed);
                                     tracing::warn!("body read failed for {}: {e}", url);
@@ -855,13 +872,13 @@ async fn spawn_combinations_iterative(cc: &CombinationCtx<'_>) {
 
         // 3. Increment Indices (Standard Base-N Carry)
         let mut carry = true;
-        for i in (0..length).rev() {
-            indices[i] += 1;
-            if indices[i] < charset_len {
+        for slot in indices.iter_mut().rev() {
+            *slot += 1;
+            if *slot < charset_len {
                 carry = false;
                 break; // No carry needed, valid state found
             }
-            indices[i] = 0; // Reset this position and carry to left
+            *slot = 0; // Reset this position and carry to left
         }
 
         if carry {

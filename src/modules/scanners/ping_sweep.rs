@@ -43,7 +43,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("ping_sweep requires a single-host target")?;
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     let host = host_only(target);
+    ctx.rate_limit(&host).await;
     let ip: IpAddr = match resolve_async(&host).await {
         Ok(ip) => ip,
         Err(e) => {
@@ -52,17 +56,24 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     };
 
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+
     // Ping the resolved IP literal, never raw operator input: a target like
     // `-c5`/`--help` would otherwise be parsed as ping options.
-    let icmp_ok = icmp_probe(&ip.to_string(), DEFAULT_ICMP_TIMEOUT_SECS).await;
+    let icmp_ok = icmp_probe(ip, DEFAULT_ICMP_TIMEOUT_SECS).await;
+    if !icmp_ok && ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     let tcp_ok = if !icmp_ok {
-        tcp_fallback(ip).await
+        tcp_fallback(ctx, ip).await
     } else {
         true
     };
 
     if !icmp_ok && !tcp_ok {
-        if !crate::utils::is_batch_mode() {
+        if !ctx.is_cancelled() && !crate::utils::is_batch_mode() {
             crate::mprintln!("{}", format!("[-] {}: no response", host).dimmed());
         }
         return Ok(ModuleOutcome::ok());
@@ -91,15 +102,20 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
 fn host_only(target: &str) -> String {
     let trimmed = target.trim();
+    let trimmed = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or(trimmed);
+    let trimmed = trimmed.split('/').next().unwrap_or(trimmed);
     // Bare IPv6 literal FIRST: the rsplit(':') below truncated `2001:db8::1`
     // to `2001:db8:` (final segment "1" looks like a port).
     if trimmed.parse::<IpAddr>().is_ok() {
         return trimmed.to_string();
     }
     if let Some(stripped) = trimmed.strip_prefix('[')
-        && let Some(end) = stripped.find(']')
+        && let Some((ipv6, _)) = stripped.split_once(']')
     {
-        return stripped[..end].to_string();
+        return ipv6.to_string();
     }
     // host:port only when there is exactly ONE colon (hostname/IPv4 + port).
     if trimmed.matches(':').count() == 1
@@ -113,8 +129,9 @@ fn host_only(target: &str) -> String {
 }
 
 async fn resolve_async(host: &str) -> Result<IpAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Ok(ip);
+    match host.parse::<IpAddr>() {
+        Ok(ip) => return Ok(ip),
+        Err(e) => tracing::trace!("'{}' is not a literal IP ({e}); resolving via DNS", host),
     }
     // Async DNS (tokio::net::lookup_host) — the std ToSocketAddrs call blocked
     // a runtime thread per probe.
@@ -129,22 +146,26 @@ async fn resolve_async(host: &str) -> Result<IpAddr> {
         .ok_or_else(|| anyhow!("no addresses returned for '{}'", host))
 }
 
-async fn icmp_probe(host: &str, timeout_secs: u64) -> bool {
-    // Option-injection guard (Windows ping has no `--` terminator).
-    if host.starts_with('-') {
-        crate::meprintln!("[!] refusing to ping option-like host '{}'", host);
-        return false;
-    }
+async fn icmp_probe(ip: IpAddr, timeout_secs: u64) -> bool {
+    let host_str = ip.to_string();
+    let host = host_str.as_str();
+
+    #[cfg(target_os = "linux")]
+    let bin = "ping";
     #[cfg(target_os = "linux")]
     let timeout_str = timeout_secs.to_string();
     #[cfg(target_os = "linux")]
     let args = vec!["-c", "1", "-W", timeout_str.as_str(), "--", host];
 
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
+    let bin = if ip.is_ipv6() { "ping6" } else { "ping" };
+    #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
     let timeout_str = timeout_secs.to_string();
     #[cfg(any(target_os = "macos", target_os = "freebsd", target_os = "openbsd"))]
     let args = vec!["-c", "1", "-t", timeout_str.as_str(), "--", host];
 
+    #[cfg(target_os = "windows")]
+    let bin = "ping";
     #[cfg(target_os = "windows")]
     let timeout_str = (timeout_secs * 1000).to_string();
     #[cfg(target_os = "windows")]
@@ -152,7 +173,7 @@ async fn icmp_probe(host: &str, timeout_secs: u64) -> bool {
 
     let result = tokio::time::timeout(
         Duration::from_secs(timeout_secs + 1),
-        Command::new("ping").args(&args).output(),
+        Command::new(bin).args(&args).output(),
     )
     .await;
     match result {
@@ -161,7 +182,7 @@ async fn icmp_probe(host: &str, timeout_secs: u64) -> bool {
     }
 }
 
-async fn tcp_fallback(ip: IpAddr) -> bool {
+async fn tcp_fallback(ctx: &ModuleCtx, ip: IpAddr) -> bool {
     let mut ports: Vec<u16> = Vec::with_capacity(DEFAULT_TCP_PORTS.len() + 1);
     if let Some(p) = crate::tenant::resolve()
         .global_options()
@@ -178,6 +199,9 @@ async fn tcp_fallback(ip: IpAddr) -> bool {
 
     let timeout = Duration::from_millis(DEFAULT_TCP_TIMEOUT_MS);
     for port in ports {
+        if ctx.is_cancelled() {
+            return false;
+        }
         if crate::utils::tcp_port_open(ip, port, timeout).await {
             return true;
         }

@@ -195,11 +195,28 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+#[cfg(unix)]
+#[inline]
+fn rlim_infinity_u64() -> u64 {
+    u64::try_from(libc::RLIM_INFINITY).unwrap_or(u64::MAX)
+}
+
+#[cfg(unix)]
+#[inline]
+fn is_rlim_infinite(val: u64) -> bool {
+    val >= rlim_infinity_u64()
+}
+
+#[cfg(not(unix))]
+#[inline]
+fn is_rlim_infinite(val: u64) -> bool {
+    val == u64::MAX
+}
+
 /// One resource's raise policy for [`prepare_dos_limits`]: when root, lift
-/// the hard cap to the target first, then raise the soft cap toward it.
-/// Returns true when a setrlimit succeeded (so the caller can report
-/// "raised"). `skip_if_hard_infinite` preserves the NPROC behaviour of
-/// leaving a genuinely-unlimited hard cap untouched.
+/// a finite hard cap to the target first, then raise a finite soft cap toward
+/// it (including when `hard == RLIM_INFINITY` and `soft` is finite).
+/// Returns true when a setrlimit succeeded.
 #[cfg(unix)]
 fn raise_one_limit(
     resource: RlimitResource,
@@ -208,16 +225,12 @@ fn raise_one_limit(
     hard: &mut u64,
     target_soft: u64,
     root: bool,
-    skip_if_hard_infinite: bool,
 ) -> bool {
-    if skip_if_hard_infinite && *hard == u64::MAX {
-        return false;
-    }
-    if *soft >= target_soft {
+    if is_rlim_infinite(*soft) || *soft >= target_soft {
         return false;
     }
     let mut raised = false;
-    if root && *hard < target_soft {
+    if root && !is_rlim_infinite(*hard) && *hard < target_soft {
         let new_hard = target_soft;
         match setrlimit_native(resource, new_hard, new_hard) {
             Ok(()) => {
@@ -231,7 +244,11 @@ fn raise_one_limit(
         }
     }
     if *soft < target_soft {
-        let new_soft = target_soft.min(*hard);
+        let new_soft = if is_rlim_infinite(*hard) {
+            target_soft
+        } else {
+            target_soft.min(*hard)
+        };
         if new_soft > *soft {
             match setrlimit_native(resource, new_soft, *hard) {
                 Ok(()) => {
@@ -297,7 +314,6 @@ pub(crate) fn prepare_dos_limits(
         &mut no_hard,
         target_no_soft,
         root,
-        false,
     );
     raised |= raise_one_limit(
         libc::RLIMIT_NPROC,
@@ -306,7 +322,6 @@ pub(crate) fn prepare_dos_limits(
         &mut np_hard,
         target_np_soft,
         root,
-        true,
     );
 
     Ok(DosLimits {
@@ -386,9 +401,14 @@ pub(crate) fn ensure_dos_capacity(
     };
 
     let fds_per_worker_u64 = u64::try_from(fds_per_worker.max(1)).unwrap_or(1);
-    let max_workers_by_fd =
-        usize::try_from(limits.usable_fds / fds_per_worker_u64).unwrap_or(usize::MAX);
-    let max_workers_by_proc = if limits.nproc_hard == u64::MAX {
+    let max_workers_by_fd = if is_rlim_infinite(limits.nofile_soft) {
+        usize::MAX
+    } else {
+        usize::try_from(limits.usable_fds / fds_per_worker_u64).unwrap_or(usize::MAX)
+    };
+    // The kernel enforces `nproc_soft`, not `nproc_hard`: treat NPROC as
+    // unlimited only when `nproc_soft` itself is RLIM_INFINITY.
+    let max_workers_by_proc = if is_rlim_infinite(limits.nproc_soft) {
         usize::MAX
     } else {
         usize::try_from(limits.nproc_soft.saturating_sub(64)).unwrap_or(usize::MAX)
@@ -426,6 +446,7 @@ pub(crate) fn ensure_dos_capacity(
 /// `sin_addr` populated from the supplied `Ipv4Addr`. `sin_port` and
 /// `sin_zero` are left zero — appropriate for raw `sendto`/`sendmmsg` calls
 /// where the L4 port lives inside the user-built packet, not the sockaddr.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn make_dst_sockaddr(ip: Ipv4Addr) -> libc::sockaddr_in {
     // SAFETY: `sockaddr_in` is a POSIX POD struct with no Rust-side
@@ -446,6 +467,7 @@ pub(crate) fn make_dst_sockaddr(ip: Ipv4Addr) -> libc::sockaddr_in {
 /// for global unicast. `sin6_flowinfo` is left zero. As with the IPv4
 /// variant, `sin6_port` is left zero — for raw sockets the L4 port lives
 /// in the user-built packet, not the sockaddr.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn make_dst_sockaddr_v6(ip: Ipv6Addr, scope_id: u32) -> libc::sockaddr_in6 {
     // SAFETY: `sockaddr_in6` is a POSIX POD struct; same reasoning as the
@@ -464,57 +486,99 @@ pub(crate) fn make_dst_sockaddr_v6(ip: Ipv6Addr, scope_id: u32) -> libc::sockadd
 /// IPv4 raw-send destination. Alias so flood modules can name the type
 /// through the native layer instead of reaching for `libc::sockaddr_in`
 /// directly (the batch API still passes these to `sendmmsg` under the hood).
+#[cfg(unix)]
 pub(crate) type RawDstV4 = libc::sockaddr_in;
 /// IPv6 counterpart of [`RawDstV4`].
+#[cfg(unix)]
 pub(crate) type RawDstV6 = libc::sockaddr_in6;
 
 /// `EPERM`/`EACCES`: the process lacks privilege for the operation (raw
 /// sockets, tuning sysctl-adjacent ioctls) — fatal for a flood worker, not
 /// retryable. Centralised here so modules compare errnos through the native
 /// layer instead of spelling `libc::EPERM` at every call site.
+#[cfg(unix)]
 #[inline]
 pub(crate) const fn errno_is_permission_denied(errno: i32) -> bool {
     errno == libc::EPERM || errno == libc::EACCES
+}
+
+#[cfg(not(unix))]
+#[inline]
+pub(crate) fn errno_is_permission_denied(errno: i32) -> bool {
+    tracing::trace!("errno_is_permission_denied({errno}) unsupported on non-unix");
+    false
 }
 
 /// `ENOBUFS`/`ENOMEM`: kernel/local resource exhaustion — transient
 /// back-pressure; flood workers back off briefly and retry. (Sites that
 /// previously special-cased `ENOBUFS` alone now also treat `ENOMEM` the
 /// same way; both mean "try again in a moment".)
+#[cfg(unix)]
 #[inline]
 pub(crate) const fn errno_is_resource_exhausted(errno: i32) -> bool {
     errno == libc::ENOBUFS || errno == libc::ENOMEM
 }
 
+#[cfg(not(unix))]
+#[inline]
+pub(crate) fn errno_is_resource_exhausted(errno: i32) -> bool {
+    tracing::trace!("errno_is_resource_exhausted({errno}) unsupported on non-unix");
+    false
+}
+
 /// `EINPROGRESS`: connect(2) on a non-blocking socket — the connection is
 /// still in flight, not a failure. Centralised here so call sites compare
 /// errnos through the native layer instead of spelling `libc::EINPROGRESS`.
+#[cfg(unix)]
 #[inline]
 pub(crate) const fn errno_is_in_progress(errno: i32) -> bool {
     errno == libc::EINPROGRESS
 }
 
+#[cfg(not(unix))]
+#[inline]
+pub(crate) fn errno_is_in_progress(errno: i32) -> bool {
+    tracing::trace!("errno_is_in_progress({errno}) unsupported on non-unix");
+    false
+}
+
 /// `IPPROTO_RAW` as a `socket2::Protocol`, for `Socket::new` call sites in
 /// modules (keeps the `libc::` spelling in the native layer).
+#[cfg(unix)]
 #[inline]
 pub(crate) fn raw_protocol() -> socket2::Protocol {
     socket2::Protocol::from(libc::IPPROTO_RAW)
 }
 
+#[cfg(not(unix))]
+#[inline]
+pub(crate) fn raw_protocol() -> socket2::Protocol {
+    socket2::Protocol::from(255)
+}
+
 /// `IPPROTO_ICMP` counterpart of [`raw_protocol`].
+#[cfg(unix)]
 #[inline]
 pub(crate) fn icmp_protocol() -> socket2::Protocol {
     socket2::Protocol::from(libc::IPPROTO_ICMP)
 }
 
+#[cfg(not(unix))]
+#[inline]
+pub(crate) fn icmp_protocol() -> socket2::Protocol {
+    socket2::Protocol::ICMPV4
+}
+
 /// sockaddr variant + the `socklen_t` value the kernel expects for a given
 /// `sendto` call. Use with [`make_dst_sockaddr_any`] / [`send_one_raw_any`]
 /// when the module needs to support both IPv4 and IPv6 targets.
+#[cfg(unix)]
 pub(crate) enum DstAddr {
     V4(libc::sockaddr_in),
     V6(libc::sockaddr_in6),
 }
 
+#[cfg(unix)]
 impl DstAddr {
     /// Pointer + length the kernel needs for `sendto`. The lifetime ties
     /// the pointer to `&self`, so it's only valid for the duration of the
@@ -537,6 +601,7 @@ impl DstAddr {
 /// Family-agnostic builder. For IPv6 link-local targets where `scope_id`
 /// matters, build the `sockaddr_in6` directly with [`make_dst_sockaddr_v6`]
 /// and wrap with [`DstAddr::V6`] — this convenience uses `scope_id = 0`.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn make_dst_sockaddr_any(ip: IpAddr) -> DstAddr {
     match ip {
@@ -551,6 +616,7 @@ pub(crate) fn make_dst_sockaddr_any(ip: IpAddr) -> DstAddr {
 /// underlying I/O error on failure. The caller is responsible for owning
 /// `fd` and for matching `dst.sin_family` to whatever socket family `fd`
 /// was opened with (this helper assumes AF_INET).
+#[cfg(unix)]
 #[inline]
 pub(crate) fn send_one_raw(fd: i32, buf: &[u8], dst: &libc::sockaddr_in) -> std::io::Result<usize> {
     // SAFETY: caller owns `fd` (a valid open socket); `buf` is a Rust slice
@@ -577,6 +643,7 @@ pub(crate) fn send_one_raw(fd: i32, buf: &[u8], dst: &libc::sockaddr_in) -> std:
 
 /// IPv6 counterpart of [`send_one_raw`]. Caller is responsible for the
 /// `fd` being an AF_INET6 raw socket.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn send_one_raw_v6(
     fd: i32,
@@ -603,6 +670,7 @@ pub(crate) fn send_one_raw_v6(
 
 /// Family-agnostic `sendto`. The right `socklen_t` is computed from the
 /// `DstAddr` variant — caller doesn't have to remember IPv4 vs IPv6 sizes.
+#[cfg(unix)]
 #[inline]
 pub(crate) fn send_one_raw_any(fd: i32, buf: &[u8], dst: &DstAddr) -> std::io::Result<usize> {
     // Runtime guard (previously a `debug_assert_eq!`): the `socklen_t` from
@@ -709,9 +777,9 @@ pub(crate) fn send_batch_raw(
     send_batch_raw_with(fd, bufs, pkt_len, dsts, &mut iovecs, &mut msgs)
 }
 
-/// Non-Linux stub: `sendmmsg(2)` is a Linux syscall; callers (dos flood
+/// Non-Linux Unix stub: `sendmmsg(2)` is a Linux syscall; callers (dos flood
 /// modules) already treat (0, Some(errno)) as "batch failed, fall back".
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 pub(crate) fn send_batch_raw(
     fd: i32,
     bufs: &mut [Vec<u8>],
@@ -792,10 +860,27 @@ pub(crate) fn send_batch_raw_with(
     // corresponding `Vec<u8>` in `bufs`, and each `msg_name` to a live
     // `sockaddr_in` in `dsts`. None of these pointers escape this function.
     let ret = unsafe { libc::sendmmsg(fd, msgs.as_mut_ptr(), vlen, 0) };
+    // Clear scratch vectors immediately so raw pointers into `bufs`/`dsts`
+    // do not remain dangling in caller-owned storage after this call returns
+    // (allocated capacity is preserved for subsequent batches).
+    msgs.clear();
+    iovecs.clear();
     if ret < 0 {
         let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
         (0, Some(errno))
     } else {
         (usize::try_from(ret).unwrap_or(0), None)
     }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(crate) fn send_batch_raw_with(
+    fd: i32,
+    bufs: &mut [Vec<u8>],
+    pkt_len: usize,
+    dsts: &[libc::sockaddr_in],
+    _iovecs: &mut Vec<libc::iovec>,
+    _msgs: &mut Vec<()>,
+) -> (usize, Option<i32>) {
+    send_batch_raw(fd, bufs, pkt_len, dsts)
 }

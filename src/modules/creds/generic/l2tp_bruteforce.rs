@@ -64,21 +64,14 @@ async fn detect(host: &str, port: u16, timeout: Duration) -> LoginResult {
         Err(e) => {
             tracing::debug!("parse IP failed: {e}");
             // Bounded lookup: an unbounded resolver hang must not stall the attempt.
+            let dns_budget = timeout.max(Duration::from_secs(10));
             match tokio::time::timeout(
-                timeout,
-                tokio::net::lookup_host(crate::utils::network::format_host_port(host, port)),
+                dns_budget,
+                crate::utils::network::resolve_host_port_one(host, port),
             )
             .await
             {
-                Ok(Ok(mut iter)) => match iter.next() {
-                    Some(sa) => sa.ip(),
-                    None => {
-                        return LoginResult::Error {
-                            message: "no DNS results".to_string(),
-                            retryable: false,
-                        };
-                    }
-                },
+                Ok(Ok(sa)) => sa.ip(),
                 Ok(Err(e)) => {
                     return LoginResult::Error {
                         message: format!("dns: {e}"),
@@ -176,20 +169,24 @@ async fn detect(host: &str, port: u16, timeout: Duration) -> LoginResult {
 /// including the 6-byte header), `vendor id` (2), `attribute` (2), value.
 fn l2tp_message_type(msg: &[u8]) -> Option<u16> {
     let mut off = 12usize;
-    while off + 6 <= msg.len() {
-        let flags_len = u16::from_be_bytes([msg[off], msg[off + 1]]);
+    while let Some(hdr) = off.checked_add(6).and_then(|end| msg.get(off..end)) {
+        let flags_len = u16::from_be_bytes([*hdr.first()?, *hdr.get(1)?]);
         let len = usize::from(flags_len & 0x03FF);
         let hidden = flags_len & 0x4000 != 0;
-        let attr = u16::from_be_bytes([msg[off + 4], msg[off + 5]]);
+        let attr = u16::from_be_bytes([*hdr.get(4)?, *hdr.get(5)?]);
         // A hidden AVP carries a 4-octet offset before its (encrypted) value.
-        let value_off = off + 6 + if hidden { 4 } else { 0 };
-        if attr == 0 && value_off + 2 <= msg.len() {
-            return Some(u16::from_be_bytes([msg[value_off], msg[value_off + 1]]));
+        let value_off = off.checked_add(if hidden { 10 } else { 6 })?;
+        if attr == 0
+            && let Some(val) = value_off
+                .checked_add(2)
+                .and_then(|end| msg.get(value_off..end))
+        {
+            return Some(u16::from_be_bytes([*val.first()?, *val.get(1)?]));
         }
         if len < 6 {
             return None;
         }
-        off += len;
+        off = off.checked_add(len)?;
     }
     None
 }

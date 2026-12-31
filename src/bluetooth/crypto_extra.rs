@@ -93,14 +93,26 @@ fn shift_and_xor(mut v: [u8; 16]) -> [u8; 16] {
     v
 }
 
-/// Bluetooth `s1` function: AES-CMAC over `r` (16 bytes) keyed by `k`.
-pub fn s1(k: &[u8; 16], r: &[u8; 16]) -> [u8; 16] {
-    aes_cmac(k, r)
+/// Single AES-128 ECB block encryption — Bluetooth Core Spec security function `e(key, data)`.
+fn aes_e_infallible(key: &[u8; 16], block: &[u8; 16]) -> [u8; 16] {
+    let cipher = Aes128::new(key.into());
+    let mut b = Block::<Aes128>::from(*block);
+    cipher.encrypt_block(&mut b);
+    let mut out = [0u8; 16];
+    out.copy_from_slice(&b);
+    out
 }
 
-/// Bluetooth `ah` function (mesh private beacon): AES-CMAC(k, r).
+/// Bluetooth `s1` key generation function (Core Spec Vol 3 Part H §2.2.4):
+/// single-block AES-128 ECB `e(k, r)`.
+pub fn s1(k: &[u8; 16], r: &[u8; 16]) -> [u8; 16] {
+    aes_e_infallible(k, r)
+}
+
+/// Bluetooth `ah` random-address hash function (Core Spec Vol 3 Part H §2.2.2):
+/// single-block AES-128 ECB `e(k, r)`.
 pub fn ah(k: &[u8; 16], r: [u8; 16]) -> [u8; 16] {
-    aes_cmac(k, &r)
+    aes_e_infallible(k, &r)
 }
 
 /// Single AES-128 ECB block encryption — the Bluetooth spec's security
@@ -276,6 +288,17 @@ mod tests {
         let a = smp_c1(&tk, &r, &pres, &preq, 0, &ia, 1, &ra).expect("c1"); // audit-allow: test
         let b = smp_c1(&tk, &r, &pres, &preq, 0, &ra, 1, &ia).expect("c1"); // audit-allow: test
         assert_ne!(hex(&a), hex(&b)); // audit-allow: test
+    }
+
+    #[test]
+    fn s1_and_ah_use_single_block_aes_ecb() {
+        // Core Spec Vol 3 Part H §2.2.4 / Appendix D.1 & D.2: e(K, R).
+        let k = hex16("2b7e151628aed2a6abf7158809cf4f3c");
+        let r = hex16("6bc1bee22e409f96e93d7e117393172a");
+        let expected = aes_e(&k, &r).expect("aes_e"); // audit-allow: test
+        assert_eq!(s1(&k, &r), expected); // audit-allow: test
+        assert_eq!(ah(&k, r), expected); // audit-allow: test
+        assert_ne!(s1(&k, &r), aes_cmac(&k, &r)); // audit-allow: test
     }
 
     fn hex16(s: &str) -> [u8; 16] {

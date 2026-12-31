@@ -20,6 +20,44 @@ pub struct Database {
 impl Database {
     #[cfg(feature = "db")]
     pub fn open(path: &std::path::Path) -> Result<Self> {
+        // Pre-open/create with O_NOFOLLOW + mode 0o600 before handing the path
+        // to rusqlite so there is no symlink TOCTOU window and the credentials
+        // database is never created world-readable (0644). Tighten permissions
+        // via the open file descriptor (`fchmod`) rather than a path-based call.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .mode(0o600)
+                .custom_flags(crate::native::io::O_NOFOLLOW)
+                .open(path)
+                .with_context(|| {
+                    format!(
+                        "refusing to open sqlite database {} (symlink or inaccessible)",
+                        path.display()
+                    )
+                })?;
+            let meta = file
+                .metadata()
+                .with_context(|| format!("fstat sqlite database {}", path.display()))?;
+            if !meta.is_file() {
+                anyhow::bail!(
+                    "refusing to open non-regular sqlite database: {}",
+                    path.display()
+                );
+            }
+            if let Err(e) = file.set_permissions(std::fs::Permissions::from_mode(0o600)) {
+                crate::meprintln!(
+                    "[!] Could not tighten permissions on {} to 0600: {e}",
+                    path.display()
+                );
+            }
+            drop(file);
+        }
+        #[cfg(not(unix))]
         match std::fs::symlink_metadata(path) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 anyhow::bail!(
@@ -40,21 +78,6 @@ impl Database {
         // orphaned its services. Enable per connection, before any writes.
         conn.execute_batch("PRAGMA foreign_keys = ON;")
             .context("enabling sqlite foreign_keys pragma")?;
-        // The credentials table stores plaintext passwords: the file must
-        // never sit world-readable. `Connection::open` creates with default
-        // permissions, so tighten explicitly (covers pre-existing files too).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            if let Err(e) =
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
-            {
-                crate::meprintln!(
-                    "[!] Could not tighten permissions on {} to 0600: {e}",
-                    path.display()
-                );
-            }
-        }
         let db = Self { conn };
         db.init_tables()?;
         Ok(db)

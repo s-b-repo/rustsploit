@@ -20,78 +20,55 @@
 use std::future::Future;
 use std::sync::Arc;
 
-/// Snapshot of the three task-locals a spawned task must inherit.
+/// Snapshot of the task-locals a spawned task must inherit.
 #[derive(Clone)]
-struct TaskScope {
+pub(crate) struct TaskScope {
     run_context: Option<Arc<crate::context::RunContext>>,
     tenant: Option<String>,
     output_buffer: Option<crate::output::OutputBuffer>,
+    scan_counters: Option<Arc<crate::context::ScanCounters>>,
 }
 
 impl TaskScope {
-    fn capture() -> Self {
+    pub(crate) fn capture() -> Self {
         Self {
             run_context: crate::context::RUN_CONTEXT.try_with(|c| c.clone()).ok(),
             tenant: crate::tenant::CURRENT_TENANT.try_with(|t| t.clone()).ok(),
             output_buffer: crate::output::OUTPUT_BUFFER.try_with(|b| b.clone()).ok(),
+            scan_counters: crate::context::SCAN_COUNTERS.try_with(|c| c.clone()).ok(),
         }
     }
 
     /// Wrap `future` so it observes exactly the values captured above. Each
     /// `scope` is applied only when the corresponding task-local was set, so
     /// a task spawned from the shell (no context) behaves exactly as before.
-    async fn run<F: Future + Send>(self, future: F) -> F::Output {
-        let inner = async move {
-            match self.run_context {
-                Some(ctx) => {
-                    crate::context::RUN_CONTEXT
-                        .scope(ctx, async move {
-                            match self.tenant {
-                                Some(tenant) => {
-                                    crate::tenant::CURRENT_TENANT
-                                        .scope(tenant, async move {
-                                            match self.output_buffer {
-                                                Some(buf) => {
-                                                    crate::output::OUTPUT_BUFFER
-                                                        .scope(buf, future)
-                                                        .await
-                                                }
-                                                None => future.await,
-                                            }
-                                        })
-                                        .await
-                                }
-                                None => match self.output_buffer {
-                                    Some(buf) => {
-                                        crate::output::OUTPUT_BUFFER.scope(buf, future).await
-                                    }
-                                    None => future.await,
-                                },
-                            }
-                        })
-                        .await
-                }
-                None => match self.tenant {
-                    Some(tenant) => {
-                        crate::tenant::CURRENT_TENANT
-                            .scope(tenant, async move {
-                                match self.output_buffer {
-                                    Some(buf) => {
-                                        crate::output::OUTPUT_BUFFER.scope(buf, future).await
-                                    }
-                                    None => future.await,
-                                }
-                            })
-                            .await
-                    }
-                    None => match self.output_buffer {
-                        Some(buf) => crate::output::OUTPUT_BUFFER.scope(buf, future).await,
-                        None => future.await,
-                    },
-                },
+    pub(crate) async fn run<F: Future + Send>(self, future: F) -> F::Output {
+        let with_counters = async move {
+            match self.scan_counters {
+                Some(counters) => crate::context::SCAN_COUNTERS.scope(counters, future).await,
+                None => future.await,
             }
         };
-        inner.await
+        let with_output = async move {
+            match self.output_buffer {
+                Some(buf) => crate::output::OUTPUT_BUFFER.scope(buf, with_counters).await,
+                None => with_counters.await,
+            }
+        };
+        let with_tenant = async move {
+            match self.tenant {
+                Some(tenant) => {
+                    crate::tenant::CURRENT_TENANT
+                        .scope(tenant, with_output)
+                        .await
+                }
+                None => with_output.await,
+            }
+        };
+        match self.run_context {
+            Some(ctx) => crate::context::RUN_CONTEXT.scope(ctx, with_tenant).await,
+            None => with_tenant.await,
+        }
     }
 }
 

@@ -196,10 +196,8 @@ async fn probe(host: &str, port: u16, pass: &str, timeout: Duration) -> LoginRes
 
     // VNC DES key: pad/truncate password to 8 bytes, then bit-reverse each byte.
     let mut key = [0u8; 8];
-    let pw_bytes = pass.as_bytes();
-    for i in 0..8 {
-        let b = if i < pw_bytes.len() { pw_bytes[i] } else { 0 };
-        key[i] = b.reverse_bits();
+    for (slot, &b) in key.iter_mut().zip(pass.as_bytes().iter()) {
+        *slot = b.reverse_bits();
     }
     let cipher = match legacy_des::Des::new_from_slice(&key) {
         Ok(c) => c,
@@ -214,16 +212,17 @@ async fn probe(host: &str, port: u16, pass: &str, timeout: Duration) -> LoginRes
     let mut response = [0u8; 16];
     response.copy_from_slice(&challenge);
     for chunk in response.chunks_exact_mut(8) {
-        let block: cipher::array::Array<u8, _> = match cipher::array::Array::try_from(&chunk[..]) {
-            Ok(b) => b,
-            Err(e) => {
-                tracing::debug!("DES block build failed: {e}");
-                return LoginResult::Error {
-                    message: "DES block build failed".to_string(),
-                    retryable: false,
-                };
-            }
-        };
+        let block: cipher::array::Array<u8, _> =
+            match cipher::array::Array::try_from(chunk.as_ref()) {
+                Ok(b) => b,
+                Err(e) => {
+                    tracing::debug!("DES block build failed: {e}");
+                    return LoginResult::Error {
+                        message: "DES block build failed".to_string(),
+                        retryable: false,
+                    };
+                }
+            };
         let mut block = block;
         cipher.encrypt_block(&mut block);
         chunk.copy_from_slice(block.as_ref());

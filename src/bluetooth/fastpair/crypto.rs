@@ -94,7 +94,9 @@ pub fn derive_k(seeker_secret: &SecretKey, provider_pub: &PublicKey) -> [u8; 16]
     let z = shared.raw_secret_bytes(); // 32-byte X coordinate
     let digest = Sha256::digest(z.as_slice());
     let mut k = [0u8; 16];
-    k.copy_from_slice(&digest[..16]);
+    if let Some(prefix) = digest.get(..16) {
+        k.copy_from_slice(prefix);
+    }
     k
 }
 
@@ -134,13 +136,23 @@ pub fn aes128_ecb_decrypt_block(key: &[u8; 16], block: &[u8; 16]) -> Result<[u8;
 pub fn fast_pair_ctr(key: &[u8; 16], nonce: &[u8; 8], data: &[u8]) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(data.len());
     for (i, chunk) in data.chunks(16).enumerate() {
+        let block_idx = u8::try_from(i).map_err(|e| {
+            anyhow!(
+                "fast_pair_ctr input ({} bytes) exceeds 4096-byte (256-block) counter limit: {e}",
+                data.len()
+            )
+        })?;
         let mut counter = [0u8; 16];
-        counter[0] = i as u8;
-        // Octets 1..8 are zero; the nonce occupies the low 8 octets.
-        counter[8..16].copy_from_slice(nonce);
+        if let Some((hi, lo)) = counter.split_at_mut_checked(8) {
+            if let Some(first) = hi.first_mut() {
+                *first = block_idx;
+            }
+            // Octets 1..8 are zero; the nonce occupies the low 8 octets.
+            lo.copy_from_slice(nonce);
+        }
         let keystream = aes128_ecb_encrypt_block(key, &counter)?;
-        for (j, byte) in chunk.iter().enumerate() {
-            out.push(byte ^ keystream[j]);
+        for (&byte, &ks) in chunk.iter().zip(keystream.iter()) {
+            out.push(byte ^ ks);
         }
     }
     Ok(out)
@@ -152,16 +164,19 @@ pub fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
     const BLOCK: usize = 64;
     let mut block_key = [0u8; BLOCK];
     if key.len() > BLOCK {
-        block_key[..32].copy_from_slice(&Sha256::digest(key));
-    } else {
-        block_key[..key.len()].copy_from_slice(key);
+        let hashed = Sha256::digest(key);
+        if let Some(dst) = block_key.get_mut(..32) {
+            dst.copy_from_slice(&hashed);
+        }
+    } else if let Some(dst) = block_key.get_mut(..key.len()) {
+        dst.copy_from_slice(key);
     }
 
     let mut ipad = [0x36u8; BLOCK];
     let mut opad = [0x5cu8; BLOCK];
-    for i in 0..BLOCK {
-        ipad[i] ^= block_key[i];
-        opad[i] ^= block_key[i];
+    for ((ip, op), &bk) in ipad.iter_mut().zip(opad.iter_mut()).zip(block_key.iter()) {
+        *ip ^= bk;
+        *op ^= bk;
     }
 
     let mut inner = Sha256::new();
@@ -282,6 +297,14 @@ mod tests {
             0x55, 0xEC, 0x5E, 0x60, 0x55, 0xAF, 0x6E, 0x92, 0x61, 0x8B, 0x7D, 0x87, 0x10, 0xD4,
             0x41, 0x37, 0x09, 0xAB, 0x5D, 0xA2, 0x7C, 0xA2, 0x6A, 0x66,
         ];
-        assert_eq!(&tag[..24], &expected_tag[..]); // audit-allow: test
+        assert_eq!(tag.get(..24), Some(expected_tag.as_slice())); // audit-allow: test
+    }
+
+    #[test]
+    fn fast_pair_ctr_rejects_counter_wrap_beyond_256_blocks() {
+        let key = [0x11u8; 16];
+        let nonce = [0x22u8; 8];
+        assert!(fast_pair_ctr(&key, &nonce, &vec![0u8; 4096]).is_ok()); // audit-allow: test
+        assert!(fast_pair_ctr(&key, &nonce, &vec![0u8; 4097]).is_err()); // audit-allow: test
     }
 }

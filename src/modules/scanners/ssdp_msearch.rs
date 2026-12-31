@@ -3,8 +3,8 @@ use anyhow::{Context, Result};
 use colored::Colorize;
 use regex::Regex;
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::Write;
+use std::fmt::Write as _;
+use std::path::PathBuf;
 
 use crate::utils::{cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_port, cfg_prompt_yes_no};
 use std::net::SocketAddr;
@@ -64,20 +64,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let port = cfg_prompt_port("port", "Enter custom port", 1900).await?;
     let timeout_secs =
-        cfg_prompt_int_range("timeout", "Timeout in seconds", 3, 1, 60).await? as u64;
-    let retries = cfg_prompt_int_range("retries", "Number of retries", 1, 1, 10).await? as u32;
+        u64::try_from(cfg_prompt_int_range("timeout", "Timeout in seconds", 3, 1, 60).await?)
+            .context("invalid timeout")?;
+    let retries =
+        u32::try_from(cfg_prompt_int_range("retries", "Number of retries", 1, 1, 10).await?)
+            .context("invalid retries")?;
     let verbose = cfg_prompt_yes_no("verbose", "Verbose output?", false).await?;
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
-
-    let target = clean_ipv6_brackets(target);
-    // Validate + normalize the target ONCE. The normalized form is the
-    // authoritative `host:port` / `[ipv6]:port` used for the socket address;
-    // the bare `target` stays for HOST headers, findings and file names.
-    // The previous code called normalize_target and threw the result away, so
-    // the unbracketed `format!("{}:{}", target, port)` below could never parse
-    // as a SocketAddr for an IPv6 target.
-    let normalized = normalize_target(&target, port)
-        .with_context(|| format!("Failed to normalize target '{}'", target))?;
 
     // Determine search targets
     let search_target_choice = cfg_prompt_default(
@@ -97,10 +90,23 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         _ => vec![SearchTarget::RootDevice],
     };
 
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    let target = clean_ipv6_brackets(target);
+    // Validate + normalize the target ONCE. The normalized form is the
+    // authoritative `host:port` / `[ipv6]:port` used for the socket address;
+    // the bare `target` stays for HOST headers, findings and file names.
+    // The previous code called normalize_target and threw the result away, so
+    // the unbracketed `format!("{}:{}", target, port)` below could never parse
+    // as a SocketAddr for an IPv6 target.
+    let normalized = crate::utils::network::format_host_port(&target, port);
+
     crate::mprintln!();
     crate::mprintln!(
         "{}",
-        format!("[*] Sending SSDP M-SEARCH to {}:{}...", target, port).bold()
+        format!("[*] Sending SSDP M-SEARCH to {}...", normalized).bold()
     );
 
     let mut found_any = false;
@@ -109,6 +115,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let start_time = Instant::now();
 
     for (idx, st) in search_targets.iter().enumerate() {
+        if ctx.is_cancelled() || crate::context::is_cancelled() {
+            break;
+        }
         if search_targets.len() > 1 {
             crate::mprintln!(
                 "{}",
@@ -123,6 +132,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
 
         for attempt in 1..=retries {
+            if ctx.is_cancelled() || crate::context::is_cancelled() {
+                break;
+            }
+            ctx.rate_limit(&target).await;
             if retries > 1 {
                 crate::mprintln!("  [*] Attempt {}/{}", attempt, retries);
             }
@@ -180,7 +193,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // Print statistics
     crate::mprintln!();
     crate::mprintln!("{}", "=== Scan Statistics ===".bold());
-    crate::mprintln!("  Target:           {}:{}", target, port);
+    crate::mprintln!("  Target:           {}", normalized);
     crate::mprintln!("  Search types:     {}", search_targets.len());
     crate::mprintln!("  Retries:          {}", retries);
     crate::mprintln!(
@@ -207,36 +220,38 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             "ssdp_scan_{}.txt",
             target.replace([':', '.', '[', ']'], "_")
         );
-        match File::create(&filename) {
-            Ok(mut file) => {
-                if let Err(e) = crate::utils::set_secure_permissions(&filename, 0o600) {
-                    crate::meprintln!(
-                        "[!] Failed to chmod 0o600 on {}: {} — file may be world-readable",
-                        filename,
-                        e
-                    );
-                }
-                if let Err(e) = writeln!(file, "SSDP M-SEARCH Scan Results") {
-                    tracing::debug!("ssdp log write: {e}");
-                }
-                if let Err(e) = writeln!(file, "Target: {}", normalized) {
-                    tracing::debug!("ssdp log write: {e}");
-                }
-                if let Err(e) = writeln!(file, "Duration: {:.2}s", elapsed.as_secs_f64()) {
-                    tracing::debug!("ssdp log write: {e}");
-                }
-                if let Err(e) = writeln!(file) {
-                    tracing::debug!("ssdp log write: {e}");
-                }
-                for result in &results {
-                    if let Err(e) = writeln!(file, "{}", result) {
-                        tracing::debug!("ssdp log write: {e}");
-                    }
-                }
+        let mut content = String::new();
+        if let Err(e) = writeln!(content, "SSDP M-SEARCH Scan Results") {
+            tracing::debug!("ssdp log format: {e}");
+        }
+        if let Err(e) = writeln!(content, "Target: {}", normalized) {
+            tracing::debug!("ssdp log format: {e}");
+        }
+        if let Err(e) = writeln!(content, "Duration: {:.2}s", elapsed.as_secs_f64()) {
+            tracing::debug!("ssdp log format: {e}");
+        }
+        if let Err(e) = writeln!(content) {
+            tracing::debug!("ssdp log format: {e}");
+        }
+        for result in &results {
+            if let Err(e) = writeln!(content, "{}", result) {
+                tracing::debug!("ssdp log format: {e}");
+            }
+        }
+        let path = PathBuf::from(&filename);
+        match tokio::task::spawn_blocking(move || {
+            crate::utils::persistence::atomic_write_private(&path, content.as_bytes())
+        })
+        .await
+        {
+            Ok(Ok(())) => {
                 crate::mprintln!("{}", format!("[+] Results saved to '{}'", filename).green());
             }
+            Ok(Err(e)) => {
+                crate::meprintln!("[!] Failed to write results file {}: {}", filename, e);
+            }
             Err(e) => {
-                crate::meprintln!("[!] Failed to create results file {}: {}", filename, e);
+                crate::meprintln!("[!] Failed to save results file {}: {}", filename, e);
             }
         }
     }
@@ -291,7 +306,8 @@ async fn send_ssdp_request(
     let mut buf = vec![0u8; 4096]; // Increased buffer size for larger responses
     match tokio_timeout(timeout, socket.recv(&mut buf)).await {
         Ok(Ok(size)) => {
-            let response = String::from_utf8_lossy(&buf[..size]).to_string();
+            let slice = buf.get(..size).unwrap_or(&buf);
+            let response = String::from_utf8_lossy(slice).to_string();
             Ok(Some(response))
         }
         Ok(Err(e)) => Err(anyhow::anyhow!("Failed to receive response: {}", e)),
@@ -302,21 +318,6 @@ async fn send_ssdp_request(
     }
 }
 
-/// Normalize the target: IPv6 -> [ipv6]:port, IPv4 stays as ipv4:port
-fn normalize_target(target: &str, port: u16) -> Result<String> {
-    let addr = if target.contains(':') && !target.contains(']') {
-        // Plain IPv6 without brackets
-        format!("[{}]:{}", target, port)
-    } else if target.contains('[') {
-        // Already bracketed IPv6 (sanitize just in case)
-        format!("[{}]:{}", target.trim_matches(&['[', ']'][..]), port)
-    } else {
-        // IPv4 or hostname
-        crate::utils::network::format_host_port(target, port)
-    };
-    Ok(addr)
-}
-
 /// Cleans up accidental double or triple brackets like [[::1]] → ::1
 fn clean_ipv6_brackets(ip: &str) -> String {
     ip.trim_start_matches('[').trim_end_matches(']').to_string()
@@ -324,13 +325,13 @@ fn clean_ipv6_brackets(ip: &str) -> String {
 
 fn parse_ssdp_response(response: &str, target_ip: &str, port: u16, st: &str) -> Option<String> {
     let regexps = vec![
-        ("server", r"(?i)Server:\s*(.*?)\r\n"),
-        ("location", r"(?i)Location:\s*(.*?)\r\n"),
-        ("usn", r"(?i)USN:\s*(.*?)\r\n"),
-        ("st", r"(?i)ST:\s*(.*?)\r\n"),
-        ("nt", r"(?i)NT:\s*(.*?)\r\n"),
-        ("cache-control", r"(?i)Cache-Control:\s*(.*?)\r\n"),
-        ("ext", r"(?i)EXT:\s*(.*?)\r\n"),
+        ("server", r"(?im)^Server:[ \t]*([^\r\n]*)"),
+        ("location", r"(?im)^Location:[ \t]*([^\r\n]*)"),
+        ("usn", r"(?im)^USN:[ \t]*([^\r\n]*)"),
+        ("st", r"(?im)^ST:[ \t]*([^\r\n]*)"),
+        ("nt", r"(?im)^NT:[ \t]*([^\r\n]*)"),
+        ("cache-control", r"(?im)^Cache-Control:[ \t]*([^\r\n]*)"),
+        ("ext", r"(?im)^EXT:[ \t]*([^\r\n]*)"),
     ];
 
     let mut results: HashMap<&str, String> = HashMap::new();
@@ -369,27 +370,30 @@ fn parse_ssdp_response(response: &str, target_ip: &str, port: u16, st: &str) -> 
         .iter()
         .any(|k| results.get(*k).is_some_and(|v| !v.is_empty()));
 
+    let target_display = crate::utils::network::format_host_port(target_ip, port);
+
     if status_ok && has_ssdp_header {
-        let st_value = match results.get("st").or(results.get("nt")) {
-            Some(v) if !v.is_empty() => v.clone(),
-            _ => st.to_string(),
-        };
-        let server = match results.get("server") {
-            Some(v) => v.clone(),
-            None => String::new(),
-        };
-        let location = match results.get("location") {
-            Some(v) => v.clone(),
-            None => String::new(),
-        };
-        let usn = match results.get("usn") {
-            Some(v) => v.clone(),
-            None => String::new(),
-        };
+        let st_value = crate::utils::sanitize::scrub_stored_text(
+            results
+                .get("st")
+                .filter(|v| !v.is_empty())
+                .or_else(|| results.get("nt").filter(|v| !v.is_empty()))
+                .map(String::as_str)
+                .unwrap_or(st),
+        );
+        let server = crate::utils::sanitize::scrub_stored_text(
+            results.get("server").map(String::as_str).unwrap_or(""),
+        );
+        let location = crate::utils::sanitize::scrub_stored_text(
+            results.get("location").map(String::as_str).unwrap_or(""),
+        );
+        let usn = crate::utils::sanitize::scrub_stored_text(
+            results.get("usn").map(String::as_str).unwrap_or(""),
+        );
 
         let result_line = format!(
-            "{}:{} | ST: {} | Server: {} | Location: {} | USN: {}",
-            target_ip, port, st_value, server, location, usn
+            "{} | ST: {} | Server: {} | Location: {} | USN: {}",
+            target_display, st_value, server, location, usn
         );
 
         crate::mprintln!("{}", format!("[+] {}", result_line).green());
@@ -398,7 +402,12 @@ fn parse_ssdp_response(response: &str, target_ip: &str, port: u16, st: &str) -> 
         if let Some(cache) = results.get("cache-control")
             && !cache.is_empty()
         {
-            crate::mprintln!("  {} Cache-Control: {}", "  |".dimmed(), cache.dimmed());
+            let clean_cache = crate::utils::sanitize::scrub_stored_text(cache);
+            crate::mprintln!(
+                "  {} Cache-Control: {}",
+                "  |".dimmed(),
+                clean_cache.dimmed()
+            );
         }
 
         crate::events::emit(crate::events::ModuleEvent::ServiceDetected {
@@ -413,11 +422,12 @@ fn parse_ssdp_response(response: &str, target_ip: &str, port: u16, st: &str) -> 
         });
         Some(result_line)
     } else {
+        let clean_status = crate::utils::sanitize::scrub_stored_text(status_line);
         crate::mprintln!(
             "{}",
             format!(
-                "[!] {}:{} | Unexpected response: {}",
-                target_ip, port, status_line
+                "[!] {} | Unexpected response: {}",
+                target_display, clean_status
             )
             .yellow()
         );

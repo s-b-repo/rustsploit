@@ -34,57 +34,119 @@ pub(crate) fn info() -> ModuleInfo {
     }
 }
 
-/// BR/EDR feature bits worth naming (Core Specification, Vol 3, Part C).
-const FEATURE_ENCRYPTION: u8 = 2;
-const FEATURE_EXTENDED_INQUIRY_RESPONSE: u8 = 5;
-const FEATURE_RSSI_WITH_INQUIRY: u8 = 6;
-const FEATURE_LE_SUPPORTED: u8 = 6;
+/// BR/EDR LMP feature bit indices (Core Specification Vol 2, Part C §3.3 Table 3.2).
+/// Bit `n` lives in byte `n / 8`, mask `1 << (n % 8)` of the 8-byte feature mask.
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+const FEATURE_ENCRYPTION: usize = 2; // byte 0, bit 2
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+const FEATURE_RSSI_WITH_INQUIRY: usize = 30; // byte 3, bit 6
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+const FEATURE_LE_SUPPORTED: usize = 38; // byte 4, bit 6
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+const FEATURE_EXTENDED_INQUIRY_RESPONSE: usize = 48; // byte 6, bit 0
 
-/// LE feature bits (Vol 4, Part E).
-const LE_FEATURE_LE_ENCRYPTED_CONNECTION: u8 = 0;
-const LE_FEATURE_LE_EXTENDED_ADVERTISING: u8 = 12;
-const LE_FEATURE_LE_PERIODIC_ADVERTISING: u8 = 13;
+/// LE feature bit indices (Core Specification Vol 6, Part B §4.6 Table 4.4).
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+const LE_FEATURE_LE_ENCRYPTED_CONNECTION: usize = 0; // byte 0, bit 0
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+const LE_FEATURE_LE_EXTENDED_ADVERTISING: usize = 12; // byte 1, bit 4
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+const LE_FEATURE_LE_PERIODIC_ADVERTISING: usize = 13; // byte 1, bit 5
+
+/// Test bit `bit_idx` in an 8-byte Bluetooth LMP/LE feature mask.
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+fn feature_bit_set(mask: &[u8; 8], bit_idx: usize) -> bool {
+    let byte_idx = bit_idx / 8;
+    let bit_mask = 1u8 << (bit_idx % 8);
+    mask.get(byte_idx).is_some_and(|b| (b & bit_mask) != 0)
+}
 
 #[cfg(all(feature = "bluetooth", target_os = "linux"))]
-pub(crate) async fn run(_: &ModuleCtx) -> Result<ModuleOutcome> {
+struct ControllerProbe {
+    lmp_ver: u16,
+    manufacturer: u16,
+    lmp_subver: u16,
+    command_count: usize,
+    features: [u8; 8],
+    le_features: Result<[u8; 8]>,
+    le_buffer: Result<(u16, u8, u16)>,
+}
+
+#[cfg(all(feature = "bluetooth", target_os = "linux"))]
+pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     // The module target is intentionally unused here: this probes the LOCAL
     // Bluetooth controller over its HCI socket, not a remote host.
     use crate::bluetooth::hci::HciSocket;
     use crate::module::{Finding, FindingKind};
 
-    crate::bluetooth::warn_no_fanout_once("controller_info");
     let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+    crate::bluetooth::warn_no_fanout_once("controller_info");
 
-    let dev_id = crate::bluetooth::adapter::adapter_index();
-    let mut sock = HciSocket::open(
-        u16::try_from(dev_id).unwrap_or(0),
-        crate::bluetooth::hci::HCI_CHANNEL_RAW,
-    )
-    .map_err(|e| anyhow::anyhow!("{e}"))?;
+    let dev_id = crate::bluetooth::adapter::adapter_index_async().await;
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+    let hci_dev = u16::try_from(dev_id)
+        .map_err(|e| anyhow::anyhow!("adapter index {dev_id} exceeds u16::MAX: {e}"))?;
 
     crate::mprintln!("[*] Probing local controller (hci{dev_id}) ...");
 
+    let probe = tokio::task::spawn_blocking(move || -> Result<ControllerProbe> {
+        let mut sock = HciSocket::open(hci_dev, crate::bluetooth::hci::HCI_CHANNEL_RAW)
+            .map_err(|e| anyhow::anyhow!("{e}"))?;
+
+        let (lmp_ver, manufacturer, lmp_subver) = sock.read_local_version()?;
+        let commands = sock.read_supported_commands()?;
+        let command_count = commands.iter().filter(|b| **b != 0).count();
+        let features = sock.read_supported_features()?;
+        let le_features = sock.read_le_supported_features();
+        let le_buffer = sock.read_le_buffer_size();
+        drop(sock);
+
+        Ok(ControllerProbe {
+            lmp_ver,
+            manufacturer,
+            lmp_subver,
+            command_count,
+            features,
+            le_features,
+            le_buffer,
+        })
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("controller probe task failed: {e}"))??;
+
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
+    let ControllerProbe {
+        lmp_ver,
+        manufacturer,
+        lmp_subver,
+        command_count,
+        features,
+        le_features: le_features_res,
+        le_buffer: le_buffer_res,
+    } = probe;
+
     // --- Version -------------------------------------------------------
-    let (lmp_ver, manufacturer, lmp_subver) = sock.read_local_version()?;
     crate::mprintln!(
         "[+] LMP version {lmp_ver}, manufacturer 0x{manufacturer:04X}, subversion 0x{lmp_subver:04X}"
     );
 
     // --- Command bitmap ------------------------------------------------
-    let commands = sock.read_supported_commands()?;
-    let command_count = commands.iter().filter(|b| **b != 0).count();
     crate::mprintln!("[*] Supported HCI command bitmap: {command_count} non-empty bytes");
 
     // --- BR/EDR features ------------------------------------------------
-    let features = sock.read_supported_features()?;
-    let le_supported = features
-        .get(FEATURE_LE_SUPPORTED as usize)
-        .map(|b| b & 0x01 != 0)
-        .unwrap_or(false);
+    let le_supported = feature_bit_set(&features, FEATURE_LE_SUPPORTED);
     crate::mprintln!("[+] BR/EDR features: {features:02x?}");
 
     // --- LE features ----------------------------------------------------
-    let le_features = match sock.read_le_supported_features() {
+    let le_features = match le_features_res {
         Ok(f) => {
             crate::mprintln!("[+] LE features: {f:02x?}");
             Some(f)
@@ -96,8 +158,7 @@ pub(crate) async fn run(_: &ModuleCtx) -> Result<ModuleOutcome> {
     };
 
     // --- LE buffer sizes -------------------------------------------------
-    let mut le_buffer: Option<(u16, u8, u16)> = None;
-    match sock.read_le_buffer_size() {
+    let le_buffer = match le_buffer_res {
         Ok(v) => {
             crate::mprintln!(
                 "[+] LE ACL payload {} bytes, {} packets (total {})",
@@ -105,12 +166,13 @@ pub(crate) async fn run(_: &ModuleCtx) -> Result<ModuleOutcome> {
                 v.1,
                 v.2
             );
-            le_buffer = Some(v);
+            Some(v)
         }
         Err(e) => {
             crate::mprintln!("[-] LE_Read_Buffer_Size failed: {e}");
+            None
         }
-    }
+    };
 
     // --- What this means -------------------------------------------------
     let mut capable: Vec<&str> = Vec::new();
@@ -120,25 +182,13 @@ pub(crate) async fn run(_: &ModuleCtx) -> Result<ModuleOutcome> {
     // controller must also accept host ACL data, which the "Host Supported
     // Commands" bit and the BR/EDR feature set imply.
     capable.push("L2CAP/ACL-level probing (raw L2CAP sockets)");
-    if features
-        .get(FEATURE_ENCRYPTION as usize)
-        .map(|b| b & 0x01 != 0)
-        == Some(true)
-    {
+    if feature_bit_set(&features, FEATURE_ENCRYPTION) {
         capable.push("encrypted link creation (KNOB / BIAS surface)");
     }
-    if features
-        .get(FEATURE_RSSI_WITH_INQUIRY as usize)
-        .map(|b| b & 0x01 != 0)
-        == Some(true)
-    {
+    if feature_bit_set(&features, FEATURE_RSSI_WITH_INQUIRY) {
         capable.push("inquiry with RSSI");
     }
-    if features
-        .get(FEATURE_EXTENDED_INQUIRY_RESPONSE as usize)
-        .map(|b| b & 0x01 != 0)
-        == Some(true)
-    {
+    if feature_bit_set(&features, FEATURE_EXTENDED_INQUIRY_RESPONSE) {
         capable.push("extended inquiry response");
     }
     if le_supported {
@@ -148,26 +198,17 @@ pub(crate) async fn run(_: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     if let Some(f) = le_features {
-        if f.get(LE_FEATURE_LE_EXTENDED_ADVERTISING as usize)
-            .map(|b| b & 0x01 != 0)
-            == Some(true)
-        {
+        if feature_bit_set(&f, LE_FEATURE_LE_EXTENDED_ADVERTISING) {
             capable.push("LE Extended Advertising (AUX_ADV_IND)");
         } else {
             incapable.push("LE Extended Advertising (AUX_ADV_IND)");
         }
-        if f.get(LE_FEATURE_LE_PERIODIC_ADVERTISING as usize)
-            .map(|b| b & 0x01 != 0)
-            == Some(true)
-        {
+        if feature_bit_set(&f, LE_FEATURE_LE_PERIODIC_ADVERTISING) {
             capable.push("LE Periodic Advertising");
         } else {
             incapable.push("LE Periodic Advertising");
         }
-        if f.get(LE_FEATURE_LE_ENCRYPTED_CONNECTION as usize)
-            .map(|b| b & 0x01 != 0)
-            == Some(true)
-        {
+        if feature_bit_set(&f, LE_FEATURE_LE_ENCRYPTED_CONNECTION) {
             capable.push("LE encrypted connections");
         }
     }
@@ -216,8 +257,6 @@ pub(crate) async fn run(_: &ModuleCtx) -> Result<ModuleOutcome> {
         })),
     });
 
-    // Keep the socket alive until the reads are done.
-    drop(sock);
     Ok(outcome)
 }
 

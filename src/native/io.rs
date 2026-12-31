@@ -14,7 +14,7 @@ mod unix_stdout {
     };
     use std::ffi::c_int;
     use std::io::{Error, ErrorKind, Write};
-    use std::os::fd::FromRawFd;
+    use std::os::fd::{AsRawFd, FromRawFd};
     use std::sync::{Mutex, MutexGuard};
 
     /// Minimum fd number for duplicated internal/protocol handles so they
@@ -182,6 +182,12 @@ mod unix_stdout {
             return Ok(dup_fd.into_tokio_file());
         }
 
+        // Flush any buffered stdout bytes before redirecting fd 1 to /dev/null
+        // so pre-isolation output is not silently dropped on a later flush.
+        if let Err(e) = std::io::stdout().flush() {
+            tracing::debug!("io: stdout flush before isolate failed: {e}");
+        }
+
         let protocol_fd =
             dup_cloexec(STDOUT_FILENO).map_err(|e| anyhow::anyhow!("dup(1) failed: {e}"))?;
         let stored_fd = dup_cloexec(protocol_fd.raw())
@@ -217,10 +223,26 @@ mod unix_stdout {
 
         Ok(protocol_fd.into_tokio_file())
     }
+
+    /// Duplicate a connected tokio `TcpStream`'s underlying fd with
+    /// `FD_CLOEXEC` set into an independent, non-blocking tokio `TcpStream`.
+    pub(crate) fn dup_tcp_stream_cloexec(
+        source: &tokio::net::TcpStream,
+    ) -> std::io::Result<tokio::net::TcpStream> {
+        let owned = dup_cloexec(source.as_raw_fd())?; // audit-allow: FFI fd duplication in src/native/io.rs
+        let raw = owned.release();
+        // SAFETY: `raw` is a fresh, exclusively-owned TCP socket fd returned
+        // by `dup_cloexec` and disarmed via `release()`.
+        let std_sock = unsafe { std::net::TcpStream::from_raw_fd(raw) };
+        std_sock.set_nonblocking(true)?;
+        tokio::net::TcpStream::from_std(std_sock).map_err(std::io::Error::other)
+    }
 }
 
 #[cfg(unix)]
-pub(crate) use unix_stdout::{isolate_protocol_stdout, restore_protocol_stdout};
+pub(crate) use unix_stdout::{
+    dup_tcp_stream_cloexec, isolate_protocol_stdout, restore_protocol_stdout,
+};
 
 #[cfg(not(unix))]
 pub(crate) fn restore_protocol_stdout() -> anyhow::Result<()> {
@@ -230,6 +252,16 @@ pub(crate) fn restore_protocol_stdout() -> anyhow::Result<()> {
 #[cfg(not(unix))]
 pub(crate) fn isolate_protocol_stdout() -> anyhow::Result<tokio::fs::File> {
     anyhow::bail!("protocol stdout fd isolation requires a Unix platform")
+}
+
+#[cfg(not(unix))]
+pub(crate) fn dup_tcp_stream_cloexec(
+    _source: &tokio::net::TcpStream,
+) -> std::io::Result<tokio::net::TcpStream> {
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "socket fd duplication requires a Unix platform",
+    ))
 }
 
 #[cfg(all(test, unix))]

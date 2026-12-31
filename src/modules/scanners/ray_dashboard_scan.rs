@@ -76,7 +76,7 @@ fn check_scheme(scheme: &str) -> Result<String> {
 /// Dashboard" title and its JS bundle; a generic 200 from another service
 /// on 8265 should not be reported as Ray.
 fn looks_like_ray_dashboard(body: &str) -> bool {
-    body.contains("Ray Dashboard") || body.contains("/static/js/") && body.contains("ray")
+    body.contains("Ray Dashboard") || (body.contains("/static/js/") && body.contains("ray"))
 }
 
 /// Job count from a `GET /api/jobs/` body. Newer Ray returns a bare JSON
@@ -122,8 +122,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     if ctx.prompt_only {
         return Ok(outcome);
     }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
-    let base = format!("{}://{}", scheme, format_host_port(target, port));
+    let host_port = format_host_port(target, port);
+    let base = crate::utils::sanitize::build_base_url(&scheme, target, port);
     crate::mprintln!(
         "{}",
         format!("[*] Target: {} (timeout {}s)", base, timeout_secs).cyan()
@@ -157,6 +161,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             false
         }
     };
+
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     // --- Job history probe ---
     ctx.rate_limit(target).await;
@@ -206,9 +214,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let jobs_readable = job_count.is_some();
     if dashboard_found || jobs_readable {
         outcome.findings.push(Finding {
-            target: format_host_port(target, port),
+            target: host_port.clone(),
             kind: FindingKind::Banner,
-            message: format!("Ray dashboard at {}:{}", target, port),
+            message: format!("Ray dashboard at {}", host_port),
             data: Some(serde_json::json!({
                 "host": target,
                 "port": port,
@@ -228,11 +236,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     if jobs_readable {
         outcome.findings.push(Finding {
-            target: format_host_port(target, port),
+            target: host_port.clone(),
             kind: FindingKind::Vulnerable,
             message: format!(
-                "Ray dashboard at {}:{} exposes unauthenticated job history (GET /api/jobs/) — the Jobs API on this dashboard accepts unauthenticated job submission (RCE); see exploits/ray_unauth_rce",
-                target, port
+                "Ray dashboard at {} exposes unauthenticated job history (GET /api/jobs/) — the Jobs API on this dashboard accepts unauthenticated job submission (RCE); see exploits/ray_unauth_rce",
+                host_port
             ),
             data: Some(serde_json::json!({
                 "host": target,
@@ -243,21 +251,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 "proof_module": "exploits/ray_unauth_rce",
             })),
         });
-    } else if jobs_status == Some(401) || jobs_status == Some(403) {
-        let status = match jobs_status {
-            Some(s) => s,
-            None => 0,
-        };
+    } else if let Some(status @ (401 | 403)) = jobs_status {
         crate::mprintln!(
             "{}",
             "[*] /api/jobs/ requires authentication (401/403)".dimmed()
         );
         outcome.findings.push(Finding {
-            target: format_host_port(target, port),
+            target: host_port.clone(),
             kind: FindingKind::Note,
             message: format!(
-                "Ray dashboard at {}:{} requires authentication for /api/jobs/ (HTTP {})",
-                target, port, status
+                "Ray dashboard at {} requires authentication for /api/jobs/ (HTTP {})",
+                host_port, status
             ),
             data: Some(serde_json::json!({
                 "host": target,

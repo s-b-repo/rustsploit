@@ -1,7 +1,6 @@
 use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
-use std::fs::File;
-use std::io::Write;
+use std::fmt::Write;
 
 use std::time::{Duration, Instant};
 
@@ -42,11 +41,25 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("[*] Target: {}", target).cyan());
 
     let timeout_secs =
-        cfg_prompt_int_range("timeout", "Timeout in seconds", 10, 1, 120).await? as u64;
+        u64::try_from(cfg_prompt_int_range("timeout", "Timeout in seconds", 10, 1, 120).await?)
+            .context("timeout out of range")?;
     let check_http = cfg_prompt_yes_no("check_http", "Check HTTP (port 80)?", true).await?;
     let check_https = cfg_prompt_yes_no("check_https", "Check HTTPS (port 443)?", true).await?;
     let verbose = cfg_prompt_yes_no("verbose", "Verbose output?", false).await?;
     let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", false).await?;
+    let output_filename = if save_results {
+        Some(
+            cfg_prompt_output_file("output_file", "Output filename", "http_scan_results.txt")
+                .await?,
+        )
+    } else {
+        None
+    };
+
+    let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     if !check_http && !check_https {
         return Err(anyhow!("At least one protocol must be selected"));
@@ -55,38 +68,40 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let client = crate::utils::build_http_client(Duration::from_secs(timeout_secs))?;
 
     let mut results = Vec::new();
-    let mut outcome = ModuleOutcome::ok();
     let start = Instant::now();
+    let trimmed_target = target.trim();
+
+    let header_or_unknown = |headers: &reqwest::header::HeaderMap, name: &str| -> String {
+        let v = crate::utils::network::header_string(headers, name);
+        if v.is_empty() {
+            "unknown".to_string()
+        } else {
+            crate::utils::sanitize::scrub_stored_text(&v)
+        }
+    };
 
     crate::mprintln!();
     crate::mprintln!("{}", "[*] Starting scan...".cyan().bold());
 
     // Check HTTP
-    if check_http {
-        let url = if target.contains("://") {
-            target.to_string()
+    if check_http && !ctx.is_cancelled() {
+        let url = if trimmed_target.contains("://") {
+            trimmed_target.to_string()
         } else {
-            format!("http://{}", target)
+            crate::utils::sanitize::build_base_url("http", trimmed_target, 80)
         };
 
         if verbose {
             crate::mprintln!("{}", format!("[*] Checking {}...", url).dimmed());
         }
 
+        ctx.rate_limit(target).await;
         match client.get(&url).send().await {
             Ok(resp) => {
                 let status = resp.status();
                 let status_str = status.to_string();
-                let content_type = resp
-                    .headers()
-                    .get("content-type")
-                    .map(|v| v.to_str().unwrap_or("unknown"))
-                    .unwrap_or("unknown");
-                let server = resp
-                    .headers()
-                    .get("server")
-                    .map(|v| v.to_str().unwrap_or("unknown"))
-                    .unwrap_or("unknown");
+                let content_type = header_or_unknown(resp.headers(), "content-type");
+                let server = header_or_unknown(resp.headers(), "server");
 
                 if status.is_success() {
                     crate::mprintln!(
@@ -107,11 +122,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         data: None,
                     });
                 } else if status.is_redirection() {
-                    let location = resp
-                        .headers()
-                        .get("location")
-                        .map(|v| v.to_str().unwrap_or("unknown"))
-                        .unwrap_or("unknown");
+                    let location = header_or_unknown(resp.headers(), "location");
                     crate::mprintln!(
                         "{}",
                         format!(
@@ -137,31 +148,26 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // Check HTTPS
-    if check_https {
-        let url = if target.contains("://") {
-            target.replace("http://", "https://")
+    if check_https && !ctx.is_cancelled() {
+        let url = if let Some(rest) = trimmed_target.strip_prefix("http://") {
+            format!("https://{}", rest)
+        } else if trimmed_target.contains("://") {
+            trimmed_target.to_string()
         } else {
-            format!("https://{}", target)
+            crate::utils::sanitize::build_base_url("https", trimmed_target, 443)
         };
 
         if verbose {
             crate::mprintln!("{}", format!("[*] Checking {}...", url).dimmed());
         }
 
+        ctx.rate_limit(target).await;
         match client.get(&url).send().await {
             Ok(resp) => {
                 let status = resp.status();
                 let status_str = status.to_string();
-                let server = resp
-                    .headers()
-                    .get("server")
-                    .map(|v| v.to_str().unwrap_or("unknown"))
-                    .unwrap_or("unknown");
-                let content_type = resp
-                    .headers()
-                    .get("content-type")
-                    .map(|v| v.to_str().unwrap_or("unknown"))
-                    .unwrap_or("unknown");
+                let server = header_or_unknown(resp.headers(), "server");
+                let content_type = header_or_unknown(resp.headers(), "content-type");
 
                 if status.is_success() {
                     crate::mprintln!(
@@ -182,11 +188,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         data: None,
                     });
                 } else if status.is_redirection() {
-                    let location = resp
-                        .headers()
-                        .get("location")
-                        .map(|v| v.to_str().unwrap_or("unknown"))
-                        .unwrap_or("unknown");
+                    let location = header_or_unknown(resp.headers(), "location");
                     crate::mprintln!(
                         "{}",
                         format!(
@@ -221,24 +223,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("  Checks:         {}", results.len());
 
     // Save results
-    if save_results && !results.is_empty() {
-        let filename =
-            cfg_prompt_output_file("output_file", "Output filename", "http_scan_results.txt")
-                .await?;
-        let mut file = File::create(&filename).context("Failed to create output file")?;
-        if let Err(e) = crate::utils::set_secure_permissions(&filename, 0o600) {
-            crate::meprintln!(
-                "[!] Failed to chmod 0o600 on {}: {} — file may be world-readable",
-                filename,
-                e
-            );
-        }
-        writeln!(file, "HTTP Connectivity Scan Results")?;
-        writeln!(file, "Target: {}", target)?;
-        writeln!(file, "Duration: {:.2}s", elapsed.as_secs_f64())?;
-        writeln!(file)?;
+    if let Some(filename) = output_filename
+        && !results.is_empty()
+    {
+        let mut out = String::new();
+        writeln!(out, "HTTP Connectivity Scan Results")?;
+        writeln!(out, "Target: {}", target)?;
+        writeln!(out, "Duration: {:.2}s", elapsed.as_secs_f64())?;
+        writeln!(out)?;
         for result in &results {
-            writeln!(file, "{}", result)?;
+            writeln!(out, "{}", result)?;
+        }
+        crate::utils::persistence::atomic_write(std::path::Path::new(&filename), out.as_bytes())
+            .await
+            .context("Failed to write output file")?;
+        if let Err(e) = crate::utils::set_secure_permissions(&filename, 0o600) {
+            crate::meprintln!("[!] Failed to set file permissions: {}", e);
         }
         crate::mprintln!("{}", format!("[+] Results saved to '{}'", filename).green());
     }

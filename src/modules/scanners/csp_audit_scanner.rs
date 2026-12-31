@@ -73,11 +73,38 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
-    } else {
-        format!("https://{}", t.trim_end_matches('/'))
+    let trimmed = t.trim().trim_end_matches('/');
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return trimmed.to_string();
     }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return crate::utils::sanitize::build_base_url("https", trimmed, 443);
+    }
+    if let Some((authority, rest)) = trimmed.split_once('/') {
+        let host = crate::utils::sanitize::sanitize_host(authority);
+        let port = extract_port(authority).unwrap_or(443);
+        return format!(
+            "{}/{}",
+            crate::utils::sanitize::build_base_url("https", &host, port),
+            rest
+        );
+    }
+    let host = crate::utils::sanitize::sanitize_host(trimmed);
+    let port = extract_port(trimmed).unwrap_or(443);
+    crate::utils::sanitize::build_base_url("https", &host, port)
+}
+
+fn extract_port(authority: &str) -> Option<u16> {
+    let a = authority.trim();
+    if let Some(rest) = a.strip_prefix('[') {
+        let after_bracket = rest.split_once(']')?.1;
+        return after_bracket.strip_prefix(':')?.parse::<u16>().ok();
+    }
+    if a.parse::<std::net::Ipv6Addr>().is_ok() {
+        return None;
+    }
+    a.rsplit_once(':')?.1.parse::<u16>().ok()
 }
 
 fn parse_csp(s: &str) -> HashMap<String, Vec<String>> {
@@ -102,14 +129,14 @@ fn extract_meta_csp(html: &str) -> Option<String> {
     let lower = html.to_ascii_lowercase();
     // Walk every <meta ...> tag and check both http-equiv= and content=.
     let mut cursor = 0usize;
-    while let Some(rel) = lower[cursor..].find("<meta") {
+    while let Some(rel) = lower.get(cursor..)?.find("<meta") {
         let start = cursor + rel;
-        let tag_end = match lower[start..].find('>') {
+        let tag_end = match lower.get(start..)?.find('>') {
             Some(i) => start + i + 1,
             None => break,
         };
-        let tag_lower = &lower[start..tag_end];
-        let tag_orig = &html[start..tag_end];
+        let tag_lower = lower.get(start..tag_end)?;
+        let tag_orig = html.get(start..tag_end)?;
         cursor = tag_end;
 
         // Quick http-equiv check (allow whitespace and either quote style)
@@ -123,7 +150,7 @@ fn extract_meta_csp(html: &str) -> Option<String> {
         // Find content= attribute and extract its value.
         for marker in ["content=\"", "content=\'", "content="] {
             if let Some(pos) = tag_lower.find(marker) {
-                let after = &tag_orig[pos + marker.len()..];
+                let after = tag_orig.get(pos + marker.len()..)?;
                 let val = match marker {
                     "content=\"" => after.split('"').next(),
                     "content=\'" => after.split('\'').next(),
@@ -145,10 +172,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("csp_audit_scanner requires a single-host target")?;
-    banner();
     let url = cfg_prompt_default("url", "Target URL", &url_with_scheme(target)).await?;
 
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    banner();
     let mut outcome = ModuleOutcome::ok();
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
 
     // Follow redirects so the audit reflects the page actually rendered.
     let client = build_http_client_with(
@@ -164,8 +198,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let header_csp = resp
         .headers()
         .get("content-security-policy")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+        .and_then(|v| match v.to_str() {
+            Ok(s) => Some(s.to_string()),
+            Err(e) => {
+                tracing::trace!("non-UTF-8 content-security-policy header: {e}");
+                None
+            }
+        });
     let body = match crate::utils::network::read_http_body_text_capped(
         resp,
         crate::utils::safe_io::DEFAULT_BODY_CAP,
@@ -182,7 +221,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     crate::mprintln!("{}", format!("[*] {} -> {}", url, status).cyan());
 
-    let (csp, source) = match (header_csp.clone(), meta_csp.clone()) {
+    let (csp, source) = match (header_csp, meta_csp) {
         (Some(h), _) => (h, "response header"),
         (None, Some(m)) => (m, "<meta> tag"),
         (None, None) => {
@@ -201,8 +240,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
     };
 
+    let safe_csp = crate::utils::sanitize::scrub_stored_text(&csp);
     crate::mprintln!("{}", format!("[*] CSP source: {}", source).cyan());
-    crate::mprintln!("{}", format!("    {}", csp).dimmed());
+    crate::mprintln!("{}", format!("    {}", safe_csp).dimmed());
     crate::mprintln!();
 
     let mut findings: Vec<String> = Vec::new();
@@ -224,10 +264,11 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         "frame-src",
     ];
     let risky_lower: Vec<String> = RISKY_CDNS.iter().map(|c| c.to_ascii_lowercase()).collect();
-    for dir in &critical_dirs {
-        if let Some(values) = directives.get(*dir) {
+    for &dir in &critical_dirs {
+        if let Some(values) = directives.get(dir) {
             for v in values {
                 let lv = v.to_ascii_lowercase();
+                let safe_v = crate::utils::sanitize::scrub_stored_text(v);
                 if lv == "*" {
                     findings.push(format!("{}: wildcard '*' source", dir));
                 }
@@ -237,10 +278,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 if lv == "'unsafe-eval'" {
                     findings.push(format!("{}: 'unsafe-eval'", dir));
                 }
-                if (dir == &"script-src" || dir == &"script-src-elem")
+                if (dir == "script-src" || dir == "script-src-elem")
                     && (lv == "data:" || lv == "blob:")
                 {
-                    findings.push(format!("{}: '{}' allowed (script smuggling)", dir, v));
+                    findings.push(format!("{}: '{}' allowed (script smuggling)", dir, safe_v));
                 }
                 // Match risky CDNs whether the source is bare (`*.googleapis.com`)
                 // or scheme-prefixed (`https://*.googleapis.com`).
@@ -249,7 +290,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     .or_else(|| lv.strip_prefix("http://"))
                     .unwrap_or(&lv);
                 if risky_lower.iter().any(|c| c == host_only) {
-                    findings.push(format!("{}: broad CDN '{}' (commonly bypassable)", dir, v));
+                    findings.push(format!(
+                        "{}: broad CDN '{}' (commonly bypassable)",
+                        dir, safe_v
+                    ));
                 }
             }
         }
@@ -259,8 +303,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         findings.push("Missing frame-ancestors directive (clickjacking via iframe)".to_string());
     } else if directives
         .get("frame-ancestors")
-        .map(|v| v.iter().any(|x| x == "*"))
-        .unwrap_or(false)
+        .is_some_and(|v| v.iter().any(|x| x == "*"))
     {
         findings.push("frame-ancestors: '*' (clickjacking)".to_string());
     }

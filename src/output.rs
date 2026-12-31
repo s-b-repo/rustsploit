@@ -16,38 +16,45 @@ use std::sync::{Arc, Mutex};
 /// Uses std::sync::Mutex intentionally (not tokio::sync::Mutex) — the lock
 /// is held only for Vec::push/String::with_capacity, never across an await
 /// point, so std::Mutex works correctly in both sync and async contexts.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct OutputBuffer {
     stdout: Arc<Mutex<Vec<String>>>,
     stderr: Arc<Mutex<Vec<String>>>,
+    stdout_truncated: Arc<std::sync::atomic::AtomicBool>,
+    stderr_truncated: Arc<std::sync::atomic::AtomicBool>,
+    /// When true (e.g. pre-batch prompt-harvest dry run), captured output is a
+    /// throwaway sink and must NOT be mirrored into spool or results_sink.
+    suppress_sinks: bool,
+}
+
+impl Default for OutputBuffer {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OutputBuffer {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            stdout: Arc::new(Mutex::new(Vec::new())),
+            stderr: Arc::new(Mutex::new(Vec::new())),
+            stdout_truncated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stderr_truncated: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            suppress_sinks: false,
+        }
+    }
+
+    /// Create a throwaway capture buffer whose output is completely suppressed
+    /// from both console and file sinks (spool / results_sink).
+    pub fn new_silent() -> Self {
+        Self {
+            suppress_sinks: true,
+            ..Self::new()
+        }
     }
 
     const MAX_BUFFER_LINES: usize = 100_000;
     const MAX_LINE_BYTES: usize = 10_240; // 10 KB per line
-
-    /// Warn once when a buffer hits capacity.
-    fn warn_truncated(label: &str) {
-        static STDOUT_WARNED: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        static STDERR_WARNED: std::sync::atomic::AtomicBool =
-            std::sync::atomic::AtomicBool::new(false);
-        let flag = match label {
-            "stdout" => &STDOUT_WARNED,
-            _ => &STDERR_WARNED,
-        };
-        if !flag.swap(true, std::sync::atomic::Ordering::Relaxed) {
-            eprintln!(
-                "[!] Output buffer ({}) reached {} lines — further output truncated",
-                label,
-                Self::MAX_BUFFER_LINES
-            );
-        }
-    }
 
     fn cap_line(text: String) -> String {
         if text.len() <= Self::MAX_LINE_BYTES {
@@ -66,15 +73,18 @@ impl OutputBuffer {
     }
 
     pub fn push_stdout(&self, text: String) {
-        // Cap the line BEFORE taking the lock: the cap is pure CPU work on the
-        // caller's own String, and doing it inside the guard needlessly
-        // serialises every producer on a per-line copy (I2).
         let text = Self::cap_line(text);
         let mut guard = self.stdout.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < Self::MAX_BUFFER_LINES {
             guard.push(text);
-        } else {
-            Self::warn_truncated("stdout");
+        } else if !self
+            .stdout_truncated
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            guard.push(format!(
+                "[!] Output buffer (stdout) reached {} lines — further output truncated\n",
+                Self::MAX_BUFFER_LINES
+            ));
         }
     }
 
@@ -83,8 +93,14 @@ impl OutputBuffer {
         let mut guard = self.stderr.lock().unwrap_or_else(|e| e.into_inner());
         if guard.len() < Self::MAX_BUFFER_LINES {
             guard.push(text);
-        } else {
-            Self::warn_truncated("stderr");
+        } else if !self
+            .stderr_truncated
+            .swap(true, std::sync::atomic::Ordering::Relaxed)
+        {
+            guard.push(format!(
+                "[!] Output buffer (stderr) reached {} lines — further output truncated\n",
+                Self::MAX_BUFFER_LINES
+            ));
         }
     }
 
@@ -237,35 +253,35 @@ fn stdout_raw(text: &str) {
     }
 }
 
-/// Write one line to stderr, with the same BrokenPipe tolerance as
-/// `stdout_line` (a closed stderr must not panic either).
+/// Write one line to stderr without panicking on BrokenPipe or a dead stderr fd.
 fn stderr_line(text: &str) {
     use std::io::Write;
     let mut err = std::io::stderr();
     if let Err(e) = writeln!(err, "{text}") {
         if e.kind() != std::io::ErrorKind::BrokenPipe {
-            eprintln!("[!] Write to stderr failed: {}", e);
+            tracing::trace!("write to stderr failed: {e}");
         }
     }
 }
 
-/// Write raw text (no newline) to stderr, with the same tolerance.
+/// Write raw text (no newline) to stderr without panicking on a broken stderr fd.
 fn stderr_raw(text: &str) {
     use std::io::Write;
     let mut err = std::io::stderr();
     if let Err(e) = write!(err, "{text}").and_then(|()| err.flush()) {
         if e.kind() != std::io::ErrorKind::BrokenPipe {
-            eprintln!("[!] Write to stderr failed: {}", e);
+            tracing::trace!("write to stderr failed: {e}");
         }
     }
 }
 
-/// Mirror one console line into the spool and the per-run results sink.
+/// Mirror one console line into the spool (and into the foreground results
+/// sink only when output is NOT captured in an `OUTPUT_BUFFER`).
 ///
 /// `raw` selects `write_raw` (no trailing newline) so a no-newline console
 /// line is not split across two spool lines, keeping the transcript
 /// byte-faithful to what the operator saw.
-fn mirror_to_sinks(text: &str, raw: bool) {
+fn mirror_to_sinks(text: &str, raw: bool, buffered: bool) {
     let spool_result = if raw {
         crate::spool::SPOOL.write_raw(text)
     } else {
@@ -275,114 +291,163 @@ fn mirror_to_sinks(text: &str, raw: bool) {
         Ok(()) => note_spool_ok(),
         Err(e) => handle_spool_error(e),
     }
-    if raw {
-        crate::results_sink::write_raw(text);
-    } else {
-        crate::results_sink::write_line(text);
+    if !buffered {
+        if raw {
+            crate::results_sink::write_raw(text);
+        } else {
+            crate::results_sink::write_line(text);
+        }
     }
 }
 
 /// Route a line to buffer (stdout channel) or real stdout + spool.
 pub fn _mprint_line(text: &str) {
-    let buffered = OUTPUT_BUFFER.try_with(|buf| {
-        buf.push_stdout(format!("{text}\n"));
-    });
-    if buffered.is_err() {
-        stdout_line(text);
+    let buffered = OUTPUT_BUFFER
+        .try_with(|buf| {
+            buf.push_stdout(format!("{text}\n"));
+            buf.suppress_sinks
+        })
+        .ok();
+    match buffered {
+        Some(true) => {}
+        Some(false) => mirror_to_sinks(text, false, true),
+        None => {
+            let guard = STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            stdout_line(text);
+            mirror_to_sinks(text, false, false);
+            drop(guard);
+        }
     }
-    // The spool is the transcript of EVERYTHING the operator saw, so captured
-    // (API/job) output belongs in it too. Writing the spool only in the
-    // unbuffered branch left every API run missing from its own transcript
-    // (bug 2.43).
-    mirror_to_sinks(text, false);
 }
 
 /// Route a bare newline.
 pub fn _mprint_newline() {
-    let buffered = OUTPUT_BUFFER.try_with(|buf| {
-        buf.push_stdout("\n".to_string());
-    });
-    if buffered.is_err() {
-        stdout_line("");
+    let buffered = OUTPUT_BUFFER
+        .try_with(|buf| {
+            buf.push_stdout("\n".to_string());
+            buf.suppress_sinks
+        })
+        .ok();
+    match buffered {
+        Some(true) => {}
+        Some(false) => mirror_to_sinks("", false, true),
+        None => {
+            let guard = STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            stdout_line("");
+            mirror_to_sinks("", false, false);
+            drop(guard);
+        }
     }
-    mirror_to_sinks("", false);
 }
 
 /// Route raw text (no newline) to buffer or stdout + spool.
 pub fn _mprint_raw(text: &str) {
-    let buffered = OUTPUT_BUFFER.try_with(|buf| {
-        buf.push_stdout(text.to_string());
-    });
-    if buffered.is_err() {
-        stdout_raw(text);
+    let buffered = OUTPUT_BUFFER
+        .try_with(|buf| {
+            buf.push_stdout(text.to_string());
+            buf.suppress_sinks
+        })
+        .ok();
+    match buffered {
+        Some(true) => {}
+        Some(false) => mirror_to_sinks(text, true, true),
+        None => {
+            let guard = STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            stdout_raw(text);
+            mirror_to_sinks(text, true, false);
+            drop(guard);
+        }
     }
-    mirror_to_sinks(text, true);
 }
 
 /// Write multiple lines atomically so concurrent tasks cannot interleave.
 /// Each element is printed as a separate line. In API/buffer mode, lines are
 /// pushed individually (the buffer is already per-task).
 pub fn _mprint_block(lines: &[&str]) {
-    let buffered = OUTPUT_BUFFER.try_with(|buf| {
-        for line in lines {
-            buf.push_stdout(format!("{line}\n"));
+    let buffered = OUTPUT_BUFFER
+        .try_with(|buf| {
+            for line in lines {
+                buf.push_stdout(format!("{line}\n"));
+            }
+            buf.suppress_sinks
+        })
+        .ok();
+    match buffered {
+        Some(true) => {}
+        Some(false) => {
+            for line in lines {
+                mirror_to_sinks(line, false, true);
+            }
         }
-    });
-    if buffered.is_err() {
-        // The console block stays atomic, and the spool/sink mirrors happen
-        // inside the same guard so one block's lines cannot be split apart by
-        // another task's console output.
-        let guard = STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
-        for line in lines {
-            stdout_line(line);
-            mirror_to_sinks(line, false);
-        }
-        drop(guard);
-    } else {
-        // Captured (API/job) output is not printed to the console, but it is
-        // still part of the transcript.
-        for line in lines {
-            mirror_to_sinks(line, false);
+        None => {
+            let guard = STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            for line in lines {
+                stdout_line(line);
+                mirror_to_sinks(line, false, false);
+            }
+            drop(guard);
         }
     }
 }
 
 /// Route a line to buffer (stderr channel) or real stderr.
 pub fn _meprint_line(text: &str) {
-    let buffered = OUTPUT_BUFFER.try_with(|buf| {
-        buf.push_stderr(format!("{text}\n"));
-    });
-    if buffered.is_err() {
-        stderr_line(text);
+    let buffered = OUTPUT_BUFFER
+        .try_with(|buf| {
+            buf.push_stderr(format!("{text}\n"));
+            buf.suppress_sinks
+        })
+        .ok();
+    match buffered {
+        Some(true) => {}
+        Some(false) => mirror_to_sinks(text, false, true),
+        None => {
+            let guard = STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            stderr_line(text);
+            mirror_to_sinks(text, false, false);
+            drop(guard);
+        }
     }
-    // "all output" means all of it: the spool must capture diagnostics too,
-    // not just stdout. Without this a `spool session.log` transcript was
-    // missing every `[!]` line — including every failure the operator needs
-    // to explain what happened during the run. Captured (API/job) output
-    // included (bug 2.43).
-    mirror_to_sinks(text, false);
 }
 
 /// Route a bare stderr newline.
 pub fn _meprint_newline() {
-    let buffered = OUTPUT_BUFFER.try_with(|buf| {
-        buf.push_stderr("\n".to_string());
-    });
-    if buffered.is_err() {
-        stderr_line("");
+    let buffered = OUTPUT_BUFFER
+        .try_with(|buf| {
+            buf.push_stderr("\n".to_string());
+            buf.suppress_sinks
+        })
+        .ok();
+    match buffered {
+        Some(true) => {}
+        Some(false) => mirror_to_sinks("", false, true),
+        None => {
+            let guard = STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            stderr_line("");
+            mirror_to_sinks("", false, false);
+            drop(guard);
+        }
     }
-    mirror_to_sinks("", false);
 }
 
 /// Route raw stderr text (no newline).
 pub fn _meprint_raw(text: &str) {
-    let buffered = OUTPUT_BUFFER.try_with(|buf| {
-        buf.push_stderr(text.to_string());
-    });
-    if buffered.is_err() {
-        stderr_raw(text);
+    let buffered = OUTPUT_BUFFER
+        .try_with(|buf| {
+            buf.push_stderr(text.to_string());
+            buf.suppress_sinks
+        })
+        .ok();
+    match buffered {
+        Some(true) => {}
+        Some(false) => mirror_to_sinks(text, true, true),
+        None => {
+            let guard = STDOUT_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+            stderr_raw(text);
+            mirror_to_sinks(text, true, false);
+            drop(guard);
+        }
     }
-    mirror_to_sinks(text, true);
 }
 
 // ============================================================

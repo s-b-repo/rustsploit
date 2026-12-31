@@ -128,26 +128,43 @@ pub(crate) const ALL_METHOD_IDS: &[&str] = &[
     "ansi", "chunk",
 ];
 
+/// Exact rational upper bound `(numerator, denominator)` on the size
+/// amplification for `method`, avoiding floating-point truncation/casts in
+/// [`predict_output_size`].
+fn growth_ratio(method: &Method) -> (u128, u128) {
+    match method {
+        Method::XorMulti(_)
+        | Method::Xor1(_)
+        | Method::Rc4(_)
+        | Method::Rot13
+        | Method::Rot47
+        | Method::Reverse
+        | Method::Caesar(_)
+        | Method::BitRot(_)
+        | Method::Vigenere(_)
+        | Method::CharSubst(_)
+        | Method::Chunk(_) => (1, 1),
+        Method::B16 | Method::Utf16Le => (2, 1),
+        Method::B32 | Method::B32Hex => (8, 5),
+        Method::B64 | Method::B64Url => (134, 100),
+        Method::B85 => (5, 4),
+        Method::B91 => (16, 13),
+        Method::HexSplit => (4, 1),
+        Method::AnsiEscape => (7, 1),
+        Method::Url => (3, 1),
+        Method::ZeroWidth => (24, 1),
+        Method::Gzip => (21, 20),
+    }
+}
+
 /// Conservative upper bound on output size for a given input length. Used
 /// to refuse a round BEFORE its allocation (load-bearing OOM gate). Adds
 /// a 64-byte fudge for fixed headers (gzip preamble, encoder padding).
 pub(crate) fn predict_output_size(method: &Method, input_len: usize) -> usize {
-    let factor = growth_factor(method);
-    // Float→int `as` saturates in Rust, but go through u128 + try_from so
-    // the saturation to usize::MAX is explicit and checked.
-    let input_len_f = match u32::try_from(input_len) {
-        Ok(small) => f64::from(small),
-        Err(overflow) => {
-            tracing::trace!("predict_output_size: input_len {input_len} exceeds u32 ({overflow})");
-            let hi_raw = u64::try_from(input_len).unwrap_or(u64::MAX) >> 32;
-            let lo_raw = u64::try_from(input_len).unwrap_or(u64::MAX) & 0xFFFF_FFFF;
-            let hi = f64::from(u32::try_from(hi_raw).unwrap_or(u32::MAX));
-            let lo = f64::from(u32::try_from(lo_raw).unwrap_or(u32::MAX));
-            hi * 4_294_967_296.0 + lo
-        }
-    };
-    let predicted_f = (input_len_f * factor).ceil();
-    let predicted = usize::try_from(predicted_f as u128).unwrap_or(usize::MAX);
+    let (num, den) = growth_ratio(method);
+    let len_u128 = u128::try_from(input_len).unwrap_or(u128::MAX);
+    let scaled = len_u128.saturating_mul(num).div_ceil(den);
+    let predicted = usize::try_from(scaled).unwrap_or(usize::MAX);
     predicted.saturating_add(64)
 }
 
@@ -222,12 +239,7 @@ pub(crate) fn instantiate(id: &str) -> Result<Method> {
             }
             Method::XorMulti(k)
         }
-        "xor1" => {
-            let mut b = [0u8; 1];
-            rng.fill(b.as_mut_slice());
-            let [byte] = b;
-            Method::Xor1(if byte == 0 { 0x5a } else { byte })
-        }
+        "xor1" => Method::Xor1(rng.random_range(1u8..=255)),
         "b16" | "hex" => Method::B16,
         "b32" => Method::B32,
         "b32hex" => Method::B32Hex,
@@ -251,25 +263,8 @@ pub(crate) fn instantiate(id: &str) -> Result<Method> {
         }
         "gzip" => Method::Gzip,
         "url" => Method::Url,
-        "caesar" => {
-            let mut b = [0u8; 1];
-            loop {
-                rng.fill(b.as_mut_slice());
-                let [byte] = b;
-                if byte != 0 {
-                    break;
-                }
-            }
-            let [byte] = b;
-            Method::Caesar(byte)
-        }
-        "bitrot" => {
-            let mut b = [0u8; 1];
-            rng.fill(b.as_mut_slice());
-            let [raw_byte] = b;
-            let shift = (raw_byte % 7) + 1; // 1..=7
-            Method::BitRot(shift)
-        }
+        "caesar" => Method::Caesar(rng.random_range(1u8..=255)),
+        "bitrot" => Method::BitRot(rng.random_range(1u8..=7)),
         "vigenere" => {
             // Random 8-byte printable-ASCII key. Reject keys that map every
             // byte to shift 0 — the alphabet is letters only so any non-empty
@@ -277,12 +272,7 @@ pub(crate) fn instantiate(id: &str) -> Result<Method> {
             // possible (1/52⁸).
             let alphabet: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
             let mut key: Vec<u8> = (0..8)
-                .map(|_| {
-                    let mut b = [0u8; 1];
-                    rng.fill(b.as_mut_slice());
-                    let [byte] = b;
-                    alphabet[usize::from(byte) % alphabet.len()]
-                })
+                .map(|_| *alphabet.choose(&mut rng).unwrap_or(&b'b'))
                 .collect();
             // Defense-in-depth: if every byte is 'a' or 'A' (shift 0), force
             // one byte to a different shift.
@@ -304,9 +294,7 @@ pub(crate) fn instantiate(id: &str) -> Result<Method> {
                 *b = u8::try_from(i).unwrap_or(0);
             }
             for i in (1..256).rev() {
-                let mut buf = [0u8; 4];
-                rng.fill(buf.as_mut_slice());
-                let j = usize::try_from(u32::from_le_bytes(buf)).unwrap_or(0) % (i + 1);
+                let j = rng.random_range(0..=i);
                 tbl.swap(i, j);
             }
             // Reject identity permutation (extremely unlikely but possible).
@@ -360,11 +348,10 @@ fn xor_multi(input: &[u8], key: &[u8]) -> Result<Vec<u8>> {
     if key.iter().all(|&b| b == 0) {
         return Err(anyhow!("xor key cannot be all-zero (identity transform)"));
     }
-    let n = key.len();
     Ok(input
         .iter()
-        .enumerate()
-        .map(|(i, b)| b ^ key[i % n])
+        .zip(key.iter().cycle())
+        .map(|(&b, &k)| b ^ k)
         .collect())
 }
 
@@ -421,11 +408,10 @@ fn vigenere(input: &[u8], key: &[u8]) -> Result<Vec<u8>> {
             "vigenere key reduces to identity (all letters map to shift 0)"
         ));
     }
-    let n = shifts.len();
     Ok(input
         .iter()
-        .enumerate()
-        .map(|(i, &b)| b.wrapping_add(shifts[i % n]))
+        .zip(shifts.iter().cycle())
+        .map(|(&b, &shift)| b.wrapping_add(shift))
         .collect())
 }
 
@@ -442,19 +428,23 @@ fn rc4(input: &[u8], key: &[u8]) -> Result<Vec<u8>> {
         // `i` enumerates the 256-byte state, so it always fits.
         *b = u8::try_from(i).unwrap_or(0);
     }
-    let key_len = key.len();
     let mut j: usize = 0;
-    for i in 0..256 {
-        j = (j + usize::from(s[i]) + usize::from(key[i % key_len])) & 0xff;
+    for (i, &kbyte) in (0..256).zip(key.iter().cycle()) {
+        let si = usize::from(s.get(i).copied().unwrap_or(0));
+        j = (j + si + usize::from(kbyte)) & 0xff;
         s.swap(i, j);
     }
     let mut out = Vec::with_capacity(input.len());
     let (mut i, mut j) = (0usize, 0usize);
     for &byte in input {
         i = (i + 1) & 0xff;
-        j = (j + usize::from(s[i])) & 0xff;
+        let si = usize::from(s.get(i).copied().unwrap_or(0));
+        j = (j + si) & 0xff;
         s.swap(i, j);
-        let k = s[(usize::from(s[i]) + usize::from(s[j])) & 0xff];
+        let idx = (usize::from(s.get(i).copied().unwrap_or(0))
+            + usize::from(s.get(j).copied().unwrap_or(0)))
+            & 0xff;
+        let k = s.get(idx).copied().unwrap_or(0);
         out.push(byte ^ k);
     }
     Ok(out)
@@ -490,7 +480,9 @@ fn ascii85_encode(input: &[u8]) -> Vec<u8> {
             continue;
         }
         let mut padded = [0u8; 4];
-        padded[..chunk.len()].copy_from_slice(chunk);
+        if let Some(dst) = padded.get_mut(..chunk.len()) {
+            dst.copy_from_slice(chunk);
+        }
         let mut n = u32::from_be_bytes(padded);
         let mut chars = [0u8; 5];
         for c in chars.iter_mut().rev() {
@@ -531,14 +523,26 @@ fn base91_encode(input: &[u8]) -> Vec<u8> {
                 buf >>= 14;
                 bits -= 14;
             }
-            out.push(TABLE[usize::try_from(v).unwrap_or(0) % 91]);
-            out.push(TABLE[(usize::try_from(v).unwrap_or(0) / 91) % 91]);
+            let idx_lo = usize::try_from(v).unwrap_or(0) % 91;
+            let idx_hi = (usize::try_from(v).unwrap_or(0) / 91) % 91;
+            if let Some(&c) = TABLE.get(idx_lo) {
+                out.push(c);
+            }
+            if let Some(&c) = TABLE.get(idx_hi) {
+                out.push(c);
+            }
         }
     }
     if bits > 0 {
-        out.push(TABLE[usize::try_from(buf).unwrap_or(0) % 91]);
+        let idx_lo = usize::try_from(buf).unwrap_or(0) % 91;
+        if let Some(&c) = TABLE.get(idx_lo) {
+            out.push(c);
+        }
         if bits > 7 || buf > 90 {
-            out.push(TABLE[(usize::try_from(buf).unwrap_or(0) / 91) % 91]);
+            let idx_hi = (usize::try_from(buf).unwrap_or(0) / 91) % 91;
+            if let Some(&c) = TABLE.get(idx_hi) {
+                out.push(c);
+            }
         }
     }
     out
@@ -584,7 +588,10 @@ fn utf16le_encode(input: &[u8]) -> Vec<u8> {
 }
 
 fn char_subst(input: &[u8], table: &[u8; 256]) -> Vec<u8> {
-    input.iter().map(|&b| table[usize::from(b)]).collect()
+    input
+        .iter()
+        .map(|&b| table.get(usize::from(b)).copied().unwrap_or(b))
+        .collect()
 }
 
 fn ansi_escape_encode(input: &[u8]) -> Vec<u8> {
@@ -614,24 +621,31 @@ fn chunk_permute(input: &[u8], perm: &[usize]) -> Result<Vec<u8>> {
     // the decoder cannot recover the original.
     let mut seen = vec![false; input.len()];
     for &src in perm {
-        if src >= input.len() {
+        let Some(slot) = seen.get_mut(src) else {
             return Err(anyhow!(
                 "chunk permutation contains out-of-range index {} (input len {})",
                 src,
                 input.len()
             ));
-        }
-        if seen[src] {
+        };
+        if *slot {
             return Err(anyhow!(
                 "chunk permutation is not a bijection (index {} repeated)",
                 src
             ));
         }
-        seen[src] = true;
+        *slot = true;
     }
-    let mut out = vec![0u8; input.len()];
-    for (i, &src) in perm.iter().enumerate() {
-        out[i] = input[src];
+    let mut out = Vec::with_capacity(input.len());
+    for &src in perm {
+        let byte = input.get(src).copied().ok_or_else(|| {
+            anyhow!(
+                "chunk permutation contains out-of-range index {} (input len {})",
+                src,
+                input.len()
+            )
+        })?;
+        out.push(byte);
     }
     Ok(out)
 }
@@ -644,10 +658,12 @@ fn ensure_chunk_permutation(method: &mut Method, len: usize) {
         // Fisher-Yates over the index vector.
         let mut rng = rand::rng();
         for i in (1..p.len()).rev() {
-            let mut buf = [0u8; 4];
-            rng.fill(buf.as_mut_slice());
-            let j = usize::try_from(u32::from_le_bytes(buf)).unwrap_or(0) % (i + 1);
+            let j = rng.random_range(0..=i);
             p.swap(i, j);
+        }
+        // Reject identity permutation when len >= 2 so the round transforms.
+        if p.len() >= 2 && p.iter().enumerate().all(|(i, &v)| i == v) {
+            p.swap(0, 1);
         }
         *perm = p;
     }
@@ -1039,7 +1055,7 @@ fn emit_c_array(blob: &[u8]) -> String {
     ));
     for (i, b) in blob.iter().enumerate() {
         out.push_str(&format!("0x{:02x}", b));
-        if i != blob.len() - 1 {
+        if i + 1 < blob.len() {
             out.push_str(", ");
             if (i + 1) % 16 == 0 {
                 out.push_str("\n    ");
@@ -1304,7 +1320,7 @@ function _UrlDec([byte[]]$d) {
     }
     $script:_obf_buf = $o.ToArray()
 }
-# Binary-safe hex decode: walk every two latin-1 chars and parse as u8.
+# Binary-safe hex decode: walk every two latin-1 chars and parse a byte.
 function _Hex16Dec([byte[]]$d) {
     $s = [System.Text.Encoding]::Latin1.GetString($d)
     $o = New-Object byte[] ($s.Length / 2)
@@ -1548,5 +1564,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn chunk_permutation_rejects_invalid_and_never_emits_identity_for_len_ge_2() {
+        let mut chunk = Method::Chunk(Vec::new());
+        let out = apply_method(&mut chunk, b"ab").expect("chunk len 2"); // audit-allow: test
+        assert_eq!(out, b"ba"); // audit-allow: test
+
+        let mut dup = Method::Chunk(vec![0, 0]);
+        assert!(apply_method(&mut dup, b"ab").is_err()); // audit-allow: test
+
+        let mut oob = Method::Chunk(vec![0, 2]);
+        assert!(apply_method(&mut oob, b"ab").is_err()); // audit-allow: test
+    }
+
+    #[test]
+    fn predict_output_size_saturates_without_overflow() {
+        let huge = predict_output_size(&Method::ZeroWidth, usize::MAX);
+        assert_eq!(huge, usize::MAX); // audit-allow: test
+        let zero = predict_output_size(&Method::B64, 0);
+        assert_eq!(zero, 64); // audit-allow: test
     }
 }

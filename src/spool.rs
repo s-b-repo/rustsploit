@@ -7,20 +7,22 @@ use anyhow::{Context, Result, anyhow};
 use colored::Colorize;
 use once_cell::sync::Lazy;
 
+#[cfg(unix)]
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn file_identity(file: &File) -> Option<(u64, u64)> {
+    tracing::trace!(?file, "spool file identity check unavailable on non-unix");
+    None
+}
+
 /// Global spool state for console logging.
 pub struct SpoolState {
-    // (file handle, display name, owning tenant, resolved path).
-    //
-    // The owner is tracked explicitly so cross-tenant ownership checks are
-    // exact equality, not a brittle filename-prefix match (`foo` must not be
-    // able to stop `foo_bar`'s spool).
-    //
-    // The resolved path is tracked so a restart onto the SAME file is
-    // distinguishable from switching to a different transcript: writing a
-    // "# Spool ended" trailer into the old handle and then truncating the same
-    // path with the new one would just destroy the trailer (and leave a sparse
-    // hole where the old handle's offset still points).
-    file: RwLock<Option<(File, String, Option<String>, PathBuf)>>,
+    // (file handle, display name, owning tenant, canonical/resolved path, optional (dev, ino)).
+    file: RwLock<Option<(File, String, Option<String>, PathBuf, Option<(u64, u64)>)>>,
 }
 
 impl SpoolState {
@@ -120,7 +122,7 @@ impl SpoolState {
         // truncating the target path, so two racing tenants cannot overwrite
         // each other's active spool or truncate a file on a rejected request.
         if refuse_other_owner
-            && let Some((_, _, ref existing_owner, _)) = *guard
+            && let Some((_, _, ref existing_owner, _, _)) = *guard
             && existing_owner.as_deref() != owner
         {
             return Ok(false);
@@ -134,18 +136,8 @@ impl SpoolState {
                 .write(true)
                 .create(true)
                 .truncate(true)
-                // The spool captures the ENTIRE console transcript, which
-                // routinely includes harvested credentials ("[+] Valid creds:
-                // admin:..."). Without an explicit mode the file is created
-                // 0644 (& ~umask) and world-readable. Every other
-                // secret-bearing store (loot, cred_store, export, workspace)
-                // sets 0600.
                 .mode(0o600)
-                // O_NOFOLLOW: a symlink planted at the spool path cannot
-                // redirect the write; the open fails with ELOOP instead. (No
-                // O_EXCL here — unlike a temp file, the spool destination is
-                // legitimately re-opened and truncated on a restart.)
-                .custom_flags(libc::O_NOFOLLOW)
+                .custom_flags(crate::native::io::O_NOFOLLOW)
                 .open(resolved)
         };
         #[cfg(not(unix))]
@@ -192,14 +184,18 @@ impl SpoolState {
         // `crate::meprintln!` here would re-enter `SPOOL.write_line` while this
         // function already holds the spool write lock — a self-deadlock on a
         // std::sync::RwLock, which would hang the whole shell.
+        let new_id = file_identity(&file);
+        let new_canon = std::fs::canonicalize(resolved).unwrap_or_else(|_| resolved.to_path_buf());
         let (superseded_name, same_file) = match guard.take() {
-            Some((mut old_file, old_name, _, old_path)) => {
-                if old_path == resolved {
-                    // Same file: the new handle already TRUNCATED the path, so
-                    // any trailer written through the old handle would land at
-                    // a stale offset (leaving a sparse hole) or be truncated
-                    // away outright. Report the restart instead of pretending
-                    // to close a transcript that is being re-opened in place.
+            Some((mut old_file, old_name, _, old_path, old_id)) => {
+                let is_same = match (old_id, new_id) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => old_path == new_canon,
+                };
+                if is_same {
+                    // Same file (even if spelled `./out.log` vs `out.log`): the
+                    // new handle already truncated it, so writing a trailer to
+                    // the old handle would land at a stale offset.
                     (Some(old_name), true)
                 } else {
                     let end_ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
@@ -219,7 +215,8 @@ impl SpoolState {
             file,
             display_name.to_string(),
             owner.map(|s| s.to_string()),
-            resolved.to_path_buf(),
+            new_canon,
+            new_id,
         ));
         // Release the guard before notifying, so the notice (and the fresh
         // spool) are not written under the lock we are about to drop.
@@ -246,16 +243,21 @@ impl SpoolState {
         Ok(true)
     }
 
-    /// Stop spooling.
+    /// Stop spooling for the current tenant (exact owner match so one tenant
+    /// cannot stop another tenant's spool).
     pub fn stop(&self) -> Option<String> {
-        // Recover from a poisoned lock (see `start_at_path`): stopping is a
-        // release of a resource the operator asked for, so it must work even
-        // after a panic elsewhere (bug 2.57).
+        let caller = crate::tenant::current_tenant_id();
         let mut guard = self
             .file
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (mut file, name, _owner, _path) = guard.take()?;
+        let matches = guard
+            .as_ref()
+            .is_some_and(|(_, _, owner, _, _)| owner.as_deref() == caller.as_deref());
+        if !matches {
+            return None;
+        }
+        let (mut file, name, _owner, _path, _id) = guard.take()?;
         let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
         if let Err(e) = writeln!(file) {
             eprintln!("[!] Spool write error: {}", e);
@@ -269,27 +271,76 @@ impl SpoolState {
         Some(name)
     }
 
-    /// Check if spooling is active.
-    ///
-    /// Poison is recovered (same treatment as `current_file`) so the two
-    /// accessors cannot disagree — `is_active()` reporting `false` while
-    /// `current_file()` reports a filename makes the shell claim there is no
-    /// spool while one is in fact open (bug 2.57).
-    pub fn is_active(&self) -> bool {
-        let guard = self
+    /// Atomically stop the spool ONLY if `owner` owns it (single write-lock
+    /// check + take, eliminating multi-lock TOCTOU races in WS/API).
+    pub fn stop_if_owner(&self, expected_owner: &str) -> Result<String, &'static str> {
+        let mut guard = self
             .file
-            .read()
+            .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.is_some()
+        let Some((_, _, ref owner, _, _)) = *guard else {
+            return Err("Spool is not active");
+        };
+        if owner.as_deref() != Some(expected_owner) {
+            return Err("Spool is not active for this tenant");
+        }
+        let Some((mut file, name, _, _, _)) = guard.take() else {
+            return Err("Spool is not active");
+        };
+        let ts = chrono::Local::now().format("%Y-%m-%d %H:%M:%S");
+        if let Err(e) = writeln!(file) {
+            eprintln!("[!] Spool write error: {}", e);
+        }
+        if let Err(e) = writeln!(file, "# Spool ended {}", ts) {
+            eprintln!("[!] Spool write error: {}", e);
+        }
+        if let Err(e) = file.flush() {
+            eprintln!("[!] Flush error: {}", e);
+        }
+        Ok(name)
     }
 
-    /// Get the current spool filename.
-    pub fn current_file(&self) -> Option<String> {
+    /// Atomically snapshot `(active, filename)` for a specific tenant under one
+    /// read lock so concurrent stops/starts cannot leak another tenant's path.
+    pub fn status_for(&self, expected_owner: &str) -> (bool, Option<String>) {
         let guard = self
             .file
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_ref().map(|(_, name, _, _)| name.clone())
+        match *guard {
+            Some((_, ref name, ref owner, _, _)) if owner.as_deref() == Some(expected_owner) => {
+                (true, Some(name.clone()))
+            }
+            _ => (false, None),
+        }
+    }
+
+    /// Check if spooling is active for the current tenant.
+    pub fn is_active(&self) -> bool {
+        let caller = crate::tenant::current_tenant_id();
+        let guard = self
+            .file
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard
+            .as_ref()
+            .is_some_and(|(_, _, owner, _, _)| owner.as_deref() == caller.as_deref())
+    }
+
+    /// Get the current spool filename (only if owned by the current tenant).
+    pub fn current_file(&self) -> Option<String> {
+        let caller = crate::tenant::current_tenant_id();
+        let guard = self
+            .file
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.as_ref().and_then(|(_, name, owner, _, _)| {
+            if owner.as_deref() == caller.as_deref() {
+                Some(name.clone())
+            } else {
+                None
+            }
+        })
     }
 
     /// The tenant that owns the active spool, if any. Used for exact-match
@@ -299,56 +350,40 @@ impl SpoolState {
             .file
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.as_ref().and_then(|(_, _, owner, _)| owner.clone())
+        guard.as_ref().and_then(|(_, _, owner, _, _)| owner.clone())
     }
 
-    /// Write a line to the spool file (if active and owned by the caller's
-    /// tenant, or if the active spool is unowned shell-mode spooling).
-    /// Format the line outside the lock, then issue a single write_all under
-    /// the lock so we minimise lock-hold time (every console print routes
-    /// through here). `File::flush` is a no-op on `std::fs::File`; durability
-    /// comes from the write syscall itself.
+    /// Write a line to the spool file (only if active and strictly owned by
+    /// the caller's tenant — `owner == caller` so API tenants never leak into
+    /// an unowned shell spool or another tenant's spool).
     pub fn write_line(&self, msg: &str) -> Result<(), std::io::Error> {
         let caller = crate::tenant::current_tenant_id();
-        // Fast-path: skip formatting/write lock if no spool file is active or
-        // the active spool belongs to a different tenant (prevents cross-tenant
-        // output leakage in API mode).
         {
             let guard = self
                 .file
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match *guard {
-                None => return Ok(()),
-                Some((_, _, ref owner, _))
-                    if owner.is_some() && owner.as_deref() != caller.as_deref() =>
-                {
-                    return Ok(());
-                }
-                _ => {}
+                Some((_, _, ref owner, _, _)) if owner.as_deref() == caller.as_deref() => {}
+                _ => return Ok(()),
             }
         }
         let mut buf = String::with_capacity(msg.len() + 1);
         buf.push_str(msg);
         buf.push('\n');
-        // Recover from poison instead of dropping the line: returning `Ok(())`
-        // with an active spool silently opened a hole in the transcript the
-        // operator believes is complete (bug 2.57).
         let mut guard = self
             .file
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((ref mut file, _, ref owner, _)) = *guard
-            && (owner.is_none() || owner.as_deref() == caller.as_deref())
+        if let Some((ref mut file, _, ref owner, _, _)) = *guard
+            && owner.as_deref() == caller.as_deref()
         {
             file.write_all(buf.as_bytes())?;
         }
         Ok(())
     }
 
-    /// Write raw text to the spool WITHOUT appending a newline. Used for
-    /// no-newline console output (`mprint!`/`meprint!`) so a progress line
-    /// rendered as one terminal line is not split across multiple spool lines.
+    /// Write raw text to the spool WITHOUT appending a newline.
     pub fn write_raw(&self, msg: &str) -> Result<(), std::io::Error> {
         let caller = crate::tenant::current_tenant_id();
         {
@@ -357,22 +392,16 @@ impl SpoolState {
                 .read()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             match *guard {
-                None => return Ok(()),
-                Some((_, _, ref owner, _))
-                    if owner.is_some() && owner.as_deref() != caller.as_deref() =>
-                {
-                    return Ok(());
-                }
-                _ => {}
+                Some((_, _, ref owner, _, _)) if owner.as_deref() == caller.as_deref() => {}
+                _ => return Ok(()),
             }
         }
-        // Same poison treatment as `write_line`.
         let mut guard = self
             .file
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        if let Some((ref mut file, _, ref owner, _)) = *guard
-            && (owner.is_none() || owner.as_deref() == caller.as_deref())
+        if let Some((ref mut file, _, ref owner, _, _)) = *guard
+            && owner.as_deref() == caller.as_deref()
         {
             file.write_all(msg.as_bytes())?;
         }

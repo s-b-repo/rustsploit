@@ -137,10 +137,11 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 fn url_with_scheme(t: &str) -> String {
-    if t.starts_with("http://") || t.starts_with("https://") {
-        t.to_string()
+    let trimmed = t.trim().trim_end_matches('/');
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
     } else {
-        format!("https://{}", t.trim_end_matches('/'))
+        crate::utils::sanitize::build_base_url("https", trimmed, 443)
     }
 }
 
@@ -154,32 +155,51 @@ fn yoco_json_body() -> String {
     r#"{"type":"payment.succeeded","payload":{"checkoutId":"test_99999","orderId":"99999","amount":0,"currency":"ZAR","status":"succeeded"},"signature":"forged"}"#.to_string()
 }
 
-/// Classify response as interesting (warrants manual review).
-fn classify_response(status: u16, body: &str) -> Option<(&'static str, &'static str)> {
-    let body_lower = body.to_lowercase();
+/// Heuristic: full HTML web pages (WordPress homepage fallback, SPA shells)
+/// are not payment-gateway callback API responses.
+fn is_html_document(body: &str) -> bool {
+    let prefix = body.trim_start().chars().take(256).collect::<String>();
+    let lower = prefix.to_ascii_lowercase();
+    lower.starts_with("<!doctype html") || lower.starts_with("<html") || lower.contains("<head>")
+}
 
-    // Positive indicators — gateway accepted the callback
-    if body.contains("payment complete")
-        || body.contains("order paid")
-        || body.contains("success\":true")
-        || body.contains("success\": true")
-        || body.contains("resultcode")
-        || body.contains("payment_status")
-        || body.contains("approved")
+/// Classify a benign baseline GET/empty-POST probe for handler discovery.
+/// Baseline probes NEVER report CRITICAL (no forged payload has been sent yet).
+fn classify_baseline(
+    status: u16,
+    body: &str,
+    homepage_body: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    if let Some(home) = homepage_body
+        && !home.is_empty()
+        && body == home
     {
-        return Some((
-            "CRITICAL",
-            "accepts forged callback — payment bypass likely",
-        ));
+        return None;
     }
 
-    // Suspicious — handler exists and processes, but rejects
-    if body.contains("-1")
-        || body.contains("\"result\":-1")
-        || body.contains("invalid")
-        || body.contains("failed")
-        || body_lower.contains("signature")
-        || body_lower.contains("hash")
+    if is_html_document(body) {
+        if status == 500 {
+            return Some((
+                "LOW",
+                "endpoint returned HTTP 500 on baseline probe — investigate",
+            ));
+        }
+        return None;
+    }
+
+    let body_lower = body.to_ascii_lowercase();
+    let trimmed = body.trim();
+
+    // Non-HTML gateway handler rejecting missing/invalid signature or returning WooCommerce `-1`
+    if trimmed == "-1"
+        || body_lower.contains("\"result\":-1")
+        || body_lower.contains("\"result\": -1")
+        || body_lower.contains("invalid signature")
+        || body_lower.contains("signature mismatch")
+        || body_lower.contains("invalid hash")
+        || body_lower.contains("bad signature")
+        || (body_lower.contains("signature")
+            && (body_lower.contains("invalid") || body_lower.contains("missing")))
     {
         return Some((
             "INFO",
@@ -187,9 +207,82 @@ fn classify_response(status: u16, body: &str) -> Option<(&'static str, &'static 
         ));
     }
 
-    // HTTP-level indicators
-    if status == 200 && (body.len() > 10 && body.len() < 500) {
-        return Some(("LOW", "handler returned non-trivial response — investigate"));
+    if status == 200 && body.len() > 10 && body.len() < 500 {
+        return Some(("LOW", "handler returned non-HTML response — investigate"));
+    }
+
+    if status == 500 {
+        return Some((
+            "LOW",
+            "handler exists but returns HTTP 500 on empty callback — investigate",
+        ));
+    }
+
+    None
+}
+
+/// Classify a response to an actual forged IPN/webhook POST payload.
+fn classify_forged_response(
+    status: u16,
+    body: &str,
+    homepage_body: Option<&str>,
+) -> Option<(&'static str, &'static str)> {
+    if let Some(home) = homepage_body
+        && !home.is_empty()
+        && body == home
+    {
+        return None;
+    }
+
+    if is_html_document(body) {
+        if status == 500 {
+            return Some((
+                "LOW",
+                "handler crashed (HTTP 500) on forged input (possible DoS)",
+            ));
+        }
+        return None;
+    }
+
+    let body_lower = body.to_ascii_lowercase();
+    let trimmed = body.trim();
+
+    let rejected = trimmed == "-1"
+        || body_lower.contains("\"result\":-1")
+        || body_lower.contains("\"result\": -1")
+        || body_lower.contains("invalid")
+        || body_lower.contains("failed")
+        || body_lower.contains("denied")
+        || body_lower.contains("rejected")
+        || body_lower.contains("unauthorized")
+        || body_lower.contains("forbidden")
+        || body_lower.contains("mismatch")
+        || body_lower.contains("error");
+
+    // Positive indicators — only on 2xx non-HTML responses without rejection markers
+    if (200..300).contains(&status)
+        && !rejected
+        && (body_lower.contains("payment complete")
+            || body_lower.contains("order paid")
+            || body_lower.contains("\"success\":true")
+            || body_lower.contains("\"success\": true")
+            || body_lower.contains("\"status\":\"approved\"")
+            || body_lower.contains("\"status\": \"approved\"")
+            || body_lower.contains("\"status\":\"complete\"")
+            || body_lower.contains("\"status\": \"complete\"")
+            || body_lower.contains("\"payment_status\":\"complete\""))
+    {
+        return Some((
+            "CRITICAL",
+            "accepts forged callback — payment bypass likely",
+        ));
+    }
+
+    if rejected || body_lower.contains("signature") || body_lower.contains("hash") {
+        return Some((
+            "INFO",
+            "handler registered and active — signature validation present",
+        ));
     }
 
     if status == 500 {
@@ -199,8 +292,11 @@ fn classify_response(status: u16, body: &str) -> Option<(&'static str, &'static 
         ));
     }
 
-    if status == 302 || status == 301 {
-        return Some(("LOW", "redirect response — may indicate SSO/auth flow"));
+    if status == 200 && body.len() > 10 && body.len() < 500 {
+        return Some((
+            "LOW",
+            "handler returned non-HTML 200 on forged callback — investigate",
+        ));
     }
 
     None
@@ -218,6 +314,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let base = base.trim_end_matches('/').to_string();
     let fuzz_payloads =
         cfg_prompt_yes_no("fuzz_payloads", "Send forged IPN/webhook payloads?", true).await?;
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    if ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
     let timeout_secs: u64 = ctx.options.get_or("timeout", 10u64);
 
     let client = build_http_client(Duration::from_secs(timeout_secs))?;
@@ -233,10 +336,35 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     );
     crate::mprintln!();
 
+    // Capture homepage baseline so WordPress catch-all `/?wc-api=...` responses
+    // that simply render `/` are not mistaken for active gateway handlers.
+    ctx.rate_limit(target).await;
+    let homepage_body: Option<String> = match client.get(format!("{}/", base)).send().await {
+        Ok(resp) => match crate::utils::network::read_http_body_text_capped(
+            resp,
+            crate::utils::safe_io::DEFAULT_BODY_CAP,
+        )
+        .await
+        {
+            Ok(b) => Some(b),
+            Err(e) => {
+                tracing::debug!("homepage baseline body read failed: {e:#}");
+                None
+            }
+        },
+        Err(e) => {
+            tracing::debug!("homepage baseline fetch failed: {e:#}");
+            None
+        }
+    };
+
     let mut hits: Vec<(String, String, String, String)> = Vec::new();
 
     // Phase 1: Probe every gateway path with a benign GET + POST
     for (gateway_name, path) in GATEWAY_PATHS {
+        if ctx.is_cancelled() {
+            break;
+        }
         ctx.rate_limit(target).await;
         let full_url = format!("{}{}", base, path);
 
@@ -274,15 +402,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             }
         };
 
-        let get_class = classify_response(get_status, &get_body);
+        let get_class = classify_baseline(get_status, &get_body, homepage_body.as_deref());
         // POST baseline (empty)
+        if ctx.is_cancelled() {
+            break;
+        }
         ctx.rate_limit(target).await;
         let post_result = client
             .post(&full_url)
             .header("Content-Type", "application/x-www-form-urlencoded")
             .send()
             .await;
-        let post_class = match post_result {
+        let (post_status, post_class) = match post_result {
             Ok(resp) => {
                 let s = resp.status().as_u16();
                 let b = match crate::utils::network::read_http_body_text_capped(
@@ -302,38 +433,38 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         String::new()
                     }
                 };
-                classify_response(s, &b)
+                (s, classify_baseline(s, &b, homepage_body.as_deref()))
             }
             Err(e) => {
                 tracing::debug!("POST request: {e:#}");
-                None
+                (0, None)
             }
         };
 
-        let best_class = match (get_class, post_class) {
-            (Some((sev, msg)), _) if sev == "CRITICAL" => Some((sev, msg)),
-            (_, Some((sev, msg))) if sev == "CRITICAL" => Some((sev, msg)),
+        let best = match (get_class, post_class) {
             (Some(g), Some(p)) => {
                 let g_prio = match g.0 {
-                    "CRITICAL" => 4,
                     "INFO" => 3,
                     "LOW" => 2,
                     _ => 1,
                 };
                 let p_prio = match p.0 {
-                    "CRITICAL" => 4,
                     "INFO" => 3,
                     "LOW" => 2,
                     _ => 1,
                 };
-                if g_prio >= p_prio { Some(g) } else { Some(p) }
+                if g_prio >= p_prio {
+                    Some((get_status, g))
+                } else {
+                    Some((post_status, p))
+                }
             }
-            (Some(g), None) => Some(g),
-            (None, Some(p)) => Some(p),
+            (Some(g), None) => Some((get_status, g)),
+            (None, Some(p)) => Some((post_status, p)),
             (None, None) => None,
         };
 
-        if let Some((severity, msg)) = best_class {
+        if let Some((hit_status, (severity, msg))) = best {
             let colored_sev = match severity {
                 "CRITICAL" => severity.red().bold().to_string(),
                 "INFO" => severity.cyan().to_string(),
@@ -344,7 +475,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 colored_sev,
                 gateway_name,
                 path,
-                get_status,
+                hit_status,
                 msg.dimmed()
             );
             hits.push((
@@ -366,17 +497,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     }
 
     // Phase 2: Send forged payloads to confirmed-active endpoints
-    if fuzz_payloads && !hits.is_empty() {
+    if fuzz_payloads && !hits.is_empty() && !ctx.is_cancelled() {
         crate::mprintln!();
         crate::mprintln!(
             "{}",
             "[*] Phase 2: Sending forged IPN/webhook payloads...".bold()
         );
 
-        let active_paths: Vec<String> = hits.iter().map(|(_, p, _, _)| p.clone()).collect();
+        let mut active_paths: Vec<String> = hits.iter().map(|(_, p, _, _)| p.clone()).collect();
+        active_paths.sort();
+        active_paths.dedup();
 
-        for (payload_name, content_type, fields) in FORGED_PAYLOADS {
+        'payloads: for (payload_name, content_type, fields) in FORGED_PAYLOADS {
             for path in &active_paths {
+                if ctx.is_cancelled() {
+                    break 'payloads;
+                }
                 ctx.rate_limit(target).await;
                 let full_url = format!("{}{}", base, path);
 
@@ -398,7 +534,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 } else {
                     let form: String = fields
                         .iter()
-                        .map(|(k, v)| format!("{}={}", k, v))
+                        .map(|(k, v)| {
+                            format!(
+                                "{}={}",
+                                crate::utils::url_encode(k),
+                                crate::utils::url_encode(v)
+                            )
+                        })
                         .collect::<Vec<_>>()
                         .join("&");
                     client
@@ -428,7 +570,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                                 continue;
                             }
                         };
-                        if let Some((severity, msg)) = classify_response(status, &body) {
+                        if let Some((severity, msg)) =
+                            classify_forged_response(status, &body, homepage_body.as_deref())
+                        {
                             let colored_sev = match severity {
                                 "CRITICAL" => severity.red().bold().to_string(),
                                 "INFO" => severity.cyan().to_string(),

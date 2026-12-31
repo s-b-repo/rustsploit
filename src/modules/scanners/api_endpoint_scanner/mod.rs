@@ -142,32 +142,35 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         return Err(anyhow!("No modules selected!"));
     }
 
-    let concurrency =
-        cfg_prompt_int_range("concurrency", "Concurrency limit", 10, 1, 100).await? as usize;
+    let concurrency = usize::try_from(
+        cfg_prompt_int_range("concurrency", "Concurrency limit", 10, 1, 100).await?,
+    )
+    .context("Invalid concurrency limit")?;
     let timeout_secs =
-        cfg_prompt_int_range("timeout", "Timeout (seconds)", 10, 1, 60).await? as u64;
+        u64::try_from(cfg_prompt_int_range("timeout", "Timeout (seconds)", 10, 1, 60).await?)
+            .context("Invalid timeout")?;
 
     // Per-category injection payloads.
     let sqli_payloads = if modules.contains(&ScanModule::SQLi) {
-        configure_injection_payloads("SQL", SQLI_PAYLOADS).await?
+        configure_injection_payloads(ctx, "SQL", SQLI_PAYLOADS).await?
     } else {
         None
     };
 
     let nosqli_payloads = if modules.contains(&ScanModule::NoSQLi) {
-        configure_injection_payloads("NoSQL", NOSQLI_PAYLOADS).await?
+        configure_injection_payloads(ctx, "NoSQL", NOSQLI_PAYLOADS).await?
     } else {
         None
     };
 
     let cmdi_payloads = if modules.contains(&ScanModule::CMDi) {
-        configure_injection_payloads("Command", CMDI_PAYLOADS).await?
+        configure_injection_payloads(ctx, "Command", CMDI_PAYLOADS).await?
     } else {
         None
     };
 
     let traversal_payloads = if modules.contains(&ScanModule::PathTraversal) {
-        configure_injection_payloads("Path Traversal", TRAVERSAL_PAYLOADS).await?
+        configure_injection_payloads(ctx, "Path Traversal", TRAVERSAL_PAYLOADS).await?
     } else {
         None
     };
@@ -179,17 +182,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         crate::mprintln!("2. File List (e.g. valid_ids.txt)");
         let enum_choice = cfg_prompt_default("enum_mode", "Selection", "1").await?;
 
-        if enum_choice == "2" {
+        if enum_choice.trim() == "2" {
             (
                 None,
                 None,
                 Some(cfg_prompt_existing_file("id_file", "Path to ID/Payload file").await?),
             )
         } else {
-            let start =
-                cfg_prompt_int_range("id_start", "Start ID", 1, 0, 1_000_000).await? as usize;
-            let end = cfg_prompt_int_range("id_end", "End ID", 100, start as i64, 1_000_000).await?
-                as usize;
+            let start_i64 = cfg_prompt_int_range("id_start", "Start ID", 1, 0, 1_000_000).await?;
+            let start = usize::try_from(start_i64).context("Invalid Start ID")?;
+            let end_i64 =
+                cfg_prompt_int_range("id_end", "End ID", 100, start_i64, 1_000_000).await?;
+            let end = usize::try_from(end_i64).context("Invalid End ID")?;
             if start > end {
                 return Err(anyhow!("Start ID must be less than or equal to End ID"));
             }
@@ -219,34 +223,45 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     };
 
     let mutator_config = if mutation_enabled {
-        let depth = cfg_prompt_int_range(
-            "mutation_depth",
-            "Mutation depth (generations of mutations)",
-            3,
-            1,
-            10,
-        )
-        .await? as usize;
-        let max_variants =
-            cfg_prompt_int_range("max_variants", "Max variants per seed payload", 15, 1, 50).await?
-                as usize;
-        let max_total = cfg_prompt_int_range(
-            "max_total_payloads",
-            "Max total payloads per category",
-            500,
-            10,
-            5_000,
-        )
-        .await? as usize;
-        let traversal_depth = if modules.contains(&ScanModule::PathTraversal) {
+        let depth = usize::try_from(
             cfg_prompt_int_range(
-                "traversal_max_depth",
-                "Max traversal directory depth",
-                15,
+                "mutation_depth",
+                "Mutation depth (generations of mutations)",
+                3,
                 1,
-                30,
+                10,
             )
-            .await? as usize
+            .await?,
+        )
+        .context("Invalid mutation depth")?;
+        let max_variants = usize::try_from(
+            cfg_prompt_int_range("max_variants", "Max variants per seed payload", 15, 1, 50)
+                .await?,
+        )
+        .context("Invalid max variants")?;
+        let max_total = usize::try_from(
+            cfg_prompt_int_range(
+                "max_total_payloads",
+                "Max total payloads per category",
+                500,
+                10,
+                5_000,
+            )
+            .await?,
+        )
+        .context("Invalid max total payloads")?;
+        let traversal_depth = if modules.contains(&ScanModule::PathTraversal) {
+            usize::try_from(
+                cfg_prompt_int_range(
+                    "traversal_max_depth",
+                    "Max traversal directory depth",
+                    15,
+                    1,
+                    30,
+                )
+                .await?,
+            )
+            .context("Invalid traversal max depth")?
         } else {
             15
         };
@@ -278,7 +293,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let target_base = if target.contains("://") {
         target.trim_end_matches('/').to_string()
     } else {
-        format!("https://{}", target.trim_end_matches('/'))
+        crate::utils::sanitize::build_base_url("https", target.trim_end_matches('/'), 443)
+    };
+    let target_host = match reqwest::Url::parse(&target_base) {
+        Ok(u) => match u.host_str() {
+            Some(h) => h.to_string(),
+            None => target.to_string(),
+        },
+        Err(e) => {
+            tracing::debug!("failed to parse target_base URL {target_base}: {e}");
+            target.to_string()
+        }
     };
 
     crate::mprintln!("[*] Using target: {}", target_base.cyan());
@@ -289,14 +314,22 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("2. Brute-force/Enumerate (Discover using wordlist)");
     let source_choice = cfg_prompt_default("endpoint_source", "Selection", "1").await?;
 
-    let mut endpoints = if source_choice == "2" {
+    let mut endpoints = if source_choice.trim() == "2" {
         let base_path = cfg_prompt_default("base_path", "Base Path (e.g. /api/)", "/").await?;
         let wordlist_path = cfg_prompt_wordlist("wordlist", "Wordlist path").await?;
+        if ctx.prompt_only {
+            return Ok(ModuleOutcome::ok());
+        }
+        if ctx.is_cancelled() {
+            return Ok(ModuleOutcome::ok());
+        }
 
         let enum_client = crate::utils::build_http_client(std::time::Duration::from_secs(5))?;
         enumerate_endpoints(
+            ctx,
             &enum_client,
             &target_base,
+            &target_host,
             &base_path,
             &wordlist_path,
             concurrency,
@@ -305,7 +338,13 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     } else {
         let endpoint_file =
             cfg_prompt_existing_file("endpoint_file", "Path to endpoint list file").await?;
-        parse_endpoint_file(&endpoint_file)?
+        if ctx.prompt_only {
+            return Ok(ModuleOutcome::ok());
+        }
+        if ctx.is_cancelled() {
+            return Ok(ModuleOutcome::ok());
+        }
+        parse_endpoint_file(&endpoint_file).await?
     };
 
     // Deduplicate endpoints by (key, path).
@@ -346,6 +385,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         id_file_path,
         mutation_enabled,
         mutator_config,
+        cancel: ctx.cancel.clone(),
+        limiter: Arc::clone(&ctx.limiter),
+        module_path: ctx.module_path.clone(),
+        target_host: target_host.clone(),
     });
     let client = Arc::new(client);
 
@@ -366,9 +409,18 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             let client = client.clone();
             let counter = Arc::clone(&counter);
             let findings = Arc::clone(&findings);
+            let target_host = target_host.clone();
             async move {
+                if ctx.is_cancelled() {
+                    return;
+                }
+                ctx.rate_limit(&target_host).await;
+                if ctx.is_cancelled() {
+                    return;
+                }
+
                 let current = counter.fetch_add(1, Ordering::SeqCst) + 1;
-                if current.is_multiple_of(10) || current == total {
+                if current % 10 == 0 || current == total {
                     crate::mprint!("\r[*] Progress: {}/{}", current, total);
                     if let Err(e) = std::io::Write::flush(&mut std::io::stdout()) {
                         crate::meprintln!("\n[!] Failed to flush stdout: {}", e);

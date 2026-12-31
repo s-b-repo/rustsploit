@@ -93,15 +93,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
         ctx.rate_limit(ns).await;
 
-        let ns_addrs = match crate::utils::network::resolve_host_port(ns, 53).await {
-            Ok(addrs) if !addrs.is_empty() => addrs,
-            Ok(_) => {
-                crate::mprintln!(
-                    "{}",
-                    format!("[-] Nameserver {} did not resolve", ns).dimmed()
-                );
-                continue;
-            }
+        let ns_addr = match crate::utils::network::resolve_host_port(ns, 53).await {
+            Ok(addrs) => match addrs.into_iter().next() {
+                Some(addr) => addr,
+                None => {
+                    crate::mprintln!(
+                        "{}",
+                        format!("[-] Nameserver {} did not resolve", ns).dimmed()
+                    );
+                    continue;
+                }
+            },
             Err(e) => {
                 crate::mprintln!(
                     "{}",
@@ -110,8 +112,6 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 continue;
             }
         };
-
-        let ns_addr = ns_addrs[0];
         crate::mprintln!(
             "{}",
             format!("[*] Attempting AXFR to {} (TCP 53)", ns,).cyan()
@@ -128,7 +128,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     .bold()
                 );
                 for rr in &summary.sample {
-                    crate::mprintln!("    {}", format!("{}", rr).green());
+                    crate::mprintln!("    {}", rr.green());
                 }
                 outcome.findings.push(Finding {
                     target: domain.to_string(),
@@ -167,8 +167,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             continue;
         }
         ctx.rate_limit(ns).await;
-        let Ok(mut addrs) = crate::utils::network::resolve_host_port(ns, 53).await else {
-            continue;
+        let mut addrs = match crate::utils::network::resolve_host_port(ns, 53).await {
+            Ok(addrs) => addrs,
+            Err(e) => {
+                tracing::debug!("Fallback nameserver {} resolution failed: {}", ns, e);
+                continue;
+            }
         };
         let Some(ns_addr) = addrs.pop() else {
             continue;
@@ -250,8 +254,9 @@ async fn attempt_axfr(domain: &str, ns_addr: std::net::SocketAddr) -> Result<Opt
     let mut stream = stream;
 
     // AXFR is a stream: every message is prefixed by its 16-bit length.
-    let mut framed = Vec::with_capacity(query.len() + 2);
-    framed.extend_from_slice(&(query.len() as u16).to_be_bytes());
+    let query_len = u16::try_from(query.len()).context("AXFR query exceeds 65535 bytes")?;
+    let mut framed = Vec::with_capacity(query.len().saturating_add(2));
+    framed.extend_from_slice(&query_len.to_be_bytes());
     framed.extend_from_slice(&query);
     stream
         .write_all(&framed)
@@ -282,23 +287,33 @@ async fn attempt_axfr(domain: &str, ns_addr: std::net::SocketAddr) -> Result<Opt
                 break;
             }
         }
-        let msg_len = u16::from_be_bytes(len_buf) as usize;
+        let msg_len = usize::from(u16::from_be_bytes(len_buf));
         if msg_len == 0 {
             break;
         }
         let mut msg = vec![0u8; msg_len];
-        if let Err(e) = tokio::time::timeout(remaining, stream.read_exact(&mut msg)).await {
-            tracing::debug!("AXFR message read timed out: {}", e);
-            break;
+        match tokio::time::timeout(remaining, stream.read_exact(&mut msg)).await {
+            Ok(Ok(_)) => {}
+            Ok(Err(e)) => {
+                tracing::debug!("AXFR message read from {} failed: {}", ns_addr, e);
+                break;
+            }
+            Err(e) => {
+                tracing::debug!("AXFR message read timed out: {}", e);
+                break;
+            }
         }
 
-        total_bytes = total_bytes.saturating_add(msg_len + 2);
+        total_bytes = total_bytes.saturating_add(msg_len.saturating_add(2));
 
-        if msg.len() < 12 {
+        let Some(hdr) = msg.get(..12) else {
             continue;
-        }
+        };
+        let [_, _, _, flags_lo, qd0, qd1, an0, an1, _, _, _, _] = *hdr else {
+            continue;
+        };
         // Header: ID, FLAGS, QDCOUNT, ANCOUNT, NSCOUNT, ARCOUNT.
-        let rcode = msg[3] & 0x0f;
+        let rcode = flags_lo & 0x0f;
         if rcode != 0 {
             crate::mprintln!(
                 "{}",
@@ -312,12 +327,12 @@ async fn attempt_axfr(domain: &str, ns_addr: std::net::SocketAddr) -> Result<Opt
             );
             return Ok(None);
         }
-        let qdcount = u16::from_be_bytes([msg[4], msg[5]]) as usize;
-        let ancount = u16::from_be_bytes([msg[6], msg[7]]) as usize;
+        let qdcount = usize::from(u16::from_be_bytes([qd0, qd1]));
+        let ancount = usize::from(u16::from_be_bytes([an0, an1]));
         // Skip the question section (here always the empty QNAME + QTYPE/CLASS).
         let mut pos = 12usize;
         for _ in 0..qdcount {
-            pos = skip_dns_name(&msg, pos) + 4;
+            pos = skip_dns_name(&msg, pos).saturating_add(4);
             if pos > msg.len() {
                 break;
             }
@@ -357,20 +372,29 @@ fn collect_rr_names(
         if pos >= msg.len() {
             return;
         }
-        let name = read_dns_name(msg, pos).unwrap_or_else(String::new);
+        let name = match read_dns_name(msg, pos) {
+            Some(s) => s,
+            None => String::new(),
+        };
         let after_name = skip_dns_name(msg, pos);
-        if after_name + 10 > msg.len() {
+        let Some(rr_hdr) = msg.get(after_name..after_name + 10) else {
             return;
-        }
-        let rr_type = u16::from_be_bytes([msg[after_name], msg[after_name + 1]]);
-        let rd_len = u16::from_be_bytes([msg[after_name + 8], msg[after_name + 9]]) as usize;
+        };
+        let [t0, t1, _, _, _, _, _, _, l0, l1] = *rr_hdr else {
+            return;
+        };
+        let rr_type = u16::from_be_bytes([t0, t1]);
+        let rd_len = usize::from(u16::from_be_bytes([l0, l1]));
         let rd_start = after_name + 10;
         let rd_end = rd_start.saturating_add(rd_len).min(msg.len());
 
         if rr_type == 6 {
             *soa_seen += 1;
             if !name.is_empty() {
-                sample.push(format!("SOA {}", name));
+                sample.push(crate::utils::sanitize::scrub_stored_text(&format!(
+                    "SOA {}",
+                    name
+                )));
             }
         } else if rr_type == 1 || rr_type == 2 || rr_type == 5 || rr_type == 12 {
             if let (Some(rdata), false) = (msg.get(rd_start..rd_end), name.is_empty()) {
@@ -380,21 +404,34 @@ fn collect_rr_names(
                         .map(|b| b.to_string())
                         .collect::<Vec<_>>()
                         .join("."),
-                    2 | 5 | 12 => read_dns_name(msg, rd_start).unwrap_or_else(String::new),
+                    2 | 5 | 12 => match read_dns_name(msg, rd_start) {
+                        Some(s) => s,
+                        None => String::new(),
+                    },
                     _ => String::new(),
                 };
                 if !value.is_empty() && sample.len() < 64 {
-                    sample.push(format!("{} {} {}", name, dns_type_name(rr_type), value));
+                    sample.push(crate::utils::sanitize::scrub_stored_text(&format!(
+                        "{} {} {}",
+                        name,
+                        dns_type_name(rr_type),
+                        value
+                    )));
                 }
             }
         } else if sample.len() < 64 {
-            sample.push(format!("{} {}", name, dns_type_name(rr_type)));
+            sample.push(crate::utils::sanitize::scrub_stored_text(&format!(
+                "{} {}",
+                name,
+                dns_type_name(rr_type)
+            )));
         }
 
-        pos = rd_end.saturating_add(0).max(rd_start + rd_len);
-        if pos <= rd_start {
+        let next_pos = rd_start.saturating_add(rd_len);
+        if next_pos <= pos {
             break;
         }
+        pos = next_pos;
     }
 }
 
@@ -406,10 +443,10 @@ fn skip_dns_name(msg: &[u8], pos: usize) -> usize {
     let mut off = pos;
     let mut jumps = 0usize;
     loop {
-        if off >= msg.len() {
+        let Some(&b) = msg.get(off) else {
             return msg.len();
-        }
-        let len = msg[off] as usize;
+        };
+        let len = usize::from(b);
         if len == 0 {
             return off + 1;
         }
@@ -430,18 +467,16 @@ fn read_dns_name(msg: &[u8], pos: usize) -> Option<String> {
     let mut off = pos;
     let mut jumps = 0usize;
     loop {
-        if off >= msg.len() {
+        let Some(&b) = msg.get(off) else {
             return if out.is_empty() { None } else { Some(out) };
-        }
-        let len = msg[off] as usize;
+        };
+        let len = usize::from(b);
         if len == 0 {
             break;
         }
         if len & 0xc0 == 0xc0 {
-            if off + 1 >= msg.len() {
-                return None;
-            }
-            let ptr = (((len & 0x3f) as usize) << 8) | msg[off + 1] as usize;
+            let &b2 = msg.get(off.saturating_add(1))?;
+            let ptr = ((len & 0x3f) << 8) | usize::from(b2);
             off = ptr;
             jumps += 1;
             if jumps > 32 {
@@ -449,14 +484,14 @@ fn read_dns_name(msg: &[u8], pos: usize) -> Option<String> {
             }
             continue;
         }
-        let label_end = off + 1 + len;
-        if label_end > msg.len() {
+        let label_end = off.saturating_add(1).saturating_add(len);
+        let Some(label_bytes) = msg.get(off.saturating_add(1)..label_end) else {
             return None;
-        }
+        };
         if !out.is_empty() {
             out.push('.');
         }
-        out.push_str(&String::from_utf8_lossy(&msg[off + 1..label_end]));
+        out.push_str(&String::from_utf8_lossy(label_bytes));
         off = label_end;
     }
     Some(out)
@@ -501,7 +536,7 @@ fn build_axfr_query(domain: &str) -> Result<Vec<u8>> {
                 "DNS label longer than 63 octets is not encodable"
             ));
         }
-        buf.push(label.len() as u8);
+        buf.push(u8::try_from(label.len()).context("DNS label exceeds 255 octets")?);
         buf.extend_from_slice(label);
     }
     buf.push(0x00); // root label
@@ -557,7 +592,10 @@ async fn discover_nameservers(domain: &str) -> Result<Vec<String>> {
         // still expose the delegating servers.
         let mut cur = domain.to_string();
         while let Some(dot) = cur.find('.') {
-            cur = cur[dot + 1..].to_string();
+            let Some(rest) = cur.get(dot + 1..) else {
+                break;
+            };
+            cur = rest.to_string();
             if cur.is_empty() {
                 break;
             }
@@ -619,7 +657,7 @@ fn build_ns_query(domain: &str, qtype: u16) -> Result<Vec<u8>> {
                 "DNS label longer than 63 octets is not encodable"
             ));
         }
-        buf.push(label.len() as u8);
+        buf.push(u8::try_from(label.len()).context("DNS label exceeds 255 octets")?);
         buf.extend_from_slice(label);
     }
     buf.push(0x00);
@@ -635,20 +673,28 @@ fn build_ns_query(domain: &str, qtype: u16) -> Result<Vec<u8>> {
 async fn udp_dns_query(domain: &str, query: Vec<u8>) -> Result<Vec<u8>> {
     let mut last_err = None;
     for ns in FALLBACK_NAMESERVERS {
-        let Ok(mut addrs) = crate::utils::network::resolve_host_port(ns, 53).await else {
-            continue;
+        let mut addrs = match crate::utils::network::resolve_host_port(ns, 53).await {
+            Ok(addrs) => addrs,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
         };
         let Some(ns_addr) = addrs.pop() else {
             continue;
         };
-        let socket =
-            match tokio::net::UdpSocket::bind((std::net::Ipv4Addr::UNSPECIFIED, 0u16)).await {
-                Ok(s) => s,
-                Err(e) => {
-                    last_err = Some(e.to_string());
-                    continue;
-                }
-            };
+        let bind_addr: std::net::SocketAddr = if ns_addr.is_ipv6() {
+            (std::net::Ipv6Addr::UNSPECIFIED, 0u16).into()
+        } else {
+            (std::net::Ipv4Addr::UNSPECIFIED, 0u16).into()
+        };
+        let socket = match tokio::net::UdpSocket::bind(bind_addr).await {
+            Ok(s) => s,
+            Err(e) => {
+                last_err = Some(e.to_string());
+                continue;
+            }
+        };
         // A connected socket both filters the reply source and lets Linux
         // report ICMP port-unreachable, so a refused query fails fast instead
         // of waiting out the full timeout.
@@ -680,14 +726,17 @@ async fn udp_dns_query(domain: &str, query: Vec<u8>) -> Result<Vec<u8>> {
 /// Only contents of the answer section; skips the question section.
 fn parse_ns_answers(reply: &[u8]) -> Vec<(u16, String)> {
     let mut out = Vec::new();
-    if reply.len() < 12 {
+    let Some(hdr) = reply.get(..12) else {
         return out;
-    }
-    let qdcount = u16::from_be_bytes([reply[4], reply[5]]) as usize;
-    let ancount = u16::from_be_bytes([reply[6], reply[7]]) as usize;
+    };
+    let [_, _, _, _, qd0, qd1, an0, an1, _, _, _, _] = *hdr else {
+        return out;
+    };
+    let qdcount = usize::from(u16::from_be_bytes([qd0, qd1]));
+    let ancount = usize::from(u16::from_be_bytes([an0, an1]));
     let mut pos = 12usize;
     for _ in 0..qdcount {
-        pos = skip_dns_name(reply, pos) + 4;
+        pos = skip_dns_name(reply, pos).saturating_add(4);
         if pos > reply.len() {
             return out;
         }
@@ -698,12 +747,15 @@ fn parse_ns_answers(reply: &[u8]) -> Vec<(u16, String)> {
         }
         let name = read_dns_name(reply, pos).unwrap_or_else(String::new);
         let after = skip_dns_name(reply, pos);
-        if after + 10 > reply.len() {
+        let Some(rr_hdr) = reply.get(after..after.saturating_add(10)) else {
             break;
-        }
-        let rr_type = u16::from_be_bytes([reply[after], reply[after + 1]]);
-        let rd_len = u16::from_be_bytes([reply[after + 8], reply[after + 9]]) as usize;
-        let rd_start = after + 10;
+        };
+        let [t0, t1, _, _, _, _, _, _, l0, l1] = *rr_hdr else {
+            break;
+        };
+        let rr_type = u16::from_be_bytes([t0, t1]);
+        let rd_len = usize::from(u16::from_be_bytes([l0, l1]));
+        let rd_start = after.saturating_add(10);
         let rd_end = rd_start.saturating_add(rd_len).min(reply.len());
 
         let display = if !name.is_empty() {
@@ -719,7 +771,7 @@ fn parse_ns_answers(reply: &[u8]) -> Vec<(u16, String)> {
                 out.push((rr_type, display));
             }
         }
-        pos = rd_end.max(rd_start + rd_len);
+        pos = rd_end.max(rd_start.saturating_add(rd_len));
         if pos <= rd_start {
             break;
         }
@@ -791,15 +843,43 @@ mod axfr_query_tests {
         }
     }
 
+    fn slice_eq(
+        buf: &[u8],
+        range: std::ops::Range<usize>,
+        expected: &[u8],
+        what: &str,
+    ) -> Result<()> {
+        let actual = buf
+            .get(range.clone())
+            .ok_or_else(|| anyhow::anyhow!("{what}: missing byte range {range:?}"))?;
+        check_eq(actual, expected, what)
+    }
+
+    fn u16_at(buf: &[u8], offset: usize, what: &str) -> Result<u16> {
+        let bytes = buf
+            .get(offset..offset + 2)
+            .ok_or_else(|| anyhow::anyhow!("{what}: missing u16 at {offset}"))?;
+        let [hi, lo] = *bytes else {
+            return Err(anyhow::anyhow!("{what}: unexpected slice len"));
+        };
+        Ok(u16::from_be_bytes([hi, lo]))
+    }
+
+    fn byte_at(buf: &[u8], offset: usize, what: &str) -> Result<u8> {
+        buf.get(offset)
+            .copied()
+            .ok_or_else(|| anyhow::anyhow!("{what}: missing byte at {offset}"))
+    }
+
     /// The old builder wrote ARCOUNT = 1 without appending a single Additional
     /// RR, so every nameserver answered FORMERR. ARCOUNT must be 0.
     #[test]
     fn arcount_is_zero() -> Result<()> {
         let q = build_axfr_query("example.com")?;
-        check_eq(u16::from_be_bytes([q[10], q[11]]), 0, "ARCOUNT")?;
-        check_eq(u16::from_be_bytes([q[8], q[9]]), 0, "NSCOUNT")?;
-        check_eq(u16::from_be_bytes([q[6], q[7]]), 0, "ANCOUNT")?;
-        check_eq(u16::from_be_bytes([q[4], q[5]]), 1, "QDCOUNT")?;
+        check_eq(u16_at(&q, 10, "ARCOUNT")?, 0, "ARCOUNT")?;
+        check_eq(u16_at(&q, 8, "NSCOUNT")?, 0, "NSCOUNT")?;
+        check_eq(u16_at(&q, 6, "ANCOUNT")?, 0, "ANCOUNT")?;
+        check_eq(u16_at(&q, 4, "QDCOUNT")?, 1, "QDCOUNT")?;
         Ok(())
     }
 
@@ -808,17 +888,25 @@ mod axfr_query_tests {
     #[test]
     fn qname_and_type_are_encoded_correctly() -> Result<()> {
         let q = build_axfr_query("example.com")?;
-        check_eq(q[12], 7, "first label length")?;
-        check_eq(&q[13..20], b"example", "first label")?;
-        check_eq(q[20], 3, "second label length")?;
-        check_eq(&q[21..24], b"com", "second label")?;
-        check_eq(q[24], 0x00, "root label terminator")?;
         check_eq(
-            u16::from_be_bytes([q[25], q[26]]),
-            252,
-            "QTYPE must be AXFR",
+            byte_at(&q, 12, "first label length")?,
+            7,
+            "first label length",
         )?;
-        check_eq(u16::from_be_bytes([q[27], q[28]]), 1, "QCLASS must be IN")?;
+        slice_eq(&q, 13..20, b"example", "first label")?;
+        check_eq(
+            byte_at(&q, 20, "second label length")?,
+            3,
+            "second label length",
+        )?;
+        slice_eq(&q, 21..24, b"com", "second label")?;
+        check_eq(
+            byte_at(&q, 24, "root label terminator")?,
+            0x00,
+            "root label terminator",
+        )?;
+        check_eq(u16_at(&q, 25, "QTYPE")?, 252, "QTYPE must be AXFR")?;
+        check_eq(u16_at(&q, 27, "QCLASS")?, 1, "QCLASS must be IN")?;
         // The query ends exactly at QCLASS — no bogus "Additional RR" follows.
         check_eq(q.len(), 29, "query length")?;
         Ok(())
@@ -830,8 +918,7 @@ mod axfr_query_tests {
     fn long_domain_does_not_overflow_a_fixed_buffer() -> Result<()> {
         // 60 labels x (1 + 8) + root + 12 header + 4 = 557 bytes — comfortably
         // past the old `vec![0u8; 512]` with unchecked indexing.
-        let long: String = std::iter::repeat("abcdefgh")
-            .take(60)
+        let long: String = std::iter::repeat_n("abcdefgh", 60)
             .collect::<Vec<_>>()
             .join(".");
         let q = build_axfr_query(&long)?;
@@ -840,17 +927,10 @@ mod axfr_query_tests {
             "a 60-label name must exceed the old fixed buffer",
         )?;
         // Trailer: root label (1) + QTYPE (2) + QCLASS (2) = 5 bytes.
-        check_eq(q[q.len() - 5], 0x00, "root label")?;
-        check_eq(
-            u16::from_be_bytes([q[q.len() - 4], q[q.len() - 3]]),
-            252,
-            "QTYPE",
-        )?;
-        check_eq(
-            u16::from_be_bytes([q[q.len() - 2], q[q.len() - 1]]),
-            1,
-            "QCLASS",
-        )?;
+        let tail = q.len().saturating_sub(5);
+        check_eq(byte_at(&q, tail, "root label")?, 0x00, "root label")?;
+        check_eq(u16_at(&q, tail + 1, "QTYPE")?, 252, "QTYPE")?;
+        check_eq(u16_at(&q, tail + 3, "QCLASS")?, 1, "QCLASS")?;
         Ok(())
     }
 

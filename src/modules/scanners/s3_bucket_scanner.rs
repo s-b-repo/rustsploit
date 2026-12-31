@@ -90,12 +90,29 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     banner();
     let bucket = cfg_prompt_default("bucket", "S3 bucket name", &extract_bucket(target)).await?;
     let mut outcome = ModuleOutcome::ok();
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(outcome);
+    }
+
+    let bucket = bucket.trim().to_string();
+    if bucket.is_empty()
+        || bucket
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '/' | '\\' | '@' | '?' | '#' | ':'))
+    {
+        anyhow::bail!("Invalid S3 bucket name '{}'", bucket);
+    }
+    let encoded_bucket = crate::utils::url_encode(&bucket);
+
     ctx.rate_limit(target).await;
 
     let client = build_http_client(Duration::from_secs(10))?;
     let urls = vec![
         ("vhost", format!("https://{}.s3.amazonaws.com/", bucket)),
-        ("path", format!("https://s3.amazonaws.com/{}/", bucket)),
+        (
+            "path",
+            format!("https://s3.amazonaws.com/{}/", encoded_bucket),
+        ),
         (
             "v2-list",
             format!("https://{}.s3.amazonaws.com/?list-type=2", bucket),
@@ -136,6 +153,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let mut findings: Vec<String> = Vec::new();
 
     for (label, url, result) in probes {
+        if ctx.is_cancelled() {
+            break;
+        }
         let resp = match result {
             Ok(r) => r,
             Err(e) => {
@@ -156,7 +176,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 String::new()
             }
         };
-        let snippet: String = body.chars().take(160).collect();
+        let raw_snippet: String = body.chars().take(160).collect();
+        let snippet = crate::utils::sanitize::scrub_stored_text(&raw_snippet);
 
         if body.contains("<Code>NoSuchBucket</Code>") {
             state = "NoSuchBucket";

@@ -44,6 +44,9 @@ pub(crate) fn info() -> ModuleInfo {
 }
 
 pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
     creds_helper::run(
         ctx,
         CredsRun {
@@ -92,17 +95,31 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
     params.push(0);
     params.push(0); // trailing null
 
-    let total_len: u32 = 4 + 4 + u32::try_from(params.len()).unwrap_or(u32::MAX);
-    let mut msg = Vec::with_capacity(usize::try_from(total_len).unwrap_or(usize::MAX));
+    let Ok(total_len) = u32::try_from(params.len().saturating_add(8)) else {
+        return LoginResult::Error {
+            message: "startup parameters too long".to_string(),
+            retryable: false,
+        };
+    };
+    let mut msg = Vec::with_capacity(8 + params.len());
     msg.extend_from_slice(&total_len.to_be_bytes());
     msg.extend_from_slice(&196608u32.to_be_bytes()); // protocol 3.0
     msg.extend_from_slice(&params);
 
-    if let Err(e) = stream.write_all(&msg).await {
-        return LoginResult::Error {
-            message: format!("write startup: {e}"),
-            retryable: true,
-        };
+    match tokio::time::timeout(timeout, stream.write_all(&msg)).await {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            return LoginResult::Error {
+                message: format!("write startup: {e}"),
+                retryable: true,
+            };
+        }
+        Err(e) => {
+            return LoginResult::Error {
+                message: format!("write startup timeout: {e}"),
+                retryable: true,
+            };
+        }
     }
 
     let mut header = [0u8; 5];
@@ -120,14 +137,9 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
                 retryable: false,
             };
         }
-        let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
-            Some(r) if !r.is_zero() => r,
-            _ => {
-                return LoginResult::Error {
-                    message: "overall postgres auth deadline exceeded".to_string(),
-                    retryable: true,
-                };
-            }
+        let remaining = match remaining_deadline(deadline) {
+            Ok(r) => r,
+            Err(res) => return res,
         };
         if let Err(e) =
             crate::utils::creds_helper::read_exact_with_timeout(&mut stream, &mut header, remaining)
@@ -146,16 +158,16 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
                 retryable: false,
             };
         }
-        let body_len = usize::try_from(msg_len - 4).unwrap_or(usize::MAX);
+        let Ok(body_len) = usize::try_from(msg_len.saturating_sub(4)) else {
+            return LoginResult::Error {
+                message: format!("message length {msg_len} exceeds usize"),
+                retryable: false,
+            };
+        };
         let mut body = vec![0u8; body_len];
-        let remaining = match deadline.checked_duration_since(std::time::Instant::now()) {
-            Some(r) if !r.is_zero() => r,
-            _ => {
-                return LoginResult::Error {
-                    message: "overall postgres auth deadline exceeded".to_string(),
-                    retryable: true,
-                };
-            }
+        let remaining = match remaining_deadline(deadline) {
+            Ok(r) => r,
+            Err(res) => return res,
         };
         if body_len > 0
             && let Err(e) = crate::utils::creds_helper::read_exact_with_timeout(
@@ -184,17 +196,10 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
                 match auth_type {
                     0 => return LoginResult::Success,
                     3 => {
-                        let mut pw_msg = Vec::new();
-                        pw_msg.push(b'p');
-                        let plen = u32::try_from(4 + pass.len() + 1).unwrap_or(u32::MAX);
-                        pw_msg.extend_from_slice(&plen.to_be_bytes());
-                        pw_msg.extend_from_slice(pass.as_bytes());
-                        pw_msg.push(0);
-                        if let Err(e) = stream.write_all(&pw_msg).await {
-                            return LoginResult::Error {
-                                message: format!("write pw: {e}"),
-                                retryable: true,
-                            };
+                        if let Err(res) =
+                            write_pg_password(&mut stream, pass.as_bytes(), deadline, "pw").await
+                        {
+                            return res;
                         }
                     }
                     5 => {
@@ -207,23 +212,21 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
                                 };
                             }
                         };
-                        let inner =
-                            format!("{:x}", md5::compute(format!("{}{}", pass, user).as_bytes()));
+                        let inner = format!(
+                            "{:x}",
+                            md5::compute(format!("{}{}", pass, user).as_bytes()) // audit-allow: PostgreSQL MD5 auth wire protocol
+                        );
                         let mut hash_input = Vec::with_capacity(inner.len() + 4);
                         hash_input.extend_from_slice(inner.as_bytes());
                         hash_input.extend_from_slice(salt);
-                        let outer = format!("md5{:x}", md5::compute(&hash_input));
-                        let mut pw_msg = Vec::new();
-                        pw_msg.push(b'p');
-                        let plen = u32::try_from(4 + outer.len() + 1).unwrap_or(u32::MAX);
-                        pw_msg.extend_from_slice(&plen.to_be_bytes());
-                        pw_msg.extend_from_slice(outer.as_bytes());
-                        pw_msg.push(0);
-                        if let Err(e) = stream.write_all(&pw_msg).await {
-                            return LoginResult::Error {
-                                message: format!("write md5: {e}"),
-                                retryable: true,
-                            };
+                        let outer = format!(
+                            "md5{:x}",
+                            md5::compute(&hash_input) // audit-allow: PostgreSQL MD5 auth wire protocol
+                        );
+                        if let Err(res) =
+                            write_pg_password(&mut stream, outer.as_bytes(), deadline, "md5").await
+                        {
+                            return res;
                         }
                     }
                     other => {
@@ -234,10 +237,90 @@ async fn probe(host: &str, port: u16, user: &str, pass: &str, timeout: Duration)
                     }
                 }
             }
-            b'E' => return LoginResult::AuthFailed,
+            b'E' => {
+                if let Some(code) = pg_error_sqlstate(&body)
+                    && is_transient_sqlstate(code)
+                {
+                    return LoginResult::Error {
+                        message: format!("postgres transient error {code}"),
+                        retryable: true,
+                    };
+                }
+                return LoginResult::AuthFailed;
+            }
             _ => continue,
         }
     }
+}
+
+/// Return the non-zero time left until `deadline`, or a retryable deadline error.
+fn remaining_deadline(deadline: std::time::Instant) -> std::result::Result<Duration, LoginResult> {
+    match deadline.checked_duration_since(std::time::Instant::now()) {
+        Some(r) if !r.is_zero() => Ok(r),
+        _ => Err(LoginResult::Error {
+            message: "overall postgres auth deadline exceeded".to_string(),
+            retryable: true,
+        }),
+    }
+}
+
+/// Send a PostgreSQL v3 PasswordMessage (`'p'`) with overall deadline enforcement.
+async fn write_pg_password(
+    stream: &mut tokio::net::TcpStream,
+    secret: &[u8],
+    deadline: std::time::Instant,
+    label: &str,
+) -> std::result::Result<(), LoginResult> {
+    use tokio::io::AsyncWriteExt;
+
+    let Ok(plen) = u32::try_from(secret.len().saturating_add(5)) else {
+        return Err(LoginResult::Error {
+            message: format!("{label} payload too long"),
+            retryable: false,
+        });
+    };
+    let mut pw_msg = Vec::with_capacity(1 + 4 + secret.len() + 1);
+    pw_msg.push(b'p');
+    pw_msg.extend_from_slice(&plen.to_be_bytes());
+    pw_msg.extend_from_slice(secret);
+    pw_msg.push(0);
+    let write_rem = remaining_deadline(deadline)?;
+    match tokio::time::timeout(write_rem, stream.write_all(&pw_msg)).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(LoginResult::Error {
+            message: format!("write {label}: {e}"),
+            retryable: true,
+        }),
+        Err(e) => Err(LoginResult::Error {
+            message: format!("write {label} timeout: {e}"),
+            retryable: true,
+        }),
+    }
+}
+
+/// Extract the 5-character SQLSTATE (`'C'` field) from a PostgreSQL v3 `ErrorResponse` body.
+fn pg_error_sqlstate(body: &[u8]) -> Option<&str> {
+    let mut pos = 0usize;
+    while let Some(&field_type) = body.get(pos) {
+        if field_type == 0 {
+            break;
+        }
+        pos += 1;
+        let rest = body.get(pos..)?;
+        let nul_offset = rest.iter().position(|&b| b == 0)?;
+        let val = rest.get(..nul_offset)?;
+        if field_type == b'C' {
+            return std::str::from_utf8(val).ok();
+        }
+        pos += nul_offset + 1;
+    }
+    None
+}
+
+/// Transient server-side SQLSTATEs (connection limits, startup in progress)
+/// that must be retried rather than reported as wrong credentials.
+fn is_transient_sqlstate(code: &str) -> bool {
+    matches!(code, "53300" | "53400" | "57P03") || code.starts_with("08")
 }
 
 crate::register_native_module!(

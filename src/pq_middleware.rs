@@ -15,6 +15,7 @@ use axum::{
     extract::ConnectInfo,
     http::{HeaderValue, Request, Response, StatusCode},
     middleware::Next,
+    response::IntoResponse,
 };
 use base64::Engine;
 use subtle::ConstantTimeEq;
@@ -190,11 +191,9 @@ impl DecryptFailThrottle {
             let until = now + std::time::Duration::from_secs(DECRYPT_FAIL_BACKOFF_SECS);
             let mut blocked = self.blocked_until.lock().await;
             blocked.retain(|_, u| now < *u);
-            if !blocked.contains_key(&ip) && blocked.len() >= MAX_TRACKED_IPS
-                && let Some(evict_ip) = blocked
-                    .iter()
-                    .min_by_key(|(_, u)| **u)
-                    .map(|(k, _)| *k)
+            if !blocked.contains_key(&ip)
+                && blocked.len() >= MAX_TRACKED_IPS
+                && let Some(evict_ip) = blocked.iter().min_by_key(|(_, u)| **u).map(|(k, _)| *k)
             {
                 blocked.remove(&evict_ip);
             }
@@ -282,14 +281,28 @@ pub async fn handshake_handler(
     };
 
     // 3.12: unauthenticated rate limit, ahead of any parsing or key work.
-    // Shares the handshake budget with `/pq/register-key`'s bad-token path so
-    // a caller cannot dodge one by switching endpoints.
+    // Prune stale entries first and enforce `MAX_TRACKED_IPS` (matching
+    // `register_key_handler`) so a multi-IP flood cannot grow the map unbounded.
     {
         let now = Instant::now();
         let window = std::time::Duration::from_secs(HANDSHAKE_RATE_WINDOW_SECS);
         let mut limiter = pq.handshake_rate_limiter.lock().await;
+        limiter.retain(|_, ts| {
+            ts.retain(|t| now.duration_since(*t) < window);
+            !ts.is_empty()
+        });
+        if !limiter.contains_key(&client_ip) && limiter.len() >= MAX_TRACKED_IPS {
+            tracing::warn!(
+                "PQ handshake rate-limiter full ({} active IPs); rejecting {}",
+                MAX_TRACKED_IPS,
+                client_ip
+            );
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Rate limit exceeded".to_string(),
+            ));
+        }
         let timestamps = limiter.entry(client_ip).or_default();
-        timestamps.retain(|t| now.duration_since(*t) < window);
         if timestamps.len() >= UNAUTH_RATE_MAX_PER_IP {
             tracing::debug!(
                 "PQ handshake rate-limited for {}: {}/{} in {}s window (pre-parse)",
@@ -304,30 +317,6 @@ pub async fn handshake_handler(
             ));
         }
         timestamps.push(now);
-        // Evict stale entries (IPs with no recent timestamps) to prevent unbounded growth
-        //
-        // The bucket for THIS IP was pruned above, so every entry's Vec is
-        // non-empty — `retain(|_, ts| !ts.is_empty())` therefore matched
-        // nothing and `evicted` was permanently 0 (dead code that also
-        // misled the next reader). An IP that simply went quiet keeps a Vec
-        // full of *old* Instants, and only its own next request ever pruned
-        // it. Drop entries whose newest timestamp fell out of the window.
-        let before = limiter.len();
-        limiter.retain(|ip, ts| {
-            let keep = ts.iter().any(|t| now.duration_since(*t) < window);
-            if !keep {
-                tracing::trace!("Evicting stale rate-limit entry for {}", ip);
-            }
-            keep
-        });
-        let evicted = before.saturating_sub(limiter.len());
-        if evicted > 0 {
-            tracing::debug!(
-                "Rate limiter: evicted {} stale IP entries, {} remaining",
-                evicted,
-                limiter.len()
-            );
-        }
     }
 
     // 3.12: hard body cap BEFORE parsing. The handshake request is a handful of
@@ -343,22 +332,49 @@ pub async fn handshake_handler(
     // (newline/ANSI injection) or the response (distinguishes enrolled from
     // unknown identities). Log the sanitized form; answer every failure
     // identically.
-    let tenant_id = &request.client_name;
-    let tenant_label = sanitize_log_name(tenant_id);
+    let tenant_id = request.client_name.clone();
+    let tenant_label = sanitize_log_name(&tenant_id);
 
-    let (response, session) = {
+    // Clone only the matching enrolled client entry (if any) under a brief read
+    // lock, then run the CPU-intensive Classic McEliece + ML-KEM encapsulation
+    // inside `spawn_blocking` so concurrent async tasks are never stalled.
+    let matched_keys: Vec<ClientPublicIdentity> = {
         let keys = pq.authorized_keys.read().await;
-        process_handshake(&request, &pq.host_identity, keys.as_slice(), tenant_id).map_err(|e| {
-            tracing::warn!("PQ handshake rejected for {}: {}", tenant_label, e);
-            crate::events::emit(crate::events::ModuleEvent::PqHandshakeRejected {
-                reason: format!("{e}"),
-                peer: client_ip.to_string(),
-            });
-            // Indistinguishable: no reason string, no identity, no state
-            // (3.26). The detail is in the server-side log above only.
-            (StatusCode::BAD_REQUEST, "Handshake failed".to_string())
-        })?
+        keys.iter()
+            .filter(|k| k.name == tenant_id)
+            .cloned()
+            .collect()
     };
+    let pq_for_hs = pq.clone();
+    let tenant_for_hs = tenant_id.clone();
+    let hs_result = tokio::task::spawn_blocking(move || {
+        process_handshake(
+            &request,
+            &pq_for_hs.host_identity,
+            matched_keys.as_slice(),
+            &tenant_for_hs,
+        )
+    })
+    .await
+    .map_err(|e| {
+        tracing::error!(
+            "PQ handshake worker task panicked for {}: {e}",
+            tenant_label
+        );
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Handshake failed".to_string(),
+        )
+    })?;
+
+    let (response, session) = hs_result.map_err(|e| {
+        tracing::warn!("PQ handshake rejected for {}: {}", tenant_label, e);
+        crate::events::emit(crate::events::ModuleEvent::PqHandshakeRejected {
+            reason: format!("{e}"),
+            peer: client_ip.to_string(),
+        });
+        (StatusCode::BAD_REQUEST, "Handshake failed".to_string())
+    })?;
 
     let new_session_client_name = session.client_name.clone();
 
@@ -455,6 +471,11 @@ pub struct RegisterKeyRequest {
 pub struct RegisterKeyResponse {
     pub registered: bool,
     pub fingerprint: String,
+    /// Server's long-term X25519 identity public key (base64), required by
+    /// newly enrolled clients to compute `HandshakeRequest::client_identity_proof`.
+    pub server_identity_x25519_pub: String,
+    /// Server's pinned identity fingerprint.
+    pub server_fingerprint: String,
 }
 
 /// `POST /pq/register-key` — bootstrap a remote panel without filesystem
@@ -552,6 +573,18 @@ pub async fn register_key_handler(
             "x25519_pub must decode to 32 bytes".into(),
         )
     })?;
+    // Reject low-order Curve25519 points (which yield an all-zero shared secret
+    // with any clamped scalar and would make `client_identity_proof` forgeable).
+    {
+        let probe = x25519_dalek::StaticSecret::from([1u8; 32]);
+        let shared = probe.diffie_hellman(&x25519_dalek::PublicKey::from(x25519_pub));
+        if !shared.was_contributory() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                "x25519_pub is a non-contributory low-order point".into(),
+            ));
+        }
+    }
     let mlkem_ek = B64.decode(&request.mlkem_ek).map_err(|e| {
         tracing::debug!("mlkem_ek is not base64: {e:?}");
         (StatusCode::BAD_REQUEST, "mlkem_ek is not base64".into())
@@ -612,10 +645,7 @@ pub async fn register_key_handler(
         // Already counted against `handshake_rate_limiter` in the pre-parse
         // gate above — do not double-push here (which halved the configured
         // per-IP budget).
-        tracing::warn!(
-            "Rejected /pq/register-key from {} (bad token)",
-            client_ip
-        );
+        tracing::warn!("Rejected /pq/register-key from {} (bad token)", client_ip);
         return Err((StatusCode::UNAUTHORIZED, "Invalid enrollment token".into()));
     }
 
@@ -632,10 +662,23 @@ pub async fn register_key_handler(
     ]);
 
     // Hold `authorized_keys` write lock across disk persistence + in-memory
-    // update so concurrent register/revoke cannot interleave on disk.
+    // update so concurrent register/revoke cannot interleave on disk, running
+    // the blocking fsync inside `spawn_blocking`.
     // Lock order everywhere: `enrollment_token` -> `authorized_keys`.
     let mut keys = pq.authorized_keys.write().await;
-    if let Err(e) = upsert_authorized_key(&pq.authorized_keys_path, &new_key) {
+    let persist_path = pq.authorized_keys_path.clone();
+    let persist_key = new_key.clone();
+    let persist_res =
+        tokio::task::spawn_blocking(move || upsert_authorized_key(&persist_path, &persist_key))
+            .await
+            .map_err(|e| {
+                tracing::error!("register-key persist task panicked: {e}");
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("persist task failed: {e}"),
+                )
+            })?;
+    if let Err(e) = persist_res {
         tracing::error!(
             "Failed to persist authorized key for {}: {}",
             new_key.name,
@@ -667,6 +710,8 @@ pub async fn register_key_handler(
     Ok(axum::Json(RegisterKeyResponse {
         registered: true,
         fingerprint: fp,
+        server_identity_x25519_pub: B64.encode(pq.host_identity.x25519_public.as_bytes()),
+        server_fingerprint: pq.host_identity.fingerprint(),
     }))
 }
 
@@ -685,12 +730,19 @@ fn header_str<'a>(headers: &'a axum::http::HeaderMap, name: &str) -> Option<&'a 
     }
 }
 
-/// RIGHTMOST X-Forwarded-For entry parsed as an IP (the hop our trusted
-/// proxy appended; leftmost entries are client-controlled). Shared by the
-/// handshake handler and the middleware attribution path, which each
-/// hand-rolled this parse (with silent `.ok()` drops) before.
+/// RIGHTMOST X-Forwarded-For entry from the LAST `X-Forwarded-For` header line
+/// (RFC 9110 §5.3 allows proxies to append a new header field instead of
+/// comma-merging into a client-supplied header, so reading `headers.get(...)`
+/// would read an attacker-spoofed first header).
 fn xff_client_ip(headers: &axum::http::HeaderMap) -> Option<IpAddr> {
-    let s = header_str(headers, "x-forwarded-for")?;
+    let last_header = headers.get_all("x-forwarded-for").iter().next_back()?;
+    let s = match last_header.to_str() {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::debug!("header x-forwarded-for not valid UTF-8: {e:?}");
+            return None;
+        }
+    };
     let last = s.split(',').next_back()?.trim();
     match last.parse::<IpAddr>() {
         Ok(ip) => Some(ip),
@@ -991,27 +1043,17 @@ pub async fn pq_middleware(
 
     let session_id_b64_for_aad = session_id_b64.to_string();
     let status_code = resp_parts.status.as_u16();
+    let is_self_revocation = resp_parts
+        .extensions
+        .get::<SelfRevocationResponse>()
+        .is_some();
 
-    let (ct, resp_nonce, rekey, effective_epoch) = {
-        // Re-lock the same per-session mutex (the map may have evicted us
-        // in the meantime, in which case we error cleanly). No write lock
-        // on the global map for this path.
-        let mut session = session_arc.lock().await;
-        encrypt_response(&mut session, &resp_bytes, move |ep| {
-            format!("{status_code}|{ep}|{session_id_b64_for_aad}").into_bytes()
-        })
-        .map_err(|e| {
-            tracing::debug!("PQ response encryption failed: {e:?}");
-            StatusCode::INTERNAL_SERVER_ERROR
-        })?
-    };
-
-    // 3.10: re-verify the session is STILL registered immediately before the
-    // response leaves. The privileged handler ran on the strength of the
-    // pre-run recheck above, but a long-running request can be evicted (or its
-    // key revoked) while it is in flight; the response is a privileged
-    // disclosure, so it must not be sealed for a session that no longer exists.
-    {
+    // 3.10: re-verify the session is STILL registered BEFORE sealing the
+    // response. Self-revocation (`POST /api/pq/revoke-key`) intentionally
+    // removes the caller's own session from `pq.sessions` and tags its final
+    // `RevokeKeyResponse` with `SelfRevocationResponse` so the caller receives
+    // its encrypted confirmation instead of an unencrypted 401.
+    if !is_self_revocation {
         let store = pq.sessions.read().await;
         if !store.contains_key(&session_id) {
             tracing::debug!(
@@ -1021,6 +1063,17 @@ pub async fn pq_middleware(
             return Err(StatusCode::UNAUTHORIZED);
         }
     }
+
+    let (ct, resp_nonce, rekey, effective_epoch) = {
+        let mut session = session_arc.lock().await;
+        encrypt_response(&mut session, &resp_bytes, move |ep| {
+            format!("{status_code}|{ep}|{session_id_b64_for_aad}").into_bytes()
+        })
+        .map_err(|e| {
+            tracing::debug!("PQ response encryption failed: {e:?}");
+            StatusCode::INTERNAL_SERVER_ERROR
+        })?
+    };
 
     let mut resp = Response::new(Body::from(ct));
     *resp.status_mut() = resp_parts.status;
@@ -1058,6 +1111,13 @@ pub async fn pq_middleware(
     Ok(resp)
 }
 
+/// Internal response extension attached by `revoke_key_handler` on successful
+/// self-revocation so `pq_middleware` seals and delivers the final
+/// `RevokeKeyResponse` using the held `session_arc` even though the session was
+/// just evicted from `pq.sessions`.
+#[derive(Clone, Copy)]
+struct SelfRevocationResponse;
+
 #[derive(serde::Deserialize)]
 pub struct RevokeKeyRequest {
     /// Logical client name to revoke. Must match an existing entry in
@@ -1068,25 +1128,16 @@ pub struct RevokeKeyRequest {
 #[derive(serde::Serialize)]
 pub struct RevokeKeyResponse {
     pub revoked: bool,
-    /// `true` if any active PQ sessions were torn down as part of the
-    /// revocation. The caller can use this to detect whether the revoked
-    /// identity was actively connected.
+    /// Number of active PQ sessions torn down as part of the revocation.
     pub sessions_terminated: usize,
 }
 
-/// `POST /api/pq/revoke-key` — revoke an authorized key. Lives behind the
-/// PQ middleware so the request is AEAD-authenticated; only an existing
-/// authorized client can revoke, and only its OWN key: the caller's tenant is
-/// proven by AEAD on the request (`AuthenticatedIdentity`), so a tenant that
-/// can revoke another tenant's key could terminate that tenant's sessions and
-/// evict it from the deployment. Refuses to let a caller revoke its own only
-/// key (would brick the deployment with no recovery short of restart
-/// + re-enrollment-token).
+/// `POST /api/pq/revoke-key` — revoke an authorized key.
 pub async fn revoke_key_handler(
     axum::Extension(pq): axum::Extension<Arc<PqSharedState>>,
     axum::Extension(caller): axum::Extension<AuthenticatedIdentity>,
     axum::Json(request): axum::Json<RevokeKeyRequest>,
-) -> Result<axum::Json<RevokeKeyResponse>, (StatusCode, String)> {
+) -> Result<Response<Body>, (StatusCode, String)> {
     let target = request.name.trim();
     if target.is_empty()
         || target.len() > 64
@@ -1100,11 +1151,6 @@ pub async fn revoke_key_handler(
         ));
     }
 
-    // OWNERSHIP: the revoke request is AEAD-authenticated, so `caller` is the
-    // identity that actually holds the enrolled private key. An authenticated
-    // tenant may only revoke the key enrolled to ITSELF. Cross-tenant
-    // revocation is refused outright (403) — it used to be allowed, letting
-    // any tenant evict any other and terminate its live sessions.
     if target != caller.client_name {
         tracing::warn!(
             "PQ key revocation refused: caller={:?} tried to revoke a key owned by another tenant",
@@ -1116,10 +1162,6 @@ pub async fn revoke_key_handler(
         ));
     }
 
-    // Hold `authorized_keys.write()` across the last-key guard, disk write,
-    // in-memory removal, AND the read-locked session snapshot. Because
-    // `handshake_handler` re-checks `authorized_keys.read()` before inserting
-    // into `sessions`, no new session for `target` can slip past this point.
     let candidates: Vec<([u8; 16], std::sync::Arc<tokio::sync::Mutex<PqSession>>)> = {
         let mut keys = pq.authorized_keys.write().await;
         if keys.len() <= 1 && keys.iter().any(|k| k.name == target) {
@@ -1129,8 +1171,19 @@ pub async fn revoke_key_handler(
             ));
         }
 
-        // Persist to disk first; if that fails, leave in-memory state untouched.
-        let removed = match remove_authorized_key(&pq.authorized_keys_path, target) {
+        let path_owned = pq.authorized_keys_path.clone();
+        let target_owned = target.to_string();
+        let removed_res =
+            tokio::task::spawn_blocking(move || remove_authorized_key(&path_owned, &target_owned))
+                .await
+                .map_err(|e| {
+                    tracing::error!("revoke-key persist task panicked: {e}");
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("persist task failed: {e}"),
+                    )
+                })?;
+        let removed = match removed_res {
             Ok(r) => r,
             Err(e) => {
                 tracing::error!("Failed to persist key revocation for {}: {}", target, e);
@@ -1149,14 +1202,10 @@ pub async fn revoke_key_handler(
         }
 
         keys.retain(|k| k.name != target);
-        // Brief read lock on `sessions` — never awaits a per-session mutex
-        // while holding either map lock.
         let store = pq.sessions.read().await;
         store.iter().map(|(id, arc)| (*id, arc.clone())).collect()
     };
 
-    // Inspect each candidate session OUTSIDE both map locks so one slow
-    // request/decrypt cannot stall handshakes or API calls for other tenants.
     let mut to_remove: Vec<[u8; 16]> = Vec::new();
     for (id, sess_arc) in candidates {
         let s = sess_arc.lock().await;
@@ -1182,8 +1231,6 @@ pub async fn revoke_key_handler(
         terminated,
     );
 
-    // Route to the revoked identity's own tenant so they learn of the
-    // revocation, rather than broadcasting the name/revoker to all tenants.
     crate::events::emit_for(
         Some(target.to_string()),
         crate::events::ModuleEvent::PqIdentityRevoked {
@@ -1193,8 +1240,11 @@ pub async fn revoke_key_handler(
         },
     );
 
-    Ok(axum::Json(RevokeKeyResponse {
+    let mut resp = axum::Json(RevokeKeyResponse {
         revoked: true,
         sessions_terminated: terminated,
-    }))
+    })
+    .into_response();
+    resp.extensions_mut().insert(SelfRevocationResponse);
+    Ok(resp)
 }

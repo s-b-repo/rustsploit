@@ -4,8 +4,12 @@
 //! (user agents, spoof headers, injection seeds) live alongside the
 //! configuration struct that consumes them.
 
+use std::sync::Arc;
+
 use crate::native::payload_engine::MutatorConfig;
+use crate::rate_limit::GlobalLimiter;
 use reqwest::Method;
+use tokio_util::sync::CancellationToken;
 
 pub(super) const CHROME_USER_AGENTS: &[&str] = &[
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
@@ -110,6 +114,11 @@ pub(super) struct ScanConfig {
     // Mutation Engine Config
     pub(super) mutation_enabled: bool,
     pub(super) mutator_config: MutatorConfig,
+    // Runtime control & rate limiting
+    pub(super) cancel: CancellationToken,
+    pub(super) limiter: Arc<GlobalLimiter>,
+    pub(super) module_path: String,
+    pub(super) target_host: String,
 }
 
 #[derive(Clone, Debug, PartialEq)]

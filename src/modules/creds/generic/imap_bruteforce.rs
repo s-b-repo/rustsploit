@@ -71,6 +71,12 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         DEFAULT_IMAP_PORT
     };
 
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+    let cancel = ctx.cancel.clone();
+    let prompt_only = ctx.prompt_only;
+
     creds_helper::run(
         ctx,
         CredsRun {
@@ -81,25 +87,40 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             password_only: false,
             skip_precheck: false,
         },
-        move |host, port, user, pass, timeout| async move {
-            // The probe is blocking std IO; run it off the async runtime.
-            // The helper's outer timeout still bounds the attempt (the
-            // blocking thread ends at its own socket deadline).
-            let joined = tokio::task::spawn_blocking(move || {
-                attempt_imap_login(&host, port, &user, &pass, use_tls, timeout)
-            })
-            .await;
-            match joined {
-                Ok(Ok(true)) => LoginResult::Success,
-                Ok(Ok(false)) => LoginResult::AuthFailed,
-                Ok(Err(f)) => LoginResult::Error {
-                    message: f.message,
-                    retryable: f.retryable,
-                },
-                Err(e) => LoginResult::Error {
-                    message: format!("task panic: {e}"),
-                    retryable: false,
-                },
+        move |host, port, user, pass, timeout| {
+            let cancel = cancel.clone();
+            async move {
+                if prompt_only {
+                    return LoginResult::Error {
+                        message: "prompt-only dry run".to_string(),
+                        retryable: false,
+                    };
+                }
+                if cancel.is_cancelled() {
+                    return LoginResult::Error {
+                        message: "cancelled".to_string(),
+                        retryable: false,
+                    };
+                }
+                // The probe is blocking std IO; run it off the async runtime.
+                // The helper's outer timeout still bounds the attempt (the
+                // blocking thread ends at its own socket deadline).
+                let joined = tokio::task::spawn_blocking(move || {
+                    attempt_imap_login(&host, port, &user, &pass, use_tls, timeout)
+                })
+                .await;
+                match joined {
+                    Ok(Ok(true)) => LoginResult::Success,
+                    Ok(Ok(false)) => LoginResult::AuthFailed,
+                    Ok(Err(f)) => LoginResult::Error {
+                        message: f.message,
+                        retryable: f.retryable,
+                    },
+                    Err(e) => LoginResult::Error {
+                        message: format!("task panic: {e}"),
+                        retryable: false,
+                    },
+                }
             }
         },
     )
@@ -112,7 +133,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 fn read_imap_reply(stream: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0usize;
     while total < buf.len() {
-        let n = stream.read(&mut buf[total..])?;
+        let Some(rest) = buf.get_mut(total..) else {
+            break;
+        };
+        let n = stream.read(rest)?;
         if n == 0 {
             break;
         }
@@ -122,6 +146,54 @@ fn read_imap_reply(stream: &mut dyn Read, buf: &mut [u8]) -> std::io::Result<usi
             None => &[],
         };
         if filled.windows(2).any(|w| w == b"\r\n") || filled.ends_with(b"\n") {
+            break;
+        }
+    }
+    Ok(total)
+}
+
+/// Read an IMAP tagged LOGIN reply, allowing untagged `* ...` lines before
+/// the tagged `A001 OK|NO|BAD` response (RFC 3501 §7.1), bounded by `buf`.
+fn read_imap_tagged_reply(
+    stream: &mut dyn Read,
+    buf: &mut [u8],
+    tag: &str,
+) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let Some(rest) = buf.get_mut(total..) else {
+            break;
+        };
+        let n = stream.read(rest)?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+        let filled: &[u8] = match buf.get(..total) {
+            Some(b) => b,
+            None => &[],
+        };
+        if !(filled.windows(2).any(|w| w == b"\r\n") || filled.ends_with(b"\n")) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(filled);
+        let mut saw_tagged = false;
+        let mut saw_non_untagged = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with(tag) {
+                saw_tagged = true;
+                break;
+            }
+            if !trimmed.starts_with("* ") {
+                saw_non_untagged = true;
+                break;
+            }
+        }
+        if saw_tagged || saw_non_untagged {
             break;
         }
     }
@@ -207,8 +279,9 @@ fn imap_login_over<S: Read + Write>(
     };
     let banner = String::from_utf8_lossy(banner_bytes);
     if !banner.contains("* OK") && !banner.contains("* PREAUTH") {
+        let safe_banner = crate::utils::sanitize::scrub_stored_text(banner.trim());
         return Err(fail(
-            format!("Unexpected IMAP banner: {}", banner.trim()),
+            format!("Unexpected IMAP banner: {safe_banner}"),
             false,
         ));
     }
@@ -217,7 +290,7 @@ fn imap_login_over<S: Read + Write>(
         .write_all(login_cmd.as_bytes())
         .map_err(|e| fail(format!("IMAP LOGIN write: {e}"), true))?;
 
-    let n = read_imap_reply(stream, &mut buffer)
+    let n = read_imap_tagged_reply(stream, &mut buffer, "A001 ")
         .map_err(|e| fail(format!("IMAP LOGIN response: {e}"), true))?;
     if n == 0 {
         return Err(fail("server closed the connection during LOGIN", true));
@@ -228,30 +301,39 @@ fn imap_login_over<S: Read + Write>(
     };
     let response = String::from_utf8_lossy(response_bytes);
 
-    if response.contains("A001 OK") {
-        // Clean logout (best-effort: the verdict is already success).
-        if let Err(e) = stream.write_all(b"A002 LOGOUT\r\n") {
-            crate::meprintln!("[!] IMAP LOGOUT write error: {}", e);
-        }
-        return Ok(true);
-    }
-    // `A001 NO` is the definitive rejection. `A001 BAD` (RFC 3501 §7.1.3)
-    // means the COMMAND was malformed/refused — not that the password was
-    // wrong — so report it as a protocol error instead of a verdict.
-    if response.contains("A001 NO") {
-        return Ok(false);
-    }
-    if response.contains("A001 BAD") {
-        return Err(fail(
-            format!("server rejected the LOGIN command: {}", response.trim()),
-            false,
-        ));
-    }
+    let status_code = response
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("A001 "))
+        .and_then(|rest| rest.split_whitespace().next())
+        .map(str::to_ascii_uppercase);
 
-    Err(fail(
-        format!("Unexpected LOGIN response: {}", response.trim()),
-        false,
-    ))
+    match status_code.as_deref() {
+        Some("OK") => {
+            // Clean logout (best-effort: the verdict is already success).
+            if let Err(e) = stream.write_all(b"A002 LOGOUT\r\n") {
+                crate::meprintln!("[!] IMAP LOGOUT write error: {}", e);
+            }
+            Ok(true)
+        }
+        // `A001 NO` is the definitive rejection. `A001 BAD` (RFC 3501 §7.1.3)
+        // means the COMMAND was malformed/refused — not that the password was
+        // wrong — so report it as a protocol error instead of a verdict.
+        Some("NO") => Ok(false),
+        Some("BAD") => {
+            let safe_resp = crate::utils::sanitize::scrub_stored_text(response.trim());
+            Err(fail(
+                format!("server rejected the LOGIN command: {safe_resp}"),
+                false,
+            ))
+        }
+        _ => {
+            let safe_resp = crate::utils::sanitize::scrub_stored_text(response.trim());
+            Err(fail(
+                format!("Unexpected LOGIN response: {safe_resp}"),
+                false,
+            ))
+        }
+    }
 }
 
 /// Pre-flight validation: wordlist/credential-file paths and port values

@@ -9,14 +9,13 @@
 
 use anyhow::{Context, Result};
 use colored::Colorize;
-use std::net::IpAddr;
 use std::time::Duration;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::{cfg_prompt_default, cfg_prompt_int_range, cfg_prompt_port, tcp_port_open};
 
-const HTTP_TIMEOUT_SECS: u64 = 8;
+const HTTP_TIMEOUT_SECS: i64 = 8;
 const TCP_PROBE_TIMEOUT_SECS: u64 = 4;
 
 const EOL_MAJOR_PREFIXES: &[&str] = &[
@@ -70,60 +69,67 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("module requires a single-host target")?;
-    display_banner();
     let mut outcome = ModuleOutcome::ok();
-    let host = sanitize_host(target);
+    let host = crate::utils::sanitize::sanitize_host(target);
 
     let asterisk_host_input =
         cfg_prompt_default("asterisk_host", "Asterisk host (blank = use target)", "").await?;
     let host = if asterisk_host_input.trim().is_empty() {
         host
     } else {
-        sanitize_host(asterisk_host_input.trim())
+        crate::utils::sanitize::sanitize_host(asterisk_host_input.trim())
     };
 
     let port = cfg_prompt_port("port", "Asterisk HTTP/WS port", 8089).await?;
-    let timeout_secs = cfg_prompt_int_range(
+    let timeout_raw = cfg_prompt_int_range(
         "timeout",
         "HTTPS timeout (seconds)",
-        HTTP_TIMEOUT_SECS as i64,
+        HTTP_TIMEOUT_SECS,
         2,
         60,
     )
-    .await? as u64;
+    .await?;
+    if ctx.prompt_only {
+        return Ok(outcome);
+    }
+    display_banner();
+    let timeout_secs = u64::try_from(timeout_raw).unwrap_or(8);
 
-    crate::mprintln!("{}", format!("[*] Target: {}:{}", host, port).cyan());
+    let host_port = crate::utils::network::format_host_port(&host, port);
+    crate::mprintln!("{}", format!("[*] Target: {}", host_port).cyan());
 
-    let ip = resolve_first_ip(&host)
+    let ip = crate::utils::network::resolve_host_port_one(&host, port)
         .await
-        .with_context(|| format!("Could not resolve {}", host))?;
+        .with_context(|| format!("Could not resolve {}", host))?
+        .ip();
     if !tcp_port_open(ip, port, Duration::from_secs(TCP_PROBE_TIMEOUT_SECS)).await {
-        crate::mprintln!("{}", format!("[-] {}:{} closed/filtered", host, port).red());
+        crate::mprintln!("{}", format!("[-] {} closed/filtered", host_port).red());
         return Ok(outcome);
     }
     crate::mprintln!(
         "{}",
-        format!("[+] {}:{} reachable; pulling HTTPS banner...", host, port).cyan()
+        format!("[+] {} reachable; pulling HTTPS banner...", host_port).cyan()
     );
 
     match fetch_server_header(&host, port, timeout_secs).await {
         Ok(server) => {
-            let s = server.to_ascii_lowercase();
+            let safe_server = crate::utils::sanitize::scrub_stored_text(&server);
+            let s = safe_server.to_ascii_lowercase();
             if !s.contains("asterisk") {
                 crate::mprintln!(
                     "{}",
                     format!(
                         "[?] Server header is not Asterisk: '{}' — port may be reused",
-                        server
+                        safe_server
                     )
                     .yellow()
                 );
-            } else if is_eol_version(&server) {
+            } else if is_eol_version(&safe_server) {
                 crate::mprintln!(
                     "{}",
                     format!(
                         "[!] EOL Asterisk fingerprint: {} — branch is no longer maintained",
-                        server
+                        safe_server
                     )
                     .red()
                     .bold()
@@ -131,19 +137,19 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 outcome.findings.push(Finding {
                     target: host.clone(),
                     kind: FindingKind::Vulnerable,
-                    message: format!("EOL Asterisk on {host}:{port}: {server}"),
-                    data: Some(serde_json::json!({"host": host, "port": port, "service": "asterisk-eol", "banner": server})),
+                    message: format!("EOL Asterisk on {host_port}: {safe_server}"),
+                    data: Some(serde_json::json!({"host": host, "port": port, "service": "asterisk-eol", "banner": safe_server})),
                 });
             } else {
                 crate::mprintln!(
                     "{}",
-                    format!("[+] Asterisk in supported branch: {}", server).green()
+                    format!("[+] Asterisk in supported branch: {}", safe_server).green()
                 );
                 outcome.findings.push(Finding {
                     target: host.clone(),
                     kind: FindingKind::Banner,
-                    message: format!("Asterisk on {host}:{port}: {server}"),
-                    data: Some(serde_json::json!({"host": host, "port": port, "service": "asterisk", "banner": server})),
+                    message: format!("Asterisk on {host_port}: {safe_server}"),
+                    data: Some(serde_json::json!({"host": host, "port": port, "service": "asterisk", "banner": safe_server})),
                 });
             }
         }
@@ -160,47 +166,18 @@ fn is_eol_version(server: &str) -> bool {
 
 async fn fetch_server_header(host: &str, port: u16, timeout_secs: u64) -> Result<String> {
     let opts = crate::utils::network::HttpClientOpts::permissive();
-    let client =
-        crate::utils::network::build_http_client_with(Duration::from_secs(timeout_secs), opts)
-            .context("HTTPS client init failed")?;
-    let url = format!("https://{}:{}/", host, port);
-    let resp = client
-        .get(&url)
-        .send()
+    let timeout = Duration::from_secs(timeout_secs);
+    let client = crate::utils::network::build_http_client_with(timeout, opts)
+        .context("HTTPS client init failed")?;
+    let url = format!(
+        "{}/",
+        crate::utils::sanitize::build_base_url("https", host, port)
+    );
+    let resp = tokio::time::timeout(timeout, client.get(&url).send())
         .await
+        .map_err(|e| anyhow::anyhow!("GET {} timed out: {}", url, e))?
         .with_context(|| format!("GET {} failed", url))?;
-    Ok(resp
-        .headers()
-        .get("server")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string())
-}
-
-async fn resolve_first_ip(host: &str) -> Option<IpAddr> {
-    if let Ok(ip) = host.parse::<IpAddr>() {
-        return Some(ip);
-    }
-    let host_owned = host.to_string();
-    tokio::task::spawn_blocking(move || {
-        use std::net::ToSocketAddrs;
-        let addrs = (host_owned.as_str(), 0u16).to_socket_addrs().ok()?;
-        addrs.into_iter().map(|s| s.ip()).next()
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-fn sanitize_host(target: &str) -> String {
-    let t = target.trim();
-    let t = t
-        .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))
-        .unwrap_or(t);
-    let t = t.split('/').next().unwrap_or(t);
-    let t = t.split(':').next().unwrap_or(t);
-    t.to_string()
+    Ok(crate::utils::header_string(resp.headers(), "server"))
 }
 
 crate::register_native_module!(

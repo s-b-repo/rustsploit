@@ -60,12 +60,17 @@ pub struct HidTransaction {
     pub params: Vec<u8>,
 }
 
-/// Build the transaction header for a HIDP transaction.
+/// Build the transaction header for a HIDP transaction. Clamps oversized
+/// parameter blocks to `u16::MAX` bytes so the 16-bit header length always
+/// matches the emitted body instead of silently wrapping.
 fn with_header(transaction_type: u8, params: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + params.len());
+    let capped_len = params.len().min(usize::from(u16::MAX));
+    let len_u16 = u16::try_from(capped_len).unwrap_or(u16::MAX);
+    let body = params.get(..capped_len).unwrap_or(&[]);
+    let mut out = Vec::with_capacity(3usize.saturating_add(body.len()));
     out.push(transaction_type);
-    out.extend_from_slice(&(params.len() as u16).to_be_bytes());
-    out.extend_from_slice(params);
+    out.extend_from_slice(&len_u16.to_be_bytes());
+    out.extend_from_slice(body);
     out
 }
 
@@ -106,15 +111,15 @@ pub fn build_suspend() -> Vec<u8> {
 
 /// Parse a HIDP transaction.
 pub fn parse_transaction(pdu: &[u8]) -> Result<HidTransaction> {
-    if pdu.len() < 3 {
+    let [transaction_type, len_hi, len_lo, rest @ ..] = pdu else {
         return Err(anyhow!("HIDP transaction too short: {} bytes", pdu.len()));
-    }
-    let param_len = u16::from_be_bytes([pdu[1], pdu[2]]) as usize;
-    let params = pdu
-        .get(3..3 + param_len)
+    };
+    let param_len = usize::from(u16::from_be_bytes([*len_hi, *len_lo]));
+    let params = rest
+        .get(..param_len)
         .ok_or_else(|| anyhow!("HIDP transaction params truncated (want {param_len})"))?;
     Ok(HidTransaction {
-        transaction_type: pdu[0],
+        transaction_type: *transaction_type,
         params: params.to_vec(),
     })
 }
@@ -131,16 +136,15 @@ pub fn parse_get_protocol_response(pdu: &[u8]) -> Result<u8> {
             tx.transaction_type
         ));
     }
-    if tx.params.len() < 2 {
+    let [status, mode, ..] = tx.params.as_slice() else {
         return Err(anyhow!("GET_PROTOCOL response too short"));
-    }
-    if tx.params[0] != 0 {
+    };
+    if *status != 0 {
         return Err(anyhow!(
-            "GET_PROTOCOL failed with HIDP status 0x{:02X}",
-            tx.params[0]
+            "GET_PROTOCOL failed with HIDP status 0x{status:02X}"
         ));
     }
-    Ok(tx.params[1])
+    Ok(*mode)
 }
 
 /// Extract the report payload from a `GET_REPORT` response.
@@ -154,16 +158,13 @@ pub fn parse_get_report_response(pdu: &[u8]) -> Result<(u8, u8, Vec<u8>)> {
             tx.transaction_type
         ));
     }
-    if tx.params.len() < 3 {
+    let [status, report_type, report_id, data @ ..] = tx.params.as_slice() else {
         return Err(anyhow!("GET_REPORT response too short"));
+    };
+    if *status != 0 {
+        return Err(anyhow!("GET_REPORT failed with HIDP status 0x{status:02X}"));
     }
-    if tx.params[0] != 0 {
-        return Err(anyhow!(
-            "GET_REPORT failed with HIDP status 0x{:02X}",
-            tx.params[0]
-        ));
-    }
-    Ok((tx.params[1], tx.params[2], tx.params[3..].to_vec()))
+    Ok((*report_type, *report_id, data.to_vec()))
 }
 
 /// A human-readable name for a protocol mode.
@@ -250,13 +251,13 @@ mod tests {
             HID_TRANSACTION_GET_PROTOCOL,
             HID_TRANSACTION_SET_PROTOCOL,
         ] {
-            assert_ne!(v & 0x0F, 0xFF, "0x{v:02X} is not a transaction type"); // audit-allow: test
-            assert_ne!(v, 0x00, "0x{v:02X} collides with HANDSHAKE"); // audit-allow: test
+            assert_ne!(v & 0xF0, 0x00, "0x{v:02X} collides with HANDSHAKE"); // audit-allow: test
         }
         assert_eq!(HID_TRANSACTION_GET_REPORT & 0xF0, 0x40); // audit-allow: test
         assert_eq!(HID_TRANSACTION_SET_REPORT & 0xF0, 0x50); // audit-allow: test
         assert_eq!(HID_TRANSACTION_GET_PROTOCOL & 0xF0, 0x60); // audit-allow: test
         assert_eq!(HID_TRANSACTION_SET_PROTOCOL & 0xF0, 0x70); // audit-allow: test
-        assert_eq!(build_set_report(HID_REPORT_TYPE_INPUT, 0, &[0x04])[0], 0x50); // audit-allow: test
+        let rep = build_set_report(HID_REPORT_TYPE_INPUT, 0, &[0x04]);
+        assert_eq!(rep.first(), Some(&0x50)); // audit-allow: test
     }
 }

@@ -13,9 +13,10 @@ use super::hci::BdAddr;
 const BTPROTO_L2CAP: i32 = 0;
 const PSM_SDP: u16 = 0x0001;
 
-/// SDP PDU identifiers for the ServiceSearchAttribute transaction.
-pub const SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_REQUEST: u8 = 0x04;
-pub const SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_RESPONSE: u8 = 0x05;
+/// SDP PDU identifiers for the ServiceSearchAttribute transaction
+/// (Bluetooth Core Spec Vol 3, Part B §4.7).
+pub const SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_REQUEST: u8 = 0x06;
+pub const SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_RESPONSE: u8 = 0x07;
 pub const SDP_PDU_ERROR_RESPONSE: u8 = 0x01;
 
 /// Maximum nesting depth of SDP data elements. Real records nest a handful
@@ -23,10 +24,28 @@ pub const SDP_PDU_ERROR_RESPONSE: u8 = 0x01;
 /// until the stack overflowed.
 pub const MAX_DATA_ELEMENT_DEPTH: usize = 32;
 
-/// Bounds for a single `browse` walk: pages of continuations followed and
-/// total records accepted from one peer.
+/// Bounds for a single `browse` walk: pages of continuations followed,
+/// total reassembled AttributeLists bytes, and total records accepted.
 pub const MAX_BROWSE_PAGES: usize = 128;
+pub const MAX_BROWSE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_BROWSE_RECORDS: usize = 4096;
+
+/// Bluetooth Base UUID low 96 bits (`0000xxxx-0000-1000-8000-00805F9B34FB`).
+const BT_BASE_UUID_LOW96: u128 = 0x0000_1000_8000_0080_5f9b_34fb;
+const BT_BASE_UUID_LOW96_MASK: u128 = (1u128 << 96) - 1;
+
+/// Normalize a 128-bit Bluetooth Base UUID (`0000xxxx-0000-1000-8000-00805F9B34FB`)
+/// to its 16-bit short form so profile checks match both 16-bit and 128-bit
+/// encodings identically.
+pub fn normalize_bt_uuid(u: u128) -> u128 {
+    if (u & BT_BASE_UUID_LOW96_MASK) == BT_BASE_UUID_LOW96 {
+        let short = u >> 96;
+        if short <= u128::from(u16::MAX) {
+            return short;
+        }
+    }
+    u
+}
 
 /// Deadline for the L2CAP connect itself, so a silent peer cannot hang the
 /// caller in `connect(2)` indefinitely.
@@ -88,7 +107,7 @@ impl SdpData {
             for protocol in protocols {
                 if let Some(stack) = protocol.items() {
                     for (i, elem) in stack.iter().enumerate() {
-                        if matches!(elem, SdpData::Uuid(0x0003)) {
+                        if matches!(elem, SdpData::Uuid(u) if normalize_bt_uuid(*u) == 0x0003) {
                             return stack.get(i + 1).and_then(|ch| match ch {
                                 SdpData::U8(c) => Some(*c),
                                 _ => None,
@@ -101,13 +120,9 @@ impl SdpData {
         None
     }
 
-    /// True when the record advertises the HID profile.
-    ///
-    /// HID is `0x1124` only. `0x111E`/`0x111F` are the Hands-Free profiles
-    /// and were wrongly counted as HID, so every hands-free headset was
-    /// reported as a HID device and pushed onto the keystroke-injection path.
+    /// True when the record advertises the HID profile (`0x1124`).
     pub fn is_hid(&self) -> bool {
-        self.uuids().iter().any(|u| *u == 0x1124)
+        self.uuids().iter().any(|u| normalize_bt_uuid(*u) == 0x1124)
     }
 
     /// True when the record advertises A2DP (source, sink or the profile
@@ -115,28 +130,23 @@ impl SdpData {
     pub fn is_a2dp(&self) -> bool {
         self.uuids()
             .iter()
-            .any(|u| *u == 0x110A || *u == 0x110B || *u == 0x110D)
+            .any(|u| matches!(normalize_bt_uuid(*u), 0x110A | 0x110B | 0x110D))
     }
 
     /// True when the record advertises HFP (0x111E/0x111F) or HSP
-    /// (0x1108/0x1112). `0x1203` is *Generic Audio* and matched nothing
-    /// hands-free related.
+    /// (0x1108/0x1112).
     pub fn is_handsfree(&self) -> bool {
         self.uuids()
             .iter()
-            .any(|u| *u == 0x111E || *u == 0x111F || *u == 0x1108 || *u == 0x1112)
+            .any(|u| matches!(normalize_bt_uuid(*u), 0x111E | 0x111F | 0x1108 | 0x1112))
     }
 }
 
 /// Human-readable label for well-known profile UUIDs.
 ///
-/// Values follow the Bluetooth SIG assigned-numbers service-class registry
-/// (as transcribed in BlueZ's `lib/bluetooth/uuid.h`): `0x110A` is an Audio
-/// **Source** and `0x110B` an Audio **Sink**; `0x110C`/`0x110E` are the
-/// AVRCP target/remote pair; `0x111E`/`0x111F` are Hands-Free / AG
-/// Hands-Free; `0x1124` is Human Interface Device; `0x1203` is Generic Audio.
+/// Values follow the Bluetooth SIG assigned-numbers service-class registry.
 pub fn profile_name(u: u128) -> String {
-    match u {
+    match normalize_bt_uuid(u) {
         0x1101 => "SPP (Serial Port)".into(),
         0x1104 => "OBEX Synchronization".into(),
         0x1105 => "OBEX Object Push".into(),
@@ -206,7 +216,11 @@ impl SdpClient {
         // bytes. PSM is LITTLE endian (it was written big-endian, which made
         // every SDP connect fail with -EINVAL once the kernel byte-swapped it).
         let mut sa = [0u8; 13];
-        sa[0] = u8::try_from(libc::AF_BLUETOOTH).unwrap_or(0);
+        let fam = u16::try_from(libc::AF_BLUETOOTH)
+            .map_err(|e| anyhow!("AF_BLUETOOTH out of u16 range: {e}"))?
+            .to_ne_bytes();
+        sa[0] = fam[0];
+        sa[1] = fam[1];
         let [psm_lo, psm_hi] = PSM_SDP.to_le_bytes();
         sa[2] = psm_lo;
         sa[3] = psm_hi;
@@ -261,18 +275,15 @@ impl SdpClient {
     /// Run a full `ServiceSearchAttribute` for the public browse root and
     /// parse every returned record.
     ///
-    /// Follows the peer's continuation state until it reports completion
-    /// (8.11): a record set that does not fit in one PDU is fetched page by
-    /// page. The walk is bounded in pages (`MAX_BROWSE_PAGES`), records
-    /// (`MAX_BROWSE_RECORDS`) and wall-clock (`timeout` covers the whole
-    /// browse, not each read), and a peer that repeats the same continuation
-    /// token is rejected instead of looping forever.
+    /// Follows the peer's continuation state until it reports completion,
+    /// concatenating raw `AttributeLists` byte chunks across pages before
+    /// decoding the outer sequence (Core Spec Vol 3, Part B §4.7.2).
     pub fn browse(&mut self, timeout: Duration) -> Result<Vec<SdpRecord>> {
         let deadline = Instant::now()
             .checked_add(timeout)
             .ok_or_else(|| anyhow!("SDP browse timeout overflow"))?;
         set_socket_timeouts(self.fd, timeout)?;
-        let mut all: Vec<SdpRecord> = Vec::new();
+        let mut raw_lists: Vec<u8> = Vec::new();
         let mut continuation: Vec<u8> = Vec::new();
         let mut first_page = true;
         for _page in 0..MAX_BROWSE_PAGES {
@@ -289,19 +300,25 @@ impl SdpClient {
             first_page = false;
             self.send_pdu(&req, deadline)?;
             let resp = self.recv_pdu(deadline, tid)?;
-            let (mut page, next_continuation) = parse_sdp_response_full(&resp)?;
-            let total = all
+            let (chunk, next_continuation) = parse_sdp_response_chunk(&resp)?;
+            let total_bytes = raw_lists
                 .len()
-                .checked_add(page.len())
-                .ok_or_else(|| anyhow!("SDP record count overflow"))?;
-            if total > MAX_BROWSE_RECORDS {
+                .checked_add(chunk.len())
+                .ok_or_else(|| anyhow!("SDP response byte count overflow"))?;
+            if total_bytes > MAX_BROWSE_BYTES {
                 return Err(anyhow!(
-                    "SDP peer returned more than {MAX_BROWSE_RECORDS} records; refusing unbounded browse"
+                    "SDP peer returned more than {MAX_BROWSE_BYTES} bytes of attributes; refusing unbounded browse"
                 ));
             }
-            all.append(&mut page);
+            raw_lists.extend_from_slice(&chunk);
             if next_continuation.is_empty() {
-                return Ok(all);
+                let records = parse_attribute_lists(&raw_lists)?;
+                if records.len() > MAX_BROWSE_RECORDS {
+                    return Err(anyhow!(
+                        "SDP peer returned more than {MAX_BROWSE_RECORDS} records; refusing unbounded browse"
+                    ));
+                }
+                return Ok(records);
             }
             if next_continuation == continuation {
                 return Err(anyhow!(
@@ -341,13 +358,8 @@ impl SdpClient {
                 Some(c) => c,
                 None => return Err(anyhow!("SDP write offset {off} beyond PDU")),
             };
-            let n = unsafe {
-                libc::write(
-                    self.fd,
-                    chunk.as_ptr() as *const libc::c_void,
-                    chunk.len(),
-                )
-            };
+            let n =
+                unsafe { libc::write(self.fd, chunk.as_ptr() as *const libc::c_void, chunk.len()) };
             if n < 0 {
                 let err = std::io::Error::last_os_error();
                 match err.kind() {
@@ -368,18 +380,35 @@ impl SdpClient {
     }
 
     fn recv_pdu(&mut self, deadline: Instant, expected_tid: u16) -> Result<Vec<u8>> {
-        // PDU header: PduId(1) TransactionId(2) ParamLength(2).
-        let mut header = [0u8; 5];
-        read_exact_timeout(self.fd, &mut header, deadline)?;
-        // Validate PDU-ID/transaction-ID up front (8.14) so a mismatched or
-        // error PDU is rejected before its body is consumed as if valid.
-        validate_sdp_response_header(&header, expected_tid)?;
-        let param_len = usize::from(u16::from_be_bytes([header[3], header[4]]));
-        let mut body = vec![0u8; param_len];
-        read_exact_timeout(self.fd, &mut body, deadline)?;
-        let mut full = header.to_vec();
-        full.extend_from_slice(&body);
-        Ok(full)
+        // AF_BLUETOOTH SOCK_SEQPACKET is message-oriented: each read(2)
+        // dequeues one full L2CAP SDU and discards unread trailing bytes.
+        // Read the entire SDP PDU (5-byte header + up to u16::MAX parameter
+        // bytes) in a single syscall.
+        let mut packet = vec![0u8; 5 + usize::from(u16::MAX)];
+        let n = read_packet_timeout(self.fd, &mut packet, deadline)?;
+        if n > packet.len() {
+            return Err(anyhow!(
+                "SDP response datagram ({n} bytes) exceeded maximum PDU size ({})",
+                packet.len()
+            ));
+        }
+        let pdu = packet
+            .get(..n)
+            .ok_or_else(|| anyhow!("SDP response read size {n} out of range"))?;
+        validate_sdp_response_header(pdu, expected_tid)?;
+        let len_bytes = pdu
+            .get(3..5)
+            .ok_or_else(|| anyhow!("SDP response missing parameter length"))?;
+        let param_len = usize::from(u16::from_be_bytes([len_bytes[0], len_bytes[1]]));
+        let expected_total = 5usize
+            .checked_add(param_len)
+            .ok_or_else(|| anyhow!("SDP response total length overflow"))?;
+        if n != expected_total {
+            return Err(anyhow!(
+                "SDP response length mismatch: header declares {expected_total} bytes, got {n}"
+            ));
+        }
+        Ok(pdu.to_vec())
     }
 }
 
@@ -454,9 +483,7 @@ fn finish_connect(fd: i32, bdaddr_display: &str, timeout: Duration) -> Result<()
         }
         let err = std::io::Error::last_os_error();
         if err.kind() != std::io::ErrorKind::Interrupted {
-            return Err(anyhow!(
-                "polling SDP connect to {bdaddr_display}: {err}"
-            ));
+            return Err(anyhow!("polling SDP connect to {bdaddr_display}: {err}"));
         }
     }
     let mut so_error: libc::c_int = 0;
@@ -488,17 +515,21 @@ fn finish_connect(fd: i32, bdaddr_display: &str, timeout: Duration) -> Result<()
 /// SO_RCVTIMEO/SO_SNDTIMEO backstop so no single read/write can outlive the
 /// caller's deadline even if a poll loop is bypassed.
 fn set_socket_timeouts(fd: i32, timeout: Duration) -> Result<()> {
-    let secs: i64 = match i64::try_from(timeout.as_secs()) {
+    let tv_sec: libc::time_t = match libc::time_t::try_from(timeout.as_secs()) {
         Ok(s) => s,
         Err(e) => {
-            tracing::error!("SDP timeout {timeout:?} overflows i64 seconds ({e}); clamping");
-            i64::MAX
+            tracing::error!("SDP timeout {timeout:?} overflows time_t seconds ({e}); clamping");
+            libc::time_t::MAX
         }
     };
-    let tv = libc::timeval {
-        tv_sec: secs,
-        tv_usec: i64::from(timeout.subsec_micros()),
+    let tv_usec: libc::suseconds_t = match libc::suseconds_t::try_from(timeout.subsec_micros()) {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::error!("SDP timeout {timeout:?} overflows suseconds_t ({e}); clamping");
+            0
+        }
     };
+    let tv = libc::timeval { tv_sec, tv_usec };
     for opt in [libc::SO_RCVTIMEO, libc::SO_SNDTIMEO] {
         let rc = unsafe {
             libc::setsockopt(
@@ -536,9 +567,7 @@ fn validate_sdp_response_header(pdu: &[u8], expected_tid: u16) -> Result<()> {
     };
     if pdu_id == SDP_PDU_ERROR_RESPONSE {
         let shown: Vec<u8> = pdu.iter().copied().take(16).collect();
-        return Err(anyhow!(
-            "SDP peer returned ErrorResponse: {shown:02X?}"
-        ));
+        return Err(anyhow!("SDP peer returned ErrorResponse: {shown:02X?}"));
     }
     if pdu_id != SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_RESPONSE {
         return Err(anyhow!(
@@ -559,9 +588,11 @@ fn validate_sdp_response_header(pdu: &[u8], expected_tid: u16) -> Result<()> {
     Ok(())
 }
 
-fn read_exact_timeout(fd: i32, buf: &mut [u8], deadline: Instant) -> Result<()> {
-    let mut got = 0usize;
-    while got < buf.len() {
+/// Read one complete L2CAP SDU from a `SOCK_SEQPACKET` socket, bounded by
+/// `deadline`. Uses `MSG_TRUNC` so an oversized peer datagram is detected
+/// rather than silently truncated.
+fn read_packet_timeout(fd: i32, buf: &mut [u8], deadline: Instant) -> Result<usize> {
+    loop {
         let remaining = deadline
             .checked_duration_since(Instant::now())
             .ok_or_else(|| anyhow!("SDP response timed out"))?;
@@ -581,15 +612,12 @@ fn read_exact_timeout(fd: i32, buf: &mut [u8], deadline: Instant) -> Result<()> 
         if rc == 0 {
             return Err(anyhow!("SDP poll timed out"));
         }
-        let spare = match buf.get_mut(got..) {
-            Some(s) => s,
-            None => return Err(anyhow!("SDP read offset {got} beyond buffer")),
-        };
         let n = unsafe {
-            libc::read(
+            libc::recv(
                 fd,
-                spare.as_mut_ptr() as *mut libc::c_void,
-                spare.len(),
+                buf.as_mut_ptr() as *mut libc::c_void,
+                buf.len(),
+                libc::MSG_TRUNC,
             )
         };
         if n < 0 {
@@ -602,107 +630,72 @@ fn read_exact_timeout(fd: i32, buf: &mut [u8], deadline: Instant) -> Result<()> 
         if n == 0 {
             return Err(anyhow!("SDP connection closed"));
         }
-        got = got
-            .checked_add(usize::try_from(n).unwrap_or(0))
-            .ok_or_else(|| anyhow!("SDP read offset overflow"))?;
+        return usize::try_from(n).map_err(|e| anyhow!("negative SDP recv length: {e}"));
     }
-    Ok(())
 }
 
-/// Build a `ServiceSearchAttribute` request against the public browse group,
-/// asking for the service-class list + protocol descriptor list.
+/// Build a `ServiceSearchAttributeRequest` (PDU 0x06) against the public
+/// browse group, requesting all attributes (`0x0000..=0xFFFF`).
 ///
-/// The parameter block is encoded with the specification's data elements:
-///   ServiceSearchPattern      — a sequence holding one 128-bit UUID
-///   MaxServiceRecordCount     — u16, big-endian
-///   AttributeIDList           — a sequence holding one 32-bit attribute range
-///   MaximumAttributeByteCount — u16, big-endian
+/// Core Spec Vol 3, Part B §4.7.1 parameter layout:
+///   ServiceSearchPattern      — Data Element Sequence holding PublicBrowseRoot UUID
+///   MaximumAttributeByteCount — raw u16 BE (no Data Element header)
+///   AttributeIDList           — Data Element Sequence holding one u32 range `0x0000FFFF`
+///   ContinuationState         — raw `[len, bytes..]` (`0x00` on initial request)
 pub fn build_service_search_attribute_request() -> Vec<u8> {
     build_search_attribute_request(1, None)
 }
 
-/// The parameter block shared by the first and continuation requests.
+/// The parameter block shared by the initial and continuation requests
+/// (excluding `ContinuationState`).
 fn service_search_params() -> Vec<u8> {
     let mut params: Vec<u8> = Vec::new();
 
-    // ServiceSearchPattern: a sequence holding one 128-bit UUID.
-    let mut pattern = Vec::new();
-    pattern.push((13 << 3) | 0); // UUID, 16 octets, fixed size
+    // ServiceSearchPattern: Data Element Sequence (type 6, size index 5 = 1-byte len)
+    // containing one 128-bit UUID (type 3, size index 4 = 16 bytes -> 0x1C).
+    let mut pattern = Vec::with_capacity(17);
+    pattern.push((3 << 3) | 4); // UUID, 16 octets
     pattern.extend_from_slice(&uuid128_bytes(0x0000_1002)); // PublicBrowseRoot
-    params.push((16 << 3) | 6); // sequence, 1-byte length
+    params.push((6 << 3) | 5); // Sequence, 1-byte length
     params.push(u8::try_from(pattern.len()).unwrap_or(0));
     params.extend_from_slice(&pattern);
 
-    // MaxServiceRecordCount: u16, big-endian, fixed size. The peer still
-    // paginates by MaximumAttributeByteCount + continuation state; asking
-    // for a generous record count just avoids one page per record when the
-    // peer honours it.
-    params.push((2 << 3) | 0);
-    params.extend_from_slice(&255u16.to_be_bytes());
+    // MaximumAttributeByteCount: raw big-endian u16 (not a Data Element).
+    params.extend_from_slice(&u16::MAX.to_be_bytes());
 
-    // AttributeIDList: a sequence holding one 32-bit attribute range.
-    let mut ranges = Vec::new();
-    ranges.push((4 << 3) | 0); // u32, fixed size
-    ranges.extend_from_slice(&0x0000u32.to_be_bytes()); // start
-    ranges.extend_from_slice(&0xFFFFu32.to_be_bytes()); // end
-    params.push((16 << 3) | 6); // sequence, 1-byte length
+    // AttributeIDList: Data Element Sequence (type 6, size index 5) holding one
+    // 32-bit unsigned integer attribute range (type 1, size index 2 = 4 bytes -> 0x0A):
+    // upper 16 bits = start (0x0000), lower 16 bits = end (0xFFFF).
+    let mut ranges = Vec::with_capacity(5);
+    ranges.push((1 << 3) | 2); // Uint32
+    ranges.extend_from_slice(&0x0000_FFFFu32.to_be_bytes());
+    params.push((6 << 3) | 5); // Sequence, 1-byte length
     params.push(u8::try_from(ranges.len()).unwrap_or(0));
     params.extend_from_slice(&ranges);
-
-    // MaximumAttributeByteCount: u16, big-endian, fixed size.
-    params.push((2 << 3) | 0);
-    params.extend_from_slice(&u16::MAX.to_be_bytes());
 
     params
 }
 
-/// Encode a continuation element. A 2-byte token keeps the historical u16
-/// element encoding; anything else goes out as a text-string element with
-/// an explicit length (4-byte length index if it will not fit in u16).
+/// Encode raw SDP `ContinuationState` (`count(1) | info(count)` per Core Spec
+/// Vol 3, Part B §4.3). Count is at most 16 bytes in the spec; longer tokens
+/// are clamped to 16 bytes with a warning rather than truncated silently.
 fn encode_continuation(params: &mut Vec<u8>, continuation: &[u8]) {
-    if continuation.is_empty() {
-        // Nil continuation state (type 0, size index 0).
-        params.push(0x00);
-    } else if continuation.len() == 2 {
-        // A u16 continuation offset: type 2 (u16), fixed size -> size index 0.
-        params.push((2 << 3) | 0);
-        params.extend_from_slice(continuation);
+    let slice = if continuation.len() > 16 {
+        tracing::warn!(
+            "SDP continuation state of {} bytes exceeds the 16-byte spec ceiling; clamping",
+            continuation.len()
+        );
+        continuation.get(..16).unwrap_or(continuation)
     } else {
-        match u16::try_from(continuation.len()) {
-            Ok(n) => {
-                // Text string, 2-byte length -> size index 2.
-                params.push((14 << 3) | 2);
-                params.extend_from_slice(&n.to_be_bytes());
-            }
-            Err(e) => {
-                tracing::error!(
-                    "SDP continuation of {} bytes needs a 4-byte length ({e})",
-                    continuation.len()
-                );
-                params.push((14 << 3) | 3);
-                match u32::try_from(continuation.len()) {
-                    Ok(n) => params.extend_from_slice(&n.to_be_bytes()),
-                    Err(e2) => {
-                        tracing::error!(
-                            "SDP continuation of {} bytes exceeds u32 length ({e2})",
-                            continuation.len()
-                        );
-                        params.extend_from_slice(&u32::MAX.to_be_bytes());
-                    }
-                }
-            }
-        }
-        params.extend_from_slice(continuation);
-    }
+        continuation
+    };
+    params.push(u8::try_from(slice.len()).unwrap_or(16));
+    params.extend_from_slice(slice);
 }
 
 fn build_search_attribute_request(tid: u16, continuation: Option<&[u8]>) -> Vec<u8> {
     let mut params = service_search_params();
-    if let Some(cont) = continuation {
-        encode_continuation(&mut params, cont);
-    }
-    // The PDU length field is u16: a (never expected in practice) giant
-    // continuation token must be surfaced and clamped, not wrapped.
+    encode_continuation(&mut params, continuation.unwrap_or(&[]));
     if params.len() > usize::from(u16::MAX) {
         tracing::error!(
             "SDP request params of {} bytes exceed the u16 PDU length; truncating",
@@ -713,62 +706,49 @@ fn build_search_attribute_request(tid: u16, continuation: Option<&[u8]>) -> Vec<
     let mut pdu = Vec::with_capacity(5 + params.len());
     pdu.push(SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_REQUEST);
     pdu.extend_from_slice(&tid.to_be_bytes());
-    // Length clamped to u16::MAX immediately above.
     let params_len = u16::try_from(params.len()).unwrap_or(u16::MAX);
     pdu.extend_from_slice(&params_len.to_be_bytes());
     pdu.extend_from_slice(&params);
     pdu
 }
 
-/// Build a `ServiceSearchAttribute` request that carries a continuation
-/// state.
-///
-/// The peer returns a continuation token when its record set does not fit
-/// in one PDU; re-issuing the query with that token yields the next batch.
-/// Without this the tail of a large service list was never retrieved.
+/// Build a `ServiceSearchAttributeRequest` carrying a continuation state.
 pub fn build_service_search_attribute_request_continued(continuation: &[u8]) -> Vec<u8> {
     build_search_attribute_request(1, Some(continuation))
 }
 
 fn uuid128_bytes(short: u16) -> [u8; 16] {
-    let full = (u128::from(short) << 96) | 0x0000_1000_8000_0080_5f9b_34fb;
+    let full = (u128::from(short) << 96) | BT_BASE_UUID_LOW96;
     full.to_be_bytes()
 }
 
-/// Parse a `ServiceSearchAttributeResponse` PDU into records.
+/// Parse a complete single-PDU `ServiceSearchAttributeResponse` into records.
 ///
-/// The response carries a continuation state: when the peer's record set is
-/// larger than one PDU, it returns a partial list plus a continuation
-/// token, and the client MUST re-issue the query with that token to get the
-/// rest. The previous implementation treated every response as complete, so
-/// a peer with more records than fit in one PDU silently lost the tail —
-/// the scan reported fewer services than the device actually publishes.
-///
-/// Use [`parse_sdp_response_full`] when the continuation state is needed.
+/// Use [`parse_sdp_response_chunk`] + [`parse_attribute_lists`] (or
+/// [`SdpClient::browse`]) when reassembling multi-page continuation responses.
 pub fn parse_sdp_response(pdu: &[u8]) -> Result<Vec<SdpRecord>> {
     let (records, continuation) = parse_sdp_response_full(pdu)?;
     if !continuation.is_empty() {
         tracing::debug!(
-            "SDP response truncated: {} continuation bytes not followed by parse_sdp_response; use parse_sdp_response_full or SdpClient::browse",
+            "SDP response truncated: {} continuation bytes not followed by parse_sdp_response; use parse_sdp_response_chunk or SdpClient::browse",
             continuation.len()
         );
     }
     Ok(records)
 }
 
-/// Parse a `ServiceSearchAttributeResponse`, returning the records and the
-/// continuation state (empty when the peer sent everything).
-pub fn parse_sdp_response_full(pdu: &[u8]) -> Result<(Vec<SdpRecord>, Vec<u8>)> {
+/// Extract the raw `AttributeLists` chunk and raw `ContinuationState` bytes
+/// from a `ServiceSearchAttributeResponse` PDU (Core Spec Vol 3, Part B §4.7.2).
+///
+/// Layout of `params`:
+///   `AttributeListsByteCount(2 BE) | AttributeLists(count) | ContLen(1) | ContInfo(ContLen)`
+pub fn parse_sdp_response_chunk(pdu: &[u8]) -> Result<(Vec<u8>, Vec<u8>)> {
     if pdu.len() < 5 {
         return Err(anyhow!(
             "SDP response too short for PDU header: {} bytes",
             pdu.len()
         ));
     }
-    // The response opcode is validated here as well as in the receive path
-    // (8.14): an ErrorResponse or a request PDU must never be parsed as a
-    // ServiceSearchAttributeResponse. The transaction ID is checked by the
-    // caller against the request it sent (`validate_sdp_response_header`).
     let pdu_id = match pdu.first() {
         Some(id) => *id,
         None => return Err(anyhow!("SDP response missing PDU-ID")),
@@ -790,13 +770,68 @@ pub fn parse_sdp_response_full(pdu: &[u8]) -> Result<(Vec<SdpRecord>, Vec<u8>)> 
     let params = pdu
         .get(5..params_end)
         .ok_or_else(|| anyhow!("SDP response params truncated"))?;
-    if params.is_empty() {
-        return Err(anyhow!("SDP response missing counts"));
+    if params.len() < 3 {
+        return Err(anyhow!(
+            "SDP response params too short for AttributeListsByteCount + ContinuationState: {} bytes",
+            params.len()
+        ));
     }
 
-    // Spec layout: the params are `AttributeLists` — a data element — with
-    // an optional `ContinuationState` data element after it.
-    let (lists_element, consumed) = split_data_element(params)?;
+    let attr_byte_count = usize::from(u16::from_be_bytes([params[0], params[1]]));
+    let attr_end = 2usize
+        .checked_add(attr_byte_count)
+        .ok_or_else(|| anyhow!("SDP AttributeListsByteCount overflow"))?;
+    let attr_chunk = params
+        .get(2..attr_end)
+        .ok_or_else(|| {
+            anyhow!(
+                "SDP AttributeLists truncated: declares {attr_byte_count} bytes, have {}",
+                params.len().saturating_sub(2)
+            )
+        })?
+        .to_vec();
+
+    let cont_len = usize::from(
+        *params
+            .get(attr_end)
+            .ok_or_else(|| anyhow!("SDP response missing ContinuationState length octet"))?,
+    );
+    if cont_len > 16 {
+        return Err(anyhow!(
+            "SDP ContinuationState length {cont_len} exceeds spec maximum of 16 bytes"
+        ));
+    }
+    let cont_start = attr_end
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("SDP ContinuationState offset overflow"))?;
+    let cont_end = cont_start
+        .checked_add(cont_len)
+        .ok_or_else(|| anyhow!("SDP ContinuationState length overflow"))?;
+    let continuation = params
+        .get(cont_start..cont_end)
+        .ok_or_else(|| {
+            anyhow!(
+                "SDP ContinuationState truncated: declares {cont_len} bytes, have {}",
+                params.len().saturating_sub(cont_start)
+            )
+        })?
+        .to_vec();
+    if cont_end != params.len() {
+        return Err(anyhow!(
+            "SDP response has {} trailing bytes after ContinuationState",
+            params.len().saturating_sub(cont_end)
+        ));
+    }
+    Ok((attr_chunk, continuation))
+}
+
+/// Decode a fully reassembled `AttributeLists` Data Element Sequence into
+/// [`SdpRecord`] entries.
+pub fn parse_attribute_lists(attr_lists_bytes: &[u8]) -> Result<Vec<SdpRecord>> {
+    if attr_lists_bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (lists_element, _consumed) = split_data_element(attr_lists_bytes)?;
     let lists = parse_data_element(lists_element)?;
 
     let mut records = Vec::new();
@@ -806,25 +841,24 @@ pub fn parse_sdp_response_full(pdu: &[u8]) -> Result<(Vec<SdpRecord>, Vec<u8>)> 
                 let mut record = SdpRecord::default();
                 let mut i = 0usize;
                 while i + 1 < attrs.len() {
-                    let attr_id = match &attrs[i] {
-                        SdpData::U16(v) => *v,
+                    let attr_id = match attrs.get(i) {
+                        Some(SdpData::U16(v)) => *v,
                         _ => {
                             i += 2;
                             continue;
                         }
                     };
-                    let value = &attrs[i + 1];
-                    match attr_id {
-                        ATTR_SERVICE_CLASS_ID_LIST => record.uuids.extend(value.uuids()),
-                        ATTR_PROTOCOL_DESCRIPTOR_LIST => {
-                            record.rfcomm_channel = value.rfcomm_channel()
+                    if let Some(value) = attrs.get(i + 1) {
+                        match attr_id {
+                            ATTR_SERVICE_CLASS_ID_LIST => record.uuids.extend(value.uuids()),
+                            ATTR_PROTOCOL_DESCRIPTOR_LIST => {
+                                record.rfcomm_channel = value.rfcomm_channel()
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                     i += 2;
                 }
-                // Reuse the shared classifiers so the per-record flags and
-                // the `SdpData` helpers can never drift apart.
                 let class_list = SdpData::Seq(
                     record
                         .uuids
@@ -842,55 +876,77 @@ pub fn parse_sdp_response_full(pdu: &[u8]) -> Result<(Vec<SdpRecord>, Vec<u8>)> 
             }
         }
     }
+    Ok(records)
+}
 
-    // The continuation state is the next data element, if there is one.
-    let mut continuation = Vec::new();
-    if let Some(rest) = params.get(consumed..)
-        && !rest.is_empty()
-    {
-        let (cont_element, _consumed) = split_data_element(rest)?;
-        let (cont_len, cont_header_len) = element_payload_len(cont_element)?;
-        let body_start = 1usize
-            .checked_add(cont_header_len)
-            .ok_or_else(|| anyhow!("SDP continuation header overflow"))?;
-        let body_end = body_start
-            .checked_add(cont_len)
-            .ok_or_else(|| anyhow!("SDP continuation length overflow"))?;
-        match cont_element.get(body_start..body_end) {
-            Some(body) => continuation = body.to_vec(),
-            None => {
-                return Err(anyhow!(
-                    "SDP continuation truncated: element is {} bytes",
-                    cont_element.len()
-                ));
-            }
-        }
-    }
-
+/// Parse a `ServiceSearchAttributeResponse`, returning the records and the
+/// raw continuation state (empty when the peer sent everything).
+pub fn parse_sdp_response_full(pdu: &[u8]) -> Result<(Vec<SdpRecord>, Vec<u8>)> {
+    let (attr_chunk, continuation) = parse_sdp_response_chunk(pdu)?;
+    let records = parse_attribute_lists(&attr_chunk)?;
     Ok((records, continuation))
 }
 
-/// The payload length and header length of the element at the front of `data`.
+/// The payload length and additional-size-field length of the element at the
+/// front of `data` (Core Spec Vol 3, Part B §3.2–3.3, Tables 3.1 & 3.2).
 ///
-/// With size index 0 the payload length comes from the type's own size; every
-/// other size index carries an explicit length field.
+/// Header byte: `type_descriptor(5) | size_index(3)`.
+///
+/// Size index (Table 3.2):
+///   0   1 octet (except Nil type 0 which is 0 octets)
+///   1   2 octets
+///   2   4 octets
+///   3   8 octets
+///   4   16 octets
+///   5   length in next 1 octet (u8)
+///   6   length in next 2 octets (u16 BE)
+///   7   length in next 4 octets (u32 BE)
 fn element_payload_len(data: &[u8]) -> Result<(usize, usize)> {
-    let header = match data.first() {
-        Some(h) => *h,
-        None => return Err(anyhow!("empty data element")),
-    };
+    let (&header, rest) = data
+        .split_first()
+        .ok_or_else(|| anyhow!("empty data element"))?;
     let type_index = (header >> 3) & 0x1F;
     let size_index = header & 0x07;
-    let (extent_len, header_len) = data_element_extent(data)?;
-    let len = if size_index == 0 {
-        match fixed_type_len(type_index) {
-            Some(n) => n,
-            None => return Err(anyhow!("invalid SDP type index {type_index}")),
+
+    if type_index > 8 {
+        return Err(anyhow!("invalid SDP type descriptor {type_index}"));
+    }
+
+    match size_index {
+        0 => {
+            if type_index == 0 {
+                Ok((0, 0))
+            } else {
+                Ok((1, 0))
+            }
         }
-    } else {
-        extent_len
-    };
-    Ok((len, header_len))
+        1 => Ok((2, 0)),
+        2 => Ok((4, 0)),
+        3 => Ok((8, 0)),
+        4 => Ok((16, 0)),
+        5 => {
+            let n = usize::from(
+                *rest
+                    .first()
+                    .ok_or_else(|| anyhow!("SDP 8-bit size byte missing"))?,
+            );
+            Ok((n, 1))
+        }
+        6 => {
+            let b = rest
+                .get(..2)
+                .ok_or_else(|| anyhow!("SDP 16-bit size truncated"))?;
+            Ok((usize::from(u16::from_be_bytes([b[0], b[1]])), 2))
+        }
+        7 => {
+            let b = rest
+                .get(..4)
+                .ok_or_else(|| anyhow!("SDP 32-bit size truncated"))?;
+            let n = usize_from_u32(u32::from_be_bytes([b[0], b[1], b[2], b[3]]))?;
+            Ok((n, 4))
+        }
+        other => Err(anyhow!("invalid SDP size index {other}")),
+    }
 }
 
 /// Split one data element off the front of `data`.
@@ -912,69 +968,7 @@ fn split_data_element(data: &[u8]) -> Result<(&[u8], usize)> {
     Ok((element, total))
 }
 
-/// The length of the data element's payload and of its length field.
-///
-/// The header byte is `type_index(5) | size_index(3)`: the type descriptor
-/// occupies the UPPER five bits and the size descriptor the lower three.
-///
-/// Size index (Core Specification, Vol 3, Part A, Table 1.1):
-///   0   no length field — the length comes from the type's own size
-///   1   1 octet of length
-///   2   2 octets of length
-///   3   4 octets of length
-///   4   8 octets of length
-///   5   16 octets of length
-///   6   1 octet of length (alternative encoding)
-///   7   2 octets of length (alternative encoding)
-fn data_element_extent(data: &[u8]) -> Result<(usize, usize)> {
-    let (&header, rest) = data
-        .split_first()
-        .ok_or_else(|| anyhow!("empty data element"))?;
-    let size_index = header & 0x07;
-    let (len, header_len) = match size_index {
-        0 => (0usize, 0usize),
-        1 | 6 => {
-            let n = usize::from(*rest.first().ok_or_else(|| anyhow!("SDP size byte missing"))?);
-            (n, 1)
-        }
-        2 | 7 => {
-            if rest.len() < 2 {
-                return Err(anyhow!("SDP 16-bit size truncated"));
-            }
-            (usize::from(u16::from_be_bytes([rest[0], rest[1]])), 2)
-        }
-        3 => {
-            if rest.len() < 4 {
-                return Err(anyhow!("SDP 32-bit size truncated"));
-            }
-            (
-                usize_from_u32(u32::from_be_bytes([rest[0], rest[1], rest[2], rest[3]]))?,
-                4,
-            )
-        }
-        4 => {
-            if rest.len() < 8 {
-                return Err(anyhow!("SDP 64-bit size truncated"));
-            }
-            let mut b = [0u8; 8];
-            b.copy_from_slice(&rest[..8]);
-            (usize_from_u64(u64::from_be_bytes(b))?, 8)
-        }
-        5 => {
-            if rest.len() < 16 {
-                return Err(anyhow!("SDP 128-bit size truncated"));
-            }
-            let mut b = [0u8; 16];
-            b.copy_from_slice(&rest[..16]);
-            (usize_from_u128(u128::from_be_bytes(b))?, 16)
-        }
-        other => return Err(anyhow!("invalid SDP size index {other}")),
-    };
-    Ok((len, header_len))
-}
-
-/// Guarded narrowing of a peer-supplied length. A u64/u128 size field must
-/// never wrap into a small `usize` on any platform (8.13).
+/// Guarded narrowing of a peer-supplied length.
 fn usize_from_u32(v: u32) -> Result<usize> {
     match usize::try_from(v) {
         Ok(n) => Ok(n),
@@ -982,58 +976,18 @@ fn usize_from_u32(v: u32) -> Result<usize> {
     }
 }
 
-fn usize_from_u64(v: u64) -> Result<usize> {
-    match usize::try_from(v) {
-        Ok(n) => Ok(n),
-        Err(e) => Err(anyhow!("SDP size {v} overflows usize: {e}")),
-    }
-}
-
-fn usize_from_u128(v: u128) -> Result<usize> {
-    match usize::try_from(v) {
-        Ok(n) => Ok(n),
-        Err(e) => Err(anyhow!("SDP size {v} overflows usize: {e}")),
-    }
-}
-
-/// The natural payload length of a fixed-size type, when the size index is 0.
+/// Parse one SDP data element per Bluetooth Core Spec Vol 3, Part B §3.2–3.3.
 ///
-/// Type index (Core Specification, Vol 3, Part A, Table 1.2).
-fn fixed_type_len(type_index: u8) -> Option<usize> {
-    match type_index {
-        0 => Some(0),   // Nil
-        1 => Some(1),   // Unsigned integer, 1 octet
-        2 => Some(2),   // Unsigned integer, 2 octets
-        3 => Some(4),   // Unsigned integer, 4 octets
-        4 => Some(8),   // Unsigned integer, 8 octets
-        5 => Some(16),  // Unsigned integer, 16 octets
-        6 => Some(1),   // Signed integer, 1 octet
-        7 => Some(2),   // Signed integer, 2 octets
-        8 => Some(4),   // Signed integer, 4 octets
-        9 => Some(8),   // Signed integer, 8 octets
-        10 => Some(16), // Signed integer, 16 octets
-        11 => Some(2),  // UUID, 2 octets
-        12 => Some(4),  // UUID, 4 octets
-        13 => Some(16), // UUID, 16 octets
-        14 => Some(0),  // Text string — length always explicit
-        15 => Some(1),  // Boolean, 1 octet
-        16 => Some(0),  // Sequence — length always explicit
-        17 => Some(0),  // Alternative — length always explicit
-        18 => Some(0),  // URL — length always explicit
-        _ => None,
-    }
-}
-
-/// Parse one SDP data element.
-///
-/// The header byte is `type_index(5) | size_index(3)`. The type table is the
-/// one from Core Specification Vol 3, Part A, Table 1.2; the size table is
-/// Table 1.1.
-///
-/// The type TABLE is what was wrong: type 1 was read as a 128-bit integer,
-/// type 4 as a text string and type 6 as a sequence. Every real SDP response
-/// therefore decoded into the wrong shape, and the three unit tests that
-/// exercised the decoder were failing on `main`.
+/// Type descriptors (Table 3.1):
+///   0  Nil
+///   1  Unsigned integer (1/2/4/8/16 octets)
+///   2  Signed integer (1/2/4/8/16 octets)
+///   3  UUID (2/4/16 octets)
+///   4  Text string (size index 5/6/7)
+///   5  Boolean (1 octet)
+///   6  Data element sequence (size index 5/6/7)
+///   7  Data element alternative (size index 5/6/7)
+///   8  URL (size index 5/6/7)
 pub fn parse_data_element(data: &[u8]) -> Result<SdpData> {
     parse_data_element_at_depth(data, 0)
 }
@@ -1048,6 +1002,7 @@ fn parse_data_element_at_depth(data: &[u8], depth: usize) -> Result<SdpData> {
         .split_first()
         .ok_or_else(|| anyhow!("empty data element"))?;
     let type_index = (header >> 3) & 0x1F;
+    let size_index = header & 0x07;
 
     let (len, header_len) = element_payload_len(data)?;
     let body_end = header_len
@@ -1062,36 +1017,69 @@ fn parse_data_element_at_depth(data: &[u8], depth: usize) -> Result<SdpData> {
     })?;
 
     Ok(match type_index {
-        0 => SdpData::Nil,
-        1 => SdpData::U8(read_be_u8(body)?),
-        2 => SdpData::U16(read_be_u16(body)?),
-        3 => SdpData::U32(read_be_u32(body)?),
-        4 => SdpData::U64(read_be_u64(body)?),
-        5 => SdpData::U128(read_be_u128(body)?),
-        // Signed integers are decoded as their unsigned counterpart: the
-        // framework only ever compares them against small positive values.
-        6..=10 => match len {
-            1 => SdpData::U8(read_be_u8(body)?),
-            2 => SdpData::U16(read_be_u16(body)?),
-            4 => SdpData::U32(read_be_u32(body)?),
-            8 => SdpData::U64(read_be_u64(body)?),
-            _ => SdpData::U128(read_be_u128(body)?),
+        0 => {
+            if size_index != 0 {
+                return Err(anyhow!(
+                    "SDP Nil element requires size index 0, got {size_index}"
+                ));
+            }
+            SdpData::Nil
+        }
+        1 | 2 => match size_index {
+            0 => SdpData::U8(read_be_u8(body)?),
+            1 => SdpData::U16(read_be_u16(body)?),
+            2 => SdpData::U32(read_be_u32(body)?),
+            3 => SdpData::U64(read_be_u64(body)?),
+            4 => SdpData::U128(read_be_u128(body)?),
+            _ => {
+                return Err(anyhow!(
+                    "SDP integer type {type_index} has invalid size index {size_index}"
+                ));
+            }
         },
-        11..=13 => SdpData::Uuid(match len {
-            2 => u128::from(read_be_u16(body)?),
-            4 => u128::from(read_be_u32(body)?),
-            _ => read_be_u128(body)?,
+        3 => SdpData::Uuid(match size_index {
+            1 => u128::from(read_be_u16(body)?),
+            2 => u128::from(read_be_u32(body)?),
+            4 => read_be_u128(body)?,
+            _ => {
+                return Err(anyhow!(
+                    "SDP UUID element has invalid size index {size_index}"
+                ));
+            }
         }),
-        14 => SdpData::Str(body.to_vec()),
-        15 => SdpData::U8(read_be_u8(body)?),
-        // Sequence (16) and Alternative (17) are both encoded as a list of
-        // elements, but they are different SDP types: an Alternative holds
-        // alternative encodings (often sequences), and conflating the two
-        // made nested-Alternative UUIDs invisible to `uuids()` (8.15).
-        16 => SdpData::Seq(parse_element_list(body, depth)?),
-        17 => SdpData::Alt(parse_element_list(body, depth)?),
-        18 => SdpData::Str(body.to_vec()),
-        other => return Err(anyhow!("invalid SDP type index {other}")),
+        4 | 8 => {
+            if size_index < 5 {
+                return Err(anyhow!(
+                    "SDP string/URL type {type_index} requires size index 5..=7, got {size_index}"
+                ));
+            }
+            SdpData::Str(body.to_vec())
+        }
+        5 => {
+            if size_index != 0 {
+                return Err(anyhow!(
+                    "SDP Boolean element requires size index 0, got {size_index}"
+                ));
+            }
+            SdpData::U8(read_be_u8(body)?)
+        }
+        6 => {
+            if size_index < 5 {
+                return Err(anyhow!(
+                    "SDP Sequence element requires size index 5..=7, got {size_index}"
+                ));
+            }
+            SdpData::Seq(parse_element_list(body, depth)?)
+        }
+        7 => {
+            if size_index < 5 {
+                return Err(anyhow!(
+                    "SDP Alternative element requires size index 5..=7, got {size_index}"
+                ));
+            }
+            SdpData::Alt(parse_element_list(body, depth)?)
+        }
+        other => return Err(anyhow!("invalid SDP type descriptor {other}")),
     })
 }
 
@@ -1179,15 +1167,15 @@ pub fn bdaddr_for_socket(mac_display: &str) -> Result<BdAddr> {
 mod tests {
     use super::*;
 
-    /// Header byte for a fixed-size type: `type_index << 3`.
-    const fn hdr(type_index: u8) -> u8 {
-        type_index << 3
+    /// Core Spec Vol 3 Part B header byte: `(type_desc << 3) | size_index`.
+    const fn de(type_desc: u8, size_index: u8) -> u8 {
+        (type_desc << 3) | (size_index & 0x07)
     }
 
     #[test]
     fn parses_u16_element() {
-        // u16 is type index 2 with a fixed 2-octet size → header 0x10.
-        let data = [hdr(2), 0x01, 0x02];
+        // Uint (type 1), 2 octets (size index 1) -> header 0x09.
+        let data = [de(1, 1), 0x01, 0x02];
         let parsed = parse_data_element(&data).expect("parse"); // audit-allow: test
         assert_eq!(parsed, SdpData::U16(0x0102)); // audit-allow: test
         assert_eq!(element_size(&data).expect("size"), 3); // audit-allow: test
@@ -1195,118 +1183,132 @@ mod tests {
 
     #[test]
     fn parses_u8_element() {
-        // u8 is type index 1 → header 0x08.
-        let data = [hdr(1), 0x07];
+        // Uint (type 1), 1 octet (size index 0) -> header 0x08.
+        let data = [de(1, 0), 0x07];
         assert_eq!(parse_data_element(&data).expect("parse"), SdpData::U8(7)); // audit-allow: test
         assert_eq!(element_size(&data).expect("size"), 2); // audit-allow: test
     }
 
     #[test]
     fn parses_u32_element() {
-        // u32 is type index 3 → header 0x18.
-        let data = [hdr(3), 0x00, 0x01, 0x00, 0x00];
-        assert_eq!( // audit-allow: test
-            // audit-allow: test
-            parse_data_element(&data).expect("parse"), // audit-allow: test
-            SdpData::U32(0x00010000)
-        );
+        // Uint (type 1), 4 octets (size index 2) -> header 0x0A.
+        let data = [de(1, 2), 0x00, 0x01, 0x00, 0x00];
+        let got = parse_data_element(&data).expect("parse"); // audit-allow: test
+        assert_eq!(got, SdpData::U32(0x00010000)); // audit-allow: test
     }
 
     #[test]
     fn parses_16bit_uuid() {
-        // UUID, 2 octets → type index 11 → header 0x58.
-        let data = [hdr(11), 0x01, 0x01];
-        assert_eq!( // audit-allow: test
-            // audit-allow: test
-            parse_data_element(&data).expect("parse"), // audit-allow: test
-            SdpData::Uuid(0x0101)
-        );
+        // UUID (type 3), 2 octets (size index 1) -> header 0x19.
+        let data = [de(3, 1), 0x01, 0x01];
+        let got = parse_data_element(&data).expect("parse"); // audit-allow: test
+        assert_eq!(got, SdpData::Uuid(0x0101)); // audit-allow: test
     }
 
     #[test]
     fn parses_seq_of_uuids() {
-        // Sequence (type 16, size index 6 → 1-byte length) with two
-        // 16-bit UUIDs.
-        let mut data = vec![hdr(16) | 6];
-        data.push(6);
-        data.extend_from_slice(&[hdr(11), 0x01, 0x01]); // uuid 0x0101
-        data.extend_from_slice(&[hdr(11), 0x00, 0x03]); // uuid 0x0003 (RFCOMM)
+        // Sequence (type 6, size index 5 -> 1-byte length) with two 16-bit UUIDs.
+        let mut data = vec![de(6, 5), 6];
+        data.extend_from_slice(&[de(3, 1), 0x01, 0x01]);
+        data.extend_from_slice(&[de(3, 1), 0x00, 0x03]);
         let parsed = parse_data_element(&data).expect("parse"); // audit-allow: test
-        let uuids = parsed.uuids();
-        assert_eq!(uuids, vec![0x0101, 0x0003]); // audit-allow: test
+        assert_eq!(parsed.uuids(), vec![0x0101, 0x0003]); // audit-allow: test
     }
 
     #[test]
-    fn rfcomm_channel_extraction() {
-        // [[L2CAP uuid, PSM], [RFCOMM uuid, channel 5]]
+    fn rfcomm_channel_extraction_supports_16bit_and_128bit_base_uuids() {
         let mut seq = Vec::new();
-        // inner: L2CAP stack — a sequence of (uuid, u16)
-        let mut stack1 = vec![hdr(16) | 6, 6];
-        stack1.extend_from_slice(&[hdr(11), 0x01, 0x00]); // L2CAP
-        stack1.extend_from_slice(&[hdr(2), 0x00, 0x0F]); // PSM 15
-        // inner: RFCOMM stack
-        let mut stack2 = vec![hdr(16) | 6, 5];
-        stack2.extend_from_slice(&[hdr(11), 0x00, 0x03]); // RFCOMM
-        stack2.extend_from_slice(&[hdr(1), 0x05]); // channel 5
+        let mut stack1 = vec![de(6, 5), 6];
+        stack1.extend_from_slice(&[de(3, 1), 0x01, 0x00]); // L2CAP
+        stack1.extend_from_slice(&[de(1, 1), 0x00, 0x0F]); // PSM 15
+        let mut stack2 = vec![de(6, 5), 19];
+        stack2.push(de(3, 4)); // 128-bit RFCOMM base UUID
+        stack2.extend_from_slice(&uuid128_bytes(0x0003));
+        stack2.extend_from_slice(&[de(1, 0), 0x05]); // channel 5
         for stack in [stack1, stack2] {
             seq.extend_from_slice(&stack);
         }
-        let mut outer = vec![hdr(16) | 6];
-        outer.push(u8::try_from(seq.len()).unwrap_or(0));
+        let mut outer = vec![de(6, 5), u8::try_from(seq.len()).unwrap_or(0)];
         outer.extend_from_slice(&seq);
         let parsed = parse_data_element(&outer).expect("parse"); // audit-allow: test
         assert_eq!(parsed.rfcomm_channel(), Some(5)); // audit-allow: test
     }
 
     #[test]
-    fn request_is_wellformed() {
-        let req = build_service_search_attribute_request();
-        // PDU id 0x04 = ServiceSearchAttributeRequest.
-        assert_eq!(req[0], 0x04); // audit-allow: test
-        // The first parameter is a sequence (type 16) with a 1-byte length.
-        assert_eq!(req[5], hdr(16) | 6); // audit-allow: test
-        // Inside it, a 128-bit UUID (type 13).
-        assert_eq!(req[7], hdr(13)); // audit-allow: test
+    fn base_uuid_128bit_classifiers_match_short_uuids() {
+        let hid_128 = u128::from_be_bytes(uuid128_bytes(0x1124));
+        let a2dp_128 = u128::from_be_bytes(uuid128_bytes(0x110B));
+        let hfp_128 = u128::from_be_bytes(uuid128_bytes(0x111E));
+        assert!(SdpData::Seq(vec![SdpData::Uuid(hid_128)]).is_hid()); // audit-allow: test
+        assert!(SdpData::Seq(vec![SdpData::Uuid(a2dp_128)]).is_a2dp()); // audit-allow: test
+        assert!(SdpData::Seq(vec![SdpData::Uuid(hfp_128)]).is_handsfree()); // audit-allow: test
+        assert_eq!(profile_name(a2dp_128), "Audio Sink (A2DP)"); // audit-allow: test
     }
 
-    /// Build a spec-shaped `ServiceSearchAttributeResponse` carrying one
-    /// service record and an optional continuation state.
-    fn build_response(records: &[u16], continuation: Option<&[u8]>) -> Vec<u8> {
-        // AttributeLists: a sequence of sequences.
+    #[test]
+    fn request_matches_core_spec_wire_format() {
+        let req = build_service_search_attribute_request();
+        // PDU id 0x06 = ServiceSearchAttributeRequest.
+        assert_eq!(req[0], 0x06); // audit-allow: test
+        // First parameter: ServiceSearchPattern Sequence (0x35), len 17, 128-bit UUID (0x1C).
+        assert_eq!(req[5], 0x35); // audit-allow: test
+        assert_eq!(req[6], 17); // audit-allow: test
+        assert_eq!(req[7], 0x1C); // audit-allow: test
+        // MaximumAttributeByteCount: raw u16 BE = 0xFFFF right after the 19-byte pattern.
+        assert_eq!(&req[24..26], &[0xFF, 0xFF]); // audit-allow: test
+        // AttributeIDList: Sequence (0x35), len 5, Uint32 (0x0A) 0x0000FFFF.
+        assert_eq!(&req[26..33], &[0x35, 0x05, 0x0A, 0x00, 0x00, 0xFF, 0xFF]); // audit-allow: test
+        // Initial ContinuationState: single 0x00 byte.
+        assert_eq!(req.last(), Some(&0x00)); // audit-allow: test
+        assert_eq!(req.len(), 34); // audit-allow: test
+    }
+
+    /// Encode an `AttributeLists` outer sequence for one or more 16-bit service
+    /// class UUID records.
+    fn encode_attribute_lists(records: &[u16]) -> Vec<u8> {
         let mut lists_content = Vec::new();
         for uuid in records {
-            // One record: a sequence of (attr_id u16, attr_value).
             let mut record_content = Vec::new();
-            // AttributeID = 0x0001 (service class id list), value = a
-            // sequence holding one 16-bit uuid.
-            record_content.extend_from_slice(&[hdr(2), 0x00, 0x01]); // attr id
-            // The uuid sequence holds one 16-bit uuid → a 3-byte body.
-            let mut uuid_seq = vec![hdr(16) | 6, 3];
-            uuid_seq.extend_from_slice(&[hdr(11), (uuid >> 8) as u8, (uuid & 0xFF) as u8]);
+            // AttrID = 0x0001 (Uint16), Value = Seq([Uuid16])
+            record_content.extend_from_slice(&[de(1, 1), 0x00, 0x01]);
+            let mut uuid_seq = vec![de(6, 5), 3];
+            uuid_seq.extend_from_slice(&[de(3, 1), (uuid >> 8) as u8, (uuid & 0xFF) as u8]);
             record_content.extend_from_slice(&uuid_seq);
-            let mut record = vec![hdr(16) | 6, u8::try_from(record_content.len()).unwrap_or(0)];
+            let mut record = vec![de(6, 5), u8::try_from(record_content.len()).unwrap_or(0)];
             record.extend_from_slice(&record_content);
             lists_content.extend_from_slice(&record);
         }
-        // The lists sequence — a 2-byte length, so size index 7.
-        let mut lists = vec![hdr(16) | 7];
-        lists.extend_from_slice(&u16::try_from(lists_content.len()).unwrap_or(0).to_be_bytes());
+        // Sequence with 2-byte length (size index 6).
+        let mut lists = vec![de(6, 6)];
+        lists.extend_from_slice(
+            &u16::try_from(lists_content.len())
+                .unwrap_or(0)
+                .to_be_bytes(),
+        );
         lists.extend_from_slice(&lists_content);
+        lists
+    }
 
-        let mut params = lists;
-        if let Some(cont) = continuation {
-            // Continuation state: a u16 data element.
-            params.push(hdr(2));
-            params.extend_from_slice(cont);
-        }
+    /// Build a spec-shaped `ServiceSearchAttributeResponse` (PDU 0x07) from raw
+    /// `AttributeLists` bytes and an optional raw continuation token.
+    fn build_response_from_bytes(attr_bytes: &[u8], continuation: Option<&[u8]>) -> Vec<u8> {
+        let mut params = Vec::new();
+        params.extend_from_slice(&u16::try_from(attr_bytes.len()).unwrap_or(0).to_be_bytes());
+        params.extend_from_slice(attr_bytes);
+        let cont = continuation.unwrap_or(&[]);
+        params.push(u8::try_from(cont.len()).unwrap_or(0));
+        params.extend_from_slice(cont);
 
-        // 0x05 = ServiceSearchAttributeResponse (0x07 is ServiceAttributeResponse).
         let mut pdu = vec![SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_RESPONSE, 0x00, 0x01];
-        // Length clamped to u16::MAX immediately above.
-    let params_len = u16::try_from(params.len()).unwrap_or(u16::MAX);
-    pdu.extend_from_slice(&params_len.to_be_bytes());
+        let params_len = u16::try_from(params.len()).unwrap_or(u16::MAX);
+        pdu.extend_from_slice(&params_len.to_be_bytes());
         pdu.extend_from_slice(&params);
         pdu
+    }
+
+    fn build_response(records: &[u16], continuation: Option<&[u8]>) -> Vec<u8> {
+        let lists = encode_attribute_lists(records);
+        build_response_from_bytes(&lists, continuation)
     }
 
     #[test]
@@ -1320,22 +1322,15 @@ mod tests {
 
     #[test]
     fn continuation_state_is_reported() {
-        // A peer with more records than fit in one PDU returns a token.
         let pdu = build_response(&[0x1101], Some(&[0x00, 0x40]));
         let (records, continuation) = parse_sdp_response_full(&pdu).expect("should parse"); // audit-allow: test
         assert_eq!(records.len(), 1); // audit-allow: test
         assert_eq!(continuation, vec![0x00, 0x40]); // audit-allow: test
 
-        // And the token can be put back into the next request.
         let req = build_service_search_attribute_request_continued(&continuation);
-        assert_eq!(req[0], 0x04); // audit-allow: test
-        // The continuation state is the last data element.
+        assert_eq!(req[0], SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_REQUEST); // audit-allow: test
         let param_len = usize::from(u16::from_be_bytes([req[3], req[4]]));
-        assert_eq!( // audit-allow: test
-            // audit-allow: test
-            &req[5 + param_len - 3..5 + param_len],
-            &[hdr(2), 0x00, 0x40]
-        );
+        assert_eq!(&req[5 + param_len - 3..5 + param_len], &[0x02, 0x00, 0x40]); // audit-allow: test
     }
 
     #[test]
@@ -1345,22 +1340,25 @@ mod tests {
         assert!(continuation.is_empty()); // audit-allow: test
     }
 
-    /// Simulate the browse walk over two pages without a socket: page 1
-    /// carries a continuation token, the token goes back into the next
-    /// request, page 2 completes the set.
+    /// Simulate a multi-page continuation split mid-element (as real SDP
+    /// servers do) and verify byte-stream reassembly before decoding.
     #[test]
-    fn continuation_pages_are_followed_until_exhausted() {
-        let page1 = build_response(&[0x1101], Some(&[0x00, 0x40]));
-        let page2 = build_response(&[0x110B], None);
+    fn continuation_pages_reassemble_raw_attribute_lists() {
+        let full_lists = encode_attribute_lists(&[0x1101, 0x110B]);
+        let split = full_lists.len() / 2;
+        let page1 = build_response_from_bytes(&full_lists[..split], Some(&[0x00, 0x40]));
+        let page2 = build_response_from_bytes(&full_lists[split..], None);
 
-        let (mut records, token) = parse_sdp_response_full(&page1).expect("page 1"); // audit-allow: test
-        assert!(!token.is_empty()); // audit-allow: test
+        let (chunk1, token) = parse_sdp_response_chunk(&page1).expect("page 1"); // audit-allow: test
+        assert_eq!(token, vec![0x00, 0x40]); // audit-allow: test
         let req = build_service_search_attribute_request_continued(&token);
         assert_eq!(req[0], SDP_PDU_SERVICE_SEARCH_ATTRIBUTE_REQUEST); // audit-allow: test
 
-        let (page2_records, token2) = parse_sdp_response_full(&page2).expect("page 2"); // audit-allow: test
+        let (chunk2, token2) = parse_sdp_response_chunk(&page2).expect("page 2"); // audit-allow: test
         assert!(token2.is_empty()); // audit-allow: test
-        records.extend(page2_records);
+        let mut combined = chunk1;
+        combined.extend_from_slice(&chunk2);
+        let records = parse_attribute_lists(&combined).expect("reassembled"); // audit-allow: test
         assert_eq!(records.len(), 2); // audit-allow: test
         assert!(records.iter().any(|r| r.uuids.contains(&0x1101))); // audit-allow: test
         assert!(records.iter().any(|r| r.a2dp)); // audit-allow: test
@@ -1368,27 +1366,26 @@ mod tests {
 
     #[test]
     fn wrong_response_pdu_id_and_tid_are_rejected() {
-        // 0x07 (ServiceAttributeResponse) must not parse as a
-        // ServiceSearchAttributeResponse.
+        // 0x05 (ServiceAttributeResponse) must not parse as
+        // ServiceSearchAttributeResponse (0x07).
         let mut pdu = build_response(&[0x1101], None);
-        pdu[0] = 0x07;
+        pdu[0] = 0x05;
         assert!(parse_sdp_response_full(&pdu).is_err()); // audit-allow: test
-        // And the transaction ID must echo the request.
         let pdu = build_response(&[0x1101], None);
         assert!(validate_sdp_response_header(&pdu, 0x0001).is_ok()); // audit-allow: test
         assert!(validate_sdp_response_header(&pdu, 0x0002).is_err()); // audit-allow: test
     }
 
-    /// Build `depth` nested sequences (2-byte length index) around a Nil.
+    /// Build `depth` nested sequences (2-byte length, size index 6) around Nil.
     fn deeply_nested_seq(depth: usize) -> Vec<u8> {
         let total = 3 * depth + 1;
         let mut data = vec![0u8; total];
         for level in 0..depth {
             let pos = level * 3;
-            data[pos] = hdr(16) | 7;
+            data[pos] = de(6, 6);
             let remaining = u16::try_from(total - (pos + 3)).unwrap_or(0);
             data[pos + 1] = (remaining >> 8) as u8;
-            data[pos + 2] = (remaining & 0xFF) as u8; // audit-allow: test
+            data[pos + 2] = (remaining & 0xFF) as u8;
         }
         data[total - 1] = 0x00; // Nil
         data
@@ -1396,30 +1393,24 @@ mod tests {
 
     #[test]
     fn nesting_depth_is_capped() {
-        // Shallow nesting still parses.
         assert!(parse_data_element(&deeply_nested_seq(10)).is_ok()); // audit-allow: test
-        // A peer nesting thousands of sequences must error, not overflow
-        // the stack.
         assert!(parse_data_element(&deeply_nested_seq(5000)).is_err()); // audit-allow: test
         assert!(parse_data_element(&deeply_nested_seq(MAX_DATA_ELEMENT_DEPTH + 2)).is_err()); // audit-allow: test
     }
 
     #[test]
     fn absurd_length_fields_are_rejected_not_wrapped() {
-        // Text string with a 16-octet length field of all 0xFF: the u128
-        // length overflows usize and must error instead of wrapping.
-        let mut data = vec![hdr(14) | 5];
-        data.extend_from_slice(&[0xFF; 16]);
+        // Text string (type 4) with a 4-octet length field (size index 7) of u32::MAX.
+        let mut data = vec![de(4, 7)];
+        data.extend_from_slice(&u32::MAX.to_be_bytes());
         assert!(parse_data_element(&data).is_err()); // audit-allow: test
-        // A 32-bit length far beyond the buffer errors as truncated.
-        let mut data2 = vec![hdr(14) | 3];
-        data2.extend_from_slice(&u32::MAX.to_be_bytes());
-        assert!(parse_data_element(&data2).is_err()); // audit-allow: test
+        // Reserved type descriptor (> 8) is rejected.
+        let bad_type = [de(16, 5), 0];
+        assert!(parse_data_element(&bad_type).is_err()); // audit-allow: test
     }
 
     #[test]
     fn uuids_recurse_into_alternatives() {
-        // Hand-built: Alt([Seq([A2DP sink]), SPP]).
         let alt = SdpData::Alt(vec![
             SdpData::Seq(vec![SdpData::Uuid(0x110B)]),
             SdpData::Uuid(0x1101),
@@ -1427,12 +1418,11 @@ mod tests {
         assert_eq!(alt.uuids(), vec![0x110B, 0x1101]); // audit-allow: test
         assert!(alt.is_a2dp()); // audit-allow: test
 
-        // Parsed: Alternative (type 17, 1-byte length) holding a sequence of
-        // one UUID plus a bare UUID.
-        let mut data = vec![hdr(17) | 6];
-        let mut inner = vec![hdr(16) | 6, 3, hdr(11), 0x11, 0x0B]; // Seq([0x110B])
-        inner.extend_from_slice(&[hdr(11), 0x11, 0x24]); // HID 0x1124
-        data.push(inner.len() as u8); // audit-allow: test
+        // Alternative (type 7, size index 5) holding Seq([0x110B]) + Uuid(0x1124).
+        let mut data = vec![de(7, 5)];
+        let mut inner = vec![de(6, 5), 3, de(3, 1), 0x11, 0x0B];
+        inner.extend_from_slice(&[de(3, 1), 0x11, 0x24]);
+        data.push(u8::try_from(inner.len()).unwrap_or(0));
         data.extend_from_slice(&inner);
         let parsed = parse_data_element(&data).expect("parse alt"); // audit-allow: test
         assert!(matches!(parsed, SdpData::Alt(_))); // audit-allow: test

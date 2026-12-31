@@ -36,7 +36,8 @@ pub struct Bucket {
 impl Bucket {
     pub fn new(rps: usize) -> Self {
         let interval = if rps > 0 {
-            Duration::from_nanos((1_000_000_000u64 / rps as u64).max(1))
+            let rps_u64 = u64::try_from(rps).unwrap_or(u64::MAX).max(1);
+            Duration::from_nanos((1_000_000_000u64 / rps_u64).max(1))
         } else {
             Duration::ZERO
         };
@@ -106,14 +107,14 @@ impl Drop for ReservationGuard<'_> {
         match self.bucket.next_slot.try_lock() {
             Ok(mut slot) => {
                 let before = *slot;
-                let restored =
-                    rollback_next_slot(before, self.scheduled, self.bucket.interval);
+                let restored = rollback_next_slot(before, self.scheduled, self.bucket.interval);
                 if restored < before {
                     *slot = restored;
+                    let now = Instant::now();
                     tracing::trace!(
-                        "rate limiter: rolled back a cancelled reservation ({}ms -> {}ms)",
-                        before.elapsed().as_millis(),
-                        restored.elapsed().as_millis()
+                        "rate limiter: rolled back a cancelled reservation ({}ms -> {}ms ahead)",
+                        before.saturating_duration_since(now).as_millis(),
+                        restored.saturating_duration_since(now).as_millis()
                     );
                 }
             }
@@ -127,14 +128,15 @@ impl Drop for ReservationGuard<'_> {
     }
 }
 
-/// Subtract this reservation's own interval from the bucket's next-slot pointer.
-///
-/// A later reservation may already have advanced the pointer past ours, so the
-/// restore is clamped to the slot THIS call was assigned: subtracting blindly
-/// would hand back an interval a different caller is still waiting on.
+/// Subtract this reservation's own interval from the bucket's next-slot pointer
+/// ONLY when no later caller has reserved a subsequent slot. Rolling back while
+/// a later waiter is already scheduled at `scheduled + interval` would pull
+/// `next_slot` back onto that waiter's instant and cause a synchronized 2x burst.
 fn rollback_next_slot(next_slot: Instant, scheduled: Instant, interval: Duration) -> Instant {
-    let without_ours = next_slot.checked_sub(interval).unwrap_or(next_slot);
-    without_ours.max(scheduled)
+    match scheduled.checked_add(interval) {
+        Some(expected_next) if next_slot == expected_next => scheduled,
+        _ => next_slot,
+    }
 }
 
 struct TenantLimiter {
@@ -170,6 +172,18 @@ impl TenantLimiter {
     /// for no reason.
     fn limits_signature(&self) -> (usize, usize, usize) {
         (self.global.rps, self.module_default, self.target_default)
+    }
+
+    /// Refresh any cached `per_module` bucket whose `module_rps:<name>` option
+    /// changed since it was created, preserving untouched buckets' windows.
+    async fn refresh_module_overrides(&self) {
+        let mut m = self.per_module.lock().await;
+        for (module, bucket) in m.iter_mut() {
+            let desired = module_rps_from_options(module).unwrap_or(self.module_default);
+            if bucket.rps != desired {
+                *bucket = Arc::new(Bucket::new(desired));
+            }
+        }
     }
 
     async fn acquire(&self, module: &str, target: &str) {
@@ -344,16 +358,36 @@ impl GlobalLimiter {
         let key = Self::current_tenant_key();
         let fresh = Arc::new(TenantLimiter::from_options());
         let mut map = self.tenants.lock().await;
-        if let Some(existing) = map.get(&key)
-            && existing.limits_signature() == fresh.limits_signature()
-        {
+        if let Some(existing) = map.get(&key).cloned() {
+            if existing.limits_signature() == fresh.limits_signature() {
+                drop(map);
+                existing.refresh_module_overrides().await;
+                return;
+            }
+            map.insert(key, fresh);
             return;
         }
+        // Check dormant list too: revive a parked tenant if its limits match
+        // (preserving its window), or drop the stale dormant entry if changed.
+        let mut dormant = self.dormant.lock().await;
+        if let Some(pos) = dormant.iter().position(|(k, _)| k.as_str() == key) {
+            let (_, parked) = dormant.remove(pos);
+            if parked.limits_signature() == fresh.limits_signature() {
+                if map.len() >= Self::MAX_TENANTS
+                    && let Some(evict_key) = map.keys().find(|k| k.as_str() != key).cloned()
+                {
+                    Self::park(&mut map, &mut dormant, &evict_key).await;
+                }
+                map.insert(key, parked.clone());
+                drop(dormant);
+                drop(map);
+                parked.refresh_module_overrides().await;
+                return;
+            }
+        }
         if map.len() >= Self::MAX_TENANTS
-            && !map.contains_key(&key)
             && let Some(evict_key) = map.keys().find(|k| k.as_str() != key).cloned()
         {
-            let mut dormant = self.dormant.lock().await;
             Self::park(&mut map, &mut dormant, &evict_key).await;
         }
         map.insert(key, fresh);
@@ -601,39 +635,29 @@ mod tests {
         let before = *bucket.next_slot.lock().await;
         let cancelled =
             tokio::time::timeout(std::time::Duration::from_millis(20), bucket.acquire()).await;
-        assert!( // audit-allow: test
-            cancelled.is_err(),
-            "the third acquire must still be waiting when it is cancelled"
-        ); // audit-allow: test
+        let msg = "the third acquire must still be waiting when it is cancelled";
+        assert!(cancelled.is_err(), "{msg}"); // audit-allow: test
         let after = *bucket.next_slot.lock().await;
-        assert_eq!( // audit-allow: test
-            after, before,
-            "a cancelled reservation must be handed back, not consumed"
-        ); // audit-allow: test
+        let rb_msg = "a cancelled reservation must be handed back, not consumed";
+        assert_eq!(after, before, "{rb_msg}"); // audit-allow: test
     }
 
-    /// The rollback must give back exactly one interval, never more: a later
-    /// reservation's slot belongs to that caller.
+    /// The rollback gives back our slot only when no later caller has booked
+    /// past it; pulling back when a later waiter is already scheduled would
+    /// hand the next waiter the exact same instant and cause a 2x burst.
     #[test]
     fn rollback_gives_back_only_its_own_interval() {
         let scheduled = std::time::Instant::now();
+        let step = std::time::Duration::from_millis(500);
         // No later reservation: pointer returns to our own slot.
-        let after_ours = scheduled + std::time::Duration::from_millis(500);
-        assert_eq!( // audit-allow: test
-            rollback_next_slot(after_ours, scheduled, std::time::Duration::from_millis(500)),
-            scheduled
-        );
-        // One later reservation already advanced the pointer: we only pull our
-        // own interval back.
-        let after_two = after_ours + std::time::Duration::from_millis(500);
-        assert_eq!( // audit-allow: test
-            rollback_next_slot(
-                after_two,
-                scheduled,
-                std::time::Duration::from_millis(500)
-            ),
-            after_ours
-        );
+        let after_ours = scheduled + step;
+        let back = rollback_next_slot(after_ours, scheduled, step);
+        assert_eq!(back, scheduled); // audit-allow: test
+        // One later reservation already advanced the pointer: leave `next_slot`
+        // untouched so a new arrival does not collide with the later waiter.
+        let after_two = after_ours + step;
+        let kept = rollback_next_slot(after_two, scheduled, step);
+        assert_eq!(kept, after_two); // audit-allow: test
     }
 
     /// The per-tenant cap must be enforced and the permit released exactly once.
@@ -647,10 +671,8 @@ mod tests {
         let second = FOREGROUND_GATE.try_claim(&tenant).await;
         assert!(second.is_some(), "second claim must fit the per-tenant cap"); // audit-allow: test
         let third = FOREGROUND_GATE.try_claim(&tenant).await;
-        assert!( // audit-allow: test
-            third.is_none(),
-            "third concurrent run for one tenant must be refused"
-        ); // audit-allow: test
+        let cap_msg = "third concurrent run for one tenant must be refused";
+        assert!(third.is_none(), "{cap_msg}"); // audit-allow: test
         drop(second);
         drop(first);
         let again = FOREGROUND_GATE.try_claim(&tenant).await;

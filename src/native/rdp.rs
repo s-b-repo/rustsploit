@@ -24,13 +24,18 @@ pub(crate) const PROTO_SSL: u32 = 0x00000001;
 pub(crate) const PROTO_HYBRID: u32 = 0x00000002; // NLA (CredSSP)
 
 // NTLM negotiate flags
-const NTLM_FLAGS: u32 = 0x00000001 | // UNICODE
-    0x00000004 | // REQUEST_TARGET
-    0x00000200 | // NTLM
-    0x00008000 | // ALWAYS_SIGN
-    0x00080000 | // EXTENDED_SESSIONSECURITY
-    0x20000000 | // 128-bit
-    0x80000000; // 56-bit
+const NTLM_FLAG_NEGOTIATE_SIGN: u32 = 0x0000_0010;
+const NTLM_FLAG_NEGOTIATE_SEAL: u32 = 0x0000_0020;
+const NTLM_FLAG_TARGET_INFO: u32 = 0x0080_0000;
+const NTLM_FLAGS: u32 = 0x0000_0001 // UNICODE
+    | 0x0000_0004 // REQUEST_TARGET
+    | NTLM_FLAG_NEGOTIATE_SIGN
+    | NTLM_FLAG_NEGOTIATE_SEAL
+    | 0x0000_0200 // NTLM
+    | 0x0000_8000 // ALWAYS_SIGN
+    | 0x0008_0000 // EXTENDED_SESSIONSECURITY
+    | 0x2000_0000 // 128-bit
+    | 0x8000_0000; // 56-bit
 
 const NTLMSSP_SIG: &[u8; 8] = b"NTLMSSP\0";
 
@@ -116,8 +121,21 @@ pub(crate) async fn try_login(
         };
 
         if selected == PROTO_HYBRID {
+            let server_pubkey = tls_stream
+                .get_ref()
+                .1
+                .peer_certificates()
+                .and_then(|certs| certs.first())
+                .and_then(|der| extract_x509_subject_public_key(der.as_ref()));
             // CredSSP + NTLM authentication
-            return credssp_authenticate(tls_stream, user, pass, timeout_duration).await;
+            return credssp_authenticate(
+                tls_stream,
+                user,
+                pass,
+                server_pubkey.as_deref(),
+                timeout_duration,
+            )
+            .await;
         }
         // TLS-only: server doesn't require NLA, can't auth-check without full
         // RDP handshake; treat connection success as "host alive, auth untested"
@@ -137,13 +155,17 @@ pub(crate) async fn try_login(
 // ============================================================================
 
 async fn read_tpkt_frame<S: AsyncReadExt + Unpin>(stream: &mut S, buf: &mut [u8]) -> Result<usize> {
-    // Read at least 4 bytes for the TPKT header
+    if buf.len() < 4 {
+        return Err(anyhow!("TPKT buffer too small for header"));
+    }
+    // Read strictly the 4-byte TPKT header first so we never consume bytes
+    // belonging to a following protocol record.
     let mut total = 0;
     while total < 4 {
-        if total >= buf.len() {
-            return Err(anyhow!("TPKT buffer too small for header"));
-        }
-        let n = stream.read(&mut buf[total..]).await?;
+        let hdr_window = buf
+            .get_mut(total..4)
+            .ok_or_else(|| anyhow!("TPKT header slice out of range"))?;
+        let n = stream.read(hdr_window).await?;
         if n == 0 {
             return Err(anyhow!("Connection closed before TPKT header"));
         }
@@ -163,7 +185,7 @@ async fn read_tpkt_frame<S: AsyncReadExt + Unpin>(stream: &mut S, buf: &mut [u8]
     if frame_len > buf.len() {
         return Err(anyhow!("TPKT frame too large: {} bytes", frame_len));
     }
-    // Read remaining bytes
+    // Read remaining bytes strictly up to frame_len.
     while total < frame_len {
         let window: &mut [u8] = match buf.get_mut(total..frame_len) {
             Some(w) => w,
@@ -175,27 +197,60 @@ async fn read_tpkt_frame<S: AsyncReadExt + Unpin>(stream: &mut S, buf: &mut [u8]
         }
         total += n;
     }
-    Ok(total)
+    Ok(frame_len)
 }
 
 // ============================================================================
 // CredSSP BER-framed message reader — ensures full TSRequest is received
 // ============================================================================
 
+enum CredSspReadError {
+    Timeout(String),
+    PeerClosed(String),
+    Io(String),
+    MalformedBer(String),
+}
+
+impl std::fmt::Display for CredSspReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            CredSspReadError::Timeout(m)
+            | CredSspReadError::PeerClosed(m)
+            | CredSspReadError::Io(m)
+            | CredSspReadError::MalformedBer(m) => f.write_str(m),
+        }
+    }
+}
+
+fn classify_credssp_io(stage: &str, err: std::io::Error) -> CredSspReadError {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe => {
+            CredSspReadError::PeerClosed(format!("{stage}: {err}"))
+        }
+        _ => CredSspReadError::Io(format!("{stage}: {err}")),
+    }
+}
+
 /// Read a complete BER-encoded TSRequest from a stream.
 /// Parses the BER tag+length header first, then reads exactly that many payload bytes.
 async fn read_credssp_message<S: AsyncReadExt + Unpin>(
     stream: &mut S,
     timeout_duration: Duration,
-) -> Result<Vec<u8>> {
+) -> std::result::Result<Vec<u8>, CredSspReadError> {
     let mut header = [0u8; 4];
     // Read the BER tag byte and first length byte
-    timeout(timeout_duration, stream.read_exact(&mut header[..2]))
+    let hdr_prefix = header
+        .get_mut(..2)
+        .ok_or_else(|| CredSspReadError::MalformedBer("header prefix slice error".into()))?;
+    timeout(timeout_duration, stream.read_exact(hdr_prefix))
         .await
-        .map_err(|elapsed| anyhow!("CredSSP header read timeout: {}", elapsed))?
-        .map_err(|io_err| anyhow!("CredSSP header read I/O error: {}", io_err))?;
+        .map_err(|elapsed| {
+            CredSspReadError::Timeout(format!("CredSSP header read timeout: {elapsed}"))
+        })?
+        .map_err(|io_err| classify_credssp_io("CredSSP header read", io_err))?;
 
-    let [_, len_byte, len_extra0, len_extra1] = header;
+    let len_byte = header.get(1).copied().unwrap_or(0);
     // Parse BER length from header bytes
     let (total_len, header_size) = if len_byte & 0x80 == 0 {
         // Short form: length is directly in the second byte
@@ -203,38 +258,52 @@ async fn read_credssp_message<S: AsyncReadExt + Unpin>(
     } else {
         let num_len_bytes = usize::from(len_byte & 0x7f);
         if num_len_bytes == 0 || num_len_bytes > 2 {
-            anyhow::bail!(
+            return Err(CredSspReadError::MalformedBer(format!(
                 "TSRequest BER length field unsupported: {} octets",
                 num_len_bytes
-            );
+            )));
         }
-        // Read the additional length bytes
-        timeout(
-            timeout_duration,
-            stream.read_exact(&mut header[2..2 + num_len_bytes]),
-        )
-        .await
-        .map_err(|elapsed| anyhow!("CredSSP length read timeout: {}", elapsed))?
-        .map_err(|io_err| anyhow!("CredSSP length read I/O error: {}", io_err))?;
+        let extra_end = 2 + num_len_bytes;
+        let extra_slice = header
+            .get_mut(2..extra_end)
+            .ok_or_else(|| CredSspReadError::MalformedBer("BER length slice error".into()))?;
+        timeout(timeout_duration, stream.read_exact(extra_slice))
+            .await
+            .map_err(|elapsed| {
+                CredSspReadError::Timeout(format!("CredSSP length read timeout: {elapsed}"))
+            })?
+            .map_err(|io_err| classify_credssp_io("CredSSP length read", io_err))?;
 
+        // Read the extended length bytes AFTER `read_exact` populated them.
+        let len_extra0 = header.get(2).copied().unwrap_or(0);
+        let len_extra1 = header.get(3).copied().unwrap_or(0);
         let len = if num_len_bytes == 1 {
             usize::from(len_extra0)
         } else {
             (usize::from(len_extra0) << 8) | usize::from(len_extra1)
         };
-        (len, 2 + num_len_bytes)
+        (len, extra_end)
     };
 
     // Assemble the complete message: header + payload
     let mut buf = vec![0u8; header_size + total_len];
     match (buf.get_mut(..header_size), header.get(..header_size)) {
         (Some(dst), Some(src)) => dst.copy_from_slice(src),
-        _ => return Err(anyhow!("CredSSP header slice out of range")),
+        _ => {
+            return Err(CredSspReadError::MalformedBer(
+                "CredSSP header slice out of range".into(),
+            ));
+        }
     }
-    timeout(timeout_duration, stream.read_exact(&mut buf[header_size..]))
+    let payload_dst = buf
+        .get_mut(header_size..)
+        .ok_or_else(|| CredSspReadError::MalformedBer("CredSSP payload slice error".into()))?;
+    timeout(timeout_duration, stream.read_exact(payload_dst))
         .await
-        .map_err(|elapsed| anyhow!("CredSSP payload read timeout: {}", elapsed))?
-        .map_err(|io_err| anyhow!("CredSSP payload read I/O error: {}", io_err))?;
+        .map_err(|elapsed| {
+            CredSspReadError::Timeout(format!("CredSSP payload read timeout: {elapsed}"))
+        })?
+        .map_err(|io_err| classify_credssp_io("CredSSP payload read", io_err))?;
 
     Ok(buf)
 }
@@ -374,10 +443,185 @@ async fn tls_upgrade(
 // CredSSP + NTLM Authentication
 // ============================================================================
 
+/// Split `DOMAIN\user` into `(domain, user)`, or `("", user)` if no backslash.
+fn split_domain_user(raw: &str) -> (&str, &str) {
+    match raw.split_once('\\') {
+        Some((dom, usr)) => (dom, usr),
+        None => ("", raw),
+    }
+}
+
+/// Extract the SubjectPublicKey BIT STRING content bytes (used by MS-CSSP
+/// `pubKeyAuth` binding) from a DER-encoded X.509 certificate.
+fn extract_x509_subject_public_key(cert_der: &[u8]) -> Option<Vec<u8>> {
+    // Certificate ::= SEQUENCE { tbsCertificate TBSCertificate, ... }
+    let mut pos = 0usize;
+    if *cert_der.get(pos)? != 0x30 {
+        return None;
+    }
+    pos += 1;
+    let cert_len = ber_read_len(cert_der, &mut pos).ok()?;
+    let cert_end = pos.checked_add(cert_len)?.min(cert_der.len());
+    let cert_body = cert_der.get(pos..cert_end)?;
+
+    // TBSCertificate ::= SEQUENCE {
+    //   [0] version OPTIONAL,
+    //   serialNumber INTEGER,
+    //   signature AlgorithmIdentifier,
+    //   issuer Name,
+    //   validity Validity,
+    //   subject Name,
+    //   subjectPublicKeyInfo SubjectPublicKeyInfo, ...
+    // }
+    let mut tpos = 0usize;
+    if *cert_body.get(tpos)? != 0x30 {
+        return None;
+    }
+    tpos += 1;
+    let tbs_len = ber_read_len(cert_body, &mut tpos).ok()?;
+    let tbs_end = tpos.checked_add(tbs_len)?.min(cert_body.len());
+    let tbs = cert_body.get(tpos..tbs_end)?;
+
+    let mut cur = 0usize;
+    // Skip optional [0] EXPLICIT version
+    if tbs.get(cur) == Some(&0xA0) {
+        cur += 1;
+        let flen = ber_read_len(tbs, &mut cur).ok()?;
+        cur = cur.checked_add(flen)?;
+    }
+    // Skip 5 mandatory fields: serialNumber, signature, issuer, validity, subject
+    for _ in 0..5 {
+        if cur >= tbs.len() {
+            return None;
+        }
+        cur += 1;
+        let flen = ber_read_len(tbs, &mut cur).ok()?;
+        cur = cur.checked_add(flen)?;
+    }
+    // subjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
+    if *tbs.get(cur)? != 0x30 {
+        return None;
+    }
+    cur += 1;
+    let spki_len = ber_read_len(tbs, &mut cur).ok()?;
+    let spki_end = cur.checked_add(spki_len)?.min(tbs.len());
+    let spki = tbs.get(cur..spki_end)?;
+
+    // Skip algorithm SEQUENCE inside SubjectPublicKeyInfo
+    let mut spos = 0usize;
+    if *spki.get(spos)? != 0x30 {
+        return None;
+    }
+    spos += 1;
+    let alg_len = ber_read_len(spki, &mut spos).ok()?;
+    spos = spos.checked_add(alg_len)?;
+    // subjectPublicKey BIT STRING (tag 0x03; first content byte is unused-bits count)
+    if *spki.get(spos)? != 0x03 {
+        return None;
+    }
+    spos += 1;
+    let bit_len = ber_read_len(spki, &mut spos).ok()?;
+    if bit_len < 2 {
+        return None;
+    }
+    let bit_end = spos.checked_add(bit_len)?;
+    spki.get(spos + 1..bit_end).map(|b| b.to_vec())
+}
+
+/// Minimal stateful RC4 cipher for NTLMSSP GSS_Wrap sealing (seq 0).
+struct Rc4State {
+    s: [u8; 256],
+    i: usize,
+    j: usize,
+}
+
+impl Rc4State {
+    fn new(key: &[u8]) -> Self {
+        let mut s = [0u8; 256];
+        for (idx, slot) in s.iter_mut().enumerate() {
+            *slot = u8::try_from(idx).unwrap_or(0);
+        }
+        if !key.is_empty() {
+            let mut j = 0usize;
+            for i in 0..256 {
+                let si = s.get(i).copied().unwrap_or(0);
+                let ki = key.get(i % key.len()).copied().unwrap_or(0);
+                j = (j + usize::from(si) + usize::from(ki)) & 0xff;
+                s.swap(i, j);
+            }
+        }
+        Self { s, i: 0, j: 0 }
+    }
+
+    fn apply(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len());
+        for &byte in data {
+            self.i = (self.i + 1) & 0xff;
+            let si = self.s.get(self.i).copied().unwrap_or(0);
+            self.j = (self.j + usize::from(si)) & 0xff;
+            self.s.swap(self.i, self.j);
+            let si2 = self.s.get(self.i).copied().unwrap_or(0);
+            let sj2 = self.s.get(self.j).copied().unwrap_or(0);
+            let k = self
+                .s
+                .get((usize::from(si2) + usize::from(sj2)) & 0xff)
+                .copied()
+                .unwrap_or(0);
+            out.push(byte ^ k);
+        }
+        out
+    }
+}
+
+/// Build CredSSP v6 `pubKeyAuth` (MS-CSSP §3.1.5 + MS-NLMP §3.4.4.2 GSS_Wrap).
+fn build_credssp_v6_pubkey_auth(
+    session_base_key: &[u8; 16],
+    client_nonce: &[u8; 32],
+    server_pubkey: &[u8],
+) -> Vec<u8> {
+    use sha2::Digest;
+    // Client-to-server binding hash for CredSSP v6
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"CredSSP Client-To-Server Binding Hash\0");
+    hasher.update(client_nonce);
+    hasher.update(server_pubkey);
+    let binding_hash = hasher.finalize();
+
+    // Derive NTLM2 client signing & sealing keys from ExportedSessionKey
+    let mut sign_input = Vec::with_capacity(16 + 60);
+    sign_input.extend_from_slice(session_base_key);
+    sign_input.extend_from_slice(b"session key to client-to-server signing key magic constant\0");
+    let sign_key = md5::compute(&sign_input).0; // audit-allow: MS-NLMP v2 mandates MD5
+
+    let mut seal_input = Vec::with_capacity(16 + 60);
+    seal_input.extend_from_slice(session_base_key);
+    seal_input.extend_from_slice(b"session key to client-to-server sealing key magic constant\0");
+    let seal_key = md5::compute(&seal_input).0; // audit-allow: MS-NLMP v2 mandates MD5
+
+    let seq_num = 0u32.to_le_bytes();
+    let mut mac_input = Vec::with_capacity(4 + binding_hash.len());
+    mac_input.extend_from_slice(&seq_num);
+    mac_input.extend_from_slice(&binding_hash);
+    let full_mac = hmac_md5(&sign_key, &mac_input);
+    let mac_prefix = full_mac.get(..8).unwrap_or(&[]);
+
+    let mut rc4 = Rc4State::new(&seal_key);
+    let encrypted_hash = rc4.apply(&binding_hash);
+
+    // NTLMSSP_MESSAGE_SIGNATURE (16 bytes) || encrypted binding hash (32 bytes)
+    let mut out = Vec::with_capacity(16 + encrypted_hash.len());
+    out.extend_from_slice(&1u32.to_le_bytes()); // Version = 1
+    out.extend_from_slice(mac_prefix);
+    out.extend_from_slice(&seq_num);
+    out.extend_from_slice(&encrypted_hash);
+    out
+}
+
 async fn credssp_authenticate<S>(
     mut stream: S,
     user: &str,
     pass: &str,
+    server_pubkey: Option<&[u8]>,
     timeout_duration: Duration,
 ) -> Result<RdpLoginResult>
 where
@@ -386,7 +630,7 @@ where
     // Step 1: Send TSRequest with NTLM Negotiate (Type 1)
     let ntlm_negotiate = build_ntlm_negotiate();
     let spnego_init = wrap_spnego_init(&ntlm_negotiate);
-    let ts_req1 = build_ts_request(6, Some(&spnego_init), None, None);
+    let ts_req1 = build_ts_request(6, Some(&spnego_init), None, None, None);
 
     match timeout(timeout_duration, stream.write_all(&ts_req1)).await {
         Err(elapsed) => {
@@ -407,6 +651,9 @@ where
     // Step 2: Read TSRequest with NTLM Challenge (Type 2)
     let challenge_buf = match read_credssp_message(&mut stream, timeout_duration).await {
         Ok(buf) => buf,
+        Err(CredSspReadError::Timeout(msg)) | Err(CredSspReadError::Io(msg)) => {
+            return Ok(RdpLoginResult::ConnectionFailed(msg));
+        }
         Err(e) => {
             return Ok(RdpLoginResult::ProtocolError(format!(
                 "CredSSP challenge read: {}",
@@ -454,17 +701,33 @@ where
         }
     };
 
-    // Step 3: Build NTLM Authenticate (Type 3) and send
-    let ntlm_auth = match build_ntlm_authenticate(user, pass, "", &challenge) {
-        Ok(v) => v,
-        Err(e) => {
-            return Ok(RdpLoginResult::ProtocolError(format!(
-                "NTLM authenticate build: {e}"
-            )));
-        }
-    };
+    // Step 3: Build NTLM Authenticate (Type 3) + CredSSP v6 pubKeyAuth + clientNonce
+    let (domain, username) = split_domain_user(user);
+    let (ntlm_auth, session_base_key) =
+        match build_ntlm_authenticate(username, pass, domain, &challenge) {
+            Ok(v) => v,
+            Err(e) => {
+                return Ok(RdpLoginResult::ProtocolError(format!(
+                    "NTLM authenticate build: {e}"
+                )));
+            }
+        };
     let spnego_resp = wrap_spnego_response(&ntlm_auth);
-    let ts_req3 = build_ts_request(6, Some(&spnego_resp), None, None);
+    let (pubkey_auth_vec, client_nonce_arr) = match server_pubkey {
+        Some(pk) => {
+            let nonce: [u8; 32] = rand::random();
+            let sealed = build_credssp_v6_pubkey_auth(&session_base_key, &nonce, pk);
+            (Some(sealed), Some(nonce))
+        }
+        None => (None, None),
+    };
+    let ts_req3 = build_ts_request(
+        6,
+        Some(&spnego_resp),
+        None,
+        pubkey_auth_vec.as_deref(),
+        client_nonce_arr.as_ref().map(|n| n.as_slice()),
+    );
 
     match timeout(timeout_duration, stream.write_all(&ts_req3)).await {
         Err(elapsed) => {
@@ -482,13 +745,19 @@ where
         Ok(Ok(())) => {}
     }
 
-    // Step 4: Read final response
+    // Step 4: Read final response — distinguish clean peer close (bad creds)
+    // from network timeout/I/O failures and malformed BER framing.
     let final_buf = match read_credssp_message(&mut stream, timeout_duration).await {
         Ok(buf) => buf,
-        // Connection closed or read error after auth = auth failed (server drops connection on bad creds)
-        Err(e) => {
-            tracing::debug!("CredSSP final read failed: {e}");
+        Err(CredSspReadError::PeerClosed(msg)) => {
+            tracing::debug!("CredSSP peer closed connection after auth: {msg}");
             return Ok(RdpLoginResult::AuthFailed);
+        }
+        Err(CredSspReadError::Timeout(msg)) | Err(CredSspReadError::Io(msg)) => {
+            return Ok(RdpLoginResult::ConnectionFailed(msg));
+        }
+        Err(CredSspReadError::MalformedBer(msg)) => {
+            return Ok(RdpLoginResult::ProtocolError(msg));
         }
     };
 
@@ -515,7 +784,9 @@ where
         }
         Err(e) => {
             tracing::debug!("TSRequest parse failed: {e}");
-            Ok(RdpLoginResult::AuthFailed)
+            Ok(RdpLoginResult::ProtocolError(format!(
+                "TSRequest parse: {e}"
+            )))
         }
     }
 }
@@ -614,9 +885,9 @@ fn parse_ntlm_challenge(data: &[u8]) -> Result<NtlmChallenge> {
         // could overflow. Without this, a malicious NTLM challenge could
         // make the bounds check pass and panic on the slice.
         if let Some(end) = ti_off.checked_add(ti_len)
-            && end <= data.len()
+            && let Some(ti_slice) = data.get(ti_off..end)
         {
-            target_info = data[ti_off..end].to_vec();
+            target_info = ti_slice.to_vec();
         }
     }
     Ok(NtlmChallenge {
@@ -642,7 +913,7 @@ fn build_ntlm_authenticate(
     pass: &str,
     domain: &str,
     ch: &NtlmChallenge,
-) -> Result<Vec<u8>> {
+) -> Result<(Vec<u8>, [u8; 16])> {
     // NT Hash = MD4(UTF16LE(password))
     let nt_hash = md4_hash(&to_utf16le(pass));
     // ResponseKeyNT = HMAC_MD5(NT_Hash, UTF16LE(UPPER(user) + domain))
@@ -660,10 +931,11 @@ fn build_ntlm_authenticate(
     blob.extend_from_slice(&ch.target_info);
     blob.extend_from_slice(&[0x00; 4]);
 
-    // NTProofStr + blob
+    // NTProofStr + blob, and SessionBaseKey = HMAC_MD5(ResponseKeyNT, NTProofStr)
     let mut proof_input = ch.server_challenge.to_vec();
     proof_input.extend_from_slice(&blob);
     let nt_proof = hmac_md5(&response_key, &proof_input);
+    let session_base_key = hmac_md5(&response_key, &nt_proof);
     let mut nt_response = nt_proof.to_vec();
     nt_response.extend_from_slice(&blob);
 
@@ -709,7 +981,13 @@ fn build_ntlm_authenticate(
     push_secbuf(&mut msg, &user_b, "UserName", usr_off)?;
     push_secbuf(&mut msg, &ws_b, "Workstation", ws_off)?;
     push_secbuf(&mut msg, &[], "EncryptedRandomSessionKey", sk_off)?; // empty
-    msg.extend_from_slice(&ch.flags.to_le_bytes());
+    // Intersect advertised client flags with server flags so unsupported
+    // features (KEY_EXCH, VERSION, etc.) are never falsely echoed back.
+    let mut negotiated_flags = NTLM_FLAGS & ch.flags;
+    if !ch.target_info.is_empty() && (ch.flags & NTLM_FLAG_TARGET_INFO) != 0 {
+        negotiated_flags |= NTLM_FLAG_TARGET_INFO;
+    }
+    msg.extend_from_slice(&negotiated_flags.to_le_bytes());
 
     // Pad to base offset
     while msg.len() < usize::try_from(base).unwrap_or(usize::MAX) {
@@ -722,7 +1000,7 @@ fn build_ntlm_authenticate(
     msg.extend_from_slice(&domain_b);
     msg.extend_from_slice(&user_b);
     msg.extend_from_slice(&ws_b);
-    Ok(msg)
+    Ok((msg, session_base_key))
 }
 
 /// Windows FILETIME offset between the Unix epoch and 1601-01-01, in 100ns.
@@ -767,15 +1045,12 @@ fn md4_hash(data: &[u8]) -> [u8; 16] {
 
     let (mut a, mut b, mut c, mut d) = (0x67452301u32, 0xefcdab89u32, 0x98badcfeu32, 0x10325476u32);
 
-    for block in msg.chunks(64) {
+    for block in msg.chunks_exact(64) {
         let mut x = [0u32; 16];
-        for i in 0..16 {
-            x[i] = u32::from_le_bytes([
-                block[i * 4],
-                block[i * 4 + 1],
-                block[i * 4 + 2],
-                block[i * 4 + 3],
-            ]);
+        for (slot, word) in x.iter_mut().zip(block.chunks_exact(4)) {
+            if let [b0, b1, b2, b3] = *word {
+                *slot = u32::from_le_bytes([b0, b1, b2, b3]);
+            }
         }
         let (aa, bb, cc, dd) = (a, b, c, d);
 
@@ -860,10 +1135,9 @@ fn md4_hash(data: &[u8]) -> [u8; 16] {
     }
 
     let mut out = [0u8; 16];
-    out[0..4].copy_from_slice(&a.to_le_bytes());
-    out[4..8].copy_from_slice(&b.to_le_bytes());
-    out[8..12].copy_from_slice(&c.to_le_bytes());
-    out[12..16].copy_from_slice(&d.to_le_bytes());
+    for (dst, word) in out.chunks_exact_mut(4).zip([a, b, c, d]) {
+        dst.copy_from_slice(&word.to_le_bytes());
+    }
     out
 }
 
@@ -875,16 +1149,18 @@ fn hmac_md5(key: &[u8], data: &[u8]) -> [u8; 16] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
         let h = md5::compute(key);
-        key_block[..16].copy_from_slice(&h.0);
-    } else {
-        key_block[..key.len()].copy_from_slice(key);
+        if let Some(dst) = key_block.get_mut(..16) {
+            dst.copy_from_slice(&h.0);
+        }
+    } else if let Some(dst) = key_block.get_mut(..key.len()) {
+        dst.copy_from_slice(key);
     }
 
     let mut ipad = [0x36u8; 64];
     let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= key_block[i];
-        opad[i] ^= key_block[i];
+    for ((ip, op), &kb) in ipad.iter_mut().zip(opad.iter_mut()).zip(key_block.iter()) {
+        *ip ^= kb;
+        *op ^= kb;
     }
 
     let mut inner = ipad.to_vec();
@@ -931,33 +1207,26 @@ fn ber_len(buf: &mut Vec<u8>, len: usize) {
 }
 
 fn ber_read_len(data: &[u8], pos: &mut usize) -> Result<usize> {
-    if *pos >= data.len() {
-        anyhow::bail!("BER length: read past end of data");
-    }
-    let b = data[*pos];
+    let b = *data
+        .get(*pos)
+        .ok_or_else(|| anyhow!("BER length: read past end of data"))?;
     *pos += 1;
     if b < 0x80 {
         return Ok(usize::from(b));
     }
     let nb = usize::from(b & 0x7f);
     if nb == 0 {
-        // 0x80 is the BER indefinite-length form: it has no finite length
-        // to return, and treating it as length 0 silently misparsed the
-        // enclosing structure as empty.
         anyhow::bail!("BER length: indefinite length (0x80) unsupported");
     }
-    // BER allows up to 127 length octets, but anything past 8 (for 64-bit
-    // usize) would silently truncate via the cumulative left-shifts. Reject
-    // malformed inputs upfront rather than returning a quietly-wrong length.
     if nb > std::mem::size_of::<usize>() {
         anyhow::bail!("BER length field too large: {} octets", nb);
     }
     let mut val = 0usize;
     for _ in 0..nb {
-        if *pos >= data.len() {
-            anyhow::bail!("BER length: truncated multi-byte length");
-        }
-        val = (val << 8) | usize::from(data[*pos]);
+        let next = *data
+            .get(*pos)
+            .ok_or_else(|| anyhow!("BER length: truncated multi-byte length"))?;
+        val = (val << 8) | usize::from(next);
         *pos += 1;
     }
     Ok(val)
@@ -968,6 +1237,7 @@ fn build_ts_request(
     nego: Option<&[u8]>,
     auth: Option<&[u8]>,
     pubkey: Option<&[u8]>,
+    client_nonce: Option<&[u8]>,
 ) -> Vec<u8> {
     let mut inner = Vec::new();
 
@@ -1021,6 +1291,16 @@ fn build_ts_request(
         inner.extend(ctx3);
     }
 
+    if let Some(nonce) = client_nonce {
+        let mut octet = vec![0x04];
+        ber_len(&mut octet, nonce.len());
+        octet.extend(nonce);
+        let mut ctx5 = vec![0xA5];
+        ber_len(&mut ctx5, octet.len());
+        ctx5.extend(octet);
+        inner.extend(ctx5);
+    }
+
     let mut result = vec![0x30]; // SEQUENCE
     ber_len(&mut result, inner.len());
     result.extend(inner);
@@ -1029,16 +1309,11 @@ fn build_ts_request(
 
 fn parse_ts_request(data: &[u8]) -> Result<TsRequestData> {
     let mut pos = 0;
-    if pos >= data.len() || data[pos] != 0x30 {
+    if data.get(pos) != Some(&0x30) {
         return Err(anyhow!("Not a SEQUENCE"));
     }
     pos += 1;
     let seq_len = ber_read_len(data, &mut pos)?;
-    // `ber_read_len` accepts up to 8 length octets, so on a malicious server
-    // response `seq_len`/`field_len` can be near `usize::MAX`. Without checked
-    // arithmetic `pos + len` overflows: in debug it panics, and in release it
-    // wraps small and defeats the `> data.len()` guard so the following slice
-    // panics — which, with `panic = "abort"`, takes down the whole scanner.
     let seq_end = pos
         .checked_add(seq_len)
         .map_or(data.len(), |e| e.min(data.len()));
@@ -1051,7 +1326,9 @@ fn parse_ts_request(data: &[u8]) -> Result<TsRequestData> {
     };
 
     while pos < data.len() && pos < seq_end {
-        let tag = data[pos];
+        let Some(&tag) = data.get(pos) else {
+            break;
+        };
         pos += 1;
         let field_len = ber_read_len(data, &mut pos)?;
         let field_end = match pos.checked_add(field_len) {
@@ -1066,8 +1343,6 @@ fn parse_ts_request(data: &[u8]) -> Result<TsRequestData> {
         match tag {
             0xA0 => { /* version - skip */ }
             0xA1 => {
-                // negoTokens: SEQUENCE OF SEQUENCE { [0] OCTET STRING }
-                // Drill down to get the OCTET STRING content
                 result.nego_tokens = Some(extract_nested_octet(field_data)?);
             }
             0xA2 => {
@@ -1077,7 +1352,6 @@ fn parse_ts_request(data: &[u8]) -> Result<TsRequestData> {
                 result.pub_key_auth = Some(extract_octet(field_data)?);
             }
             0xA4 => {
-                // errorCode: INTEGER
                 if let Some(val) = extract_integer(field_data)? {
                     result.error_code = Some(val);
                 }
@@ -1091,36 +1365,35 @@ fn parse_ts_request(data: &[u8]) -> Result<TsRequestData> {
 
 fn extract_octet(data: &[u8]) -> Result<Vec<u8>> {
     let mut pos = 0;
-    if pos < data.len() && data[pos] == 0x04 {
+    if data.get(pos) == Some(&0x04) {
         pos += 1;
         let len = ber_read_len(data, &mut pos)?;
-        // checked_add: a server-controlled `len` near usize::MAX would otherwise
-        // overflow and slice-panic (abort).
         if let Some(end) = pos.checked_add(len)
-            && end <= data.len()
+            && let Some(slice) = data.get(pos..end)
         {
-            return Ok(data[pos..end].to_vec());
+            return Ok(slice.to_vec());
         }
     }
     Ok(data.to_vec())
 }
 
 fn extract_nested_octet(data: &[u8]) -> Result<Vec<u8>> {
-    // Drill: SEQUENCE { SEQUENCE { [0] OCTET_STRING { ... } } }
+    // Drill 4 ASN.1 layers: SEQUENCE OF -> SEQUENCE -> [0] -> OCTET STRING
     let mut pos = 0;
-    // Skip SEQUENCE tags
-    for _ in 0..3 {
-        if pos >= data.len() {
+    for _ in 0..4 {
+        let Some(&tag) = data.get(pos) else {
             return Ok(data.to_vec());
-        }
-        let tag = data[pos];
+        };
         if tag == 0x30 || tag == 0xA0 || tag == 0x04 {
             pos += 1;
             let len = ber_read_len(data, &mut pos)?;
             if tag == 0x04 {
-                let remaining = data.len() - pos;
+                let remaining = data.len().saturating_sub(pos);
                 let actual_len = len.min(remaining);
-                return Ok(data[pos..pos + actual_len].to_vec());
+                if let Some(slice) = data.get(pos..pos + actual_len) {
+                    return Ok(slice.to_vec());
+                }
+                return Ok(Vec::new());
             }
         } else {
             break;
@@ -1131,7 +1404,7 @@ fn extract_nested_octet(data: &[u8]) -> Result<Vec<u8>> {
 
 fn extract_integer(data: &[u8]) -> Result<Option<i64>> {
     let mut pos = 0;
-    if pos < data.len() && data[pos] == 0x02 {
+    if data.get(pos) == Some(&0x02) {
         pos += 1;
         let len = ber_read_len(data, &mut pos)?;
         // checked_add guards against a server-controlled `len` overflowing `pos`.
@@ -1276,7 +1549,7 @@ fn unwrap_spnego_response(data: &[u8]) -> Option<Vec<u8>> {
             );
             return None;
         }
-        return Some(data[pos..].to_vec());
+        return data.get(pos..).map(|s| s.to_vec());
     }
     None
 }

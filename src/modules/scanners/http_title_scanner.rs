@@ -4,7 +4,6 @@ use colored::Colorize;
 use regex::Regex;
 use reqwest::{Client, StatusCode, Url};
 use std::collections::HashSet;
-use std::fs;
 
 use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::utils::{
@@ -54,18 +53,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     let file_path =
         cfg_prompt_default("target_file", "Path to file with targets (optional)", "").await?;
-    if !file_path.is_empty() {
-        let file_targets = load_targets_from_file(&file_path)?;
-        targets.extend(file_targets);
-    }
 
     let check_http = cfg_prompt_yes_no("check_http", "Check HTTP (http://)?", true).await?;
     let check_https = cfg_prompt_yes_no("check_https", "Check HTTPS (https://)?", true).await?;
-
-    if !check_http && !check_https {
-        crate::mprintln!("[!] Neither HTTP nor HTTPS selected; nothing to scan.");
-        return Ok(outcome);
-    }
 
     let use_ports = cfg_prompt_yes_no(
         "use_ports",
@@ -81,10 +71,31 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         Vec::new()
     };
 
-    let timeout_secs =
-        cfg_prompt_int_range("timeout", "Request timeout in seconds", 10, 1, 120).await? as u64;
+    let timeout_secs_raw =
+        cfg_prompt_int_range("timeout", "Request timeout in seconds", 10, 1, 120).await?;
+    let timeout_secs = u64::try_from(timeout_secs_raw).unwrap_or(10);
     let save_output = cfg_prompt_yes_no("save_results", "Save results to file?", true).await?;
+    let output_path = if save_output {
+        let default_name = format!("http_title_scan_{}.txt", Utc::now().format("%Y%m%d_%H%M%S"));
+        Some(cfg_prompt_output_file("output_file", "Enter output file path", &default_name).await?)
+    } else {
+        None
+    };
     let verbose = cfg_prompt_yes_no("verbose", "Enable verbose output?", false).await?;
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    if !file_path.is_empty() {
+        let file_targets = load_targets_from_file(&file_path)?;
+        targets.extend(file_targets);
+    }
+
+    if !check_http && !check_https {
+        crate::mprintln!("[!] Neither HTTP nor HTTPS selected; nothing to scan.");
+        return Ok(outcome);
+    }
 
     let mut normalized = normalize_targets(targets, check_http, check_https);
     if !ports.is_empty() {
@@ -131,13 +142,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
         // Progress indicator
         if (idx + 1) % 10 == 0 || idx + 1 == total_targets {
+            let done_f64 = f64::from(u32::try_from(idx + 1).unwrap_or(u32::MAX));
+            let total_f64 = f64::from(u32::try_from(total_targets.max(1)).unwrap_or(u32::MAX));
             crate::mprint!(
                 "\r{}",
                 format!(
                     "[*] Progress: {}/{} ({:.0}%)",
                     idx + 1,
                     total_targets,
-                    ((idx + 1) as f64 / total_targets as f64) * 100.0
+                    (done_f64 / total_f64) * 100.0
                 )
                 .dimmed()
             );
@@ -147,7 +160,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         }
 
         ctx.rate_limit(url).await;
-        match fetch_title(&client, url, &title_re).await {
+        match fetch_title(&client, url, title_re).await {
             Ok(result) => {
                 if let Some(title) = &result.title {
                     crate::mprintln!("\r{}", format!("[+] {} -> {}", url, title).green());
@@ -218,17 +231,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("  Errors:         {}", error_count.to_string().red());
     crate::mprintln!("  Duration:       {:.2}s", elapsed.as_secs_f64());
     if elapsed.as_secs() > 0 {
+        let total_f64 = f64::from(u32::try_from(total_targets).unwrap_or(u32::MAX));
         crate::mprintln!(
             "  Rate:           {:.1} requests/s",
-            total_targets as f64 / elapsed.as_secs_f64()
+            total_f64 / elapsed.as_secs_f64()
         );
     }
 
-    if save_output {
-        let default_name = format!("http_title_scan_{}.txt", Utc::now().format("%Y%m%d_%H%M%S"));
-        let output_path =
-            cfg_prompt_output_file("output_file", "Enter output file path", &default_name).await?;
-        write_report(&output_path, &all_results)?;
+    if let Some(output_path) = output_path {
+        write_report(&output_path, &all_results).await?;
         crate::mprintln!("[*] Results saved to {}", output_path);
     }
 
@@ -260,13 +271,16 @@ async fn fetch_title(client: &Client, url: &str, title_re: &Regex) -> Result<Tit
     let start = std::time::Instant::now();
     let response = client.get(url).send().await.context("Request failed")?;
     let status = response.status();
-    let mut buffer = Vec::with_capacity(MAX_BODY);
+    let mut buffer = Vec::with_capacity(64 * 1024);
     let mut stream = response.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.context("Failed to read response stream")?;
-        buffer.extend_from_slice(&chunk);
+        let remaining = MAX_BODY.saturating_sub(buffer.len());
+        let take = chunk.len().min(remaining);
+        if let Some(slice) = chunk.get(..take) {
+            buffer.extend_from_slice(slice);
+        }
         if buffer.len() >= MAX_BODY {
-            buffer.truncate(MAX_BODY);
             break;
         }
     }
@@ -287,11 +301,13 @@ async fn fetch_title(client: &Client, url: &str, title_re: &Regex) -> Result<Tit
 }
 
 fn sanitize_title(raw: &str) -> String {
-    raw.lines()
+    let joined: String = raw
+        .lines()
         .map(|line| line.trim())
         .filter(|line| !line.is_empty())
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    crate::utils::sanitize::scrub_stored_text(&joined)
         .chars()
         .take(200)
         .collect()
@@ -330,7 +346,8 @@ fn normalize_targets(targets: Vec<String>, check_http: bool, check_https: bool) 
             continue;
         }
 
-        if target.starts_with("http://") || target.starts_with("https://") {
+        let lower = target.to_ascii_lowercase();
+        if lower.starts_with("http://") || lower.starts_with("https://") {
             if unique.insert(target.to_string()) {
                 normalized.push(target.to_string());
             }
@@ -338,14 +355,14 @@ fn normalize_targets(targets: Vec<String>, check_http: bool, check_https: bool) 
         }
 
         if check_https {
-            let https = format!("https://{}", target);
+            let https = crate::utils::sanitize::build_base_url("https", target, 443);
             if unique.insert(https.clone()) {
                 normalized.push(https);
             }
         }
 
         if check_http {
-            let http = format!("http://{}", target);
+            let http = crate::utils::sanitize::build_base_url("http", target, 80);
             if unique.insert(http.clone()) {
                 normalized.push(http);
             }
@@ -367,21 +384,28 @@ fn expand_targets_with_ports(targets: &[String], ports: &[u16]) -> Vec<String> {
     let mut seen = HashSet::new();
 
     for target in targets {
-        if let Ok(url) = Url::parse(target) {
-            for port in ports {
-                let mut candidate = url.clone();
-                if candidate.set_port(Some(*port)).is_ok() {
-                    let final_url = candidate.to_string();
-                    if seen.insert(final_url.clone()) {
-                        expanded.push(final_url);
+        match Url::parse(target) {
+            Ok(url) => {
+                for port in ports {
+                    let mut candidate = url.clone();
+                    if candidate.set_port(Some(*port)).is_ok() {
+                        let final_url = candidate.to_string();
+                        if seen.insert(final_url.clone()) {
+                            expanded.push(final_url);
+                        }
                     }
                 }
             }
-        } else {
-            for port in ports {
-                let final_url = crate::utils::network::format_host_port(target, *port);
-                if seen.insert(final_url.clone()) {
-                    expanded.push(final_url);
+            Err(e) => {
+                tracing::trace!(
+                    "target '{}' is not a full URL ({e}); expanding as host",
+                    target
+                );
+                for port in ports {
+                    let final_url = crate::utils::network::format_host_port(target, *port);
+                    if seen.insert(final_url.clone()) {
+                        expanded.push(final_url);
+                    }
                 }
             }
         }
@@ -390,7 +414,7 @@ fn expand_targets_with_ports(targets: &[String], ports: &[u16]) -> Vec<String> {
     expanded
 }
 
-fn write_report(path: &str, results: &[TitleResult]) -> Result<()> {
+async fn write_report(path: &str, results: &[TitleResult]) -> Result<()> {
     let mut lines = Vec::new();
     lines.push("HTTP Title Scanner Report".to_string());
     lines.push(format!("Generated at: {}", Utc::now()));
@@ -412,7 +436,9 @@ fn write_report(path: &str, results: &[TitleResult]) -> Result<()> {
         }
     }
 
-    fs::write(path, lines.join("\n")).with_context(|| format!("Failed to write report to {}", path))
+    tokio::fs::write(path, lines.join("\n"))
+        .await
+        .with_context(|| format!("Failed to write report to {}", path))
 }
 
 fn banner() {

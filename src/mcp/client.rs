@@ -70,14 +70,12 @@ impl McpClient {
         })
     }
 
-    /// Send the `initialize` handshake and return the server capabilities.
+    /// Send the `initialize` handshake, follow up with the required
+    /// `notifications/initialized` notification, and return the server
+    /// capabilities.
     pub async fn initialize(&mut self) -> Result<Value> {
-        let id = self.next_id();
-        Self::timed(
-            send_request(
-                self.stdin.as_mut().context("stdin unavailable")?,
-                &mut self.stdout,
-                id,
+        let result = self
+            .call_rpc(
                 "initialize",
                 Some(json!({
                     "protocolVersion": "2024-11-05",
@@ -87,27 +85,50 @@ impl McpClient {
                         "version": env!("CARGO_PKG_VERSION")
                     }
                 })),
-            ),
-            "initialize",
-        )
-        .await
+            )
+            .await?;
+
+        let notif = json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+        });
+        let send_res = {
+            let stdin = self.stdin.as_mut().context("stdin unavailable")?;
+            let notif_fut = async move {
+                let line = serde_json::to_string(&notif)
+                    .context("Failed to serialize notifications/initialized")?;
+                stdin
+                    .write_all(line.as_bytes())
+                    .await
+                    .context("Failed to write notifications/initialized")?;
+                stdin
+                    .write_all(b"\n")
+                    .await
+                    .context("Failed to write newline")?;
+                stdin
+                    .flush()
+                    .await
+                    .context("Failed to flush notifications/initialized")?;
+                Ok::<Value, anyhow::Error>(Value::Null)
+            };
+            Self::timed(notif_fut, "notifications/initialized").await
+        };
+        if let Err(e) = send_res {
+            drop(self.stdin.take());
+            return Err(e);
+        }
+        Ok(result)
     }
 
     /// List all tools offered by the remote server.
     pub async fn list_tools(&mut self) -> Result<Vec<Value>> {
-        let id = self.next_id();
-        let stdin = self.stdin.as_mut().context("stdin unavailable")?;
-        let result = Self::timed(
-            send_request(stdin, &mut self.stdout, id, "tools/list", None),
-            "tools/list",
-        )
-        .await?;
+        let result = self.call_rpc("tools/list", None).await?;
         // A response with no `tools` array is a protocol violation, not "the
         // server has no tools": returning an empty Vec here made a broken
         // server indistinguishable from a working one with nothing to offer.
-        let tools = result.get("tools").ok_or_else(|| {
-            anyhow::anyhow!("MCP tools/list response carries no 'tools' array")
-        })?;
+        let tools = result
+            .get("tools")
+            .ok_or_else(|| anyhow::anyhow!("MCP tools/list response carries no 'tools' array"))?;
         let tools = tools
             .as_array()
             .ok_or_else(|| anyhow::anyhow!("MCP tools/list 'tools' is not an array"))?;
@@ -116,60 +137,66 @@ impl McpClient {
 
     /// Call a tool on the remote server (30s timeout).
     pub async fn call_tool(&mut self, name: &str, args: Value) -> Result<Value> {
-        let id = self.next_id();
-        Self::timed(
-            send_request(
-                self.stdin.as_mut().context("stdin unavailable")?,
-                &mut self.stdout,
-                id,
-                "tools/call",
-                Some(json!({
-                    "name": name,
-                    "arguments": args
-                })),
-            ),
+        self.call_rpc(
             "tools/call",
+            Some(json!({
+                "name": name,
+                "arguments": args
+            })),
         )
         .await
     }
 
     /// List all resources offered by the remote server.
     pub async fn list_resources(&mut self) -> Result<Vec<Value>> {
-        let id = self.next_id();
-        let result = Self::timed(
-            send_request(
-                self.stdin.as_mut().context("stdin unavailable")?,
-                &mut self.stdout,
-                id,
-                "resources/list",
-                None,
-            ),
-            "resources/list",
-        )
-        .await?;
+        let result = self.call_rpc("resources/list", None).await?;
         let resources = result.get("resources").ok_or_else(|| {
             anyhow::anyhow!("MCP resources/list response carries no 'resources' array")
         })?;
-        let resources = resources.as_array().ok_or_else(|| {
-            anyhow::anyhow!("MCP resources/list 'resources' is not an array")
-        })?;
+        let resources = resources
+            .as_array()
+            .ok_or_else(|| anyhow::anyhow!("MCP resources/list 'resources' is not an array"))?;
         Ok(resources.clone())
     }
 
     /// Read a resource by URI from the remote server.
     pub async fn read_resource(&mut self, uri: &str) -> Result<Value> {
+        self.call_rpc("resources/read", Some(json!({ "uri": uri })))
+            .await
+    }
+
+    /// Execute one JSON-RPC request/response cycle under `DEFAULT_CALL_TIMEOUT`.
+    /// Poisons the stdio transport on timeout or framing/I/O errors so a
+    /// partially written request or unread oversized line cannot desynchronize
+    /// subsequent calls.
+    async fn call_rpc(&mut self, method: &str, params: Option<Value>) -> Result<Value> {
         let id = self.next_id();
-        Self::timed(
-            send_request(
-                self.stdin.as_mut().context("stdin unavailable")?,
-                &mut self.stdout,
-                id,
-                "resources/read",
-                Some(json!({ "uri": uri })),
-            ),
-            "resources/read",
+        let stdin = self
+            .stdin
+            .as_mut()
+            .context("MCP client transport closed or poisoned after an earlier error")?;
+        match tokio::time::timeout(
+            DEFAULT_CALL_TIMEOUT,
+            send_request(stdin, &mut self.stdout, id, method, params),
         )
         .await
+        {
+            Ok(Ok(val)) => Ok(val),
+            Ok(Err(SendError::ServerError(e))) => Err(e),
+            Ok(Err(SendError::Transport(e))) => {
+                drop(self.stdin.take());
+                Err(e)
+            }
+            Err(elapsed) => {
+                drop(self.stdin.take());
+                Err(anyhow::anyhow!(
+                    "MCP {} timed out after {}s ({})",
+                    method,
+                    DEFAULT_CALL_TIMEOUT.as_secs_f64(),
+                    elapsed
+                ))
+            }
+        }
     }
 
     /// Await one request/response round trip under the per-call budget.
@@ -213,14 +240,14 @@ impl McpClient {
                 return Ok(());
             }
             Ok(Err(e)) => {
-                eprintln!("[!] MCP server wait error: {}", e);
+                tracing::warn!("MCP server wait error: {}", e);
             }
             Err(e) => {
-                eprintln!("[!] MCP server did not exit within 5s ({e}), killing");
+                tracing::warn!("MCP server did not exit within 5s ({e}), killing");
             }
         }
         if let Err(e) = self.child.kill().await {
-            eprintln!("[!] Failed to kill MCP server: {}", e);
+            tracing::warn!("Failed to kill MCP server: {}", e);
         }
         Ok(())
     }
@@ -256,6 +283,13 @@ fn matched_result(response: &Value, id: u64) -> Result<Value> {
     }
 }
 
+enum SendError {
+    /// Server returned a well-formed JSON-RPC error object; framing is intact.
+    ServerError(anyhow::Error),
+    /// I/O, framing, UTF-8, JSON, or size-limit error; stream may be desynced.
+    Transport(anyhow::Error),
+}
+
 /// Send a JSON-RPC 2.0 request and read the response.
 async fn send_request(
     stdin: &mut ChildStdin,
@@ -263,7 +297,7 @@ async fn send_request(
     id: u64,
     method: &str,
     params: Option<Value>,
-) -> Result<Value> {
+) -> std::result::Result<Value, SendError> {
     // Build the JSON-RPC request object
     let mut request = json!({
         "jsonrpc": "2.0",
@@ -277,63 +311,114 @@ async fn send_request(
     }
 
     // Serialize and send as a single line
-    let line = serde_json::to_string(&request).context("Failed to serialize JSON-RPC request")?;
+    let line = serde_json::to_string(&request)
+        .context("Failed to serialize JSON-RPC request")
+        .map_err(SendError::Transport)?;
     stdin
         .write_all(line.as_bytes())
         .await
-        .context("Failed to write to child stdin")?;
+        .context("Failed to write to child stdin")
+        .map_err(SendError::Transport)?;
     stdin
         .write_all(b"\n")
         .await
-        .context("Failed to write newline")?;
-    stdin.flush().await.context("Failed to flush child stdin")?;
+        .context("Failed to write newline")
+        .map_err(SendError::Transport)?;
+    stdin
+        .flush()
+        .await
+        .context("Failed to flush child stdin")
+        .map_err(SendError::Transport)?;
 
     // Read response lines until we get one with a matching id.
-    // Servers may emit notifications (no id) interleaved with responses.
+    // Servers may emit notifications (no id) or server-initiated requests
+    // (both "method" and "id") interleaved with responses.
     // Bounded read: a malicious/buggy MCP server could otherwise stream an
     // unterminated multi-GB line and force the client to buffer it all into
     // memory (OOM). Cap each line like the server side does, and surface
     // non-UTF-8 instead of lossy-decoding it.
     const MAX_RESP_BYTES: usize = 16 * 1024 * 1024;
+    const MAX_RESP_BYTES_U64: u64 = 16 * 1024 * 1024;
     let mut raw: Vec<u8> = Vec::new();
     loop {
         raw.clear();
         let n = (&mut *stdout)
-            .take(MAX_RESP_BYTES as u64 + 1)
+            .take(MAX_RESP_BYTES_U64 + 1)
             .read_until(b'\n', &mut raw)
             .await
-            .context("Failed to read from child stdout")?;
+            .context("Failed to read from child stdout")
+            .map_err(SendError::Transport)?;
         if n == 0 {
-            anyhow::bail!(
+            return Err(SendError::Transport(anyhow::anyhow!(
                 "MCP server closed stdout before responding to request {}",
                 id
-            );
+            )));
         }
         if raw.len() > MAX_RESP_BYTES {
-            anyhow::bail!(
+            return Err(SendError::Transport(anyhow::anyhow!(
                 "MCP server response exceeded {} byte line limit",
                 MAX_RESP_BYTES
-            );
+            )));
         }
 
         let trimmed = match std::str::from_utf8(&raw) {
             Ok(s) => s.trim(),
-            Err(e) => anyhow::bail!("MCP server sent a non-UTF-8 response: {e}"),
+            Err(e) => {
+                return Err(SendError::Transport(anyhow::anyhow!(
+                    "MCP server sent a non-UTF-8 response: {e}"
+                )));
+            }
         };
         if trimmed.is_empty() {
             continue;
         }
 
-        let response: Value =
-            serde_json::from_str(trimmed).context("Failed to parse JSON-RPC response")?;
+        let response: Value = serde_json::from_str(trimmed)
+            .context("Failed to parse JSON-RPC response")
+            .map_err(SendError::Transport)?;
 
-        // Check if this is a response (has "id") matching our request
+        // Messages carrying "method" are notifications or server-initiated
+        // requests — never responses to our pending call, even if their id
+        // happens to match ours.
+        if response.get("method").is_some() {
+            if let Some(req_id) = response.get("id") {
+                let reply = json!({
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "error": {
+                        "code": -32601,
+                        "message": "Method not supported by client"
+                    }
+                });
+                let reply_line = serde_json::to_string(&reply)
+                    .context("Failed to serialize server-request error reply")
+                    .map_err(SendError::Transport)?;
+                stdin
+                    .write_all(reply_line.as_bytes())
+                    .await
+                    .context("Failed to write error reply to child stdin")
+                    .map_err(SendError::Transport)?;
+                stdin
+                    .write_all(b"\n")
+                    .await
+                    .context("Failed to write newline")
+                    .map_err(SendError::Transport)?;
+                stdin
+                    .flush()
+                    .await
+                    .context("Failed to flush child stdin")
+                    .map_err(SendError::Transport)?;
+            }
+            continue;
+        }
+
+        // Check if this is a response (no "method", has "id") matching our request
         if let Some(resp_id) = response.get("id")
             && resp_id.as_u64() == Some(id)
         {
-            return matched_result(&response, id);
+            return matched_result(&response, id).map_err(SendError::ServerError);
         }
-        // Not our response (notification or different id) -- skip and keep reading
+        // Different response id -- skip and keep reading
     }
 }
 
@@ -368,10 +453,13 @@ mod tests {
     #[test]
     fn wellformed_response_round_trips() {
         let ok = json!({"jsonrpc": "2.0", "id": 1, "result": {"tools": []}});
-        assert_eq!(matched_result(&ok, 1).unwrap_or(Value::Null), json!({"tools": []})); // audit-allow: test
+        let got_ok = matched_result(&ok, 1).unwrap_or(Value::Null);
+        assert_eq!(got_ok, json!({"tools": []})); // audit-allow: test
         let explicit_null = json!({"jsonrpc": "2.0", "id": 2, "result": null});
-        assert_eq!(matched_result(&explicit_null, 2).unwrap_or(json!("x")), Value::Null); // audit-allow: test
-        let failed = json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32601, "message": "nope"}});
+        let got_null = matched_result(&explicit_null, 2).unwrap_or(json!("x"));
+        assert_eq!(got_null, Value::Null); // audit-allow: test
+        let failed =
+            json!({"jsonrpc": "2.0", "id": 3, "error": {"code": -32601, "message": "nope"}});
         let err = matched_result(&failed, 3).expect_err("an error response must fail"); // audit-allow: test
         assert!(err.to_string().contains("-32601")); // audit-allow: test
         assert!(err.to_string().contains("nope")); // audit-allow: test

@@ -59,8 +59,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Resolve host/port (brackets IPv6 literals so reqwest gets a valid URL) and
     // report the port the probe actually used instead of a hardcoded 80.
-    let (host, port) = crate::utils::creds_helper::parse_host_port(target, 80)?;
-    let url = format!("http://{}:{}/login", host, port);
+    let (host, port) = crate::utils::creds_helper::parse_host_port(
+        target,
+        crate::utils::creds_helper::effective_port(80),
+    )?;
+    if ctx.prompt_only || ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
+    let scheme = crate::utils::exploit_helper::scheme_for(port);
+    let base = crate::utils::sanitize::build_base_url(scheme, &host, port);
+    let url = format!("{base}/login");
     let client = crate::utils::build_http_client(Duration::from_secs(DEFAULT_TIMEOUT_SECS))?;
 
     let resp = client
@@ -70,6 +78,10 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .await
         .context("Failed to send login request")?;
     let authed_ok = resp.status().is_success();
+
+    if ctx.is_cancelled() {
+        return Ok(ModuleOutcome::ok());
+    }
 
     // A bare 2xx on /login is usually just the login page rendering — it does NOT
     // prove the credentials worked. Confirm an UNauthenticated request is rejected
@@ -94,9 +106,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         // Persist discovered credential to the framework's credential store.
         // The scheduler also routes the Finding below into LootStore.
         if crate::cred_store::store_credential(crate::cred_store::NewCred {
-            host: target,
-            port: 80,
-            service: "http",
+            host: &host,
+            port,
+            service: scheme,
             username: "admin",
             secret: "admin",
             cred_type: crate::cred_store::CredType::Password,
@@ -112,8 +124,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
             kind: FindingKind::Credential,
             message: format!("HTTP basic auth admin:admin succeeded at {}", url),
             data: Some(serde_json::json!({
-                "service": "http",
-                "port": 80,
+                "service": scheme,
+                "port": port,
                 "username": "admin",
                 "password": "admin",
                 "url": url,

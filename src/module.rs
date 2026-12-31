@@ -120,9 +120,13 @@ impl Target {
             .strip_prefix("seq:")
             .or_else(|| lower.strip_prefix("sequential:"))
         {
-            let ip: std::net::Ipv4Addr = rest.trim().parse().map_err(|e| {
-                anyhow::anyhow!("invalid sequential start IP '{}': {e}", rest.trim())
-            })?;
+            let rest = rest.trim();
+            if rest.is_empty() {
+                return Ok(Target::Sequential(FIRST_PUBLIC_IPV4));
+            }
+            let ip: std::net::Ipv4Addr = rest
+                .parse()
+                .map_err(|e| anyhow::anyhow!("invalid sequential start IP '{}': {e}", rest))?;
             return Ok(Target::Sequential(u32::from(ip)));
         }
         if trimmed.contains(',') {
@@ -133,11 +137,17 @@ impl Target {
                 .filter(|s| !s.is_empty())
                 .take(MAX + 1)
                 .collect();
+            if parts.is_empty() {
+                anyhow::bail!("Target list cannot be empty");
+            }
             if parts.len() > MAX {
                 anyhow::bail!("Too many comma-separated targets (max {})", MAX);
             }
             if parts.len() == 1 {
-                return Self::parse(parts[0]);
+                if let Some(only) = parts.first() {
+                    return Self::parse(only);
+                }
+                anyhow::bail!("Target list cannot be empty");
             }
             let mut out = Vec::with_capacity(parts.len());
             for p in parts {
@@ -146,10 +156,23 @@ impl Target {
             return Ok(Target::Multi(out));
         }
         // File targets must be detected before normalize_target rejects them
-        // as containing path traversal. Only honour them when they actually
-        // exist on disk and aren't a CIDR.
-        if !crate::utils::is_subnet_target(trimmed) && std::path::Path::new(trimmed).is_file() {
-            return Ok(Target::File(PathBuf::from(trimmed)));
+        // as containing path traversal. In API/MCP/remote multi-tenant mode,
+        // local file targets are strictly forbidden so remote callers cannot
+        // read server-local files (e.g. /etc/passwd, pq_host_key) or bypass
+        // SSRF filtering via file contents.
+        let remote_api = crate::config::get_module_config().api_mode
+            || crate::tenant::current_tenant_id().is_some();
+        if !crate::utils::is_subnet_target(trimmed) {
+            let candidate = std::path::Path::new(trimmed);
+            if !remote_api && candidate.is_file() {
+                return Ok(Target::File(PathBuf::from(trimmed)));
+            }
+            if remote_api && (trimmed.starts_with('/') || trimmed.contains("..")) {
+                anyhow::bail!(
+                    "File path targets ('{}') are not permitted in API/MCP mode",
+                    trimmed
+                );
+            }
         }
         if crate::utils::is_subnet_target(trimmed) {
             return Ok(Target::Cidr(crate::utils::normalize_target(trimmed)?));
@@ -505,23 +528,31 @@ impl ModuleCtx {
         self.cancel.is_cancelled()
     }
 
-    /// Convert into a `RunContext` for executing legacy modules.
+    /// Convert into a `RunContext` for executing modules.
     pub fn build_run_context(&self, target_str: String) -> crate::context::RunContext {
         let mut cfg = crate::config::get_module_config();
-        // Surface ModuleOptions into custom_prompts so legacy `cfg_prompt_*`
-        // callers see the operator's answers without further plumbing.
-        //
-        // `entry().or_insert_with()`, NOT `insert()`: `cfg` already carries the
-        // *per-request* `custom_prompts` an API/WS caller supplied, and the
-        // documented precedence is per-request → global options → stdin.
-        // Overwriting here meant a caller's explicit `{"prompts":{"port":"8080"}}`
-        // was silently replaced by the tenant-wide `setg port 22` whenever
-        // `commands::run_module` seeded ModuleOptions from `setg` — the exact
-        // inversion the precedence order exists to prevent.
+        // Canonicalise existing per-request `custom_prompts` keys first so a
+        // caller's `RPORT`/`THREADS` cannot be shadowed by canonical `port`/
+        // `concurrency` from `ModuleOptions`.
+        let mut canonical_prompts =
+            std::collections::HashMap::with_capacity(cfg.custom_prompts.len());
+        let mut raw_entries: Vec<(String, String)> = cfg.custom_prompts.into_iter().collect();
+        raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, v) in raw_entries {
+            let ck = crate::options::canonical_key(&k);
+            canonical_prompts.entry(ck).or_insert(v);
+        }
+        cfg.custom_prompts = canonical_prompts;
+        // Surface non-reserved ModuleOptions into custom_prompts only when not
+        // already provided per-request. Never promote `target` or `__*` keys
+        // above `RunContext.target`: promoting a stale global `target` into
+        // `custom_prompts` would override every per-host fan-out target.
         for (k, v) in self.options.iter() {
-            cfg.custom_prompts
-                .entry(k.clone())
-                .or_insert_with(|| v.clone());
+            let ck = crate::options::canonical_key(k);
+            if ck == "target" || ck.starts_with("__") {
+                continue;
+            }
+            cfg.custom_prompts.entry(ck).or_insert_with(|| v.clone());
         }
         let mut rc = if let Some(cache) = &self.prompt_cache {
             crate::context::RunContext::with_prompt_cache(cfg, cache.clone(), target_str)
@@ -626,14 +657,26 @@ pub fn find(path: &str) -> Option<Box<dyn Module>> {
     let path = path.trim().to_ascii_lowercase();
     let path = path.as_str();
     let (maybe_cat, body) = match path.split_once('/') {
-        Some((c, rest)) if Category::parse(c).is_some() => (Some(c), rest),
-        _ => (None, path),
+        Some((c, rest)) => match Category::parse(c) {
+            Some(cat) => (Some(cat), rest),
+            None => (None, path),
+        },
+        None => (None, path),
     };
+    // Collect in deterministic sorted order (`category/name`) so linker
+    // inventory iteration order never causes non-deterministic resolution.
+    let mut entries: Vec<&'static ModuleEntry> = registered().collect();
+    entries.sort_by(|a, b| {
+        a.category
+            .as_str()
+            .cmp(b.category.as_str())
+            .then_with(|| a.name.cmp(b.name))
+    });
+
     // Pass 1: exact match on entry.name (with optional category constraint).
-    for entry in registered() {
-        if let Some(c) = maybe_cat
-            && entry.category.as_str() != c
-            && Category::parse(c) != Some(entry.category)
+    for entry in &entries {
+        if let Some(cat) = maybe_cat
+            && entry.category != cat
         {
             continue;
         }
@@ -641,28 +684,35 @@ pub fn find(path: &str) -> Option<Box<dyn Module>> {
             return Some((entry.factory)());
         }
     }
-    // Pass 2: short-leaf match — final segment after the last `/` in `entry.name`.
-    // First match wins (documented contract); if the leaf is ambiguous we warn
-    // with the full candidate list but still return the FIRST registered match
-    // so callers get a deterministic module instead of whichever came last.
-    if maybe_cat.is_none() {
+    // Pass 2: category + leaf match (`exploits/wpair` -> `exploits/bluetooth/wpair`)
+    // and bare leaf match (`wpair`). Matches `commands::resolve_full_path` so
+    // every path accepted by `use` also resolves in `run_module` and `info`.
+    let needle_leaf = if maybe_cat.is_some() { body } else { path };
+    if !needle_leaf.contains('/') {
         let mut found: Option<Box<dyn Module>> = None;
         let mut matches: Vec<String> = Vec::new();
-        for entry in registered() {
+        for entry in &entries {
+            if let Some(cat) = maybe_cat
+                && entry.category != cat
+            {
+                continue;
+            }
             let leaf = entry.name.rsplit('/').next().unwrap_or(entry.name);
-            if leaf == path {
+            if leaf == needle_leaf {
                 matches.push(format!("{}/{}", entry.category.as_str(), entry.name));
                 if found.is_none() {
                     found = Some((entry.factory)());
                 }
             }
         }
-        if matches.len() > 1 {
+        if matches.len() > 1
+            && let Some(first) = matches.first()
+        {
             tracing::warn!(
                 "ambiguous module name '{}': matches multiple modules ({}) — using '{}'; use a full path to disambiguate",
                 path,
                 matches.join(", "),
-                matches[0]
+                first
             );
         }
         return found;
@@ -866,15 +916,15 @@ macro_rules! __register_native_module_impl {
                 ctx: &$crate::module::ModuleCtx,
             ) -> ::anyhow::Result<$crate::module::ModuleOutcome> {
                 let t = ctx.target.as_legacy_str();
-                let rc = ctx.build_run_context(t.clone());
+                let spawn_guard = $crate::context::SpawnGuard::new();
+                let rc = ctx
+                    .build_run_context(t.clone())
+                    .with_spawn_tracker(spawn_guard.weak());
                 let ctx_arc = ::std::sync::Arc::new(rc);
                 let result = $crate::context::RUN_CONTEXT
-                    .scope(ctx_arc, async move {
-                        let r = run(&t).await;
-                        $crate::context::abort_all_spawned().await;
-                        r
-                    })
+                    .scope(ctx_arc, async move { run(&t).await })
                     .await;
+                spawn_guard.abort_and_drain().await;
                 result?;
                 ::std::result::Result::Ok($crate::module::ModuleOutcome::ok())
             }
@@ -932,19 +982,20 @@ macro_rules! __register_native_module_impl {
                 ctx: &$crate::module::ModuleCtx,
             ) -> ::anyhow::Result<$crate::module::ModuleOutcome> {
                 // Keep `RunContext` scope so `cfg_prompt_*` / `is_cancelled()`
-                // helpers used inside the body still resolve. Pass the
-                // canonical target string for compatibility with helpers
-                // that read `RunContext.target`.
+                // helpers used inside the body still resolve. `SpawnGuard`
+                // owns the JoinSet outside `Arc<RunContext>` so dropping this
+                // future on timeout/cancel aborts child tasks with no Arc cycle.
                 let t = ctx.target.as_legacy_str();
-                let rc = ctx.build_run_context(t);
+                let spawn_guard = $crate::context::SpawnGuard::new();
+                let rc = ctx
+                    .build_run_context(t)
+                    .with_spawn_tracker(spawn_guard.weak());
                 let ctx_arc = ::std::sync::Arc::new(rc);
-                let outcome = $crate::context::RUN_CONTEXT
-                    .scope(ctx_arc, async move {
-                        let r = run(ctx).await;
-                        $crate::context::abort_all_spawned().await;
-                        r
-                    })
-                    .await?;
+                let result = $crate::context::RUN_CONTEXT
+                    .scope(ctx_arc, async move { run(ctx).await })
+                    .await;
+                spawn_guard.abort_and_drain().await;
+                let outcome = result?;
                 ::std::result::Result::Ok(outcome)
             }
         }
@@ -989,15 +1040,16 @@ macro_rules! __register_native_module_impl {
                 ctx: &$crate::module::ModuleCtx,
             ) -> ::anyhow::Result<$crate::module::ModuleOutcome> {
                 let t = ctx.target.as_legacy_str();
-                let rc = ctx.build_run_context(t);
+                let spawn_guard = $crate::context::SpawnGuard::new();
+                let rc = ctx
+                    .build_run_context(t)
+                    .with_spawn_tracker(spawn_guard.weak());
                 let ctx_arc = ::std::sync::Arc::new(rc);
-                let outcome = $crate::context::RUN_CONTEXT
-                    .scope(ctx_arc, async move {
-                        let r = run(ctx).await;
-                        $crate::context::abort_all_spawned().await;
-                        r
-                    })
-                    .await?;
+                let result = $crate::context::RUN_CONTEXT
+                    .scope(ctx_arc, async move { run(ctx).await })
+                    .await;
+                spawn_guard.abort_and_drain().await;
+                let outcome = result?;
                 ::std::result::Result::Ok(outcome)
             }
         }
@@ -1021,35 +1073,34 @@ mod tests {
         // marker as `random` — they must not fall through and become a
         // hostname.
         for input in ["random", "RANDOM", "Random", "rAnDoM", "  RANDOM  "] {
-            let parsed = Target::parse(input);
-            assert!( // audit-allow: test
-                matches!(parsed, Ok(Target::Random)),
-                "'{input}' should parse to Target::Random"
-            );
+            let is_rand = matches!(Target::parse(input), Ok(Target::Random));
+            assert!(is_rand, "'{input}' should parse to Target::Random"); // audit-allow: test
         }
         for input in ["0.0.0.0/0", "0.0.0.0"] {
-            assert!( // audit-allow: test
-                matches!(Target::parse(input), Ok(Target::Random)),
-                "'{input}' should parse to Target::Random"
-            );
+            let is_rand = matches!(Target::parse(input), Ok(Target::Random));
+            assert!(is_rand, "'{input}' should parse to Target::Random"); // audit-allow: test
         }
         // A hostname that merely *contains* the marker stays a host.
-        assert!(matches!( // audit-allow: test
+        let is_single = matches!(
             Target::parse("randomhost.example.com"),
             Ok(Target::Single(_))
-        ));
+        );
+        assert!(is_single); // audit-allow: test
     }
 
     #[test]
     fn sequential_marker_is_case_insensitive() {
-        assert!(matches!( // audit-allow: test
+        let is_seq = matches!(
             Target::parse("SEQ"),
             Ok(Target::Sequential(FIRST_PUBLIC_IPV4))
-        ));
-        assert!(matches!( // audit-allow: test
+        );
+        assert!(is_seq); // audit-allow: test
+        let expected_ip = u32::from(std::net::Ipv4Addr::new(8, 8, 8, 8));
+        let is_seq_ip = matches!(
             Target::parse("Sequential:8.8.8.8"),
-            Ok(Target::Sequential(ip)) if ip == u32::from(std::net::Ipv4Addr::new(8, 8, 8, 8))
-        ));
+            Ok(Target::Sequential(ip)) if ip == expected_ip
+        );
+        assert!(is_seq_ip); // audit-allow: test
     }
 
     #[test]
@@ -1129,9 +1180,7 @@ mod tests {
         assert_eq!(find(&messy).map(|m| m.info().name), canonical); // audit-allow: test
         // A pure leaf lookup still works case-insensitively.
         let leaf = entry.name.rsplit('/').next().unwrap_or(entry.name);
-        assert!( // audit-allow: test
-            find(&leaf.to_ascii_uppercase()).is_some(),
-            "leaf '{leaf}' should be findable in any case"
-        );
+        let found_leaf = find(&leaf.to_ascii_uppercase()).is_some();
+        assert!(found_leaf, "leaf '{leaf}' should be findable"); // audit-allow: test
     }
 }

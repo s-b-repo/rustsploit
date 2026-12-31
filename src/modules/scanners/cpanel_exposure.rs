@@ -14,7 +14,7 @@ use crate::module::{Finding, FindingKind, ModuleCtx, ModuleOutcome};
 use crate::module_info::{ModuleInfo, ModuleRank};
 use crate::utils::{build_http_client, cfg_prompt_int_range, cfg_prompt_yes_no};
 
-const HTTP_TIMEOUT_SECS: u64 = 8;
+const DEFAULT_TIMEOUT_SECS: i64 = 8;
 
 const PANEL_PORTS: &[(u16, &str, bool)] = &[
     (2082, "cPanel (HTTP)", false),
@@ -74,20 +74,16 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("cpanel_exposure requires a single-host target")?;
-    display_banner();
-    let host = sanitize_host(target);
-    crate::mprintln!("{}", format!("[*] Target host: {}", host).cyan());
 
-    let mut outcome = ModuleOutcome::ok();
-
-    let timeout_secs = cfg_prompt_int_range(
+    let timeout_raw = cfg_prompt_int_range(
         "timeout",
         "Per-port HTTP timeout (seconds)",
-        HTTP_TIMEOUT_SECS as i64,
+        DEFAULT_TIMEOUT_SECS,
         2,
         60,
     )
-    .await? as u64;
+    .await?;
+    let timeout_secs = u64::try_from(timeout_raw.clamp(2, 60)).unwrap_or(8);
     let include_aux = cfg_prompt_yes_no(
         "include_aux_ports",
         "Probe 8888/8889 in addition to 2082-2096?",
@@ -95,33 +91,49 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     )
     .await?;
 
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
+    let host = crate::utils::sanitize::sanitize_host(target);
+    if host.is_empty() {
+        anyhow::bail!("cpanel_exposure: empty host after sanitizing '{}'", target);
+    }
+
+    display_banner();
+    crate::mprintln!("{}", format!("[*] Target host: {}", host).cyan());
+
+    let mut outcome = ModuleOutcome::ok();
     let client = build_http_client(Duration::from_secs(timeout_secs))
         .context("Failed to build HTTP client")?;
 
     let mut exposed = 0usize;
     crate::mprintln!();
     for &(port, label, https) in PANEL_PORTS {
+        if ctx.is_cancelled() {
+            break;
+        }
         if !include_aux && (port == 8888 || port == 8889) {
             continue;
         }
         let scheme = if https { "https" } else { "http" };
-        let url = format!("{}://{}:{}/", scheme, host, port);
+        let url = format!(
+            "{}/",
+            crate::utils::sanitize::build_base_url(scheme, &host, port)
+        );
         ctx.rate_limit(&host).await;
         match client.get(&url).send().await {
             Ok(resp) => {
                 let status = resp.status();
-                let server = resp
-                    .headers()
-                    .get("server")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("?")
-                    .to_string();
-                let location = resp
-                    .headers()
-                    .get("location")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
+                let raw_server = crate::utils::header_string(resp.headers(), "server");
+                let server = if raw_server.is_empty() {
+                    "?".to_string()
+                } else {
+                    crate::utils::sanitize::scrub_stored_text(&raw_server)
+                };
+                let location = crate::utils::sanitize::scrub_stored_text(
+                    &crate::utils::header_string(resp.headers(), "location"),
+                );
                 let body = match crate::utils::network::read_http_body_text_capped(
                     resp,
                     crate::utils::safe_io::DEFAULT_BODY_CAP,
@@ -134,7 +146,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                         String::new()
                     }
                 };
-                let title = extract_title(&body).unwrap_or_else(|| "<no title>".into());
+                let title = extract_title(&body)
+                    .map(|t| crate::utils::sanitize::scrub_stored_text(&t))
+                    .unwrap_or_else(|| "<no title>".into());
                 let looks_panel = title_indicates_panel(&title)
                     || server.to_ascii_lowercase().contains("cpsrvd")
                     || location.contains(":2087")
@@ -142,6 +156,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     || location.contains(":2096");
                 if status.is_success() || status.is_redirection() || looks_panel {
                     exposed += 1;
+                    let host_port = crate::utils::network::format_host_port(&host, port);
                     let line = format!(
                         "Exposed: {} ({}): status={} server='{}' title='{}'{}",
                         url,
@@ -159,10 +174,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     outcome.findings.push(Finding {
                         target: host.clone(),
                         kind: FindingKind::OpenPort,
-                        message: format!(
-                            "Exposed {} on {}:{} (server={})",
-                            label, host, port, server
-                        ),
+                        message: format!("Exposed {} on {} (server={})", label, host_port, server),
                         data: Some(serde_json::json!({
                             "host": host,
                             "port": port,
@@ -202,24 +214,17 @@ fn title_indicates_panel(title: &str) -> bool {
 fn extract_title(body: &str) -> Option<String> {
     let lower = body.to_ascii_lowercase();
     let start = lower.find("<title")?;
-    let after_open = body[start..].find('>')? + start + 1;
-    let end = body[after_open..].to_ascii_lowercase().find("</title>")? + after_open;
-    Some(body[after_open..end].trim().to_string())
+    let after_open = body.get(start..)?.find('>')? + start + 1;
+    let end = body
+        .get(after_open..)?
+        .to_ascii_lowercase()
+        .find("</title>")?
+        + after_open;
+    Some(body.get(after_open..end)?.trim().to_string())
 }
 
 fn redact_err(s: &str) -> String {
     s.replace('\n', " ").chars().take(200).collect()
-}
-
-fn sanitize_host(target: &str) -> String {
-    let t = target.trim();
-    let t = t
-        .strip_prefix("https://")
-        .or_else(|| t.strip_prefix("http://"))
-        .unwrap_or(t);
-    let t = t.split('/').next().unwrap_or(t);
-    let t = t.split(':').next().unwrap_or(t);
-    t.to_string()
 }
 
 crate::register_native_module!(crate::module::Category::Scanners, "cpanel_exposure", native);

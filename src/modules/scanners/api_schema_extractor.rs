@@ -39,14 +39,19 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         .target
         .as_single()
         .context("requires single-host target")?;
-    let timeout = Duration::from_secs(
-        cfg_prompt_int_range("timeout", "Timeout (seconds)", 10, 1, 30).await? as u64,
-    );
+    let timeout_secs = cfg_prompt_int_range("timeout", "Timeout (seconds)", 10, 1, 30).await?;
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+    let timeout = Duration::from_secs(u64::try_from(timeout_secs).unwrap_or(10));
     let client = build_http_client(timeout).context("build http client")?;
-    let base_url = if target.starts_with("http") {
-        target.to_string()
+    let lowered = target.trim().to_ascii_lowercase();
+    let base_url = if lowered.starts_with("http://") || lowered.starts_with("https://") {
+        target.trim().trim_end_matches('/').to_string()
     } else {
-        format!("https://{}", target)
+        let (host, port) = crate::utils::creds_helper::parse_host_port(target, 443)?;
+        let scheme = crate::utils::exploit_helper::scheme_for(port);
+        crate::utils::sanitize::build_base_url(scheme, &host, port)
     };
     let mut outcome = ModuleOutcome::ok();
     let mut found_schemas: Vec<String> = Vec::new();
@@ -66,6 +71,9 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         let url = format!("{}{}", base_url, path);
         match tokio::time::timeout(timeout, client.get(&url).send()).await {
             Ok(Ok(resp)) => {
+                if !resp.status().is_success() {
+                    continue;
+                }
                 let body = match crate::utils::network::read_http_body_text_capped(
                     resp,
                     crate::utils::safe_io::DEFAULT_BODY_CAP,
@@ -90,35 +98,51 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                     );
                     found_schemas.push(path.to_string());
                     // Extract endpoint paths from JSON
-                    if let Ok(json) = serde_json::from_str::<serde_json::Value>(&body) {
-                        if let Some(paths) = json.get("paths") {
-                            if let Some(paths_obj) = paths.as_object() {
+                    match serde_json::from_str::<serde_json::Value>(&body) {
+                        Ok(json) => {
+                            if let Some(paths) = json.get("paths")
+                                && let Some(paths_obj) = paths.as_object()
+                            {
                                 crate::mprintln!(
                                     "{}",
                                     format!("  [*] {} documented endpoints:", paths_obj.len())
                                         .cyan()
                                 );
                                 for (endpoint, _) in paths_obj.iter().take(20) {
-                                    crate::mprintln!("    - {}", endpoint);
+                                    let safe_endpoint =
+                                        crate::utils::sanitize::scrub_stored_text(endpoint);
+                                    crate::mprintln!("    - {}", safe_endpoint);
                                 }
                             }
+                        }
+                        Err(e) => {
+                            tracing::trace!(
+                                "API schema at {} is not JSON (may be YAML): {e}",
+                                path
+                            );
                         }
                     }
                     outcome.findings.push(Finding {
                         target: target.to_string(),
                         kind: FindingKind::Note,
-                        message: format!("API schema at {}{} ({} bytes)", target, path, body.len()),
+                        message: format!("API schema at {} ({} bytes)", url, body.len()),
                         data: Some(
                             serde_json::json!({"host": target, "path": path, "bytes": body.len()}),
                         ),
                     });
-                } else if body.contains("openid-configuration") {
+                } else if body.contains("openid-configuration")
+                    || (*path == "/.well-known/openid-configuration"
+                        && body.contains("\"issuer\"")
+                        && (body.contains("\"authorization_endpoint\"")
+                            || body.contains("\"jwks_uri\"")
+                            || body.contains("\"token_endpoint\"")))
+                {
                     crate::mprintln!("{}", format!("[+] OIDC discovery at {}", path).green());
-                    found_schemas.push(format!("{}/.well-known/openid-configuration", target));
+                    found_schemas.push(url.clone());
                     outcome.findings.push(Finding {
                         target: target.to_string(),
                         kind: FindingKind::Note,
-                        message: format!("OIDC discovery at {}{}", target, path),
+                        message: format!("OIDC discovery at {}", url),
                         data: Some(serde_json::json!({"host": target, "type": "oidc"})),
                     });
                 }

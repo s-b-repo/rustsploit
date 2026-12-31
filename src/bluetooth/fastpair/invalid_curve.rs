@@ -42,8 +42,10 @@ pub const INVALID_CURVE_POINT_Y: [u8; 32] = [
 /// what a Key-Based Pairing payload's public-key field carries.
 pub fn invalid_curve_point_raw64() -> [u8; 64] {
     let mut out = [0u8; 64];
-    out[..32].copy_from_slice(&INVALID_CURVE_POINT_X);
-    out[32..].copy_from_slice(&INVALID_CURVE_POINT_Y);
+    if let Some((x_dst, y_dst)) = out.split_at_mut_checked(32) {
+        x_dst.copy_from_slice(&INVALID_CURVE_POINT_X);
+        y_dst.copy_from_slice(&INVALID_CURVE_POINT_Y);
+    }
     out
 }
 
@@ -166,7 +168,9 @@ fn minimal_hex(fe: &FieldElement) -> String {
 fn candidate_secret(x: &FieldElement) -> [u8; 16] {
     let digest = Sha256::digest(minimal_hex(x).as_bytes());
     let mut out = [0u8; 16];
-    out.copy_from_slice(&digest[..16]);
+    if let Some(prefix) = digest.get(..16) {
+        out.copy_from_slice(prefix);
+    }
     out
 }
 
@@ -214,10 +218,9 @@ mod tests {
     /// computes.
     #[test]
     fn the_rogue_point_is_off_curve() {
-        let Some((x, y)) =
-            parse_point(&INVALID_CURVE_POINT_X, &INVALID_CURVE_POINT_Y).expect("point parses") // audit-allow: test
-        // audit-allow: test
-        else {
+        let parsed = parse_point(&INVALID_CURVE_POINT_X, &INVALID_CURVE_POINT_Y);
+        let opt = parsed.expect("point parses"); // audit-allow: test
+        let Some((x, y)) = opt else {
             panic!("the rogue point should not be the identity"); // audit-allow: test
         };
         let b = field(&CURVE_B).expect("b"); // audit-allow: test
@@ -227,7 +230,9 @@ mod tests {
 
         // The twist is y² = x³ - 3x + b' with b' = b + 4.
         let mut four_bytes = [0u8; 32];
-        four_bytes[31] = 4;
+        if let Some(last) = four_bytes.last_mut() {
+            *last = 4;
+        }
         let four = field(&four_bytes).expect("4"); // audit-allow: test
         let on_twist = bool::from((y.square() - (x.square() * x + a * x + b + four)).is_zero());
         assert!(on_twist, "the point should lie on the quadratic twist"); // audit-allow: test
@@ -253,11 +258,13 @@ mod tests {
         let point = parse_point(&INVALID_CURVE_POINT_X, &INVALID_CURVE_POINT_Y).expect("point"); // audit-allow: test
         let x1 = mul(1, point).expect("1*P").expect("not identity").0; // audit-allow: test
         let x2 = mul(2, point).expect("2*P").expect("not identity").0; // audit-allow: test
-        assert_eq!(secrets[0], candidate_secret(&x1)); // audit-allow: test
-        assert_eq!(secrets[1], candidate_secret(&x2)); // audit-allow: test
+        let s0 = secrets.first().copied().expect("first secret"); // audit-allow: test
+        let s1 = secrets.get(1).copied().expect("second secret"); // audit-allow: test
+        assert_eq!(s0, candidate_secret(&x1)); // audit-allow: test
+        assert_eq!(s1, candidate_secret(&x2)); // audit-allow: test
         // Pinned against the reference implementation's derivation.
-        let first = hex_string(&secrets[0]);
-        let second = hex_string(&secrets[1]);
+        let first = hex_string(&s0);
+        let second = hex_string(&s1);
         assert_eq!(first, "33d5930cb13077aeded3d4f5790956c1"); // audit-allow: test
         assert_eq!(second, "34d72416783c8659c471b40668b911cb"); // audit-allow: test
     }
@@ -268,8 +275,9 @@ mod tests {
     fn minimal_hex_matches_bn_rendering() {
         // 0x0abc -> "abc" (BN drops the leading zero nibble).
         let mut bytes = [0u8; 32];
-        bytes[30] = 0x0a;
-        bytes[31] = 0xbc;
+        if let Some(tail) = bytes.get_mut(30..32) {
+            tail.copy_from_slice(&[0x0a, 0xbc]);
+        }
         let fe = field(&bytes).expect("0x0abc"); // audit-allow: test
         assert_eq!(minimal_hex(&fe), "abc"); // audit-allow: test
         // Zero renders as "0" in BN, not "".
@@ -281,8 +289,8 @@ mod tests {
     fn point_uncompressed_is_sec1() {
         let point = invalid_curve_point_uncompressed();
         assert_eq!(point.len(), 65); // audit-allow: test
-        assert_eq!(point[0], 0x04); // audit-allow: test
-        assert_eq!(&point[1..33], &INVALID_CURVE_POINT_X); // audit-allow: test
-        assert_eq!(&point[33..65], &INVALID_CURVE_POINT_Y); // audit-allow: test
+        assert_eq!(point.first(), Some(&0x04)); // audit-allow: test
+        assert_eq!(point.get(1..33), Some(INVALID_CURVE_POINT_X.as_slice())); // audit-allow: test
+        assert_eq!(point.get(33..65), Some(INVALID_CURVE_POINT_Y.as_slice())); // audit-allow: test
     }
 }

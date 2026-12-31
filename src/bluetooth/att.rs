@@ -115,36 +115,32 @@ pub fn build_mtu_request(mtu: u16) -> Vec<u8> {
 
 /// Parse an `Exchange MTU Response`, returning the server's MTU.
 pub fn parse_mtu_response(pdu: &[u8]) -> Result<u16> {
-    if pdu.len() < 3 {
+    let [opcode, mtu_lo, mtu_hi, ..] = *pdu else {
         return Err(anyhow!(
             "Exchange MTU Response too short: {} bytes",
             pdu.len()
         ));
-    }
-    if pdu[0] != ATT_EXCHANGE_MTU_RSP {
+    };
+    if opcode != ATT_EXCHANGE_MTU_RSP {
         return Err(anyhow!(
-            "not an Exchange MTU Response (opcode 0x{:02X})",
-            pdu[0]
+            "not an Exchange MTU Response (opcode 0x{opcode:02X})"
         ));
     }
-    Ok(u16::from_le_bytes([pdu[1], pdu[2]]))
+    Ok(u16::from_le_bytes([mtu_lo, mtu_hi]))
 }
 
 /// Parse an ATT error response.
 pub fn parse_error_response(pdu: &[u8]) -> Result<AttError> {
-    if pdu.len() < 5 {
+    let [opcode, request_opcode, h_lo, h_hi, code, ..] = *pdu else {
         return Err(anyhow!("ATT Error Response too short: {} bytes", pdu.len()));
-    }
-    if pdu[0] != ATT_ERROR_RSP {
-        return Err(anyhow!(
-            "not an ATT Error Response (opcode 0x{:02X})",
-            pdu[0]
-        ));
+    };
+    if opcode != ATT_ERROR_RSP {
+        return Err(anyhow!("not an ATT Error Response (opcode 0x{opcode:02X})"));
     }
     Ok(AttError {
-        request_opcode: pdu[1],
-        handle: u16::from_le_bytes([pdu[2], pdu[3]]),
-        code: pdu[4],
+        request_opcode,
+        handle: u16::from_le_bytes([h_lo, h_hi]),
+        code,
     })
 }
 
@@ -200,7 +196,6 @@ pub fn build_write_command(handle: u16, value: &[u8]) -> Vec<u8> {
 
 /// Build a `Read Multiple Variable Request`.
 ///
-/// The length byte that follows the opcode is the number of ATTRIBUTE
 /// The `Read Multiple Variable Request` has **no length or count octet**:
 /// the wire format is `opcode(0x20) | attribute_handle(2, little-endian) |
 /// attribute_handle(2) | ...`, and the receiver derives the handle count as
@@ -218,7 +213,7 @@ pub fn build_write_command(handle: u16, value: &[u8]) -> Vec<u8> {
 /// computation, reached by supplying a **large number of handles** so the
 /// computed size wraps — see [`build_read_multiple_variable_overflow_request`].
 pub fn build_read_multiple_variable_request(handles: &[u16]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + handles.len() * 2);
+    let mut out = Vec::with_capacity(handles.len().saturating_mul(2).saturating_add(1));
     out.push(ATT_READ_MULTIPLE_VARIABLE_REQ);
     for h in handles {
         out.extend_from_slice(&h.to_le_bytes());
@@ -246,32 +241,28 @@ pub fn build_read_multiple_variable_overflow_request(
     handles: &[u16],
     target_len: usize,
 ) -> Vec<u8> {
-    // The handle pattern to repeat. A single repeated handle keeps every
-    // attribute reference well-formed, which is what drives the response-size
-    // arithmetic rather than a malformed-handle error.
-    let pattern: Vec<u16> = if handles.is_empty() {
-        vec![0x0001, 0x0002]
-    } else {
-        handles
-            .iter()
-            .copied()
-            .chain(handles.first().copied().into_iter())
-            .collect()
+    // The handle pattern to repeat. Only pad when fewer than 2 handles were
+    // given (0 -> default pair, 1 -> duplicate); >= 2 handles repeat verbatim.
+    let pattern: Vec<u16> = match handles {
+        [] => vec![0x0001, 0x0002],
+        [single] => vec![*single, *single],
+        many => many.to_vec(),
     };
-    let mut out = vec![ATT_READ_MULTIPLE_VARIABLE_REQ];
-    let mut cycle = 0usize;
+    let mut out = Vec::with_capacity(target_len.max(1));
+    out.push(ATT_READ_MULTIPLE_VARIABLE_REQ);
     // Build EXACTLY `target_len` octets. The frame is `opcode(1) | handles(2
     // each)`, so appending while `out.len() < target_len` overshot even target
     // lengths by one octet: the peer's count (`length / 2`) then saw the
     // handle list plus a stray half-handle shifted by a byte. Only odd target
     // lengths are representable (1 + 2N); an even one stops one octet short
     // rather than writing a partial handle past the requested length.
-    while out.len() + 2 <= target_len {
-        let h = pattern[cycle % pattern.len()];
+    for h in pattern.iter().copied().cycle() {
+        if out.len().saturating_add(2) > target_len {
+            break;
+        }
         out.extend_from_slice(&h.to_le_bytes());
-        cycle += 1;
     }
-    if out.len() + 1 == target_len {
+    if out.len().saturating_add(1) == target_len {
         tracing::warn!(
             "Read Multiple Variable length {target_len} is not representable \
              (opcode + whole 2-octet handles); sending {} octets",
@@ -305,30 +296,23 @@ pub fn parse_read_by_group_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>
     // "entry too long for the body" → `Ok(vec![])`, and the caller then
     // reported "Found 0 primary service(s)" while silently falling back to
     // hardcoded handles 0x0001/0x0002 for the CVE-2023-40129 probe.
-    if pdu.len() < 2 {
+    let [opcode, len_byte, body @ ..] = pdu else {
         return Err(anyhow!(
             "Read By Group Type Response too short: {} bytes",
             pdu.len()
         ));
-    }
-    if pdu[0] != ATT_READ_BY_GROUP_TYPE_RSP {
+    };
+    if *opcode != ATT_READ_BY_GROUP_TYPE_RSP {
         return Err(anyhow!(
-            "not a Read By Group Type Response (opcode 0x{:02X})",
-            pdu[0]
+            "not a Read By Group Type Response (opcode 0x{opcode:02X})"
         ));
     }
-    let length = pdu
-        .get(1)
-        .map(|&b| usize::from(b))
-        .ok_or_else(|| anyhow!("Read By Group Type Response missing length octet"))?;
+    let length = usize::from(*len_byte);
     if length == 0 {
         return Err(anyhow!(
             "Read By Group Type Response with zero-length entries"
         ));
     }
-    let body = &pdu[2..];
-    let mut out = Vec::new();
-    let mut offset = 0usize;
     if length < GROUP_ENTRY_MIN_LEN {
         return Err(anyhow!(
             "Read By Group Type Response entry length {length} is too short: a group entry \
@@ -343,14 +327,15 @@ pub fn parse_read_by_group_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>
             length
         ));
     }
-    while offset + length <= body.len() {
-        let entry = &body[offset..offset + length];
-        out.push(AttAttribute {
-            handle: u16::from_le_bytes([entry[0], entry[1]]),
-            end_group_handle: u16::from_le_bytes([entry[2], entry[3]]),
-            value: entry[4..].to_vec(),
-        });
-        offset += length;
+    let mut out = Vec::with_capacity(body.len() / length);
+    for entry in body.chunks_exact(length) {
+        if let [h_lo, h_hi, e_lo, e_hi, value @ ..] = entry {
+            out.push(AttAttribute {
+                handle: u16::from_le_bytes([*h_lo, *h_hi]),
+                end_group_handle: u16::from_le_bytes([*e_lo, *e_hi]),
+                value: value.to_vec(),
+            });
+        }
     }
     Ok(out)
 }
@@ -358,30 +343,23 @@ pub fn parse_read_by_group_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>
 /// Parse a `Read By Type Response` into attribute entries.
 pub fn parse_read_by_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>> {
     // Same wire shape as Read By Group Type Response: Opcode(1) | Length(1)
-    // | AttributeDataList — the length is the SECOND octet and the
-    // list starts two octets in. Reading five/six octets in could
-    if pdu.len() < 2 {
+    // | AttributeDataList — the length is the SECOND octet and the list
+    // starts two octets in.
+    let [opcode, len_byte, body @ ..] = pdu else {
         return Err(anyhow!(
             "Read By Type Response too short: {} bytes",
             pdu.len()
         ));
-    }
-    if pdu[0] != ATT_READ_BY_TYPE_RSP {
+    };
+    if *opcode != ATT_READ_BY_TYPE_RSP {
         return Err(anyhow!(
-            "not a Read By Type Response (opcode 0x{:02X})",
-            pdu[0]
+            "not a Read By Type Response (opcode 0x{opcode:02X})"
         ));
     }
-    let length = pdu
-        .get(1)
-        .map(|&b| usize::from(b))
-        .ok_or_else(|| anyhow!("Read By Type Response missing length octet"))?;
+    let length = usize::from(*len_byte);
     if length == 0 {
         return Err(anyhow!("Read By Type Response with zero-length entries"));
     }
-    let body = &pdu[2..];
-    let mut out = Vec::new();
-    let mut offset = 0usize;
     if length < TYPE_ENTRY_MIN_LEN {
         return Err(anyhow!(
             "Read By Type Response entry length {length} is too short: an entry is \
@@ -396,14 +374,15 @@ pub fn parse_read_by_type_response(pdu: &[u8]) -> Result<Vec<AttAttribute>> {
             length
         ));
     }
-    while offset + length <= body.len() {
-        let entry = &body[offset..offset + length];
-        out.push(AttAttribute {
-            handle: u16::from_le_bytes([entry[0], entry[1]]),
-            end_group_handle: 0,
-            value: entry[2..].to_vec(),
-        });
-        offset += length;
+    let mut out = Vec::with_capacity(body.len() / length);
+    for entry in body.chunks_exact(length) {
+        if let [h_lo, h_hi, value @ ..] = entry {
+            out.push(AttAttribute {
+                handle: u16::from_le_bytes([*h_lo, *h_hi]),
+                end_group_handle: 0,
+                value: value.to_vec(),
+            });
+        }
     }
     Ok(out)
 }
@@ -543,7 +522,15 @@ mod tests {
     #[test]
     fn read_by_group_type_rejects_short_entries_and_truncation() {
         // Entry length 4: no room for the end-group handle.
-        let pdu = vec![ATT_READ_BY_GROUP_TYPE_RSP, 0x04, 0x01, 0x00, 0x02, 0x03, 0x04];
+        let pdu = vec![
+            ATT_READ_BY_GROUP_TYPE_RSP,
+            0x04,
+            0x01,
+            0x00,
+            0x02,
+            0x03,
+            0x04,
+        ];
         assert!(parse_read_by_group_type_response(&pdu).is_err()); // audit-allow: test
         // A body that is not a whole number of entries is a truncated
         // response, not a partial success.
@@ -581,5 +568,11 @@ mod tests {
         assert_eq!(pdu[0], ATT_READ_MULTIPLE_VARIABLE_REQ); // audit-allow: test
         // Every handle after the opcode is whole: (len - 1) is a multiple of 2.
         assert_eq!((pdu.len() - 1) % 2, 0); // audit-allow: test
+
+        // Passing 2 handles repeats them cleanly as [A, B, A, B, ...] without
+        // inserting an extra copy of A.
+        let pdu2 = build_read_multiple_variable_overflow_request(&[0x0010, 0x0020], 9);
+        let expected2 = vec![0x20, 0x10, 0x00, 0x20, 0x00, 0x10, 0x00, 0x20, 0x00];
+        assert_eq!(pdu2, expected2); // audit-allow: test
     }
 }

@@ -116,36 +116,29 @@ impl ServerCertVerifier for CertCaptureVerifier {
 
 /// Read a DER tag + length, returning (tag, content_bytes, rest).
 fn read_der_tlv(data: &[u8]) -> Option<(u8, &[u8], &[u8])> {
-    if data.is_empty() {
-        return None;
-    }
-    let tag = data[0];
-    if data.len() < 2 {
-        return None;
-    }
-    let (length, header_len) = if data[1] & 0x80 == 0 {
-        (data[1] as usize, 2)
+    let &tag = data.first()?;
+    let &len_byte = data.get(1)?;
+    let (length, header_len) = if len_byte & 0x80 == 0 {
+        (usize::from(len_byte), 2usize)
     } else {
-        let num_bytes = (data[1] & 0x7f) as usize;
-        if data.len() < 2 + num_bytes {
+        let num_bytes = usize::from(len_byte & 0x7f);
+        if num_bytes == 0 {
             return None;
         }
+        let len_end = 2usize.checked_add(num_bytes)?;
+        let len_slice = data.get(2..len_end)?;
         let mut len: usize = 0;
-        for i in 0..num_bytes {
+        for &b in len_slice {
             len = len
                 .checked_mul(256)
-                .and_then(|l| l.checked_add(data[2 + i] as usize))?;
+                .and_then(|l| l.checked_add(usize::from(b)))?;
         }
-        (len, 2 + num_bytes)
+        (len, len_end)
     };
-    if data.len() < header_len + length {
-        return None;
-    }
-    Some((
-        tag,
-        &data[header_len..header_len + length],
-        &data[header_len + length..],
-    ))
+    let end = header_len.checked_add(length)?;
+    let content = data.get(header_len..end)?;
+    let rest = data.get(end..)?;
+    Some((tag, content, rest))
 }
 
 /// Walk through a SEQUENCE and collect all TLV items inside it.
@@ -165,11 +158,12 @@ fn parse_sequence_items(data: &[u8]) -> Vec<(u8, Vec<u8>)> {
 
 /// Decode a DER-encoded string (UTF8String, PrintableString, IA5String, etc.)
 fn decode_der_string(data: &[u8]) -> String {
-    // Try UTF-8 first, fall back to lossy
-    String::from_utf8(data.to_vec()).unwrap_or_else(|e| {
+    // Try UTF-8 first, fall back to lossy, and scrub peer-controlled text.
+    let raw = String::from_utf8(data.to_vec()).unwrap_or_else(|e| {
         tracing::trace!("DER string not valid UTF-8, using lossy: {e}");
         String::from_utf8_lossy(data).to_string()
-    })
+    });
+    crate::utils::sanitize::scrub_stored_text(&raw)
 }
 
 /// Known OID bytes for common X.509 name attributes.
@@ -193,9 +187,8 @@ fn parse_dn(data: &[u8]) -> Vec<(String, String)> {
         let sequences = parse_sequence_items(set_content);
         for (_stag, seq_content) in &sequences {
             let attrs = parse_sequence_items(seq_content);
-            if attrs.len() >= 2 {
-                let oid_bytes = &attrs[0].1;
-                let value = decode_der_string(&attrs[1].1);
+            if let (Some((_, oid_bytes)), Some((_, val_bytes))) = (attrs.first(), attrs.get(1)) {
+                let value = decode_der_string(val_bytes);
                 let name = if oid_bytes == OID_CN {
                     "CN"
                 } else if oid_bytes == OID_O {
@@ -249,14 +242,11 @@ fn parse_asn1_time(tag: u8, data: &[u8]) -> Option<chrono::NaiveDateTime> {
         let text = std::str::from_utf8(slice).ok()?;
         text.parse::<u32>().ok()
     }
-    let digits: &[u8] = match data.last() {
-        Some(b'Z') => data.get(..data.len() - 1)?,
-        _ => data,
-    };
+    let digits: &[u8] = data.strip_suffix(b"Z").unwrap_or(data);
     if tag == 0x17 {
         // UTCTime: YYMMDDHHMMSS
         if digits.len() >= 12 {
-            let yy = field(digits, 0, 2)? as i32;
+            let yy = i32::try_from(field(digits, 0, 2)?).ok()?;
             let year = if yy >= 50 { 1900 + yy } else { 2000 + yy };
             return chrono::NaiveDate::from_ymd_opt(
                 year,
@@ -274,7 +264,7 @@ fn parse_asn1_time(tag: u8, data: &[u8]) -> Option<chrono::NaiveDateTime> {
     } else if tag == 0x18 {
         // GeneralizedTime: YYYYMMDDHHMMSS
         if digits.len() >= 14 {
-            let year = field(digits, 0, 4)? as i32;
+            let year = i32::try_from(field(digits, 0, 4)?).ok()?;
             return chrono::NaiveDate::from_ymd_opt(
                 year,
                 field(digits, 4, 2)?,
@@ -316,21 +306,25 @@ fn parse_san_extension(data: &[u8]) -> Vec<String> {
             match tag {
                 0x82 => {
                     // dNSName (context [2], primitive)
-                    if let Ok(name) = std::str::from_utf8(content) {
-                        sans.push(format!("DNS:{}", name));
+                    match std::str::from_utf8(content) {
+                        Ok(name) => {
+                            let clean = crate::utils::sanitize::scrub_stored_text(name);
+                            sans.push(format!("DNS:{}", clean));
+                        }
+                        Err(e) => tracing::trace!("non-UTF-8 SAN dNSName: {e}"),
                     }
                 }
                 0x87 => {
                     // iPAddress (context [7], primitive)
-                    if content.len() == 4 {
-                        sans.push(format!(
-                            "IP:{}.{}.{}.{}",
-                            content[0], content[1], content[2], content[3]
-                        ));
+                    if let [a, b, c, d] = *content {
+                        sans.push(format!("IP:{a}.{b}.{c}.{d}"));
                     } else if content.len() == 16 {
                         let parts: Vec<String> = content
-                            .chunks(2)
-                            .map(|c| format!("{:02x}{:02x}", c[0], c.get(1).copied().unwrap_or(0)))
+                            .chunks_exact(2)
+                            .filter_map(|c| match *c {
+                                [hi, lo] => Some(format!("{hi:02x}{lo:02x}")),
+                                _ => None,
+                            })
                             .collect();
                         sans.push(format!("IP:{}", parts.join(":")));
                     }
@@ -400,12 +394,8 @@ fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
     let (_tag, cert_seq, _) = read_der_tlv(der)?;
 
     let items = parse_sequence_items(cert_seq);
-    if items.is_empty() {
-        return None;
-    }
-
     // tbsCertificate is the first item (SEQUENCE)
-    let tbs_data = &items[0].1;
+    let (_, tbs_data) = items.first()?;
     let tbs_items = parse_sequence_items(tbs_data);
 
     // tbsCertificate structure:
@@ -421,21 +411,20 @@ fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
     let mut idx = 0;
 
     // Check for explicit version tag (0xa0)
-    if !tbs_items.is_empty() && tbs_items[0].0 == 0xa0 {
+    if tbs_items.first().is_some_and(|(tag, _)| *tag == 0xa0) {
         idx += 1;
     }
 
     // serialNumber
-    let serial_hex = if idx < tbs_items.len() && tbs_items[idx].0 == 0x02 {
-        let serial = &tbs_items[idx].1;
+    let serial_hex = if let Some((0x02, serial)) = tbs_items.get(idx) {
         let mut out = String::with_capacity(serial.len() * 3);
         for (i, &b) in serial.iter().enumerate() {
             if i > 0 {
                 out.push(':');
             }
-            let pair = crate::native::hex::byte_to_upper(b);
-            out.push(pair[0] as char);
-            out.push(pair[1] as char);
+            let [hi, lo] = crate::native::hex::byte_to_upper(b);
+            out.push(char::from(hi));
+            out.push(char::from(lo));
         }
         out
     } else {
@@ -447,16 +436,14 @@ fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
     idx += 1;
 
     // issuer
-    let issuer = if idx < tbs_items.len() {
-        parse_dn(&tbs_items[idx].1)
-    } else {
-        Vec::new()
-    };
+    let issuer = tbs_items
+        .get(idx)
+        .map_or_else(Vec::new, |(_, data)| parse_dn(data));
     idx += 1;
 
     // validity: SEQUENCE { notBefore, notAfter }
-    let (not_before, not_after) = if idx < tbs_items.len() {
-        let validity_items = parse_sequence_items(&tbs_items[idx].1);
+    let (not_before, not_after) = if let Some((_, data)) = tbs_items.get(idx) {
+        let validity_items = parse_sequence_items(data);
         let nb = validity_items
             .first()
             .and_then(|(tag, data)| parse_asn1_time(*tag, data));
@@ -470,11 +457,9 @@ fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
     idx += 1;
 
     // subject
-    let subject = if idx < tbs_items.len() {
-        parse_dn(&tbs_items[idx].1)
-    } else {
-        Vec::new()
-    };
+    let subject = tbs_items
+        .get(idx)
+        .map_or_else(Vec::new, |(_, data)| parse_dn(data));
     idx += 1;
 
     // Skip subjectPublicKeyInfo
@@ -482,29 +467,26 @@ fn parse_certificate(der: &[u8]) -> Option<CertInfo> {
 
     // Look for extensions in remaining items (context tag 0xa3)
     let mut san_names = Vec::new();
-    while idx < tbs_items.len() {
-        if tbs_items[idx].0 == 0xa3 {
+    for (tag, item_data) in tbs_items.get(idx..).unwrap_or(&[]) {
+        if *tag == 0xa3 {
             // Extensions wrapper: SEQUENCE of Extension
-            let ext_seq_data = if let Some((0x30, content, _)) = read_der_tlv(&tbs_items[idx].1) {
+            let ext_seq_data = if let Some((0x30, content, _)) = read_der_tlv(item_data) {
                 content
             } else {
-                &tbs_items[idx].1
+                item_data
             };
             let extensions = parse_sequence_items(ext_seq_data);
             for (_etag, ext_content) in &extensions {
                 let ext_items = parse_sequence_items(ext_content);
-                if !ext_items.is_empty() && ext_items[0].0 == 0x06 {
-                    // OID
-                    if ext_items[0].1 == OID_SAN {
-                        // The value is the last item (OCTET STRING or raw)
-                        if let Some((_vtag, val_data)) = ext_items.last() {
-                            san_names = parse_san_extension(val_data);
-                        }
-                    }
+                if ext_items
+                    .first()
+                    .is_some_and(|(oid_tag, oid)| *oid_tag == 0x06 && oid == OID_SAN)
+                    && let Some((_vtag, val_data)) = ext_items.last()
+                {
+                    san_names = parse_san_extension(val_data);
                 }
             }
         }
-        idx += 1;
     }
 
     let is_self_signed = subject == issuer;
@@ -540,7 +522,8 @@ struct SslScanResult {
 
 /// Known weak cipher suite name fragments.
 const WEAK_CIPHER_FRAGMENTS: &[&str] = &[
-    "NULL", "EXPORT", "DES_CBC", "RC4", "RC2", "DES40", "anon", "MD5",
+    "NULL", "EXPORT", "DES_CBC", "RC4", // audit-allow: weak cipher suite name detector
+    "RC2", "DES40", "anon", "MD5", // audit-allow: weak cipher suite name detector
 ];
 
 fn is_weak_cipher(name: &str) -> bool {
@@ -579,8 +562,13 @@ async fn scan_target(host: &str, port: u16, timeout_secs: u64) -> Result<SslScan
             .await
             .context("TCP connection failed")?;
 
-    // Build server name — for IP addresses, use the IP directly
-    let server_name = ServerName::try_from(host.to_string())
+    // Build server name — strip IPv6 brackets and fall back to localhost if invalid SNI
+    let bare_host = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or_else(|| host.trim());
+    let server_name = ServerName::try_from(bare_host.to_string())
         .or_else(|e| {
             tracing::debug!("SNI hostname parse failed ({e:#}), falling back to localhost");
             ServerName::try_from("localhost".to_string())
@@ -699,9 +687,12 @@ fn print_result(result: &SslScanResult) {
     crate::mprintln!();
     crate::mprintln!(
         "{}",
-        format!("=== {}:{} ===", result.host, result.port)
-            .cyan()
-            .bold()
+        format!(
+            "=== {} ===",
+            crate::utils::network::format_host_port(&result.host, result.port)
+        )
+        .cyan()
+        .bold()
     );
     crate::mprintln!(
         "  {:<20} {}",
@@ -820,7 +811,10 @@ fn print_result(result: &SslScanResult) {
 
 fn format_result_for_file(result: &SslScanResult) -> String {
     let mut lines = Vec::new();
-    lines.push(format!("=== {}:{} ===", result.host, result.port));
+    lines.push(format!(
+        "=== {} ===",
+        crate::utils::network::format_host_port(&result.host, result.port)
+    ));
     lines.push(format!("  TLS Version:    {}", result.tls_version));
     lines.push(format!("  Cipher Suite:   {}", result.cipher_suite));
     lines.push(format!("  Chain Depth:    {}", result.chain_depth));
@@ -884,14 +878,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("{}", format!("[*] Target: {}", target).cyan());
 
     let port = cfg_prompt_port("port", "Target port", DEFAULT_PORT).await?;
-    let timeout_secs = cfg_prompt_int_range(
-        "timeout",
-        "Connection timeout (seconds)",
-        DEFAULT_TIMEOUT_SECS,
-        1,
-        60,
+    let timeout_secs = u64::try_from(
+        cfg_prompt_int_range(
+            "timeout",
+            "Connection timeout (seconds)",
+            DEFAULT_TIMEOUT_SECS,
+            1,
+            60,
+        )
+        .await?,
     )
-    .await? as u64;
+    .context("timeout out of range")?;
 
     // Parse targets: support comma-separated hosts
     let hosts: Vec<&str> = target
@@ -910,6 +907,17 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         "",
     )
     .await?;
+    let save_results = cfg_prompt_yes_no("save_results", "Save results to file?", true).await?;
+    let output_path = if save_results {
+        Some(cfg_prompt_output_file("output_file", "Output file", "ssl_scan_results.txt").await?)
+    } else {
+        None
+    };
+
+    if ctx.prompt_only {
+        return Ok(ModuleOutcome::ok());
+    }
+
     let mut all_hosts: Vec<String> = hosts.iter().map(|s| s.to_string()).collect();
     if !additional.is_empty() {
         for h in additional.split([',', ' ']) {
@@ -940,9 +948,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     let total = all_hosts.len();
 
     for (idx, host) in all_hosts.iter().enumerate() {
+        if ctx.is_cancelled() {
+            crate::meprintln!("[!] Scan cancelled");
+            break;
+        }
+        ctx.rate_limit(host).await;
+        let display_addr = crate::utils::network::format_host_port(host, port);
         crate::mprintln!(
             "{}",
-            format!("[*] ({}/{}) Scanning {}:{}...", idx + 1, total, host, port).dimmed()
+            format!("[*] ({}/{}) Scanning {}...", idx + 1, total, display_addr).dimmed()
         );
 
         match scan_target(host, port, timeout_secs).await {
@@ -1009,7 +1023,15 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
                 results.push(result);
             }
             Err(e) => {
-                crate::mprintln!("{}", format!("[-] {}:{} - Error: {}", host, port, e).red());
+                crate::mprintln!(
+                    "{}",
+                    format!(
+                        "[-] {} - Error: {}",
+                        crate::utils::network::format_host_port(host, port),
+                        e
+                    )
+                    .red()
+                );
             }
         }
     }
@@ -1021,7 +1043,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
     crate::mprintln!("  Successful:      {}", results.len().to_string().green());
     crate::mprintln!(
         "  Failed:          {}",
-        (total - results.len()).to_string().red()
+        total.saturating_sub(results.len()).to_string().red()
     );
 
     let expired_count = results
@@ -1067,10 +1089,8 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
 
     // Save results
     if !results.is_empty()
-        && cfg_prompt_yes_no("save_results", "Save results to file?", true).await?
+        && let Some(output_path) = output_path
     {
-        let output_path =
-            cfg_prompt_output_file("output_file", "Output file", "ssl_scan_results.txt").await?;
         let mut lines = Vec::new();
         lines.push("# SSL/TLS Scanner Results".to_string());
         lines.push(format!(
@@ -1088,7 +1108,7 @@ pub(crate) async fn run(ctx: &ModuleCtx) -> Result<ModuleOutcome> {
         tokio::fs::write(&output_path, lines.join("\n"))
             .await
             .with_context(|| format!("Failed to write results to {}", output_path))?;
-        if let Err(e) = crate::utils::set_secure_permissions(&output_path, 0o600) {
+        if let Err(e) = crate::utils::set_secure_permissions_async(&output_path, 0o600).await {
             crate::meprintln!("[!] Failed to set file permissions: {}", e);
         }
         crate::mprintln!(

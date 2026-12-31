@@ -198,17 +198,56 @@ pub fn load() -> Result<HashMap<String, InventoryEntry>> {
     load_from(&inventory_path()?)
 }
 
+/// Serializes read-modify-write persistence cycles on the inventory and
+/// account-key sidecar so concurrent writers cannot lose updates.
+fn inventory_io_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn defuse(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take()
+            && let Err(e) = std::fs::remove_file(&p)
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            crate::meprintln!(
+                "[!] Could not remove temp inventory file {}: {e}",
+                p.display()
+            );
+        }
+    }
+}
+
 /// Write `bytes` to `path` atomically, owner-only (0600):
 ///
 /// - the temp file is unique per writer (`<path>.tmp.<pid>.<seq>`) and
 ///   opened `O_EXCL` + `O_NOFOLLOW`, so a pre-planted symlink or a
 ///   concurrent writer can never be followed or interleaved;
+/// - an RAII guard cleans up the temp file on any `write_all`, `sync_all`,
+///   or `rename` error;
 /// - `sync_all` (fsync) runs BEFORE the rename, so a crash cannot leave
 ///   the renamed file empty or torn;
 /// - the parent directory is fsynced after the rename (best effort,
 ///   surfaced if it fails) so the rename itself is durable.
 fn atomic_write_sync(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating {}", parent.display()))?;
     }
@@ -217,13 +256,14 @@ fn atomic_write_sync(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp_name = path.as_os_str().to_os_string();
     tmp_name.push(format!(".tmp.{}.{}", std::process::id(), seq));
     let tmp = PathBuf::from(tmp_name);
+    let mut tmp_guard = TempFileGuard::new(tmp.clone());
     {
         let mut opts = std::fs::OpenOptions::new();
         opts.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+            opts.mode(0o600).custom_flags(crate::native::io::O_NOFOLLOW);
         }
         let mut file = opts
             .open(&tmp)
@@ -233,25 +273,29 @@ fn atomic_write_sync(path: &Path, bytes: &[u8]) -> Result<()> {
         file.sync_all()
             .with_context(|| format!("syncing {}", tmp.display()))?;
     }
-    if let Err(e) = std::fs::rename(&tmp, path) {
-        if let Err(cleanup_err) = std::fs::remove_file(&tmp) {
-            crate::meprintln!(
-                "[!] Could not remove temp inventory file {} after failed rename: {cleanup_err}",
-                tmp.display()
-            );
-        }
-        return Err(e).with_context(|| format!("renaming into {}", path.display()));
-    }
+    std::fs::rename(&tmp, path).with_context(|| format!("renaming into {}", path.display()))?;
+    tmp_guard.defuse();
     #[cfg(unix)]
     {
         if let Some(parent) = path.parent()
-            && let Ok(dir) = std::fs::File::open(parent)
-            && let Err(e) = dir.sync_all()
+            && !parent.as_os_str().is_empty()
         {
-            crate::meprintln!(
-                "[!] Could not fsync inventory directory {} after rename: {e}",
-                parent.display()
-            );
+            match std::fs::File::open(parent) {
+                Ok(dir) => {
+                    if let Err(e) = dir.sync_all() {
+                        crate::meprintln!(
+                            "[!] Could not fsync inventory directory {} after rename: {e}",
+                            parent.display()
+                        );
+                    }
+                }
+                Err(e) => {
+                    tracing::debug!(
+                        "Could not open inventory directory {} for fsync: {e}",
+                        parent.display()
+                    );
+                }
+            }
         }
     }
     Ok(())
@@ -392,18 +436,29 @@ pub fn record_observed(
 /// the planted key first before going to dictionary. Stored as a hex string
 /// in `account_keys` keyed by MAC, alongside the existing inventory entries.
 pub fn record_account_key(mac: &str, key: &[u8; 16]) -> Result<()> {
+    let io_guard = inventory_io_lock()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let mut entries = load()?;
     let key_map_key = mac.to_ascii_uppercase();
     let hex_key: String = key.iter().map(|b| format!("{b:02x}")).collect();
+    let now = chrono::Utc::now().to_rfc3339();
     let mut entry = match entries.remove(&key_map_key) {
         Some(e) => e,
-        None => InventoryEntry::default(),
+        None => InventoryEntry {
+            first_seen: now.clone(),
+            ..InventoryEntry::default()
+        },
     };
     entry.mac = key_map_key.clone();
-    entry.last_seen = chrono::Utc::now().to_rfc3339();
+    if entry.first_seen.is_empty() {
+        entry.first_seen = now.clone();
+    }
+    entry.last_seen = now;
     entries.insert(entry.mac.clone(), entry);
     save(&entries)?;
     persist_account_key_sidecar(&key_map_key, &hex_key)?;
+    drop(io_guard);
     crate::mprintln!(
         "[*] Account key for {} persisted to inventory sidecar.",
         mac
@@ -460,7 +515,7 @@ mod tests {
     #[test]
     fn record_attack_populates_history_and_log() {
         let mut entries: HashMap<String, InventoryEntry> = HashMap::new();
-        let mut dev = BtDevice {
+        let dev = BtDevice {
             mac: "AA:BB:CC:DD:EE:FF".into(),
             le: true,
             ..Default::default()
@@ -482,7 +537,8 @@ mod tests {
             "second run",
         );
         let entry = entries.get("AA:BB:CC:DD:EE:FF").expect("entry present"); // audit-allow: test
-        assert_eq!(entry.attacks_attempted, vec!["exploits/bluetooth/knob_probe"]); // audit-allow: test
+        let expected_attempted = vec!["exploits/bluetooth/knob_probe"];
+        assert_eq!(entry.attacks_attempted, expected_attempted); // audit-allow: test
         // One verdict per module — the newer run replaces the older one.
         assert_eq!(entry.attack_log.len(), 1); // audit-allow: test
         assert!(!entry.attack_log[0].success); // audit-allow: test
@@ -647,12 +703,12 @@ mod tests {
             use std::os::unix::fs::PermissionsExt;
             match std::fs::metadata(&path) {
                 Ok(meta) => assert_eq!(meta.permissions().mode() & 0o777, 0o600), // audit-allow: test
-                Err(e) => panic!("metadata failed: {e}"),                          // audit-allow: test
+                Err(e) => panic!("metadata failed: {e}"), // audit-allow: test
             }
         }
         // Exactly one file in the directory: the rename consumed the temp.
         match std::fs::read_dir(&dir) {
-            Ok(rd) => assert_eq!(rd.count(), 1), // audit-allow: test
+            Ok(rd) => assert_eq!(rd.count(), 1),      // audit-allow: test
             Err(e) => panic!("read_dir failed: {e}"), // audit-allow: test
         }
         match load_from(&path) {
